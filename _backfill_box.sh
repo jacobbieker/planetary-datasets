@@ -52,8 +52,10 @@ GUARD_STALL_MINUTES=${GUARD_STALL_MINUTES:-180}
 #: Pause between passes for the scripts that do not take --pause (seconds).
 #: sondehub waits a day after a complete walk; mars_pipeline can sit silent for hours
 #: while ECMWF works through its queue, and restarting it abandons the queued requests.
+#: At 12 hours guard restarted it at 00:00 and 15:10 on 2026-11-28 while its requests were
+#: still queued, each time sending them to the back of the queue: no ingest for 35 hours.
 declare -A SCRIPT_PAUSE=([kenda]=1800 [icon_v1_global]=43200 [icon_v1_global_art]=43200
-  [icon_v1_eu_art]=43200 [sondehub]=86400 [mars_pipeline]=43200)
+  [icon_v1_eu_art]=43200 [sondehub]=86400 [mars_pipeline]=129600)
 #: Lanes whose memory creeps up over a day (the virtual-store writers grow by ~40 GB a
 #: day). guard restarts one once its process holds more than GUARD_LEAKY_GB; a restart
 #: costs at most the run in progress, and frees the memory Himawari would otherwise lose.
