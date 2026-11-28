@@ -251,6 +251,15 @@ declare -A LANES=(
 declare -A LANE_ENV=(
   # Fewer glibc arenas: 0.40 GB after 300 commits against 1.10 GB, at the same speed.
   [ncep_upper_air]="MALLOC_ARENA_MAX=2"
+  # GOES L2 runs ~250 threads, each with an arena. Trial 2026-11-27/28 on the bulk box, 23.5 h:
+  # goes17_l2 at 4 arenas held 2.2 GB and wrote 4,473 files/h; goes19_l2 without, 10.3 GB
+  # and still climbing, 3,561 files/h.
+  [goes16_l2]="MALLOC_ARENA_MAX=4" [goes17_l2]="MALLOC_ARENA_MAX=4"
+  [goes18_l2]="MALLOC_ARENA_MAX=4" [goes19_l2]="MALLOC_ARENA_MAX=4"
+  [goes16_l2_meso]="MALLOC_ARENA_MAX=4" [goes17_l2_meso]="MALLOC_ARENA_MAX=4"
+  [goes18_l2_meso]="MALLOC_ARENA_MAX=4" [goes19_l2_meso]="MALLOC_ARENA_MAX=4"
+  # ~180 threads: two hours in 1370 s at a 4.94 GB peak, against 1445 s and 5.65 GB.
+  [mtg_irs_l1]="MALLOC_ARENA_MAX=4"
 )
 
 # Jobs with launchers of their own, which do their own restarting: the MARS archive (stops

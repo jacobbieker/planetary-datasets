@@ -21,6 +21,11 @@ export PYTHONPATH=$PWD MEMORY_CEILING_GB=${MEMORY_CEILING_GB:-128}
 PIXI=${PIXI:-~/.pixi/bin/pixi}
 START=${MARS_START:-2025-01-01}
 REPEAT=${MARS_REPEAT_SECONDS:-86400}
+# Ingest workers: host.env may set MARS_INGEST_WORKERS for a smaller host. Each worker's
+# memory ceiling is the budget split among them, and ingests peak at up to 14 GB, while
+# the ECMWF queue, not ingest, sets the pace.
+[[ -f ~/.config/planetary-box/host.env ]] && . ~/.config/planetary-box/host.env
+INGEST_WORKERS=${MARS_INGEST_WORKERS:-8}
 while true; do
   END=$(date -u -d yesterday +%F)
   echo "=== $(date -u '+%F %T') mars: extending the store time axes to $START..$END"
@@ -33,7 +38,8 @@ while true; do
     continue
   fi
   if $PIXI run python -m planetary_datasets.providers.mars_pipeline \
-      --download --download-threads 6 --ingest-workers 8 --start "$START" --end "$END"; then
+      --download --download-threads 6 --ingest-workers "$INGEST_WORKERS" \
+      --start "$START" --end "$END"; then
     echo "=== $(date -u '+%F %T') mars: pass to $END complete; next pass in $((REPEAT / 3600)) h"
     sleep "$REPEAT"
   else
