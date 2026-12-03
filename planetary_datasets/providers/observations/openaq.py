@@ -393,6 +393,7 @@ CANONICAL_UNITS: Dict[str, str] = {
     "temperature": "°C",
     "humidity": "%",
     "relativehumidity": "%",
+    "rh": "%",
     "pressure": "hPa",
     "wind_speed": "m/s",
     "wind_direction": "deg",
