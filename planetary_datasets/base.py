@@ -73,6 +73,9 @@ class BaseProvider(ABC):
     #: table, a projected ``x``/``y`` for a radar grid. Providers previously reimplemented
     #: :meth:`write_to_icechunk` solely to pass this through.
     alignment_coords: tuple[str, ...] = ALIGNMENT_COORDS
+    #: Tolerance within which an alignment coordinate counts as the store's own, for an
+    #: upstream whose grid values wobble by float rounding. 0 requires an exact match.
+    coord_atol: float = 0.0
 
     def __init__(self, config: Config | None = None):
         """Build a provider, using ``config`` or else the process-wide configuration."""
@@ -224,6 +227,7 @@ class BaseProvider(ABC):
             # writer itself tolerates.
             message=f"{self.name}: {np.atleast_1d(processed[self.append_dim].values)[0]}",
             alignment_coords=self.alignment_coords,
+            coord_atol=self.coord_atol,
             encoding_overrides=self.encoding_overrides,
             group=self.group,
         )

@@ -24,7 +24,7 @@ import zarr.errors
 from icechunk.xarray import to_icechunk
 from loguru import logger
 
-from planetary_datasets.common.dataset import coords_match
+from planetary_datasets.common.dataset import coords_match, snap_coords_to
 
 # Coordinates that must line up with the existing store or an append will corrupt it.
 ALIGNMENT_COORDS = ("latitude", "longitude", "level", "isobaricInhPa", "height")
@@ -584,6 +584,7 @@ def write_to_icechunk(
     check_vars: bool = True,
     alignment_coords: Iterable[str] = ALIGNMENT_COORDS,
     require_monotonic: bool = False,
+    coord_atol: float = 0.0,
     attempts: int = COMMIT_ATTEMPTS,
     encoding_overrides: Mapping[str, Mapping] | None = None,
     group: str | None = None,
@@ -618,6 +619,9 @@ def write_to_icechunk(
             instead of appending them out of order. The old behaviour, and lossy: the
             dropped steps are not written anywhere. For stores that must stay sorted at
             every instant and would rather keep a visible gap.
+        coord_atol: Alignment coordinates within this of the store's are taken to be the
+            same grid and given the store's exact values; see :func:`snap_coords_to`. The
+            default 0 requires an exact match.
         attempts: How many times to retry a commit that races another writer.
         encoding_overrides: Per-variable encoding merged over :func:`build_encoding` when
             the store is created, e.g. ``{"radiance": {"dtype": "int16", "scale_factor":
@@ -641,6 +645,7 @@ def write_to_icechunk(
                 check_vars=check_vars,
                 alignment_coords=alignment_coords,
                 require_monotonic=require_monotonic,
+                coord_atol=coord_atol,
                 encoding_overrides=encoding_overrides,
                 group=group,
             )
@@ -665,6 +670,7 @@ def _write_once(
     check_vars: bool,
     alignment_coords: Iterable[str],
     require_monotonic: bool,
+    coord_atol: float = 0.0,
     encoding_overrides: Mapping[str, Mapping] | None = None,
     group: str | None = None,
 ) -> bool:
@@ -733,6 +739,9 @@ def _write_once(
         )
         return False
 
+    ds, snapped = snap_coords_to(existing, ds, tuple(alignment_coords), coord_atol)
+    if snapped:
+        logger.warning(f"{snapped} differ from the store by under {coord_atol}; using the store's")
     ok, bad = coords_match(existing, ds, tuple(alignment_coords))
     if not ok:
         logger.error(f"coordinate {bad!r} does not match the store, skipping write")
