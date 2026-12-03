@@ -14,12 +14,14 @@ from planetary_datasets.providers.observations import openaq
 from planetary_datasets.providers.observations.openaq import (
     EMPTY_SOURCE,
     OpenAQProvider,
+    conversion,
     file_uri,
     keys_by_day,
     open_openaq,
     parse_csv,
     rows_to_columns,
     settled,
+    to_canonical_units,
     utc_offset_minutes,
 )
 
@@ -142,11 +144,14 @@ def test_days_are_written_with_sensors_and_index(local_config, archive):
     assert store.sizes == {"observation": 24 * 5, "sensor": 3, "day": 2}
     assert store["sensor_id"].values.tolist() == [11, 12, 21]
     assert store["parameter"].values.tolist() == ["pm25", "o3", "no2"]
-    assert store["units"].values.tolist() == ["µg/m³", "ppm", "ppb"]
+    assert store["units"].values.tolist() == ["µg/m³", "µg/m³", "µg/m³"]
+    assert store["source_units"].values.tolist() == ["µg/m³", "ppm", "ppb"]
     assert store["day_start"].values.tolist() == [0, 48]
     assert store["day_count"].values.tolist() == [48, 72]
     o3 = store["value"].values[store["sensor_index"].values == 1]
-    assert (o3 == 0.030100000000000002).all()
+    np.testing.assert_allclose(o3, 0.030100000000000002 * 1000 * 47.997 / 24.45)
+    pm25 = store["value"].values[store["sensor_index"].values == 0]
+    assert pm25[:3].tolist() == [4.0, 5.0, 6.0]  # in the stored unit: kept as published
     first = store["time"].values[0]
     assert first == np.datetime64("2024-01-01T07:00", "ns")
     assert store["utc_offset_minutes"].values[0] == -420
@@ -174,3 +179,42 @@ def test_open_openaq_selects_by_time_parameter_and_box(local_config, archive):
     assert np.all(np.diff(got["time"].values) > np.timedelta64(0, "ns"))
     boxed = open_openaq("2024-01-01", "2024-01-03", bbox=(0.0, 0.0, 10.0, 10.0), repo=repo)
     assert boxed.sizes["observation"] == 0
+
+
+def test_measurand_is_read_as_parameter():
+    text = (
+        "location_id,sensors_id,location,datetime,lat,lon,measurand,units,value\n"
+        "5,6,x,2022-04-30T00:00:00+00:00,1,2,pm25,µg/m³,3\n"
+    )
+    assert parse_csv(gzip.compress(text.encode())).loc[0, "parameter"] == "pm25"
+
+
+@pytest.mark.parametrize(
+    "parameter, units, value, expected, unit",
+    [
+        ("temperature", "f", 212.0, 100.0, "°C"),
+        ("temperature", "c", 21.5, 21.5, "°C"),
+        ("pressure", "mb", 1013.0, 1013.0, "hPa"),
+        ("pressure", "pa", 101300.0, 1013.0, "hPa"),
+        ("pm25", "μg/m³", 12.0, 12.0, "µg/m³"),
+        ("no2", "ppb", 24.45, 46.0055, "µg/m³"),
+        ("co", "ppm", 1.0, 1000 * 28.010 / 24.45, "µg/m³"),
+        ("wind_speed", "km/h", 36.0, 10.0, "m/s"),
+        ("co2", "ppb", 420_000.0, 420.0, "ppm"),
+    ],
+)
+def test_values_are_converted_to_their_parameters_unit(parameter, units, value, expected, unit):
+    rows = pd.DataFrame({"parameter": [parameter], "units": [units], "value": [value]})
+    out = to_canonical_units(rows)
+    assert out["units"].tolist() == [unit]
+    assert out["source_units"].tolist() == [units]
+    np.testing.assert_allclose(out["value"], [expected])
+
+
+def test_an_unknown_unit_is_kept_as_published():
+    assert conversion("pm25", "ppm") is None
+    assert conversion("voc", "iaq") is None
+    rows = pd.DataFrame({"parameter": ["voc"], "units": ["iaq"], "value": [0.1]})
+    out = to_canonical_units(rows)
+    assert out["units"].tolist() == ["iaq"]
+    assert out["value"].tolist() == [0.1]
