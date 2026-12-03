@@ -87,6 +87,8 @@ LIST_ATTEMPTS = 5
 #: Days after its date that a day's files are final. They are exported once, about four
 #: days on; the fifth leaves a margin for the export running late.
 SETTLE_DAYS = 5
+#: The archive's first file day (five locations; the rest start in 2007 or later).
+FIRST_DAY = "2006-11-13"
 #: :meth:`OpenAQProvider.fetch`'s input for a settled day with no files.
 EMPTY_SOURCE = "empty:"
 #: Seconds after which a listing of the location prefixes is taken again even if it was
@@ -626,15 +628,24 @@ class OpenAQProvider(BaseProvider):
         return uris or [EMPTY_SOURCE]
 
     def _read(self, uri: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
-        raw = read_bytes(uri, retries=5, backoff=2.0, storage_options=STORAGE_OPTIONS)
-        if raw is None:
-            logger.warning(f"{self.name}: {uri} listed but not readable")
-            return None
-        try:
-            return read_file(raw)
-        except (OSError, EOFError, ValueError, pd.errors.ParserError) as exc:
-            logger.warning(f"{self.name}: skipped unreadable {uri}: {exc}")
-            return None
+        """One file, or None if it is gone or still unreadable after a second read.
+
+        A transient failure to fetch raises (``read_bytes`` retries first), so the day is
+        retried. A file that is listed but absent (404), or whose content cannot be
+        parsed twice running, is broken upstream: failing the day for it would stop the
+        lane at that day for good, so it is skipped with a warning instead.
+        """
+        for attempt in (1, 2):
+            raw = read_bytes(uri, retries=5, backoff=2.0, storage_options=STORAGE_OPTIONS)
+            if raw is None:
+                logger.warning(f"{self.name}: {uri} listed but not readable; skipped")
+                return None
+            try:
+                return read_file(raw)
+            except (OSError, EOFError, ValueError, pd.errors.ParserError) as exc:
+                if attempt == 2:
+                    logger.warning(f"{self.name}: skipped unparseable {uri}: {exc}")
+        return None
 
     def process(
         self,
@@ -670,6 +681,9 @@ class OpenAQProvider(BaseProvider):
         """
         day = processed.attrs["openaq_day"]
         if processed.sizes.get("row", 0) == 0:
+            # Recorded only once the store exists: a ledger on an empty group would be
+            # replaced by the first append. The partitions start at the archive's first
+            # day (:data:`FIRST_DAY`), so no empty day precedes the store.
             if multidim.ledger(repo):
                 multidim.mark_written(repo, day, label=self.name)
                 logger.info(f"{self.name}: {day} has no files; recorded as empty")
@@ -709,12 +723,16 @@ def open_openaq(
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
     start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
-    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    store = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    # One snapshot for the day index and the rows it points at.
+    session = repo.readonly_session("main")
+    group = zarr.open_group(session.store, mode="r")
+    store = xr.open_zarr(session.store, consolidated=False)
     days = store["day_date"].values
-    # A file's local day spans UTC from up to 14 hours before it to 12 after.
-    wanted = (days >= np.datetime64(start - pd.Timedelta(1, "D"), "ns")) & (
-        days < np.datetime64(end + pd.Timedelta(1, "D"), "ns")
+    # Local day D spans UTC from D - 14 h (UTC+14) to D + 36 h (UTC-12), so its file can
+    # hold times in [start, end) only if D lies in (start - 36 h, end + 14 h).
+    lowest = (start - pd.Timedelta(36, "h")).floor("D")
+    wanted = (days >= np.datetime64(lowest, "ns")) & (
+        days < np.datetime64(end + pd.Timedelta(14, "h"), "ns")
     )
     first = np.asarray(group["day_start"][:])[wanted]
     count = np.asarray(group["day_count"][:])[wanted]
@@ -744,6 +762,7 @@ def open_openaq(
 __all__ = [
     "ArchiveIndex",
     "OpenAQProvider",
+    "FIRST_DAY",
     "SETTLE_DAYS",
     "STORE_PREFIX",
     "open_openaq",

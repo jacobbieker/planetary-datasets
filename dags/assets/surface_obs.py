@@ -26,7 +26,11 @@ from planetary_datasets.providers.observations.gnss import GNSSProvider
 from planetary_datasets.providers.observations.isd import ISDProvider
 from planetary_datasets.providers.observations.meteostat import MeteostatHourlyProvider
 from planetary_datasets.providers.observations.midc import MIDCProvider
-from planetary_datasets.providers.observations.openaq import SETTLE_DAYS, OpenAQProvider
+from planetary_datasets.providers.observations.openaq import (
+    FIRST_DAY,
+    SETTLE_DAYS,
+    OpenAQProvider,
+)
 from planetary_datasets.providers.observations.pvlive import PVLiveProvider
 from planetary_datasets.providers.observations.rahm import RAHMProvider
 from planetary_datasets.providers.observations.solrad import SolradProvider
@@ -39,7 +43,7 @@ DAILY_SOLRAD = dg.DailyPartitionsDefinition(start_date="2001-01-01", end_offset=
 DAILY_SURFRAD = dg.DailyPartitionsDefinition(start_date="1995-01-01", end_offset=-1)
 DAILY_MIDC = dg.DailyPartitionsDefinition(start_date="2010-01-01", end_offset=-1)
 # A day's files are exported once, four days after it; earlier the day is incomplete.
-DAILY_OPENAQ = dg.DailyPartitionsDefinition(start_date="2006-11-01", end_offset=-SETTLE_DAYS)
+DAILY_OPENAQ = dg.DailyPartitionsDefinition(start_date=FIRST_DAY, end_offset=-SETTLE_DAYS)
 
 MONTHLY_ISD = dg.MonthlyPartitionsDefinition(start_date="1901-01-01", end_offset=-1)
 MONTHLY_METEOSTAT = dg.MonthlyPartitionsDefinition(start_date="1990-01-01", end_offset=-1)
@@ -284,8 +288,10 @@ def uk_marine(context: dg.AssetExecutionContext) -> dg.Output[bool]:
     description=(
         "OpenAQ air-quality measurements (PM2.5, PM10, O3, NO2, SO2, CO, BC and more) from "
         "every location in s3://openaq-data-archive, one local day per partition, copied "
-        "into one ragged store with observation, sensor and day dimensions. Values are as "
-        "published, in each sensor's units. Load with "
+        "into one ragged store with observation, sensor and day dimensions. Values are "
+        "converted to one unit per parameter, named by units; source_units keeps the unit "
+        "the sensor published in, and a parameter or unit with no known conversion is kept "
+        "as published. Load with "
         "planetary_datasets.providers.observations.openaq.open_openaq."
     ),
     key_prefix=["observation"],

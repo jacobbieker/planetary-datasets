@@ -218,3 +218,60 @@ def test_an_unknown_unit_is_kept_as_published():
     out = to_canonical_units(rows)
     assert out["units"].tolist() == ["iaq"]
     assert out["value"].tolist() == [0.1]
+
+
+def test_a_query_from_mid_day_reads_the_previous_local_day(local_config, archive):
+    provider = OpenAQProvider(index=archive)
+    for day in ("2024-01-01", "2024-01-02"):
+        provider.run_partition(pd.Timestamp(day))
+    # Location 1 is at -07:00: its 2024-01-01 file runs to UTC 06:00 on the 2nd.
+    got = open_openaq(
+        "2024-01-02T03:00", "2024-01-02T06:00", parameter="pm25", repo=provider.get_icechunk_repo()
+    )
+    assert got["time"].values.tolist() == [
+        pd.Timestamp(f"2024-01-02T0{h}:00").value for h in (3, 4, 5)
+    ]
+
+
+def test_a_file_unparseable_twice_is_skipped(local_config, archive, monkeypatch):
+    calls = []
+    good = openaq.read_bytes
+
+    def flaky(uri, **kw):
+        calls.append(uri)
+        return b"\x1f\x8b truncated" if "location-2-" in uri else good(uri, **kw)
+
+    monkeypatch.setattr(openaq, "read_bytes", flaky)
+    provider = OpenAQProvider(index=archive)
+    assert provider.run_partition(pd.Timestamp("2024-01-02"))
+    assert sum("location-2-" in c for c in calls) == 2
+    store = xr.open_zarr(provider.get_icechunk_repo().readonly_session("main").store)
+    assert store["location_id"].values.tolist() == [1, 1]
+
+
+def test_a_file_parsed_on_the_second_read_is_kept(local_config, archive, monkeypatch):
+    good = openaq.read_bytes
+    seen = set()
+
+    def once_bad(uri, **kw):
+        if "location-2-" in uri and uri not in seen:
+            seen.add(uri)
+            return b"\x1f\x8b truncated"
+        return good(uri, **kw)
+
+    monkeypatch.setattr(openaq, "read_bytes", once_bad)
+    provider = OpenAQProvider(index=archive)
+    assert provider.run_partition(pd.Timestamp("2024-01-02"))
+    store = xr.open_zarr(provider.get_icechunk_repo().readonly_session("main").store)
+    assert sorted(set(store["location_id"].values.tolist())) == [1, 2]
+
+
+def test_a_transient_read_failure_fails_the_day(local_config, archive, monkeypatch):
+    def down(uri, **kw):
+        raise TimeoutError("S3 timed out")
+
+    monkeypatch.setattr(openaq, "read_bytes", down)
+    provider = OpenAQProvider(index=archive)
+    with pytest.raises(TimeoutError):
+        provider.run_partition(pd.Timestamp("2024-01-02"))
+    assert multidim.ledger(provider.get_icechunk_repo()) == set()
