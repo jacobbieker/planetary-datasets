@@ -1,8 +1,8 @@
 """Dagster assets for the surface observation networks.
 
 Point observations from ASOS, ISD, GHCN-hourly, Meteostat, AERONET, the NOAA and NREL
-radiation networks, PV-Live and the two CDS in-situ collections. Every asset is one
-partition of one network; the work lives in
+radiation networks, PV-Live, OpenAQ air quality and the two CDS in-situ collections.
+Every asset is one partition of one network; the work lives in
 :mod:`planetary_datasets.providers.observations`.
 
 Partition cadences differ by network because the upstream file layout does: the
@@ -26,6 +26,7 @@ from planetary_datasets.providers.observations.gnss import GNSSProvider
 from planetary_datasets.providers.observations.isd import ISDProvider
 from planetary_datasets.providers.observations.meteostat import MeteostatHourlyProvider
 from planetary_datasets.providers.observations.midc import MIDCProvider
+from planetary_datasets.providers.observations.openaq import SETTLE_DAYS, OpenAQProvider
 from planetary_datasets.providers.observations.pvlive import PVLiveProvider
 from planetary_datasets.providers.observations.rahm import RAHMProvider
 from planetary_datasets.providers.observations.solrad import SolradProvider
@@ -37,6 +38,8 @@ DAILY_AERONET = dg.DailyPartitionsDefinition(start_date="1993-01-01", end_offset
 DAILY_SOLRAD = dg.DailyPartitionsDefinition(start_date="2001-01-01", end_offset=-1)
 DAILY_SURFRAD = dg.DailyPartitionsDefinition(start_date="1995-01-01", end_offset=-1)
 DAILY_MIDC = dg.DailyPartitionsDefinition(start_date="2010-01-01", end_offset=-1)
+# A day's files are exported once, four days after it; earlier the day is incomplete.
+DAILY_OPENAQ = dg.DailyPartitionsDefinition(start_date="2006-11-01", end_offset=-SETTLE_DAYS)
 
 MONTHLY_ISD = dg.MonthlyPartitionsDefinition(start_date="1901-01-01", end_offset=-1)
 MONTHLY_METEOSTAT = dg.MonthlyPartitionsDefinition(start_date="1990-01-01", end_offset=-1)
@@ -274,3 +277,23 @@ def rahm_radiosonde(context: dg.AssetExecutionContext) -> dg.Output[bool]:
 )
 def uk_marine(context: dg.AssetExecutionContext) -> dg.Output[bool]:
     return _run(UKMarineObservationsProvider(), context)
+
+
+@dg.asset(
+    name="openaq",
+    description=(
+        "OpenAQ air-quality measurements (PM2.5, PM10, O3, NO2, SO2, CO, BC and more) from "
+        "every location in s3://openaq-data-archive, one local day per partition, copied "
+        "into one ragged store with observation, sensor and day dimensions. Values are as "
+        "published, in each sensor's units. Load with "
+        "planetary_datasets.providers.observations.openaq.open_openaq."
+    ),
+    key_prefix=["observation"],
+    compute_kind="python",
+    partitions_def=DAILY_OPENAQ,
+    op_tags=S3_TAGS,
+    metadata=_metadata("openaq-data-archive", "openaq"),
+    automation_condition=dg.AutomationCondition.on_cron(DAILY_OPENAQ.get_cron_schedule()),
+)
+def openaq(context: dg.AssetExecutionContext) -> dg.Output[bool]:
+    return _run(OpenAQProvider(), context)

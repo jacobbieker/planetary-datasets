@@ -89,6 +89,12 @@ def _osmc_ragged():
     return OSMCRaggedProvider()
 
 
+def _openaq():
+    from planetary_datasets.providers.observations.openaq import OpenAQProvider
+
+    return OpenAQProvider()
+
+
 def _nest(name: str) -> Callable[[], Any]:
     def build():
         from planetary_datasets.providers.virtualized.noaa_nests import NestVirtualProvider
@@ -494,6 +500,8 @@ LANES: dict[str, Lane] = {
     # NOAA OSMC / AOML marine observations, ragged: osmc_all plus one store per platform
     # type. Daily; a day is written 36 h after it starts, so late GTS reports have arrived.
     "osmc_ragged": Lane(_osmc_ragged, "2012-01-01", "1D", 36),
+    # A day's files are exported four days on; the provider waits five (SETTLE_DAYS).
+    "openaq": Lane(_openaq, "2006-11-01", "1D", 120),
     # Virtual references to the NOAA HRRR Alaska and NAM Hawaii nests (gribberish). A run
     # is taken once every step is published: ~2 h for HRRR's 48 h runs, ~3 h for NAM's.
     "hrrr_alaska_sfc": Lane(_nest("hrrr_alaska_sfc"), "2018-07-11T18:00", "3h", 4),
