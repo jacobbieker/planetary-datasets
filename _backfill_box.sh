@@ -193,6 +193,7 @@ declare -A LANES=(
   [hafs_b_parent]="_backfill_lanes.py hafs_b_parent --threads 2 --pause 7200"
   # AOML / OSMC marine observations: bkr/aoml/v2, 2012 onward, then a pass every two hours.
   [osmc_ragged]="_backfill_lanes.py osmc_ragged --threads 4 --pause 7200"
+  [openaq]="_backfill_lanes.py openaq --threads 2 --pause 21600"
   # NASA AERONET, all-points products: one store, bkr/obs/aeronet.icechunk, a group per
   # product (27). bulk reads the all-sites tarballs (~75 GB, smallest first, again every 90
   # days); recent keeps every web product's last week current; revisit re-reads a year of

@@ -967,6 +967,7 @@ def test_every_network_is_exposed_as_a_dagster_asset():
         "isd_hourly",
         "meteostat_hourly",
         "midc",
+        "openaq",
         "pvlive",
         "rahm_radiosonde",
         "solrad",
