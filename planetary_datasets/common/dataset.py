@@ -141,3 +141,34 @@ def coords_match(a: xr.Dataset, b: xr.Dataset, coords: tuple[str, ...]) -> tuple
             if not _values_equal(a[coord].values, b[coord].values):
                 return False, coord
     return True, None
+
+
+def snap_coords_to(
+    store: xr.Dataset, ds: xr.Dataset, coords: tuple[str, ...], atol: float
+) -> tuple[xr.Dataset, list[str]]:
+    """Give ``ds`` the store's values for coordinates that differ only by float noise.
+
+    An upstream that changes how it computes its grid (float32 accumulation against a
+    float64 linspace, say) shifts coordinates by an ulp or two while the grid itself is the
+    same. :func:`coords_match` would then refuse every later write. Coordinates of the same
+    shape that lie within ``atol`` of the store's everywhere are replaced with the store's
+    exact values; anything further off is left alone for :func:`coords_match` to reject.
+
+    Returns:
+        The dataset, with snapped coordinates, and the names of the coordinates snapped.
+    """
+    snapped = []
+    if atol <= 0:
+        return ds, snapped
+    for coord in coords:
+        if coord not in store.coords or coord not in ds.coords:
+            continue
+        old, new = store[coord].values, ds[coord].values
+        if old.shape != new.shape or _values_equal(old, new):
+            continue
+        if not (np.issubdtype(old.dtype, np.inexact) and np.issubdtype(new.dtype, np.inexact)):
+            continue
+        if np.allclose(old, new, rtol=0, atol=atol, equal_nan=True):
+            ds = ds.assign_coords({coord: (ds[coord].dims, old, ds[coord].attrs)})
+            snapped.append(coord)
+    return ds, snapped

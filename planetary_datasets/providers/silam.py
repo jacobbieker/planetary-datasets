@@ -137,6 +137,7 @@ class _SILAMForecastProvider(BaseProvider):
                 append_dim=self.append_dim,
                 message=f"{self.name}: {processed[self.append_dim].values[0]}",
                 alignment_coords=FORECAST_ALIGNMENT_COORDS,
+                coord_atol=self.coord_atol,
             )
         if not written and not has_timestep(
             repo, processed[self.append_dim].values[0], append_dim=self.append_dim
@@ -167,6 +168,9 @@ class SILAMDustProvider(_SILAMForecastProvider):
     # is not an option — ``memory_guard`` raises on block exit, so a breach would fail a
     # run whose data had already been committed.
     guard_memory = False
+    # From the 2026-12-01 run the v6.1 latitudes moved by one float32 ulp (up to 7.6e-6
+    # degrees) on the same 0.1 degree grid, and the exact check refused every forecast.
+    coord_atol = 1e-4
 
     def __init__(
         self,
