@@ -169,6 +169,6 @@ def snap_coords_to(
         if not (np.issubdtype(old.dtype, np.inexact) and np.issubdtype(new.dtype, np.inexact)):
             continue
         if np.allclose(old, new, rtol=0, atol=atol, equal_nan=True):
-            ds = ds.assign_coords({coord: (ds[coord].dims, old.astype(new.dtype), ds[coord].attrs)})
+            ds = ds.assign_coords({coord: (ds[coord].dims, old, ds[coord].attrs)})
             snapped.append(coord)
     return ds, snapped

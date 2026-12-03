@@ -137,6 +137,7 @@ class _SILAMForecastProvider(BaseProvider):
                 append_dim=self.append_dim,
                 message=f"{self.name}: {processed[self.append_dim].values[0]}",
                 alignment_coords=FORECAST_ALIGNMENT_COORDS,
+                coord_atol=self.coord_atol,
             )
         if not written and not has_timestep(
             repo, processed[self.append_dim].values[0], append_dim=self.append_dim
