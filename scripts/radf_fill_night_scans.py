@@ -49,6 +49,7 @@ import argparse
 import datetime
 import json
 import pathlib
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -318,6 +319,14 @@ def mismatch(ds: xr.Dataset, spec: StoreSpec) -> Optional[str]:
     return None
 
 
+def log_path(log_dir: pathlib.Path, prefix: str) -> pathlib.Path:
+    """The ledger of the store at ``prefix``, refusing a name that would leave ``log_dir``."""
+    store = prefix.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"goes\d{2}_radf_C\d{2}[\w.-]*\.icechunk", store):
+        raise ValueError(f"not a RadF store name: {prefix!r}")
+    return log_dir / f"{store}.jsonl"
+
+
 def to_store_names(ds: xr.Dataset, spec: StoreSpec) -> xr.Dataset:
     """Keep the store's time-axis variables, under the store's names."""
     keep = [v for v in spec.variables if v in ds.variables]
@@ -351,7 +360,7 @@ class StoreFill:
         self.batch_size = batch_size
         self.workers = workers
         self.dry_run = dry_run
-        self.log_path = log_dir / f"{prefix.rsplit('/', 1)[-1]}.jsonl"
+        self.log_path = log_path(log_dir, prefix)
         log_dir.mkdir(parents=True, exist_ok=True)
         buckets = common.virtual_chunk_buckets()
         self.repo = icechunk.Repository.open(

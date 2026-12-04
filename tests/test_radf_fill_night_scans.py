@@ -7,8 +7,10 @@ import pathlib
 import sys
 
 import numpy as np
+import pytest
 import xarray as xr
 import zarr
+from virtualizarr.manifests import ChunkManifest, ManifestArray
 
 spec = importlib.util.spec_from_file_location(
     "radf_fill_night_scans",
@@ -32,6 +34,7 @@ def _key(channel: int, minute: int, *, aborted: bool = False) -> str:
 
 
 def test_only_files_between_the_new_and_old_cutoffs_are_candidates():
+    """Small night scans are picked; full-size, metadata-only and aborted files are not."""
     minutes = list(range(0, 1440, 10))
     objects = [(_key(1, m), 40_000_000) for m in minutes[:100]]
     objects += [(_key(1, m), 4_000_000) for m in minutes[100:130]]  # night: 10% of median
@@ -52,6 +55,7 @@ def _candidate(start: str, minutes: int = 9):
 
 
 def test_a_candidate_is_missing_only_inside_the_store_with_no_scan_in_its_interval():
+    """Only scans inside the store's range with nothing stored during them are filled."""
     stored = np.array(
         ["2026-11-26T00:05", "2026-11-26T00:25", "2026-11-26T01:05"], dtype="datetime64[ns]"
     )
@@ -106,6 +110,7 @@ def _file(**drop) -> xr.Dataset:
 
 
 def test_a_renamed_store_maps_source_names_and_dimensions():
+    """A file is renamed to the store's variable and dimension names."""
     spec_ = tool.store_spec(_renamed_group())
     assert spec_.tdim == "time"
     assert spec_.variables == {"t": "time", "Rad": "radiances", "esun": "esun"}
@@ -120,4 +125,53 @@ def test_a_renamed_store_maps_source_names_and_dimensions():
 
 
 def test_a_file_without_a_time_axis_array_is_refused():
+    """A file lacking one of the store's time-axis arrays is not appended."""
     assert tool.mismatch(_file(esun=True), tool.store_spec(_renamed_group())) == "no esun"
+
+
+def _virtual_rad(spec_, attrs=None, **create) -> xr.Variable:
+    """A virtual ``Rad`` like the store's radiances, but for the arguments in ``create``."""
+    _, dtype, chunks, _, fill, packing = spec_.arrays["radiances"]
+    opts = {"shape": (1, 6, 6), "dtype": dtype, "chunks": chunks, "fill_value": fill}
+    opts.update(create)
+    a = zarr.create_array(zarr.storage.MemoryStore(), **opts)
+    grid = tuple(-(-n // c) for n, c in zip(a.shape, a.chunks))
+    data = ManifestArray(metadata=a.metadata, chunkmanifest=ChunkManifest({}, shape=grid))
+    return xr.Variable(("t", "y", "x"), data, attrs=dict(packing) if attrs is None else attrs)
+
+
+@pytest.mark.parametrize(
+    "create, attrs, reason",
+    [
+        ({"dtype": "int32"}, None, "Rad is Int32"),
+        ({"chunks": (1, 3, 3)}, None, "Rad chunks (1, 3, 3)"),
+        ({"compressors": None}, None, "Rad codecs differ"),
+        ({"fill_value": 7}, None, "Rad fill 7"),
+        ({}, {"scale_factor": 0.25, "add_offset": -1.0}, "Rad scale_factor 0.25"),
+        ({}, {"scale_factor": 0.5}, "Rad add_offset None"),
+    ],
+)
+def test_a_virtual_array_unlike_the_stores_is_refused(create, attrs, reason):
+    """Dtype, chunks, codecs, fill or packing unlike the store's is refused."""
+    spec_ = tool.store_spec(_renamed_group())
+    ds = _file()
+    ds["Rad"] = _virtual_rad(spec_)
+    assert tool.mismatch(ds, spec_) is None
+    ds["Rad"] = _virtual_rad(spec_, attrs, **create)
+    assert tool.mismatch(ds, spec_).startswith(reason)
+
+
+def test_a_variable_on_other_dimensions_is_refused():
+    """A variable on dimensions the store does not use is refused."""
+    spec_ = tool.store_spec(_renamed_group())
+    ds = _file().rename_dims({"y": "rows"})
+    assert tool.mismatch(ds, spec_).startswith("Rad has dims")
+
+
+def test_a_ledger_stays_in_the_log_directory(tmp_path):
+    """A store name that is not a RadF store cannot place its ledger elsewhere."""
+    prefix = "bkr/geo/virtualized/goes18_radf_C01_2026-11-18.icechunk"
+    assert tool.log_path(tmp_path, prefix) == tmp_path / (prefix.rsplit("/", 1)[-1] + ".jsonl")
+    for bad in ("bkr/../../etc/passwd", "bkr/goes18_radf_C01/..", "x/other.icechunk"):
+        with pytest.raises(ValueError):
+            tool.log_path(tmp_path, bad)
