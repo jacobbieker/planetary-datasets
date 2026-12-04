@@ -82,6 +82,7 @@ NULL_VALUE = -99.9999
 #: :meth:`GlobesProvider.fetch`'s input for a year no series covers.
 EMPTY_SOURCE = "empty:"
 #: Processes parsing the text files into the cache.
+NS = "datetime64[ns]"
 CACHE_WORKERS = 8
 
 #: Text columns after date and time, and the names they are stored under.
@@ -193,7 +194,7 @@ def parse_header(lines: List[str]) -> Dict[str, object]:
         Stored name to value: floats for :data:`NUMERIC_FIELDS` (NaN if not a number),
         strings otherwise, empty for a field the header lacks.
     """
-    fields: Dict[str, object] = {name: "" for name in HEADER_FIELDS.values()}
+    fields: Dict[str, object] = dict.fromkeys(HEADER_FIELDS.values(), "")
     # Longer keys first, so "CONTRIBUTOR WEBSITE" is not read as "CONTRIBUTOR".
     keys = sorted(HEADER_FIELDS, key=len, reverse=True)
     for line in lines:
@@ -229,11 +230,11 @@ def read_series(raw: bytes) -> Tuple[Dict[str, object], pd.DataFrame]:
         comment="#",
         header=None,
         names=names,
-        dtype={"date": str, "clock": str, **{c: "float64" for c in WAVE_COLUMNS}},
+        dtype={"date": str, "clock": str, **dict.fromkeys(WAVE_COLUMNS, "float64")},
         engine="c",
     )
     time = pd.to_datetime(frame["date"] + " " + frame["clock"], format="%Y/%m/%d %H:%M:%S")
-    out = pd.DataFrame({"time": time.to_numpy("datetime64[ns]")})
+    out = pd.DataFrame({"time": time.to_numpy(NS)})
     for column, name in WAVE_COLUMNS.items():
         values = frame[column].to_numpy("float64")
         # The null value is printed to four decimals, like every value.
@@ -337,7 +338,8 @@ def build_cache(
 
 
 def _md5(path: pathlib.Path) -> str:
-    digest = hashlib.md5()  # noqa: S324 - Zenodo publishes md5 checksums.
+    # Zenodo publishes md5 checksums; this checks integrity, not authenticity.
+    digest = hashlib.md5(usedforsecurity=False)
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(2**24), b""):
             digest.update(block)
@@ -362,7 +364,7 @@ def series_dataset(series: pd.DataFrame) -> xr.Dataset:
         if column in NUMERIC_FIELDS:
             data[column] = ("series", values.to_numpy("float64"))
         elif column in ("first_time", "last_time"):
-            data[column] = ("series", pd.to_datetime(values).to_numpy("datetime64[ns]"))
+            data[column] = ("series", pd.to_datetime(values).to_numpy(NS))
         else:
             data[column] = ("series", values.fillna("").astype(str).to_numpy(dtype=str))
     return xr.Dataset(data)
@@ -381,11 +383,11 @@ def to_dataset(rows: pd.DataFrame, start: int, series: pd.DataFrame | None) -> x
         ``series``, on ``series``.
     """
     obs = "observation"
-    days = rows["time"].dt.floor("D").to_numpy("datetime64[ns]")
+    days = rows["time"].dt.floor("D").to_numpy(NS)
     day_dates, day_first, day_counts = np.unique(days, return_index=True, return_counts=True)
     ds = xr.Dataset(
         {
-            "time": (obs, rows["time"].to_numpy("datetime64[ns]")),
+            "time": (obs, rows["time"].to_numpy(NS)),
             "series_index": (obs, rows["series_index"].to_numpy("int16")),
             **{name: (obs, rows[name].to_numpy("float32")) for name in WAVE_COLUMNS.values()},
             **{name: (obs, rows[name].to_numpy("uint8")) for name in FLAG_COLUMNS.values()},
