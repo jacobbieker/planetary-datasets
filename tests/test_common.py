@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 import zarr
+from icechunk.xarray import to_icechunk
 
 from planetary_datasets.common import dataset as ds_helpers
 from planetary_datasets.common import download as dl
@@ -479,6 +480,70 @@ def test_reordering_a_forecast_store_on_a_non_default_append_dim(local_config):
     # Each run kept its own values, and the step axis came through unchanged.
     assert list(stored.x[:, 0].values) == [0.0, 2.0, 3.0]
     assert list(stored.step.values) == list(pd.to_timedelta(np.arange(1, 4), unit="h"))
+
+
+def _multistep_store(repo, order):
+    """A store shaped like a virtual RadF one: one-step chunks, and arrays chunked wider.
+
+    ``image`` is chunked one step per chunk, like the virtual ``Rad``; ``scalar`` holds
+    three steps per chunk and ``grid`` two, like the per-scan metadata and the per-scan
+    fixed-grid coordinate the RadF ingest materialises.
+    """
+    times = pd.DatetimeIndex([f"2026-01-01T{h:02d}:00" for h in order])
+    values = np.asarray(order, dtype="float32")
+    ds = xr.Dataset(
+        {
+            "image": (("time", "y"), np.repeat(values[:, None], 2, axis=1)),
+            "scalar": (("time",), values * 10),
+            "grid": (("time", "x"), np.repeat(values[:, None], 5, axis=1) + np.arange(5)),
+        },
+        coords={"time": times},
+    )
+    encoding = {
+        "image": {"chunks": (1, 2)},
+        "scalar": {"chunks": (3,)},
+        "grid": {"chunks": (2, 2)},
+        "time": {"chunks": (4,)},
+    }
+    session = repo.writable_session("main")
+    to_icechunk(ds.isel(time=slice(0, 4)), session, encoding=encoding)
+    session.commit("first")
+    for i in range(4, len(order), 3):
+        session = repo.writable_session("main")
+        to_icechunk(ds.isel(time=slice(i, i + 3)), session, append_dim="time")
+        session.commit("append")
+    return ds
+
+
+def test_sorting_rewrites_arrays_chunked_several_steps_per_chunk(local_config):
+    """Regression: every virtual RadF store was refused, its metadata arrays being wide.
+
+    The night-scan fill (2026-12-04) appends a store's missing scans out of order, so each
+    store has to be sortable afterwards.
+    """
+    repo = local_config.icechunk_repo("test/reorder_multistep.icechunk")
+    order = [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 7, 8, 9, 14, 15]
+    written = _multistep_store(repo, order)
+    assert store_helpers.unreorderable_reason(repo) is None
+
+    assert store_helpers.sort_append_axis(repo) is True
+
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+    xr.testing.assert_identical(stored, written.sortby("time"))
+    chunks = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert chunks["scalar"].chunks == (3,)
+    assert chunks["grid"].chunks == (2, 2)
+
+
+def test_an_array_too_large_to_rewrite_is_refused(local_config, monkeypatch):
+    """Past the rewrite limit an array is refused rather than copied."""
+    repo = local_config.icechunk_repo("test/reorder_too_large.icechunk")
+    _multistep_store(repo, [0, 2, 1])
+    monkeypatch.setattr(store_helpers, "REORDER_REWRITE_LIMIT_BYTES", 8)
+    reason = store_helpers.unreorderable_reason(repo)
+    assert reason is not None and "steps per chunk" in reason
+    with pytest.raises(ValueError, match="cannot reorder"):
+        store_helpers.sort_append_axis(repo)
 
 
 class TestLegacyStepStores:
