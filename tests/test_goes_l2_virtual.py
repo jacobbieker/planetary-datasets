@@ -606,7 +606,11 @@ def test_a_day_whose_grid_shifts_midway_writes_every_file(archive, local_config)
 
 
 def test_a_grid_shift_is_never_reindexed_to_the_union_grid(archive, local_config, monkeypatch):
-    """The outer join's missing-element mask is full element size: ~70 GB for a GOES day."""
+    """Regression: goes17_l2 OOM-killed at ~70 GB on 2026-12-01/02.
+
+    An outer join reindexed a day's chunk-aligned grids to their union, and VirtualiZarr
+    built the missing-element mask for that at full element size.
+    """
     from virtualizarr.manifests import array_api
 
     masks = []
