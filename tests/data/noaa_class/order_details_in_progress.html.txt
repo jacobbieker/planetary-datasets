@@ -1,0 +1,754 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    
+    <title>NOAA's Comprehensive Large Array-data Stewardship System</title>
+    <META http-equiv="Content-Type" content="text/html; charset=ISO-8859-1" />
+    <META name="title"
+        content="NOAA's Comprehensive Large Array-data Stewardship System (CLASS) at www.class.noaa.gov" />
+    <META name="description"
+        content="NOAA's CLASS is a digital library of real-time and historical satellite data from NOAA's Polar-orbiting Operational Environmental Satellites (POES)." />
+    <META name="keywords"
+        content="CLASS, Satellite Active Archive, SAA, satellite data, poes, goes, avhrr, level 1b, gac, lac, hrpt, tovs, atovs, dmsp, ssmi, ssmt-1, ssmt-2, tiros, noaa, nesdis, ncdc, weather, climate, remote sensing, aerosol, SST, meteorolgy, earth, pathfinder, NASA, soundings, GOES, ocean color, ozone, sea ice, SAR" />
+
+    <link rel="stylesheet" type="text/css" href="/styles/styles.css">
+    <link rel="shortcut icon" href="/favicon.ico" type="image/x-icon" />
+
+    <script src="/js/jquery-4.0.0.js"></script>
+    <script src="/js/jquery-ui-1.14.2/jquery-ui.js"></script>
+    <link rel="stylesheet" href="/js/jquery-ui-1.14.2/jquery-ui.css" />
+
+    <script language="JavaScript">
+
+        function extLink(url) {
+            if (confirm(url + " is outside of the CLASS domain.  You may want to check that site's privacy policy.  Do you want to continue?")) window.open(url);
+        }
+
+        function newWindow(url) {
+            window.open(url);
+        }
+
+    </script>
+    <script>
+        // Opens a newly formatted window for the help pages
+        function helpOpen(url) {
+            // Standardized window features
+            var width = 800;
+            var height = 600;
+            var left = (window.screen.width / 2) - (width / 2);
+            var top = (window.screen.height / 2) - (height / 2);
+
+            var features = `width=${width},height=${height},top=${top},left=${left},scrollbars=yes,resizable=yes`;
+
+            var helpWindow = window.open(url, 'HelpWindow', features);
+
+            if (helpWindow) {
+                helpWindow.focus();
+            } else {
+                alert("Pop-up blocked! Please allow pop-ups for this site to view help.");
+            }
+        }
+        $(document).ready(function () {
+            $('.help-link').on('click', function (e) {
+                e.preventDefault(); // Stop the browser from navigating
+                var url = $(this).attr('href'); // Get the URL from the href
+                helpOpen(url); // Run your pop-up function
+            });
+        });
+    </script>
+</head>
+
+<div id="container">
+
+    <body onload="if(window.jsLoad != null) jsLoad();">
+        
+        <div>
+
+    <noscript>
+        <div id="noScript">
+            <h1>There is a problem with your browser or your browser's settings.</h1>
+            <p>Your browser or your browser's settings are not supported. In order to access this site, please download
+                a compatible browser. If you know your browser is compatible, please ensure that javascript is enabled.
+            </p>
+            <p>
+                <a target="_blank">
+                    <xsl:attribute name="href"><xsl:value-of select="page/noJavascript/url_ref" /></xsl:attribute>
+                    <xsl:value-of select="page/noJavascript/url_name" />
+                </a>
+            </p>
+        </div>
+    </noscript>
+    <div id="topNav" class="dotGovSub">
+        <ul id="topNavElements">
+            <li id="topNavHome"><a href="https://www.noaa.gov/">NOAA HOME</a></li>
+            <li id="topNavWeather"><a href="https://www.noaa.gov/weather">WEATHER</a></li>
+            <li id="topNavOceans"><a href="https://www.noaa.gov/ocean-coasts">OCEANS &amp; COASTS</a></li>
+            <li id="topNavFisheries"><a href="https://www.noaa.gov/fisheries">FISHERIES</a></li>
+            <li id="topNavCharting"><a href="https://www.noaa.gov/charting">CHARTING</a></li>
+            <li id="topNavSatellites"><a href="https://www.noaa.gov/satellites">SATELLITES</a></li>
+            <li id="topNavClimate"><a href="https://www.noaa.gov/climate">CLIMATE</a></li>
+            <li id="topNavResearch"><a href="https://www.noaa.gov/research">RESEARCH</a></li>
+            <li id="topNavCareers"><a href="http://www.careers.noaa.gov">CAREERS</a></li>
+        </ul>
+        <a href="http://www.noaa.gov" title="NOAA Home" id="topNavStamp"> </a>
+    </div>
+    <div id="headTitle">
+	<a href="/"><img src="/images/OneNOAA/head_title.png"
+                alt="National Oceanic and Atmospheric Administration, United States Department of Commerce" width="611"
+                height="69" /></a>
+        <a href="http://www.commerce.gov" id="headDOC"
+            title="DOC Seal.  Click to visit the U.S. Department of Commerce Website."></a>
+    </div>
+    <div id="midBlock">
+        <ul id="midNavElements">
+            <li><a href="/">CLASS Home</a></li>
+            
+            
+            <li><a href="/logout">Logout</a></li>
+            <li><a class="help-link" href="/release/index.htm">Help</a></li>
+            <li><a href="/about">About CLASS</a></li>
+            <li><a href="/rssFeed"><img src="/images/rss.gif" style="margin-top: 3px; position: absolute;" /></a>
+            </li>
+        </ul>
+        <div id="searchBox">
+            <form id="searchForm" method="get" action="https://search.usa.gov/search">
+                <fieldset id="searchFieldSet">
+                    <input type="radio" name="affiliate" value="class.noaa.gov" checked="checked"
+                        id="localSearchOption" />
+                    <label for="localSearchOption" class="searchOption">CLASS Help</label>
+                    <input type="radio" name="affiliate" value="noaa.gov" id="globalSearchOption" />
+                    <label for="globalSearchOption" class="searchOption">All NOAA</label>
+                    <input type="hidden" name="v:project" value="firstgov" />
+                    <input type="text" name="query" id="query-field" />
+                    <input type="image" src="/images/OneNOAA/search_submit.png" id="searchsubmit"
+                        alt="Click to Search NOAA.gov" />
+                </fieldset>
+            </form>
+        </div><!-- searchBox -->
+    </div><!-- midBlock -->
+</div>
+        
+
+        <div id="leftNav">
+            
+            <div>
+      <ul id="leftNavElements">
+            <li id="leftNavWeather">
+                  <nobr>Around CLASS</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/">Home</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/subscriptions">Subscriptions</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/catSearch">Search for Data</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/upload">Upload Search</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/blank_results">Search Results</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/shopping_cart">Shopping Cart</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/order_list">Order Status</a>
+            </li>
+            <li>
+                  
+                  
+                   <a href="javascript:helpOpen(&#39;/release/index.htm&#39;)">Help</a>
+                  
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>User Account</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/user_profile">User Profile</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/user_preferences">User Preferences</a>
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>Release Info</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   <a href="javascript:helpOpen(&#39;/notification/release.htm&#39;)">Version 8.3.17 October 7, 2026</a>
+                  
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>Advanced Options</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   <a href="javascript:newWindow(&#39;/savekeys&#39;);">Download Keys</a>
+                  
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>Other Links</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/">CLASS Home Page</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.ncei.noaa.gov/">NCEI</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.nesdis.noaa.gov">NESDIS</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.noaa.gov">NOAA</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.commerce.gov">Department of Commerce</a>
+            </li>
+      </ul>
+</div>
+            
+        </div>
+
+        <div id="contentArea" class="front">
+            
+            <div>
+    <script>
+        function navigateToPage(baseUrl) {
+            const select = document.getElementById('df_search_select');
+            const selectedValue = select.value;
+            if (selectedValue) {
+                // Appends the value as a parameter: /webapp-root/search?item=electronics
+                window.location.href = baseUrl + '/' + selectedValue;
+            } else {
+                alert("Please select a product name first, then click the GO button.")
+            }
+        }
+    </script>
+    <input value="0" name="sub_id" type="hidden">
+    <table align="center" border="0" cellpadding="0" cellspacing="0" style="margin-bottom: 15px">
+        <tr>
+            <td align="center">
+                
+            </td>
+            <td align="center">
+                <button type="button" onclick="navigateToPage(&#39;/search&#39;)"
+                    style="background: none; border: none; cursor: pointer; padding: 0;">
+                    <img src="/images/go.gif" alt="Go to the search page for the selected product">
+                </button>
+            </td>
+        </tr>
+    </table>
+</div>
+            
+
+            
+            <div class="center_text">
+		<!---->
+
+		<!--middle section start-->
+		<script language="JavaScript">
+			function PrevPage() {
+				var pageNumber = parseInt(document.rform.page_number.value);
+				if (pageNumber > 1) {
+					pageNumber = pageNumber - 1;
+					document.rform.page_number.value = pageNumber;
+					document.rform.submit();
+				}
+			}
+			function NextPage() {
+				var numItems = parseInt(document.rform.num_items.value);
+				var groupSize = parseInt(document.rform.group_size.value);
+				var numPages = Math.ceil(numItems / groupSize);
+				var pageNumber = parseInt(document.rform.page_number.value);
+				if (pageNumber < numPages) {
+					pageNumber = pageNumber + 1;
+					document.rform.page_number.value = pageNumber;
+					document.rform.submit();
+				}
+			}
+			function GotoPage(pageNumber) {
+				document.rform.page_number.value = parseInt(pageNumber);
+				document.rform.submit();
+			}
+			function jsLoad() {
+				var numItems = parseInt(document.rform.num_items.value);
+				var groupSize = parseInt(document.rform.group_size.value);
+				var numPages = Math.ceil(numItems / groupSize);
+				if (numPages > 1) {
+					for (i = 1; i <= numPages; i++) {
+						document.rform.page_list.options[i] = new Option('Page ' + i, i);
+					}
+					document.rform.page_list.length = numPages + 1;
+				}
+			}
+		</script>
+		<table class="center">
+			<tr>
+				<td align="center">
+					<table class="center">
+						<tr>
+							<td align="center">
+								<h1>Details for Order Number <span>8590167538</span></h1>
+							</td>
+						</tr>
+						<tr>
+							<td>
+								<font class="go_back">
+									<div>
+										<a href="/order_list?display_id=8590167538&amp;group_size=25">
+									</div>
+									
+									
+									<div>
+										
+									</div>
+									Go Back to Order Summary List
+									</a>
+								</font>
+
+								<br>
+								<br>
+								<!---->
+								<div>
+									<table class="class_table">
+										<tr>
+											<th width="25%">Order Number:</th>
+											<td width="25%" class="iq_table_row_value"><span>8590167538</span></td>
+											<th width="25%">
+												
+												
+											</th>
+											<td width="25%" class="iq_table_row_value">
+												
+												
+											</td>
+										</tr>
+										<tr>
+											<th width="25%">Order Type:</th>
+											<td width="25%" class="iq_table_row_value">
+												<div><span>USER</span>
+												</div>
+												
+											</td>
+											<th width="25%">Date and Time:</th>
+											<td width="25%" class="iq_table_row_value">
+												<div><span>2026-12-04 16:23:21</span>
+												</div>
+											</td>
+										</tr>
+										<tr>
+											<th width="25%">Order Status:</th>
+											<td width="25%" class="iq_table_row_value">
+												<div>
+													
+													<span>Order In Progress</span>
+													
+													
+													
+													
+													
+													
+													
+													
+												</div>
+											</td>
+											<th width="25%">Email Address:</th>
+											<td width="25%" class="iq_table_row_value"><span>user@example.org</span></td>
+										</tr>
+										<tr>
+											<th width="25%">Total Items:</th>
+											<td width="25%" class="iq_table_row_value"><span>1</span></td>
+											<th width="25%">&nbsp;</th>
+											<td width="25%" class="iq_table_row_value">&nbsp;</td>
+										</tr>
+										<tr>
+											<th width="25%">Available Items:</th>
+											<td width="25%" class="iq_table_row_value"><span>0</span></td>
+											<th width="25%">Available Percent:</th>
+											<td width="25%" class="iq_table_row_value"><span>0%</span>
+											</td>
+										</tr>
+										<tr>
+											<th width="25%">Delivered Items:</th>
+											<td width="25%" class="iq_table_row_value"><span>0</span></td>
+											<th width="25%">Delivered Percent:</th>
+											<td width="25%" class="iq_table_row_value"><span>0%</span>
+											</td>
+										</tr>
+										<tr>
+											<th width="25%">Failed Items:</th>
+											<td width="25%" class="iq_table_row_value"><span>0</span></td>
+											<th width="25%">Failed Percent:</th>
+											<td width="25%" class="iq_table_row_value"><span>0%</span>
+											</td>
+										</tr>
+										<tr>
+											<th width="25%">Estimated Size (Bytes):</th>
+											<td width="25%" class="iq_table_row_value"><span>356761600</span></td>
+											<th width="25%">Real Size (Bytes):</th>
+											<td width="25%" class="iq_table_row_value"><span>0</span></td>
+										</tr>
+										<tr>
+											<th width="25%">Order Summary Notification:</th>
+											<td width="25%" class="iq_table_row_value"><span>Yes</span>
+											</td>
+											<th width="25%">Item Notification:</th>
+											<td width="25%" class="iq_table_row_value"><span>No</span>
+											</td>
+										</tr>
+										<tr>
+											<th width="25%">Include Delivery Manifest:</th>
+											<td width="25%" class="iq_table_row_value"><span>No</span></td>
+											<th width="25%"><span></span>
+											</th>
+											<td>
+												
+											</td>
+										</tr>
+										<tr>
+											<th>Order Comment:</th>
+											<td colspan="3" class="iq_table_row_value"><span>planetary-datasets test order</span></td>
+										</tr>
+									</table>
+								</div>
+
+								
+								<!---->
+								<br>
+								<br>
+								<div>
+									<div>
+										Currently showing <b><span>25</span></b> line
+										items per page.<br>
+
+										<a
+											href="/order_details?order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=10">10</a>
+										|
+										<a
+											href="/order_details?order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=25">25</a>
+										|
+										<a
+											href="/order_details?order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=50">50</a>
+										|
+										<a
+											href="/order_details?order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=100">100</a>
+										|
+										<a
+											href="/order_details?order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=250">250</a>
+										|
+										<a
+											href="/order_details?order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=500">500</a>
+										|
+										<a
+											href="/order_details?order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=1000">1000</a>
+
+										<br>
+										<br>
+										
+										<br>
+										<br>
+
+										
+										<table class="zebra center">
+											<tr>
+												<th><a class="helplnk"
+														href="javascript:helpOpen('/glossary/ORDER_QUERY.htm#Line Item')">
+														Line Item
+													</a>
+													<br>
+												</th>
+												<th><a class="helplnk"
+														href="javascript:helpOpen('/glossary/ORDER_QUERY.htm#Dataset Name')">
+														Dataset Name
+													</a></th>
+												<th><a class="helplnk"
+														href="javascript:helpOpen('/glossary/ORDER_QUERY.htm#Time of Last Activity')">
+														Time of Last Activity
+													</a></th>
+												<th><a class="helplnk"
+														href="javascript:helpOpen('/glossary/ORDER_QUERY.htm#Status')">
+														Status
+													</a></th>
+												<th><a class="helplnk"
+														href="javascript:helpOpen('/glossary/ORDER_QUERY.htm#Download')">
+														Download
+													</a></th>
+											</tr>
+											<!--begin-->
+											<div>
+
+												<div>
+													<div>
+
+														
+															<div>
+																<!--dataset-->
+																<tr class="white">
+
+																	<td class="oq_table_line_item_row">
+																		<div>
+																			<a href="/item_query?item_number=9816899548&amp;order_number=8590167538&amp;display_id=8590167538&amp;order_type=USER&amp;hours=168&amp;page_number=1&amp;group_size=25"><span>9816899548</span></a>
+																		</div>
+																		
+																	</td>
+																	<td class="oq_table_line_item_row"><span>goes13.201<wbr>0.152.0245<wbr>18.tar</span>
+																	</td>
+																	<td class="oq_table_line_item_row"><span>2026-12-04 16:22:53</span>
+																	</td>
+																	<td class="oq_table_line_item_row">
+																		<div>
+																			
+																			
+																			<span>Retrieving</span>
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																			
+																		</div>
+																	<td class="oq_table_line_item_row">
+																		
+																		
+																	</td>
+																</tr>
+															</div>
+														
+													</div>
+
+												</div>
+											</div>
+
+									</div>
+								</div>
+
+								<!-- end-->
+
+					</table>
+				</td>
+			</tr>
+		</table>
+		</td>
+		</tr>
+		</table>
+		<!--middle section end-->
+
+		<!---->
+	</div>
+            
+        </div>
+    </body>
+</div>
+<!-- search results page no footer -->
+<div id="footer">
+    
+    <div align="center">
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/">Home</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/subscriptions">Subscriptions</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/catSearch">Search for Data</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/upload">Upload Search</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/blank_results">Search Results</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/shopping_cart">Shopping Cart</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/order_list">Order Status</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  <a href="javascript:helpOpen(&#39;/release/index.htm&#39;)">Help</a>
+                  
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/user_profile">User Profile</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/user_preferences">User Preferences</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        <br/>
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  <a href="javascript:newWindow(&#39;/savekeys&#39;);">Download Keys</a>
+                  
+         &nbsp; &nbsp; </font>
+                  
+    
+    
+        <font class="bottom_links"><a href="mailto:class.help@noaa.gov" target="_blank">CLASS Help Desk</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="mailto:class.help@noaa.gov" target="_blank">Suggestions</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="mailto:class.help@noaa.gov" target="_blank">Contact help desk support to request access to restricted data.</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="/websurvey" target="_blank">Web Survey</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="https://www.noaa.gov/protecting-your-privacy" target="_blank">Privacy Policy</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="https://www.noaa.gov/disclaimer" target="_blank">Disclaimer</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="https://www.aev.class.noaa.gov/privacy_act_statement.html" target="_blank">Privacy Act Statement</a></font>&nbsp; &nbsp;
+    
+
+
+</div>
+    
+</div>
+
+
+</html>

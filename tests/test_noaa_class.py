@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import json
 import pathlib
+import re
 from urllib.parse import urljoin
 
 import numpy as np
@@ -35,25 +36,23 @@ from planetary_datasets.providers.noaa_class import NoaaClassProvider
 DATA = pathlib.Path(__file__).parent / "data" / "noaa_class"
 RESULTS = (DATA / "results_gvar_img.html.txt").read_text()
 SEARCH = (DATA / "search_gvar_img.html.txt").read_text()
-# A logged-in cart has an order button where the anonymous one says "Register".
-CART = (
-    (DATA / "cart_anonymous.html.txt")
-    .read_text()
-    .replace(
-        "</form>",
-        '<button name="action" value="PlaceOrder" type="submit">Place Order</button></form>',
-    )
-)
+CART = (DATA / "cart_logged_in.html.txt").read_text()
 LOGIN = '<form name="frmLogin"><input type="hidden" name="_csrf" value="login-csrf"/></form>'
-CONFIRMATION = "<p>Thank you. Your order number is 8123456789.</p>"
-ORDER_LIST = """
-<table>
- <tr><th>Order</th><th>Status</th><th>Files</th></tr>
- <tr><td>8123456789</td><td>Order Completed</td>
-     <td><a href="https://download.class.noaa.gov/download/8123456789/001/">files</a></td></tr>
- <tr><td>8000000001</td><td>In Process</td><td></td></tr>
-</table>
-"""
+CONFIRMATION = (DATA / "order_confirmation.html.txt").read_text()
+IN_PROGRESS = (DATA / "order_details_in_progress.html.txt").read_text()
+# Not yet seen live: the same page once the item is ready, with a link in its Download
+# cell. The link's shape is assumed.
+READY = re.sub(
+    r"(Available Items:</th>\s*<td[^>]*><span>)0(</span>)",
+    r"\g<1>1\2",
+    IN_PROGRESS.replace("<span>Order In Progress</span>", "<span>Order Complete</span>")
+    .replace("<span>Retrieving</span>", "<span>Available</span>")
+    .replace(
+        '<td class="oq_table_line_item_row">\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n',
+        '<td class="oq_table_line_item_row"><a href="https://download.class.noaa.gov/download/'
+        '8590167538/001/goes13.2010.152.024518.tar">goes13.2010.152.024518.tar</a>\n',
+    ),
+)
 LISTING = """<html><body><a href="../">Parent</a>
 <a href="goes13.2010.152.024518.BAND_01.nc">goes13.2010.152.024518.BAND_01.nc</a>
 <a href="goes13.2010.152.024518.BAND_02.nc">goes13.2010.152.024518.BAND_02.nc</a>
@@ -75,6 +74,7 @@ class FakeSite:
     def __init__(self):
         """An empty site log."""
         self.headers: dict = {}
+        self.details = READY
         self.posts: list = []
 
     def _page(self, url: str) -> str:
@@ -87,8 +87,8 @@ class FakeSite:
             return RESULTS
         if path == "/shopping_cart":
             return CART
-        if path == "/order_list":
-            return ORDER_LIST
+        if path.startswith("/order_details?order_number=8590167538&"):
+            return self.details
         if "/download/8123456789/001/" in url:
             return LISTING
         raise AssertionError(f"unexpected GET {url}")
@@ -159,7 +159,7 @@ def test_an_order_fills_the_cart_sets_the_options_and_returns_the_number(local_c
     client = ClassClient("user", "secret", session=site)
     granules = parse_results(RESULTS)[:2]
     order = client.place_order("GVAR_IMG", granules, {"format": "NetCDF", "bits": "16", "vis": "4"})
-    assert order == "8123456789"
+    assert order == "8590167539"
     paths = [url.removeprefix(noaa_class.BASE_URL) for url, _ in site.posts]
     assert paths == ["/login", "/results/GVAR_IMG/1", "/results/GVAR_IMG/1", "/shop"]
     assert ("cartAction", "removeAll") in site.posts[1][1]
@@ -170,6 +170,8 @@ def test_an_order_fills_the_cart_sets_the_options_and_returns_the_number(local_c
     assert ("items['GVAR_IMG'][0].vis", "4") in shop
     assert ("items['GVAR_IMG'][0].format", "Area") not in shop
     assert ("action", "PlaceOrder") in shop
+    # The account's own notification address is kept, not blanked.
+    assert ("notificationEmail", "user@example.org") in shop
 
 
 def test_ordering_needs_credentials():
@@ -178,20 +180,29 @@ def test_ordering_needs_credentials():
         ClassClient(session=FakeSite()).place_order("GVAR_IMG", [])
 
 
-def test_order_status_and_files_are_read_from_the_order_list():
-    """A completed order's row links to its download directory, which lists the files."""
+def test_order_status_is_read_from_the_order_details_page():
+    """An order is pending while its items are retrieved, done once they are available."""
+    pending = parse_order_status(IN_PROGRESS, "8590167538")
+    assert not pending.done and not pending.failed
+    assert pending.state == "Order In Progress: 0/1 ready, 0 failed"
+    assert pending.items == [
+        noaa_class.OrderItem("9816899548", "goes13.2010.152.024518.tar", "Retrieving", [])
+    ]
+    with pytest.raises(ClassError):
+        parse_order_status(IN_PROGRESS, "8999999999")
+
     client = ClassClient("user", "secret", session=FakeSite())
-    status = client.order_status("8123456789")
+    status = client.order_status("8590167538")
     assert status.done and not status.failed
     assert client.order_files(status) == [
-        "https://download.class.noaa.gov/download/8123456789/001/goes13.2010.152.024518.BAND_01.nc",
-        "https://download.class.noaa.gov/download/8123456789/001/goes13.2010.152.024518.BAND_02.nc",
+        "https://download.class.noaa.gov/download/8590167538/001/goes13.2010.152.024518.tar"
     ]
-    pending = parse_order_status(ORDER_LIST, "8000000001")
-    assert not pending.done and not pending.failed
-    with pytest.raises(ClassError):
-        parse_order_status(ORDER_LIST, "8999999999")
-    with pytest.raises(ClassError):
+
+
+def test_the_order_number_is_read_from_the_confirmation_page():
+    """CLASS calls it the confirmation number."""
+    assert parse_order_number(CONFIRMATION) == "8590167539"
+    with pytest.raises(ClassError, match="may still have been placed"):
         parse_order_number("<p>Your session has expired.</p>")
 
 

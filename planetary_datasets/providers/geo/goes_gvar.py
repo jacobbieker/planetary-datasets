@@ -7,10 +7,11 @@ scan. Partitions are days: each orders that day's full disks not yet stored.
 
 **What is ordered.** Full-disk scans (coverage ``FD``) on every schedule, as NetCDF at 16
 bits per pixel, with the visible band reduced by a factor of 4 to the infrared bands'
-resolution so all bands share one grid, and every band the scan has. Each band arrives as
-its own NetCDF file, a McIDAS AREA converted to NetCDF: ``data(time, yc, xc)`` with 2-D
-``lat``/``lon`` and scalars describing the image (``imageDate``, ``imageTime``,
-``startLine``, ``startElem``, ``lineRes``, ``elemRes``, ``bands``).
+resolution so all bands share one grid, and every band the scan has. CLASS delivers each
+scan as one ``.tar``; inside, each band is its own NetCDF file, a McIDAS AREA converted to
+NetCDF: ``data(time, yc, xc)`` with 2-D ``lat``/``lon`` and scalars describing the image
+(``imageDate``, ``imageTime``, ``startLine``, ``startElem``, ``lineRes``, ``elemRes``,
+``bands``).
 
 **How it is stored.** Each scan is placed on a fixed canvas in the satellite's own image
 coordinates (``line``/``element``, at visible resolution, stepping by
@@ -38,6 +39,7 @@ from __future__ import annotations
 import datetime
 import pathlib
 import re
+import tarfile
 from collections import defaultdict
 from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -106,6 +108,24 @@ def _counts(values: np.ndarray, path: str) -> np.ndarray:
     return out
 
 
+def unpack(paths: Sequence[str]) -> List[str]:
+    """The files inside CLASS's per-scan ``.tar`` deliveries; other paths pass through.
+
+    Each tar is extracted next to itself, into a directory named after it, and removed.
+    """
+    out: List[str] = []
+    for path in paths:
+        if not path.endswith(".tar"):
+            out.append(path)
+            continue
+        dest = pathlib.Path(path).with_suffix("")
+        with tarfile.open(path) as tar:
+            tar.extractall(dest, filter="data")
+        out.extend(sorted(str(f) for f in dest.rglob("*") if f.is_file()))
+        pathlib.Path(path).unlink()
+    return out
+
+
 class GoesGvarImagerProvider(NoaaClassProvider):
     """GVAR GOES imager full disks from NOAA CLASS, one store per satellite."""
 
@@ -145,6 +165,12 @@ class GoesGvarImagerProvider(NoaaClassProvider):
         return granule.attributes.get("Satellite") == f"G{self.satellite:02d}" and (
             "(FD)" in granule.attributes.get("Coverage", "FD")
         )
+
+    def fetch(
+        self, it: pd.Timestamp, temp_dir: Optional[pathlib.Path] = None, **kwargs
+    ) -> List[str]:
+        """The day's band files: CLASS delivers each scan as one ``.tar`` of them."""
+        return unpack(super().fetch(it, temp_dir, **kwargs))
 
     def process(
         self,

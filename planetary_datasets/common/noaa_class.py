@@ -55,10 +55,6 @@ DOWNLOAD_URL = "https://download.class.noaa.gov/download"
 #: The result pager's value for "last page"; never a real page number.
 _LAST_PAGE = 1073741823
 
-#: Order states, by the words the order status page uses for them.
-_DONE_WORDS = ("complete", "ready", "shipped", "available")
-_FAILED_WORDS = ("error", "fail", "cancel", "expired", "rejected")
-
 
 class ClassError(RuntimeError):
     """CLASS answered with something this client does not understand, or refused."""
@@ -84,15 +80,26 @@ class Granule:
     attributes: Mapping[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class OrderItem:
+    """One line item of an order: one granule, delivered as one file."""
+
+    number: str
+    name: str
+    status: str
+    links: List[str] = field(default_factory=list)
+
+
 @dataclass
 class OrderStatus:
-    """What the order status page says about one order."""
+    """What the order details page says about one order."""
 
     order: str
     state: str
     done: bool
     failed: bool
     links: List[str] = field(default_factory=list)
+    items: List[OrderItem] = field(default_factory=list)
 
 
 def _parse_time(text: str) -> datetime.datetime:
@@ -191,33 +198,73 @@ def parse_page_count(html: str) -> int:
 
 
 def parse_order_number(html: str) -> str:
-    """The order number in the page shown after an order is submitted."""
+    """The order number in the page shown after an order is submitted.
+
+    CLASS words it "Your confirmation number is: 8590167539".
+    """
     text = _text(lxml.html.fromstring(html))
-    match = re.search(r"\border\b\D{0,40}(\d{6,})", text, re.I)
+    match = re.search(r"\b(?:confirmation|order)\s+number\D{0,10}(\d{6,})", text, re.I)
     if not match:
-        raise ClassError(f"no order number on the order confirmation page: {text[:300]!r}")
+        start = max(text.find("Confirmation"), 0)
+        raise ClassError(
+            "no order number on the order confirmation page; the order may still have been "
+            f"placed, check the order status page: {text[start : start + 300]!r}"
+        )
     return match.group(1)
 
 
+def _int(text: str) -> int:
+    match = re.search(r"\d+", text)
+    return int(match.group()) if match else 0
+
+
 def parse_order_status(html: str, order: str, base_url: str = BASE_URL) -> OrderStatus:
-    """The status of ``order`` from the order status page."""
+    """The status of ``order`` from its order details page (``/order_details``).
+
+    The page has a table of label/value pairs (``Order Status:``, ``Total Items:``,
+    ``Available Items:``, ``Failed Items:``, ...) and a row per line item with its
+    status and, once ready, its download link. The order is done when every item is
+    available or delivered, bar failed ones, and at least one is; it has failed when
+    every item failed or CLASS cancelled or expired it.
+    """
     doc = lxml.html.fromstring(html)
+    if order not in _text(doc):
+        raise ClassError(f"order {order} is not on its order details page")
+    fields: Dict[str, str] = {}
+    for th in doc.iter("th"):
+        label = _text(th)
+        value = th.getnext()
+        if label.endswith(":") and value is not None and value.tag == "td":
+            fields[label[:-1]] = _text(value)
+    items = []
     for row in doc.iter("tr"):
-        if row.find("tr") is not None:
+        cells = row.findall("td")
+        if row.find(".//tr") is not None or len(cells) < 5:
             continue
-        text = _text(row)
-        if not re.search(rf"\b{re.escape(order)}\b", text):
+        number = _text(cells[0])
+        if not number.isdigit():
             continue
-        lower = text.lower()
-        links = [urljoin(base_url, h) for h in row.xpath(".//a/@href")]
-        return OrderStatus(
-            order=order,
-            state=text,
-            done=any(w in lower for w in _DONE_WORDS),
-            failed=any(w in lower for w in _FAILED_WORDS),
-            links=links,
-        )
-    raise ClassError(f"order {order} is not on the order status page")
+        links = [
+            urljoin(base_url, href)
+            for href in cells[4].xpath(".//a/@href")
+            if not href.startswith("javascript")
+        ]
+        name = "".join(cells[1].itertext()).strip()
+        items.append(OrderItem(number, name, _text(cells[3]), links))
+    state = fields.get("Order Status", "")
+    total = _int(fields.get("Total Items", "")) or len(items)
+    ready = _int(fields.get("Available Items", "")) + _int(fields.get("Delivered Items", ""))
+    failed_items = _int(fields.get("Failed Items", ""))
+    lower = state.lower()
+    stopped = any(w in lower for w in ("cancel", "expired"))
+    return OrderStatus(
+        order=order,
+        state=f"{state}: {ready}/{total} ready, {failed_items} failed",
+        done=total > 0 and ready > 0 and ready + failed_items >= total,
+        failed=stopped or (total > 0 and failed_items >= total),
+        links=[link for item in items for link in item.links],
+        items=items,
+    )
 
 
 def parse_listing(html: str, url: str) -> List[str]:
@@ -484,7 +531,7 @@ class ClassClient:
                 items.add(match.group(1))
                 if match.group(2) in options:
                     continue
-            if name == "notificationEmail":
+            if name == "notificationEmail" and email:
                 value = email
             elif name == "orderComment":
                 value = comment
@@ -509,9 +556,13 @@ class ClassClient:
         raise ClassError("the shopping cart offers no order button; is the session logged in?")
 
     def order_status(self, order: str) -> OrderStatus:
-        """What the order status page says about ``order``."""
+        """What the order details page says about ``order``."""
         self.login()
-        return parse_order_status(self._get("/order_list"), order, self.base_url)
+        page = self._get(
+            f"/order_details?order_number={order}&display_id={order}&order_type=USER"
+            "&hours=8760&page_number=1&group_size=1000"
+        )
+        return parse_order_status(page, order, self.base_url)
 
     def wait_for_order(
         self, order: str, *, timeout: float = 6 * 3600, poll: float = 300
@@ -532,20 +583,25 @@ class ClassClient:
     def order_files(self, status: OrderStatus) -> List[str]:
         """URLs of the files of a completed order.
 
-        Follows the links on the order's status row that lead to its download directory,
-        or else CLASS's usual location, ``<DOWNLOAD_URL>/<order>/001/``.
+        The line items' download links, a directory link expanded to the files it lists;
+        failing those, CLASS's usual location, ``<DOWNLOAD_URL>/<order>/001/``.
         """
-        candidates = [u for u in status.links if "download" in u.lower()]
-        candidates.append(f"{DOWNLOAD_URL}/{status.order}/001/")
-        for url in candidates:
-            try:
-                html = self._get(url) if url.startswith(self.base_url) else self._fetch(url)
-            except requests.HTTPError:
-                continue
-            files = parse_listing(html, url)
-            if files:
-                return files
-        raise ClassError(f"no files found for CLASS order {status.order} at {candidates}")
+        files: List[str] = []
+        for url in status.links:
+            if url.endswith("/"):
+                files.extend(parse_listing(self._fetch(url), url))
+            else:
+                files.append(url)
+        if files:
+            return files
+        url = f"{DOWNLOAD_URL}/{status.order}/001/"
+        try:
+            files = parse_listing(self._fetch(url), url)
+        except requests.HTTPError:
+            files = []
+        if not files:
+            raise ClassError(f"no files found for CLASS order {status.order} (tried {url})")
+        return files
 
     def _fetch(self, url: str) -> str:
         resp = self.session.get(url, timeout=self.timeout)
@@ -558,6 +614,7 @@ __all__ = [
     "ClassClient",
     "ClassError",
     "Granule",
+    "OrderItem",
     "OrderLedger",
     "OrderStatus",
     "parse_csrf",

@@ -8,6 +8,7 @@ shrunk so the test stays small.
 from __future__ import annotations
 
 import pathlib
+import tarfile
 
 import numpy as np
 import pandas as pd
@@ -156,3 +157,19 @@ def test_only_this_satellites_full_disks_are_wanted():
     assert [provider.wanted(g) for g in (fd, conus, other)] == [True, False, False]
     with pytest.raises(ValueError):
         GoesGvarImagerProvider(16)
+
+
+def test_a_scan_delivered_as_a_tar_is_unpacked(tmp_path):
+    """CLASS delivers each scan as one tar of band files; process reads what is inside."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    bands = [write_band(staging, "2010-06-01T02:45:18", b) for b in (1, 4)]
+    delivered = tmp_path / "goes13.2010.152.024518.tar"
+    with tarfile.open(delivered, "w") as tar:
+        for band in bands:
+            tar.add(band, arcname=pathlib.Path(band).name)
+    files = goes_gvar.unpack([str(delivered)])
+    assert [pathlib.Path(f).name for f in files] == [pathlib.Path(b).name for b in bands]
+    assert not delivered.exists()
+    ds = GoesGvarImagerProvider(13).process(files, pd.Timestamp("2010-06-01"))
+    assert set(ds.data_vars) >= {"band_01", "band_04"}
