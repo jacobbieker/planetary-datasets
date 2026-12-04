@@ -546,6 +546,81 @@ def test_an_array_too_large_to_rewrite_is_refused(local_config, monkeypatch):
         store_helpers.sort_append_axis(repo)
 
 
+def test_a_sort_too_large_for_one_commit_is_staged(local_config):
+    """Regression: sorting a 29,621-step RadF store moved ~136M chunk references in one
+    commit and Icechunk panicked writing the change set (2026-12-04).
+
+    Over the budget, the arrays are sorted a batch per commit on a scratch branch and
+    ``main`` moves once, to the same result a single commit gives.
+    """
+    repo = local_config.icechunk_repo("test/reorder_staged.icechunk")
+    order = [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 7, 8, 9, 14, 15]
+    written = _multistep_store(repo, order)
+    tip = repo.lookup_branch("main")
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    batches = store_helpers._sort_batches(group, "time", 20)
+    assert next(iter(batches[0])) == "time" and len(batches) > 1
+
+    assert store_helpers.sort_append_axis(repo, refs_per_commit=20) is True
+
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+    xr.testing.assert_identical(stored, written.sortby("time"))
+    assert repo.list_branches() == {"main"}
+    history = [s.id for s in repo.ancestry(branch="main")]
+    assert tip in history and history.index(tip) == len(batches)
+
+
+def test_an_array_too_large_for_one_commit_is_sorted_a_block_at_a_time(local_config):
+    """An array over the budget on its own is cut into bands of chunk rows.
+
+    Icechunk records every chunk an array's reindex visits, so only a block bounds the
+    commit; the GOES-17 C01 era store holds 205M chunk references per array.
+    """
+    repo = local_config.icechunk_repo("test/reorder_blocks.icechunk")
+    order = [0, 1, 2, 5, 6, 7, 3, 4, 8, 9]
+    times = pd.DatetimeIndex([f"2026-01-01T{h:02d}:00" for h in order])
+    values = np.asarray(order, dtype="float32")[:, None, None] * 100 + np.arange(24).reshape(
+        1, 6, 4
+    )
+    ds = xr.Dataset({"image": (("time", "y", "x"), values)}, coords={"time": times})
+    encoding = {"image": {"chunks": (1, 2, 2)}, "time": {"chunks": (10,)}}
+    session = repo.writable_session("main")
+    to_icechunk(ds.isel(time=slice(0, 6)), session, encoding=encoding)
+    session.commit("first")
+    session = repo.writable_session("main")
+    to_icechunk(ds.isel(time=slice(6, None)), session, append_dim="time")
+    session.commit("append")
+
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    batches = store_helpers._sort_batches(group, "time", 30)
+    blocks = [b["image"] for b in batches if "image" in b]
+    assert len(blocks) == 3 and all(block is not None for block in blocks)
+
+    assert store_helpers.sort_append_axis(repo, refs_per_commit=30) is True
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+    xr.testing.assert_identical(stored, ds.sortby("time"))
+    assert repo.list_branches() == {"main"}
+
+
+def test_a_staged_sort_is_not_published_over_a_concurrent_write(local_config, monkeypatch):
+    """If ``main`` moved while the parts were committed, the sorted result is dropped."""
+    repo = local_config.icechunk_repo("test/reorder_staged_race.icechunk")
+    _multistep_store(repo, [0, 2, 1, 3])
+    real = store_helpers._reorder_axis
+
+    def racing(session, *args, **kwargs):
+        real(session, *args, **kwargs)
+        other = repo.writable_session("main")
+        zarr.open_group(other.store, mode="r+").attrs["touched"] = True
+        other.commit("a writer that should not be here")
+
+    monkeypatch.setattr(store_helpers, "_reorder_axis", racing)
+    with pytest.raises(Exception):
+        store_helpers.sort_append_axis(repo, refs_per_commit=1)
+    assert repo.list_branches() == {"main"}
+    assert store_helpers.axis_is_sorted(repo) is False
+
+
 class TestLegacyStepStores:
     """Appending to a store whose ``step`` predates xarray's ``dtype`` attribute.
 

@@ -46,6 +46,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import json
 import pathlib
@@ -522,8 +523,15 @@ class StoreFill:
 
         todo = missing_from(self.listing.candidates(self.channel, first, last), stored)
         summary["candidates"] = len(todo)
-        if self.dry_run or not todo:
+        if self.dry_run:
             return summary
+        if not todo:
+            # Filled by an earlier run whose sort did not finish.
+            if pd.Index(stored).is_monotonic_increasing:
+                return summary
+            logger.info(f"{self.prefix}: nothing to append, but {len(stored)} steps unsorted")
+            samples = {i: self._row(group, spec, i) for i in (0, len(stored) // 2, len(stored) - 1)}
+            return self._sort_and_check(summary, spec, snapshot, stored, 0, samples, None)
 
         logger.info(f"{self.prefix}: {len(todo)} scan(s) to append to {len(stored)}")
         # Steps the sort will move, to compare afterwards.
@@ -563,15 +571,44 @@ class StoreFill:
         if not appended:
             return summary
 
+        return self._sort_and_check(
+            summary, spec, snapshot, stored, appended, samples, written[len(written) // 2]
+        )
+
+    def _sort_and_check(
+        self,
+        summary: Dict[str, Any],
+        spec: StoreSpec,
+        snapshot: str,
+        stored: np.ndarray,
+        appended: int,
+        samples: Dict[int, Dict[str, np.ndarray]],
+        written: Optional[Candidate],
+    ) -> dict:
+        """Sort the store, check it, and put ``main`` back to ``snapshot`` if that fails."""
         t0 = time.monotonic()
         try:
-            sort_append_axis(self.repo, append_dim=spec.tdim)
+            with sort_lock():
+                summary["sort_wait_seconds"] = round(time.monotonic() - t0)
+                sort_append_axis(self.repo, append_dim=spec.tdim)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:  # noqa: BLE001 - Icechunk's panics are BaseExceptions
+            # A sort publishes nothing unless it completes, so what was filled is intact
+            # and kept; the next run finds the store unsorted and sorts it.
+            problem = f"{type(e).__name__}: {e}"[:500]
+            logger.error(f"{self.prefix}: sort failed, the fill is kept unsorted: {problem}")
+            self._log(event="sort_failed", problem=problem)
+            return {**summary, "sort_failed": problem}
+        try:
             problem = (
                 self._check(spec, stored, appended)
                 or self._check_moved(spec, stored, samples)
-                or self._check_values(spec, written[len(written) // 2])
+                or (self._check_values(spec, written) if written else None)
             )
-        except Exception as e:  # noqa: BLE001 - any failure here resets the store
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:  # noqa: BLE001 - Icechunk's panics are BaseExceptions
             problem = f"{type(e).__name__}: {e}"[:500]
         summary["sort_seconds"] = round(time.monotonic() - t0)
         if problem:
@@ -579,8 +616,25 @@ class StoreFill:
             self.repo.reset_branch("main", snapshot)
             self._log(event="reset", problem=problem, snapshot=snapshot)
             return {**summary, "reset": problem}
-        self._log(event="done", appended=appended, skipped=skipped)
+        self._log(event="done", appended=appended)
         return summary
+
+
+@contextlib.contextmanager
+def sort_lock():
+    """One sort at a time across every fill process on the machine.
+
+    Sorting a large store holds tens of GB; four at once ran the box out of memory.
+    """
+    import fcntl
+
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOG_DIR / "sort.lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def store_prefixes(satellite: str, channel: int, include_live: bool) -> List[str]:
