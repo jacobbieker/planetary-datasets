@@ -1,0 +1,277 @@
+<html><body>
+<select title="Jump to selected page"
+                                data-base-url="/results/GVAR_IMG/"
+                                onchange="window.location.href = this.getAttribute('data-base-url') + this.value"
+                                style="margin-top:3px;">
+                                <option value="1"
+                                    selected="selected">Page 1</option>
+                                <option value="1073741823">Page (last)</option>
+                            </select>
+<form id="rform" action="/results/GVAR_IMG/1"
+                method="post"><input type="hidden" name="_csrf" value="test-csrf-token"/>
+                <!--Start Navigation Table-->
+                <table width="95%" border="0" cellpadding="4" cellspacing="0">
+                    <tr>
+                        <td align="right">
+                            Shopping Cart:
+                        </td>
+                        <td align="center">
+                            <a class="ui-button ui-widget ui-corner-all" title="Switch to the shopping cart page"
+                                href="/shopping_cart">Goto Cart</a>
+                            <button
+                                title="Add all checked datasets to the shopping cart, and remove all unchecked datasets."
+                                name="update_action" class="ui-button ui-widget ui-corner-all" type="submit"
+                                style="margin-left:5px;">Update</button>
+                            <button title="Add all datasets on this page to the shopping cart" name="cartAction"
+                                value="add" class="ui-button ui-widget ui-corner-all" type="submit"
+                                style="margin-left:5px;">Select
+                                Page</button>
+                            <button name="cartAction" value="removeAll" class="ui-button ui-widget ui-corner-all"
+                                type="submit" style="margin-left:5px;"
+                                title="Remove all (GVAR_IMG) datasets from the shopping cart">
+                                Unselect All
+                            </button>
+                            <br />
+                            <select title="Add group of datasets to shopping cart"
+                                onChange="AddGroup2Cart(this.selectedIndex)" name="AddGroup" style="margin-top:3px;">
+                                <option>Select datasets...</option>
+                                    <option>1-9</option>
+                            </select>
+                        </td>
+                        <td align="center">
+                            <br />
+                            <select title="Jump to selected page"
+                                data-base-url="/results/GVAR_IMG/"
+                                onchange="window.location.href = this.getAttribute('data-base-url') + this.value"
+                                style="margin-top:3px;">
+                                <option value="1"
+                                    selected="selected">Page 1</option>
+                                <option value="1073741823">Page (last)</option>
+                            </select>
+                        </td>
+                    </tr>
+                </table><!--End Navigation Table--><br /><!--Start Data Table-->
+                <table width="99%" class="class_table center">
+                    <tr>
+                        <th><b>View Details</b></th>
+                        <th><b>Shopping Cart</b></th>
+                        <th>
+                            <b><a>Inventory ID</a></b>
+                        </th>
+                        <th>
+                            <b><a>Start Time</a></b>
+                        </th>
+                        <th>
+                            <b><a>End Time</a></b>
+                        </th>
+                        <th>
+                            <b><a>Satellite</a></b>
+                        </th>
+                        <th>
+                            <b><a>Coverage</a></b>
+                        </th>
+                        <th>
+                            <b><a>Satellite Schedule</a></b>
+                        </th>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/cb318b64-8e0e-11e3-b6af-5cf3fce58aa8">1</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items0.ordered1" name="items[0].ordered" value="true" /><input type="hidden" name="_items[0].ordered" value="on"/>
+                            <input type="hidden" id="items0.uuid" name="items[0].uuid" value="cb318b64-8e0e-11e3-b6af-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #0000FF">126277483</td>
+                            <td class="searchresults_table_td"
+                                style="color: #0000FF">2010-05-31 23:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #0000FF">2010-06-01 00:11:25.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #0000FF">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #0000FF">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #0000FF">Routine (R)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/d1288626-8e0e-11e3-9a5e-5cf3fce58aa8">2</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items1.ordered1" name="items[1].ordered" value="true" /><input type="hidden" name="_items[1].ordered" value="on"/>
+                            <input type="hidden" id="items1.uuid" name="items[1].uuid" value="d1288626-8e0e-11e3-9a5e-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #FF0000">126289873</td>
+                            <td class="searchresults_table_td"
+                                style="color: #FF0000">2010-06-01 02:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #FF0000">2010-06-01 03:11:24.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #FF0000">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #FF0000">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #FF0000">Super Rapid Scan Operation (SRSO)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/d722e0da-8e0e-11e3-890a-5cf3fce58aa8">3</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items2.ordered1" name="items[2].ordered" value="true" /><input type="hidden" name="_items[2].ordered" value="on"/>
+                            <input type="hidden" id="items2.uuid" name="items[2].uuid" value="d722e0da-8e0e-11e3-890a-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #006400">126302023</td>
+                            <td class="searchresults_table_td"
+                                style="color: #006400">2010-06-01 05:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #006400">2010-06-01 06:11:23.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #006400">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #006400">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #006400">Routine (R)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/dd15d01a-8e0e-11e3-98b3-5cf3fce58aa8">4</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items3.ordered1" name="items[3].ordered" value="true" /><input type="hidden" name="_items[3].ordered" value="on"/>
+                            <input type="hidden" id="items3.uuid" name="items[3].uuid" value="dd15d01a-8e0e-11e3-98b3-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #B8860B">126313303</td>
+                            <td class="searchresults_table_td"
+                                style="color: #B8860B">2010-06-01 08:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #B8860B">2010-06-01 09:11:21.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #B8860B">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #B8860B">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #B8860B">Routine (R)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/e306092c-8e0e-11e3-882f-5cf3fce58aa8">5</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items4.ordered1" name="items[4].ordered" value="true" /><input type="hidden" name="_items[4].ordered" value="on"/>
+                            <input type="hidden" id="items4.uuid" name="items[4].uuid" value="e306092c-8e0e-11e3-882f-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #800000">126324863</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800000">2010-06-01 11:45:19.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800000">2010-06-01 12:11:24.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800000">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800000">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800000">Routine (R)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/e8fb9d1a-8e0e-11e3-b9f4-5cf3fce58aa8">6</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items5.ordered1" name="items[5].ordered" value="true" /><input type="hidden" name="_items[5].ordered" value="on"/>
+                            <input type="hidden" id="items5.uuid" name="items[5].uuid" value="e8fb9d1a-8e0e-11e3-b9f4-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #000000">126340893</td>
+                            <td class="searchresults_table_td"
+                                style="color: #000000">2010-06-01 14:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #000000">2010-06-01 15:11:21.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #000000">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #000000">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #000000">Routine (R)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/eef2a02e-8e0e-11e3-b263-5cf3fce58aa8">7</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items6.ordered1" name="items[6].ordered" value="true" /><input type="hidden" name="_items[6].ordered" value="on"/>
+                            <input type="hidden" id="items6.uuid" name="items[6].uuid" value="eef2a02e-8e0e-11e3-b263-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #008B8B">126355063</td>
+                            <td class="searchresults_table_td"
+                                style="color: #008B8B">2010-06-01 17:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #008B8B">2010-06-01 18:11:26.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #008B8B">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #008B8B">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #008B8B">Routine (R)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/fae7b48c-8e0e-11e3-8bb9-5cf3fce58aa8">8</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items7.ordered1" name="items[7].ordered" value="true" /><input type="hidden" name="_items[7].ordered" value="on"/>
+                            <input type="hidden" id="items7.uuid" name="items[7].uuid" value="fae7b48c-8e0e-11e3-8bb9-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #800080">126368043</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800080">2010-06-01 20:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800080">2010-06-01 21:11:26.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800080">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800080">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #800080">Rapid Scan Operation (RSO)</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <a class="ui-button ui-widget ui-corner-all"
+                                href="/details/GVAR_IMG/1/00dc1180-8e0f-11e3-977b-5cf3fce58aa8">9</a>
+                        </td>
+                        <td>
+                            <input type="checkbox" class="item-checkbox" id="items8.ordered1" name="items[8].ordered" value="true" /><input type="hidden" name="_items[8].ordered" value="on"/>
+                            <input type="hidden" id="items8.uuid" name="items[8].uuid" value="00dc1180-8e0f-11e3-977b-5cf3fce58aa8" />
+                        </td>
+                            <td class="searchresults_table_td"
+                                style="color: #A0522D">126379733</td>
+                            <td class="searchresults_table_td"
+                                style="color: #A0522D">2010-06-01 23:45:18.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #A0522D">2010-06-02 00:11:26.000</td>
+                            <td class="searchresults_table_td"
+                                style="color: #A0522D">G13</td>
+                            <td class="searchresults_table_td"
+                                style="color: #A0522D">Full Disk (FD)</td>
+                            <td class="searchresults_table_td"
+                                style="color: #A0522D">Rapid Scan Operation (RSO)</td>
+                    </tr>
+                </table>
+            </form>
+</body></html>
