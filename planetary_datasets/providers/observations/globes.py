@@ -454,7 +454,7 @@ class GlobesProvider(BaseProvider):
         with _locked(path.with_suffix(".lock")):
             if not path.exists():
                 logger.info(f"globes: downloading {ARCHIVE_URL}")
-                partial = path.with_suffix(".part")
+                partial = path.with_name(path.name + ".unverified")
                 if (
                     download_one(ARCHIVE_URL, partial, retries=5, backoff=10.0, overwrite=True)
                     is None
