@@ -1,0 +1,315 @@
+<html><body>
+<form class="center" onsubmit="return ValidateForm(this)" method="post" action="shop"
+        name="shop"><input type="hidden" name="_csrf" value="test-csrf-token"/>
+        <div id="formError" style="color:red; margin-bottom:10px;  text-align:center;"></div>
+        <br />
+        <table cellpadding="0" cellspacing="0" width="100%">
+            <tr>
+                <td class="shopping_cart_info2">
+                    Total size of selected data sets:
+                </td>
+                <td class="shopping_cart_info">
+                    <nbr>356,761,600 Bytes</nbr>
+                </td>
+                <td class="shopping_cart_info2">You will be notified at:</td>
+                <td class="shopping_cart_info1">
+                    <input title="Clear the email field if you do not want to receive email notification" size="40"
+                        type="text" id="notificationEmail" name="notificationEmail" value="" />
+                </td>
+            </tr>
+            <tr>
+                <td class="shopping_cart_info2">
+                    Number of data sets:
+                </td>
+                <td class="shopping_cart_info">1</td>
+                <td class="shopping_cart_info2"> Order Comment: </td>
+                <td class="shopping_cart_info1"><input size="40" type="text" id="orderComment" name="orderComment" value="" /></td>
+            </tr>
+        </table><br />
+        <h2 class="center_text"><a onClick="swap_image ('plus_img', 'plus.gif', 'minus.gif');"
+                href="javascript:toggler('advanced');"><img src="../images/plus.gif" border="0" name="plus_img"
+                    style="margin-right: 2px;" /></a>
+            Advanced Options
+        </h2>
+        <div style="display:none;" id="advanced">
+            <table cellpadding="0" cellspacing="0" align="center" width="100%">
+                <tr>
+                    <td width="50%" class="shopping_cart_info2">Include delivery manifest:
+                    </td>
+                    <td width="50%" class="shopping_cart_info1">
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="false" id="delivManifestOpt1" name="delivManifestOpt" checked="checked">No</input>
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="true" id="delivManifestOpt2" name="delivManifestOpt">Yes</input>
+                    </td>
+                </tr>
+                <tr>
+                    <td width="50%" class="shopping_cart_info2">Include checksum in delivery manifest:
+                    </td>
+                    <td width="50%" class="shopping_cart_info1">
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="false" id="delivChecksumOpt1" name="delivChecksumOpt" checked="checked">No</input>
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="true" id="delivChecksumOpt2" name="delivChecksumOpt">Yes</input>
+                    </td>
+                </tr>
+            </table>
+        </div><br /><br />
+        <div class="center_text">
+            <a title="Register as a new user" href="/user_profile" name="user_profile"
+                class="ui-button ui-widget ui-corner-all">Register</a>
+            <button title="Save all changes to your shopping cart" value="Commit Changes" name="action"
+                class="ui-button ui-widget ui-corner-all" type="submit">Commit Changes</button>
+            <button title="Remove all items from your shopping cart" onClick="return(RemoveAll(this))" name="action"
+                class="ui-button ui-widget ui-corner-all" type="submit">Remove All</button>
+            <button title="Reset page to original values" value="Reset" class="ui-button ui-widget ui-corner-all"
+                type="reset">Reset</button>
+        </div>
+        <br /><br />
+        <table width="100%" cellpadding="0" cellspacing="0">
+            <td>
+                    <h1>GVAR_IMG</h1>
+                <table class="center">
+                    <tr>
+                        <td>
+                            <a title="Switch to the summary search results page"
+                                class="ui-button ui-widget ui-corner-all" type="button"
+                                href="/results/GVAR_IMG/1">GVAR_IMG Results</a>
+                        </td>
+                        <td>
+                            <a title="Switch to Search Page" class="ui-button ui-widget ui-corner-all" type="button"
+                                href="/search/GVAR_IMG">GVAR_IMG Search Page</a>
+                        </td>
+                    </tr>
+                </table>
+            </td>
+            <tr>
+                <td>
+                    <table class="zebra center" width="95%" cellpadding="2" cellspacing="0">
+                        <tr>
+                                <th rowspan="2">
+                                    Order
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Dataset Name">
+                                        Dataset Name
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/release/system_help/dig_sig/index.htm">
+                                        Include Digital Signature
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Geographic Subset">
+                                        Geog. Subset
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Output Format">
+                                        Output Format
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Bits/Pixel">
+                                        Bits/Pixel
+                                    </a>
+                                </th>
+                                <th colspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Spatial Resolution">
+                                        Spatial Resolution*
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Bands">
+                                        Bands
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Map Overlay">
+                                        Map Overlay
+                                    </a>
+                                </th>
+                        </tr>
+                            <tr>
+                                <th>VIS</th>
+                                <th>IR</th>
+                            </tr>
+                        <tr>
+                            <th>
+                                <input type="checkbox" data-column="order"
+                                    data-group="GVAR_IMG" class="column-master" onClick="syncColumn(this)" checked="checked" />
+                            </th>
+                            <th>
+                                Click on a dataset name to see the dataset details
+                            </th>
+                            <th>
+                                <input type="checkbox" data-column="digSig" data-group="GVAR_IMG"
+                                    class="column-master" onClick="syncColumn(this)" />
+                            </th>
+                                <th>
+                                    <input type="checkbox" data-column="geo" data-group="GVAR_IMG"
+                                        class="column-master" onClick="syncColumn(this)" />
+                                </th>
+                                <th>
+                                    <select size="5" data-column="format" data-group="GVAR_IMG"
+                                        onChange="syncColumn(this)">
+                                        <option value="Area" selected="selected">
+                                            Area
+                                        </option>
+                                        <option value="NetCDF">
+                                            NetCDF
+                                        </option>
+                                        <option value="GIF">
+                                            GIF
+                                        </option>
+                                        <option value="JPG">
+                                            JPG
+                                        </option>
+                                        <option value="Raw">
+                                            Raw
+                                        </option>
+                                    </select>
+                                </th>
+                                <th>
+                                    <select size="2" data-column="bits" data-group="GVAR_IMG"
+                                        class="column-master" onClick="syncColumn(this)">
+                                        <option value="8"> 8</option>
+                                        <option value="16" selected="selected"> 16</option>
+                                    </select>
+                                </th>
+                                    <th>
+                                        <select size="4" data-column="vis" data-group="GVAR_IMG"
+                                            class="column-master" onClick="syncColumn(this)">
+                                            <option value="1">1</option>
+                                            <option value="2">2</option>
+                                            <option value="4">4</option>
+                                            <option value="8">8</option>
+                                            <option value="16">16</option>
+                                        </select>
+                                    </th>
+                                    <th>
+                                        <select size="4" data-column="ir" data-group="GVAR_IMG"
+                                            class="column-master" onClick="syncColumn(this)">
+                                            <option value="1">1</option>
+                                            <option value="2">2</option>
+                                            <option value="4">4</option>
+                                        </select>
+                                    </th>
+                                    <th>
+                                        <select multiple="Y" size="5" data-column="bands" data-group="GVAR_IMG"
+                                            class="column-master" onClick="syncColumn(this)">
+                                            <option value="1">1</option>
+                                            <option value="2">2</option>
+                                            <option value="3">3</option>
+                                            <option value="4">4</option>
+                                            <option value="5">5</option>
+                                            <option value="6">6</option>
+                                        </select>
+                                    </th>
+                                    <th>
+                                        <input type="checkbox" data-column="map" data-group="GVAR_IMG" class="column-master"
+                                            onClick="syncColumn(this)" disabled="disabled">
+                                    </th>
+                        </tr>
+                        <tr class="white">
+                            <td>
+                                <input type="checkbox" data-column="order" data-group="GVAR_IMG"
+                                    class="column-item" id="items'GVAR_IMG'0.ordered1" name="items['GVAR_IMG'][0].ordered" value="true" checked="checked" /><input type="hidden" name="_items['GVAR_IMG'][0].ordered" value="on"/>
+                            </td>
+                            <td>
+                                <span></span>
+                                <br />
+                                <a href="/details/GVAR_IMG/cb318b64-8e0e-11e3-b6af-5cf3fce58aa8">goes13.2010.151.234518.tar</a>
+                            </td>
+                            <td>
+                                <input type="checkbox" data-column="digSig" data-group="GVAR_IMG"
+                                    class="column-item" id="items'GVAR_IMG'0.digSig1" name="items['GVAR_IMG'][0].digSig" value="true" /><input type="hidden" name="_items['GVAR_IMG'][0].digSig" value="on"/>
+                            </td>
+                                <td>
+                                        <input type="checkbox" data-column="geo" data-group="GVAR_IMG"
+                                            class="column-item" id="items'GVAR_IMG'0.geo1" name="items['GVAR_IMG'][0].geo" value="true" /><input type="hidden" name="_items['GVAR_IMG'][0].geo" value="on"/>
+                                </td>
+                                <td>
+                                    <select onChange="rawSelected(this)" size="5" data-column="format"
+                                        data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.format" name="items['GVAR_IMG'][0].format">
+                                        <option value="Area" selected="selected">Area</option>
+                                        <option value="NetCDF">NetCDF</option>
+                                        <option value="GIF">GIF</option>
+                                        <option value="JPG">JPG</option>
+                                        <option value="Raw">Raw</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <select size="2" data-column="bits" data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.bits" name="items['GVAR_IMG'][0].bits">
+                                        <option value="8"> 8</option>
+                                        <option value="16" selected="selected"> 16</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <select size="4" data-column="vis" data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.vis" name="items['GVAR_IMG'][0].vis">
+                                        <option value="1" selected="selected"> 1</option>
+                                        <option value="2"> 2</option>
+                                        <option value="4"> 4</option>
+                                        <option value="8"> 8</option>
+                                        <option value="16">16</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <select size="4" data-column="ir" data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.ir" name="items['GVAR_IMG'][0].ir">
+                                        <option value="1" selected="selected">1</option>
+                                        <option value="2">2</option>
+                                        <option value="4">4</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <input type="hidden" name="_items['GVAR_IMG'][0].bands" value="1"/><select multiple="Y" size="5" data-column="bands" data-group="GVAR_IMG"
+                                        class="column-item" id="items'GVAR_IMG'0.bands" name="items['GVAR_IMG'][0].bands">
+                                        <option value="1" selected="selected">1</option>
+                                        <option value="2" selected="selected">2</option>
+                                        <option value="3" selected="selected">3</option>
+                                        <option value="4" selected="selected">4</option>
+                                        <option value="6" selected="selected">
+                                            6</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <input type="checkbox" data-column="map" data-group="GVAR_IMG" class="column-item"
+                                        disabled="disabled" id="items'GVAR_IMG'0.map1" name="items['GVAR_IMG'][0].map" value="true" />
+                                </td>
+                        </tr>
+                    </table>
+                </td>
+            </tr>
+                <tr>
+                    <td>
+                        <table>
+                            <tr>
+                                <td valign="top">* Note: The spatial resolutions for GVAR data are no longer measured in
+                                    kilometers (KM).
+                                    These resolutions are now factors of the native resolution of a scan. Ex: A Spatial
+                                    Resolution of 2 is a resolution 2
+                                    times greater than the native resolution of the selected scan.
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <table>
+                            <tr>
+                                <td valign="top">** Note: Bit/Pixel selection for netCDF may be misleading. Pixel sizes
+                                    for both are 32bits,
+                                    however 8 and 16 refer to the bit unsigned int.
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+        </table>
+        <br />
+        <!--quickSearch-->
+        <!--QuickSearch-->
+    </form>
+</body></html>

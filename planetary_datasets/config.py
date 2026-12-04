@@ -163,6 +163,8 @@ class Credentials:
     destine_pat: str | None = None
     vires_token: str | None = None
     maap_offline_token: str | None = None
+    class_username: str | None = None
+    class_password: str | None = None
 
     def require(self, *names: str) -> tuple[str, ...]:
         """Return the named credentials, raising if any are unset."""
@@ -391,6 +393,8 @@ def load_config(env_file: str | os.PathLike | None = None, override: bool = Fals
             destine_pat=_env("DESTINE_PAT"),
             vires_token=_env("VIRES_TOKEN"),
             maap_offline_token=_env("MAAP_OFFLINE_TOKEN"),
+            class_username=_env("CLASS_USERNAME"),
+            class_password=_env("CLASS_PASSWORD"),
         ),
     )
 
