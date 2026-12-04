@@ -341,7 +341,9 @@ def parse_file(text: str) -> EbasFile:
         if i == flag:
             continue
         values = frame[i].to_numpy("float64")
-        values = np.where(values == float(missing[i - 1]), np.nan, values)
+        values = np.where(
+            np.isclose(values, float(missing[i - 1]), rtol=1e-12, atol=0), np.nan, values
+        )
         if description.lower().startswith("end_time"):
             out["end_time"] = seconds(values)
             continue
