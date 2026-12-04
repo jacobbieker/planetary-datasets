@@ -458,6 +458,7 @@ def append_partition(
     fixed_dims: Iterable[str] = (),
     label: str = "store",
     group: str | None = None,
+    keep_dtypes: Iterable[str] = (),
 ) -> bool:
     """Write one partition's rows along every dimension and add it to the ledger.
 
@@ -469,6 +470,9 @@ def append_partition(
     ``partition=None`` the ledger is neither checked nor updated: the caller keeps track of
     what it has written some other way. With ``group``, the rows, and the ledger, go to that
     group of the store; writers of different groups rebase over each other's commits.
+    Variables named in ``keep_dtypes`` are created with the dtype they arrive in rather
+    than the narrowest one this partition allows, so a later partition does not have to
+    widen them.
 
     Raises:
         LossyCastError: A value does not fit the store's dtype exactly.
@@ -476,7 +480,9 @@ def append_partition(
     """
     for attempt in range(1, COMMIT_ATTEMPTS + 1):
         try:
-            return _append_once(repo, ds, partition, set(fixed_dims), label, group)
+            return _append_once(
+                repo, ds, partition, set(fixed_dims), label, group, set(keep_dtypes)
+            )
         except (icechunk.ConflictError, icechunk.RebaseFailedError) as exc:
             if attempt == COMMIT_ATTEMPTS:
                 raise
@@ -492,6 +498,7 @@ def _append_once(
     fixed: set[str],
     label: str,
     path: str | None = None,
+    keep: set[str] = frozenset(),
 ) -> bool:
     ds = ds.drop_indexes(list(ds.indexes))
     clash = [d for d in ds.dims if d in ds.variables and d not in ds.coords]
@@ -536,7 +543,7 @@ def _append_once(
                 # Narrowed from earlier partitions, but this one needs a wider dtype.
                 for name, wider in narrow.items():
                     widen(repo, name, np.dtype(wider), label, path)
-                return _append_once(repo, ds, partition, fixed, label, path)
+                return _append_once(repo, ds, partition, fixed, label, path, keep)
             # Times are encoded into their stored units by encode_times, not cast: a cast of
             # datetime64 to the stored int64 is raw nanoseconds whatever the units say.
             ds = cast_exactly(
@@ -551,7 +558,7 @@ def _append_once(
         else:
             # A new store, or variables new to it (another product sharing the store):
             # their dtypes are decided now, from this partition.
-            ds = cast_exactly(ds, narrowest_dtypes(ds))
+            ds = cast_exactly(ds, narrowest_dtypes(ds, skip=keep))
             for variable in ds.variables.values():
                 variable.attrs = json_safe_attrs(variable.attrs)
             ds.attrs = json_safe_attrs(ds.attrs) if not exists else {}
