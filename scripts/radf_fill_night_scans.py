@@ -33,7 +33,7 @@ fill.
 stopped first; ``--include-live`` is required to touch them.
 
 Re-running is safe: the candidates are recomputed against the store each time. Archive
-listings are cached under ``--cache-dir``.
+listings are cached under :data:`CACHE_DIR`.
 
 Usage::
 
@@ -73,6 +73,10 @@ from planetary_datasets.providers.virtualized import goes_radf_common as common
 
 #: The cutoff the listing used before PR #352, as a fraction of the channel-day median.
 OLD_CUTOFF = 0.25
+
+#: Per-day archive listings, and one jsonl ledger per filled store.
+CACHE_DIR = pathlib.Path.home() / "radf_fill_cache"
+LOG_DIR = pathlib.Path.home() / "radf_fill_logs"
 
 #: The cutoff it uses now; anything below is still treated as metadata-only.
 NEW_CUTOFF = common._METADATA_ONLY_SIZE_FRACTION
@@ -609,18 +613,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--batch-size", type=int, default=144)
     parser.add_argument("--workers", type=int, default=16)
-    parser.add_argument(
-        "--cache-dir", type=pathlib.Path, default=pathlib.Path.home() / "radf_fill_cache"
-    )
-    parser.add_argument(
-        "--log-dir", type=pathlib.Path, default=pathlib.Path.home() / "radf_fill_logs"
-    )
     args = parser.parse_args(argv)
 
     channels = (
         range(1, 17) if args.channels == "all" else [int(c) for c in args.channels.split(",")]
     )
-    listing = ArchiveListing(args.satellite, args.cache_dir, args.workers)
+    listing = ArchiveListing(args.satellite, CACHE_DIR, args.workers)
     failed = 0
     for channel in channels:
         for prefix in store_prefixes(args.satellite, channel, args.include_live):
@@ -631,7 +629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     prefix,
                     channel,
                     listing,
-                    args.log_dir,
+                    LOG_DIR,
                     batch_size=args.batch_size,
                     workers=args.workers,
                     dry_run=args.dry_run,
