@@ -1023,7 +1023,7 @@ class ErddapTabledapProvider(BaseProvider):
                         url
                     )
             written = False
-            complete = True
+            empty: List[str] = []
             for bucket in range(self.batches):
                 part = f"{month}/b{bucket:02d}" if self.batches > 1 else month
                 if part in done:
@@ -1032,10 +1032,16 @@ class ErddapTabledapProvider(BaseProvider):
                 logger.info(f"{self.name}: {part}: {len(members)} dataset(s)")
                 table = self.process(members, it, temp_dir=temp_dir)
                 table.attrs[PARTITION_ATTR] = part
-                written |= self.write_to_icechunk(repo, table)
-                complete &= part in multidim.ledger(repo)
-            if self.batches > 1 and complete:
-                multidim.mark_written(repo, month, label=self.name)
+                if self.write_to_icechunk(repo, table):
+                    written = True
+                elif part not in multidim.ledger(repo):
+                    empty.append(part)
+            # Empty buckets met before the store existed could not be ledgered then.
+            if multidim.ledger(repo):
+                for part in empty:
+                    multidim.mark_written(repo, part, label=self.name)
+                if self.batches > 1:
+                    multidim.mark_written(repo, month, label=self.name)
             return written
 
 

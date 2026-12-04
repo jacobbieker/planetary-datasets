@@ -477,3 +477,15 @@ def test_profiles_are_written_as_contiguous_ragged_arrays(
     assert np.isnan(out["salinity"].values).all()
     assert np.isnat(out["precise_time"].values[:4]).all()
     assert out["precise_time"].values[4] == np.datetime64("2024-02-02T06:00:01", "ns")
+
+
+def test_empty_batches_before_the_store_exists_are_ledgered_with_the_month(
+    local_config, tmp_path, monkeypatch, now_settled
+):
+    provider = Points()
+    provider.batches = 8
+    responses = {"buoy_a": station(month_of("2024-02-01"), np.ones(48))}
+    install(monkeypatch, tmp_path, provider, responses)
+    assert provider.run_partition(pd.Timestamp("2024-02-01"))
+    done = multidim.ledger(provider.get_icechunk_repo())
+    assert done == {"2024-02", *(f"2024-02/b{b:02d}" for b in range(8))}
