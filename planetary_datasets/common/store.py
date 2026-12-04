@@ -12,7 +12,7 @@ import itertools
 import random
 import time
 import warnings
-from typing import Iterable, Mapping, Sequence
+from typing import Collection, Iterable, Mapping, Sequence
 
 import icechunk
 import numpy as np
@@ -529,6 +529,7 @@ def _reorder_axis(
     old: pd.Index,
     new: pd.Index,
     source: zarr.Group | None = None,
+    only: Collection[str] | None = None,
 ) -> None:
     """Move the append axis from ``old`` to ``new``, taking existing chunks with it.
 
@@ -537,7 +538,8 @@ def _reorder_axis(
     rewrite, so no chunk is read or copied however much data the store holds. Positions no
     existing chunk maps onto are left empty and read back as fill values. An array chunked
     several steps per chunk cannot be remapped, and is rewritten from ``source``, the store
-    as it was before the reorder (see :func:`_rewrite_sorted`).
+    as it was before the reorder (see :func:`_rewrite_sorted`). With ``only``, just the
+    arrays at those paths are moved, so a large reorder can be split over several commits.
 
     Nothing is committed here, and nothing else may be writing to the store while it runs;
     see :func:`sort_append_axis`, its only caller.
@@ -549,6 +551,8 @@ def _reorder_axis(
 
     group = zarr.open_group(session.store, mode="r+", zarr_format=3)
     for path, array, axis in _axis_arrays(group, append_dim):
+        if only is not None and path not in only:
+            continue
         shape = list(array.shape)
         shape[axis] = len(new)
         if path == append_dim:
@@ -589,10 +593,69 @@ def axis_is_sorted(repo: icechunk.Repository, append_dim: str = "time") -> bool:
     return pd.Index(existing_times(repo, append_dim=append_dim)).is_monotonic_increasing
 
 
+#: Most chunk references one sort commit may move. Icechunk records every moved
+#: reference in the commit's change set, about 16 bytes each, in a flatbuffer limited to
+#: 2 GiB (some 134 million references); it warns from 50 million. A sort moving more than
+#: this is staged over several commits, a batch of arrays at a time.
+SORT_REFS_PER_COMMIT = 40_000_000
+
+
+def _chunk_count(array: zarr.Array) -> int:
+    return int(np.prod([-(-n // c) for n, c in zip(array.shape, array.chunks)], dtype=np.int64))
+
+
+def _sort_batches(group: zarr.Group, append_dim: str, budget: int) -> list[list[str]]:
+    """The axis arrays in batches of at most ``budget`` chunks, the axis itself first.
+
+    An array larger than the budget is a batch of its own.
+    """
+    batches: list[list[str]] = [[]]
+    size = 0
+    arrays = sorted(_axis_arrays(group, append_dim), key=lambda a: a[0] != append_dim)
+    for path, array, _ in arrays:
+        n = _chunk_count(array)
+        if batches[-1] and size + n > budget:
+            batches.append([])
+            size = 0
+        batches[-1].append(path)
+        size += n
+    return [b for b in batches if b]
+
+
+def _sort_staged(
+    repo: icechunk.Repository,
+    append_dim: str,
+    tip: str,
+    old: pd.Index,
+    batches: list[list[str]],
+    source: zarr.Group,
+) -> None:
+    """Sort on a scratch branch a batch of arrays per commit, then move ``main`` to it.
+
+    ``main`` moves once, from ``tip`` to the sorted snapshot, so readers never see a
+    half-sorted store; if anything wrote to ``main`` meanwhile the move is refused.
+    """
+    branch = f"sort-{append_dim}-{tip[:12]}"
+    if branch in repo.list_branches():
+        repo.delete_branch(branch)
+    repo.create_branch(branch, tip)
+    try:
+        for i, batch in enumerate(batches, 1):
+            session = repo.writable_session(branch)
+            _reorder_axis(session, append_dim, old, old.sort_values(), source=source, only=batch)
+            session.commit(f"Sort {append_dim} over {len(old)} step(s), part {i}/{len(batches)}")
+            logger.info(f"sorted {append_dim}: part {i}/{len(batches)} ({', '.join(batch)})")
+        sorted_tip = repo.lookup_branch(branch)
+        repo.reset_branch("main", sorted_tip, from_snapshot_id=tip)
+    finally:
+        repo.delete_branch(branch)
+
+
 def sort_append_axis(
     repo: icechunk.Repository,
     append_dim: str = "time",
     attempts: int = COMMIT_ATTEMPTS,
+    refs_per_commit: int = SORT_REFS_PER_COMMIT,
 ) -> bool:
     """Sort a store's append axis in place, moving existing chunks to match.
 
@@ -610,6 +673,11 @@ def sort_append_axis(
     Run it as its own step, with the store's ingest quiet; ``dags/factory.py`` builds the
     reorder asset into the same Dagster pool as the ingest it belongs to, which is what
     keeps the two from overlapping.
+
+    A store with more chunks than ``refs_per_commit`` is sorted over several commits on a
+    scratch branch, a batch of arrays each, and ``main`` is then moved to the result in one
+    step; see :func:`_sort_staged`. One commit moving every reference of a large store
+    overflows Icechunk's change set.
 
     Returns True when the axis was changed, False when it was already sorted.
     """
@@ -639,6 +707,11 @@ def sort_append_axis(
             mode="r",
             zarr_format=3,
         )
+        batches = _sort_batches(before, append_dim, refs_per_commit)
+        if len(batches) > 1:
+            _sort_staged(repo, append_dim, session.snapshot_id, old, batches, before)
+            logger.info(f"sorted {append_dim} over {len(old)} step(s) in {len(batches)} parts")
+            return True
         _reorder_axis(session, append_dim, old, old.sort_values(), source=before)
         try:
             session.commit(f"Sort {append_dim} over {len(old)} step(s)")
