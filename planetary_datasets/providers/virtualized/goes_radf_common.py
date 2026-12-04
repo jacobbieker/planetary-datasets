@@ -999,7 +999,14 @@ def drop_files_missing_required_vars(
 #: it. Size comes from the listing, so this costs no extra requests. Relative to the median
 #: rather than absolute, because file size scales with the channel's grid and with the
 #: compression era.
-_METADATA_ONLY_SIZE_FRACTION = 0.25
+#:
+#: The cutoff has to sit below the smallest *real* file, and the visible channels shrink at
+#: night: a mostly dark disk compresses to 10% of the day's median on C01 and 18% on C06
+#: (GOES-18/19, 2026-11-26). At the earlier 25% every RadF store skipped the night-time C01
+#: and C06 scans, about 20% of each day's. A metadata-only file that clears 5% still
+#: cannot cost the channel-day: the failed batch is retried through
+#: :func:`drop_files_missing_required_vars`, which opens them.
+_METADATA_ONLY_SIZE_FRACTION = 0.05
 
 
 def _drop_metadata_only_files(

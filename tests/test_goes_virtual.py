@@ -266,6 +266,22 @@ def test_a_normal_days_spread_of_sizes_is_left_alone():
     assert common._drop_metadata_only_files(urls, sizes, 13) == urls
 
 
+def test_night_time_visible_scans_are_not_mistaken_for_metadata():
+    """Regression: a dark disk compresses small, and the 25% cutoff dropped real scans.
+
+    GOES-18 C01 on 2026-11-26: median 39.4MB, the darkest scan 4.10MB (10%), 30 of 144 under
+    25% of the median; C06 reaches 18%. Each of those files holds a full ``Rad`` array.
+    """
+    day = [39_400_000] * 100 + [4_100_000] * 30 + [9_800_000] * 14
+    urls = [f"s3://b/c01_{i}.nc" for i in range(len(day))]
+    sizes = dict(zip(urls, day))
+    assert common._drop_metadata_only_files(urls, sizes, 1) == urls
+
+    urls.append("s3://b/metadata_only.nc")
+    sizes["s3://b/metadata_only.nc"] = 81_000
+    assert common._drop_metadata_only_files(urls, sizes, 1) == urls[:-1]
+
+
 def test_metadata_only_filter_needs_a_population_to_judge_against():
     """With one or two files there is no meaningful median, so nothing is dropped."""
     urls = ["s3://b/a.nc", "s3://b/b.nc"]
