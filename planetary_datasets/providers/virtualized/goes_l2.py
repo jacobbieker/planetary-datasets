@@ -112,12 +112,19 @@ SETTLE = dt.timedelta(hours=3)
 OPEN_WORKERS = 16
 #: The image grids: variables on them are referenced, everything else is loaded inline.
 GRID_DIMS = (("y", "x"), ("lat", "lon"))
+#: ``join="exact"``: files on different x/y grids refuse to combine, and the day falls back
+#: to combining each grid on its own. Under the default outer join xarray reindexes every
+#: virtual array to the union of the grids, and VirtualiZarr builds the missing-element
+#: mask for that at full element size (``_missing_element_mask``, ``np.repeat`` per axis):
+#: a day of GOES-17 full-disk files took the goes17_l2 lane to ~70 GB and an OOM kill on
+#: 2026-12-01 and 12-02, before the result was thrown away by the layout check anyway.
 _COMBINE = {
     "combine": "nested",
     "concat_dim": "t",
     "combine_attrs": "drop_conflicts",
     "coords": "minimal",
     "compat": "override",
+    "join": "exact",
 }
 
 
