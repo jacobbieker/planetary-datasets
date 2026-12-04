@@ -605,6 +605,37 @@ def test_a_day_whose_grid_shifts_midway_writes_every_file(archive, local_config)
     assert xs == pytest.approx([-0.1, -0.05])
 
 
+def test_a_grid_shift_is_never_reindexed_to_the_union_grid(archive, local_config, monkeypatch):
+    """Regression: goes17_l2 OOM-killed at ~70 GB on 2026-12-01/02.
+
+    An outer join reindexed a day's chunk-aligned grids to their union, and VirtualiZarr
+    built the missing-element mask for that at full element size.
+    """
+    from virtualizarr.manifests import array_api
+
+    masks = []
+    real = array_api._missing_element_mask
+
+    def recording(marr):
+        masks.append(marr.shape)
+        return real(marr)
+
+    monkeypatch.setattr(array_api, "_missing_element_mask", recording)
+    product = g.Product(19, "TPW", "F")
+    start = dt.datetime.combine(DAY, dt.time())
+    granule(archive, "TPWF", start)
+    granule(archive, "TPWF", start + dt.timedelta(minutes=10))
+    # Shifted by exactly one chunk of x, so the grids line up with chunk boundaries and
+    # VirtualiZarr would reindex to the 12-wide union rather than refuse.
+    granule(archive, "TPWF", start + dt.timedelta(minutes=20), x0=0.14)
+    now = dt.datetime.combine(DAY + dt.timedelta(days=2), dt.time())
+    assert g.run_product(product, local_config, now=now) == 3
+    assert masks == []
+    stores = g.generations(local_config, product.store_prefix)
+    assert sorted(read(product, local_config, p).sizes["t"] for p in stores) == [1, 2]
+    assert {read(product, local_config, p).sizes["x"] for p in stores} == {6}
+
+
 def test_a_day_whose_small_variables_change_midway_writes_every_file(archive, local_config):
     """GOES-16 ACHA M1 from 2023-12-04 18:51 reads ``number_of_time_bounds`` as a variable."""
     product = g.Product(19, "TPW", "M1", year=DAY.year)
