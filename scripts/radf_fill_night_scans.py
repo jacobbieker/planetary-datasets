@@ -591,6 +591,16 @@ class StoreFill:
             with sort_lock():
                 summary["sort_wait_seconds"] = round(time.monotonic() - t0)
                 sort_append_axis(self.repo, append_dim=spec.tdim)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:  # noqa: BLE001 - Icechunk's panics are BaseExceptions
+            # A sort publishes nothing unless it completes, so what was filled is intact
+            # and kept; the next run finds the store unsorted and sorts it.
+            problem = f"{type(e).__name__}: {e}"[:500]
+            logger.error(f"{self.prefix}: sort failed, the fill is kept unsorted: {problem}")
+            self._log(event="sort_failed", problem=problem)
+            return {**summary, "sort_failed": problem}
+        try:
             problem = (
                 self._check(spec, stored, appended)
                 or self._check_moved(spec, stored, samples)

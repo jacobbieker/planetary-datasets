@@ -12,7 +12,7 @@ import itertools
 import random
 import time
 import warnings
-from typing import Collection, Iterable, Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 import icechunk
 import numpy as np
@@ -529,7 +529,7 @@ def _reorder_axis(
     old: pd.Index,
     new: pd.Index,
     source: zarr.Group | None = None,
-    only: Collection[str] | None = None,
+    only: Mapping[str, tuple[int, int, int] | None] | None = None,
 ) -> None:
     """Move the append axis from ``old`` to ``new``, taking existing chunks with it.
 
@@ -538,8 +538,12 @@ def _reorder_axis(
     rewrite, so no chunk is read or copied however much data the store holds. Positions no
     existing chunk maps onto are left empty and read back as fill values. An array chunked
     several steps per chunk cannot be remapped, and is rewritten from ``source``, the store
-    as it was before the reorder (see :func:`_rewrite_sorted`). With ``only``, just the
-    arrays at those paths are moved, so a large reorder can be split over several commits.
+    as it was before the reorder (see :func:`_rewrite_sorted`).
+
+    With ``only``, just the arrays at its paths are moved, each wholly or, given a block
+    ``(axis, start, stop)``, only its chunks with an index in ``start:stop`` along that
+    other axis; the rest stay where they are. A large reorder is split over several
+    commits that way. Chunks whose position does not change are not touched.
 
     Nothing is committed here, and nothing else may be writing to the store while it runs;
     see :func:`sort_append_axis`, its only caller.
@@ -572,13 +576,23 @@ def _reorder_axis(
             _rewrite_sorted(array, source[path], axis, sources)
             continue
 
-        def forward(coord, axis=axis):
+        block = only.get(path) if only is not None else None
+
+        def inside(coord, block=block):
+            return block is None or block[1] <= coord[block[0]] < block[2]
+
+        def forward(coord, axis=axis, inside=inside):
             coord = list(coord)
-            coord[axis] = int(forward_map[coord[axis]])
+            target = int(forward_map[coord[axis]])
+            if not inside(coord) or target == coord[axis]:
+                return None  # left in place, and not recorded in the commit
+            coord[axis] = target
             return coord
 
-        def backward(coord, axis=axis):
+        def backward(coord, axis=axis, inside=inside):
             coord = list(coord)
+            if not inside(coord):
+                return coord
             source = backward_map.get(coord[axis])
             if source is None:
                 return None
@@ -604,20 +618,39 @@ def _chunk_count(array: zarr.Array) -> int:
     return int(np.prod([-(-n // c) for n, c in zip(array.shape, array.chunks)], dtype=np.int64))
 
 
-def _sort_batches(group: zarr.Group, append_dim: str, budget: int) -> list[list[str]]:
+def _sort_batches(
+    group: zarr.Group, append_dim: str, budget: int
+) -> list[dict[str, tuple[int, int, int] | None]]:
     """The axis arrays in batches of at most ``budget`` chunks, the axis itself first.
 
-    An array larger than the budget is a batch of its own.
+    An array larger than the budget is cut into blocks of whole chunk rows along its
+    longest other axis, each within the budget (Icechunk records every chunk an array's
+    reindex visits, so a block is the only way to sort an array too large for one commit).
+    Arrays that are rewritten rather than remapped are never cut.
     """
-    batches: list[list[str]] = [[]]
-    size = 0
-    arrays = sorted(_axis_arrays(group, append_dim), key=lambda a: a[0] != append_dim)
-    for path, array, _ in arrays:
+    parts: list[tuple[str, tuple[int, int, int] | None, int]] = []
+    arrays = sorted(_axis_arrays(group, append_dim), key=lambda a: (a[0] != append_dim, a[0]))
+    for path, array, axis in arrays:
         n = _chunk_count(array)
-        if batches[-1] and size + n > budget:
-            batches.append([])
+        grid = [-(-size // chunk) for size, chunk in zip(array.shape, array.chunks)]
+        others = [i for i in range(array.ndim) if i != axis]
+        if n <= budget or not others or _rewritten(array, axis):
+            parts.append((path, None, n))
+            continue
+        cut = max(others, key=lambda i: grid[i])
+        per_row = n // grid[cut]
+        rows = max(1, budget // per_row)
+        for start in range(0, grid[cut], rows):
+            stop = min(start + rows, grid[cut])
+            parts.append((path, (cut, start, stop), per_row * (stop - start)))
+
+    batches: list[dict[str, tuple[int, int, int] | None]] = [{}]
+    size = 0
+    for path, block, n in parts:
+        if batches[-1] and (size + n > budget or path in batches[-1]):
+            batches.append({})
             size = 0
-        batches[-1].append(path)
+        batches[-1][path] = block
         size += n
     return [b for b in batches if b]
 
@@ -627,7 +660,7 @@ def _sort_staged(
     append_dim: str,
     tip: str,
     old: pd.Index,
-    batches: list[list[str]],
+    batches: list[dict[str, tuple[int, int, int] | None]],
     source: zarr.Group,
 ) -> None:
     """Sort on a scratch branch a batch of arrays per commit, then move ``main`` to it.
@@ -644,7 +677,7 @@ def _sort_staged(
             session = repo.writable_session(branch)
             _reorder_axis(session, append_dim, old, old.sort_values(), source=source, only=batch)
             session.commit(f"Sort {append_dim} over {len(old)} step(s), part {i}/{len(batches)}")
-            logger.info(f"sorted {append_dim}: part {i}/{len(batches)} ({', '.join(batch)})")
+            logger.info(f"sorted {append_dim}: part {i}/{len(batches)} {batch}")
         sorted_tip = repo.lookup_branch(branch)
         repo.reset_branch("main", sorted_tip, from_snapshot_id=tip)
     finally:
