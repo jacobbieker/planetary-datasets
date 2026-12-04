@@ -32,8 +32,10 @@ from __future__ import annotations
 import contextlib
 import datetime
 import json
+import os
 import pathlib
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
@@ -191,7 +193,7 @@ def parse_page_count(html: str) -> int:
 def parse_order_number(html: str) -> str:
     """The order number in the page shown after an order is submitted."""
     text = _text(lxml.html.fromstring(html))
-    match = re.search(r"order\s*(?:number|no\.?|#)?\s*(?:is)?\s*[:#]?\s*(\d{6,})", text, re.I)
+    match = re.search(r"\border\b\D{0,40}(\d{6,})", text, re.I)
     if not match:
         raise ClassError(f"no order number on the order confirmation page: {text[:300]!r}")
     return match.group(1)
@@ -229,6 +231,20 @@ def parse_listing(html: str, url: str) -> List[str]:
     return out
 
 
+@contextlib.contextmanager
+def _file_lock(path: pathlib.Path):
+    """Hold an exclusive lock on ``path`` (created if missing) across processes."""
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 class OrderLedger:
     """Orders already placed, so a retried partition does not order its data again.
 
@@ -251,24 +267,29 @@ class OrderLedger:
 
     def put(self, tag: str, order: str, inventory_ids: Sequence[str]) -> None:
         """Record ``order`` for ``tag``."""
-        entries = self._load()
-        entries[tag] = {
+        entry = {
             "order": order,
             "placed": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "inventory_ids": list(inventory_ids),
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(entries, indent=1))
-        tmp.replace(self.path)
+        with self._locked() as entries:
+            entries[tag] = entry
 
     def drop(self, tag: str) -> None:
         """Forget the order for ``tag``, e.g. after it failed."""
-        entries = self._load()
-        if entries.pop(tag, None) is not None:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(entries, indent=1))
-            tmp.replace(self.path)
+        with self._locked() as entries:
+            entries.pop(tag, None)
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """The entries, read and written back under a lock shared by every writer."""
+        with _file_lock(self.path.with_suffix(".lock")):
+            entries = self._load()
+            yield entries
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name)
+            with os.fdopen(fd, "w") as handle:
+                json.dump(entries, handle, indent=1)
+            os.replace(tmp, self.path)
 
 
 class ClassClient:
@@ -436,18 +457,8 @@ class ClassClient:
         with self._cart_lock():
             return self._order(family, granules, options or {}, email, comment)
 
-    @contextlib.contextmanager
     def _cart_lock(self):
-        import fcntl
-
-        path = get_config().data_dir / "noaa_class" / "cart.lock"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        return _file_lock(get_config().data_dir / "noaa_class" / "cart.lock")
 
     def _order(
         self,

@@ -9,6 +9,7 @@ the shape the client expects.
 from __future__ import annotations
 
 import datetime
+import json
 import pathlib
 from urllib.parse import urljoin
 
@@ -32,11 +33,11 @@ from planetary_datasets.config import MissingCredential
 from planetary_datasets.providers.noaa_class import NoaaClassProvider
 
 DATA = pathlib.Path(__file__).parent / "data" / "noaa_class"
-RESULTS = (DATA / "results_gvar_img.html").read_text()
-SEARCH = (DATA / "search_gvar_img.html").read_text()
+RESULTS = (DATA / "results_gvar_img.html.txt").read_text()
+SEARCH = (DATA / "search_gvar_img.html.txt").read_text()
 # A logged-in cart has an order button where the anonymous one says "Register".
 CART = (
-    (DATA / "cart_anonymous.html")
+    (DATA / "cart_anonymous.html.txt")
     .read_text()
     .replace(
         "</form>",
@@ -291,3 +292,14 @@ def test_urljoin_of_listing_is_relative_to_the_directory():
     assert noaa_class.parse_listing(LISTING, url)[0] == urljoin(
         url + "/", "goes13.2010.152.024518.BAND_01.nc"
     )
+
+
+def test_ledger_writers_do_not_lose_each_others_entries(tmp_path):
+    """Concurrent puts each land; none is overwritten by a stale read."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "orders.json"
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: OrderLedger(path).put(f"t{i}", str(i), [str(i)]), range(40)))
+    assert len(json.loads(path.read_text())) == 40
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["orders.json", "orders.lock"]

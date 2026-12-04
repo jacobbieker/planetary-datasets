@@ -14,8 +14,8 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from planetary_datasets.providers import goes_gvar
-from planetary_datasets.providers.goes_gvar import COUNT_FILL, GoesGvarImagerProvider
+from planetary_datasets.providers.geo import goes_gvar
+from planetary_datasets.providers.geo.goes_gvar import COUNT_FILL, GoesGvarImagerProvider
 
 
 @pytest.fixture(autouse=True)
