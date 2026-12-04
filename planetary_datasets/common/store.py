@@ -418,14 +418,31 @@ def _axis_arrays(group: zarr.Group, append_dim: str) -> list[tuple[str, zarr.Arr
     return found
 
 
+#: Largest array, uncompressed, that reordering rewrites rather than remaps.
+#:
+#: An array chunked several steps per chunk along the append axis cannot be remapped (a
+#: chunk can only move whole), so its steps are read back in sorted order and written
+#: again. The virtual RadF stores hold such arrays: the per-scan metadata, and a per-scan
+#: copy of the fixed grid coordinates that is ~25 GB uncompressed on a seven-year store
+#: but compresses to almost nothing. Anything past this is refused rather than copied.
+REORDER_REWRITE_LIMIT_BYTES = 128 * 2**30
+
+#: Threads rewriting the blocks of one such array.
+REORDER_REWRITE_WORKERS = 16
+
+
+def _rewritten(array: zarr.Array, axis: int) -> bool:
+    """True when reordering has to rewrite ``array`` rather than remap its chunks."""
+    return array.chunks[axis] != 1
+
+
 def unreorderable_reason(repo: icechunk.Repository, append_dim: str = "time") -> str | None:
     """Why this store's append axis cannot be reordered, or None when it can be.
 
     Reordering remaps chunks through :meth:`icechunk.Session.reindex_array`, which moves
-    whole chunks. An array holding several steps per chunk along ``append_dim`` would need
-    its chunks split to put one step somewhere else, which a manifest rewrite cannot do.
-    Every store this project writes a timestep at a time is chunked one step per chunk, so
-    this is a guard against the exception, not the common case.
+    whole chunks. An array holding several steps per chunk along ``append_dim`` is
+    rewritten instead (see :func:`_rewrite_sorted`), which costs a read and a write of it;
+    one larger than :data:`REORDER_REWRITE_LIMIT_BYTES` is refused here.
     """
     session = repo.readonly_session("main")
     try:
@@ -435,10 +452,12 @@ def unreorderable_reason(repo: icechunk.Repository, append_dim: str = "time") ->
     for path, array, axis in _axis_arrays(group, append_dim):
         if path == append_dim:
             continue
-        if array.chunks[axis] != 1:
+        if _rewritten(array, axis) and array.nbytes > REORDER_REWRITE_LIMIT_BYTES:
             return (
                 f"{path} is chunked {array.chunks[axis]} steps per chunk along "
-                f"{append_dim}; reordering needs one step per chunk"
+                f"{append_dim} and holds {array.nbytes / 2**30:.0f} GiB; reordering "
+                f"rewrites such arrays only up to "
+                f"{REORDER_REWRITE_LIMIT_BYTES / 2**30:.0f} GiB"
             )
     return None
 
@@ -461,18 +480,64 @@ def _encode_axis(array: zarr.Array, values: np.ndarray) -> np.ndarray:
     return encoded.astype(array.dtype)
 
 
+def _rewrite_sorted(
+    array: zarr.Array,
+    source: zarr.Array,
+    axis: int,
+    sources: np.ndarray,
+) -> None:
+    """Write ``array`` so that step ``i`` holds ``source``'s step ``sources[i]``.
+
+    For an array chunked several steps per chunk along ``axis``, which
+    :meth:`icechunk.Session.reindex_array` cannot remap. ``source`` is the same array in
+    the snapshot the reorder started from, so nothing is read after it was overwritten.
+    The work goes one chunk-row of steps at a time, skipping rows whose steps do not move,
+    so it costs a read and a write of the part of the array that moves. ``sources`` holds
+    -1 for a position no existing step maps onto; those keep the fill value.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    step = array.chunks[axis]
+    n = len(sources)
+
+    def block(start: int) -> None:
+        stop = min(start + step, n)
+        wanted = sources[start:stop]
+        if np.array_equal(wanted, np.arange(start, stop)):
+            return
+        keep = wanted >= 0
+        if not keep.any():
+            return
+        selection: list = [slice(None)] * array.ndim
+        selection[axis] = wanted[keep]
+        values = source.get_orthogonal_selection(tuple(selection))
+        if keep.all():
+            selection[axis] = slice(start, stop)
+            array[tuple(selection)] = values
+            return
+        for offset, value in zip(np.flatnonzero(keep), np.moveaxis(values, axis, 0)):
+            selection[axis] = start + int(offset)
+            array[tuple(selection)] = value
+
+    with ThreadPoolExecutor(max_workers=REORDER_REWRITE_WORKERS) as pool:
+        list(pool.map(block, range(0, n, step)))
+
+
 def _reorder_axis(
     session: icechunk.Session,
     append_dim: str,
     old: pd.Index,
     new: pd.Index,
+    source: zarr.Group | None = None,
 ) -> None:
     """Move the append axis from ``old`` to ``new``, taking existing chunks with it.
 
     ``new`` must contain every value in ``old``. Arrays are resized along ``append_dim``
     and their chunks remapped with :meth:`icechunk.Session.reindex_array`: a manifest
     rewrite, so no chunk is read or copied however much data the store holds. Positions no
-    existing chunk maps onto are left empty and read back as fill values.
+    existing chunk maps onto are left empty and read back as fill values. An array chunked
+    several steps per chunk cannot be remapped, and is rewritten from ``source``, the store
+    as it was before the reorder (see :func:`_rewrite_sorted`).
 
     Nothing is committed here, and nothing else may be writing to the store while it runs;
     see :func:`sort_append_axis`, its only caller.
@@ -492,6 +557,15 @@ def _reorder_axis(
             continue
         array.resize(tuple(shape))
         if not moved:
+            continue
+        if _rewritten(array, axis):
+            if source is None:
+                raise ValueError(
+                    f"{path} is chunked {array.chunks[axis]} steps per chunk along "
+                    f"{append_dim}; reordering it needs the store as it was before"
+                )
+            sources = np.array([backward_map.get(i, -1) for i in range(len(new))])
+            _rewrite_sorted(array, source[path], axis, sources)
             continue
 
         def forward(coord, axis=axis):
@@ -527,7 +601,9 @@ def sort_append_axis(
     the store is unreliable. This puts them back in order by resizing nothing and moving
     nothing: the chunks are remapped onto their sorted indices through
     :meth:`icechunk.Session.reindex_array`, which rewrites the manifest only. No chunk is
-    read or copied, however large the store is.
+    read or copied, however large the store is, except in an array chunked several steps
+    per chunk along the axis, which is rewritten in sorted order (see
+    :func:`_rewrite_sorted`).
 
     **This must not run while anything else is writing to the store.** It moves chunks, so
     a writer that looked up a position before the move would write it to the wrong index.
@@ -558,7 +634,12 @@ def sort_append_axis(
         if blocked is not None:
             raise ValueError(f"cannot reorder {append_dim}: {blocked}")
 
-        _reorder_axis(session, append_dim, old, old.sort_values())
+        before = zarr.open_group(
+            repo.readonly_session(snapshot_id=session.snapshot_id).store,
+            mode="r",
+            zarr_format=3,
+        )
+        _reorder_axis(session, append_dim, old, old.sort_values(), source=before)
         try:
             session.commit(f"Sort {append_dim} over {len(old)} step(s)")
         except RACE_ERRORS:
