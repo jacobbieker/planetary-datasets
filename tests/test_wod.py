@@ -28,11 +28,14 @@ def _chars(nc, name, dim, texts):
     var[:] = netCDF4.stringtochar(np.array(texts, dtype=f"S{width}"))
 
 
-def wod_file(path: pathlib.Path, casts, oxygen_from: int = 1, pis=None) -> pathlib.Path:
+def wod_file(
+    path: pathlib.Path, casts, oxygen_from: int = 1, pis=None, pi_padding=()
+) -> pathlib.Path:
     """A WOD ragged file; ``casts`` are ``(id, date, hour, lat, lon, z, temp)``.
 
     Casts from index ``oxygen_from`` on have Oxygen. ``pis`` are per-cast lists of
-    ``(name, variable)``.
+    ``(name, variable)``; ``pi_padding`` are ``(name, variable)`` entries after them that
+    no cast counts, as some files have.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     n = len(casts)
@@ -78,7 +81,7 @@ def wod_file(path: pathlib.Path, casts, oxygen_from: int = 1, pis=None) -> pathl
         orow[:] = [r if o else 0 for r, o in zip(z_rows, with_oxygen)]
         nc.createVariable("crs", "i4")
         if pis is not None:
-            flat = [p for cast in pis for p in cast]
+            flat = [p for cast in pis for p in cast] + list(pi_padding)
             nc.createDimension("numberofpis", len(flat))
             names = nc.createVariable("Primary_Investigator", "S1", ("numberofpis", "strnlen"))
             names[:] = netCDF4.stringtochar(np.array([p[0] for p in flat], dtype="S170"))
@@ -154,6 +157,20 @@ def test_read_wod_aligns_and_sorts(tmp_path):
     assert np.isnan(ds["Bottom_Depth"].values[2])
     assert list(ds["country"].values) == ["C12", "C13", "C11"]
     assert list(ds["Temperature_Instrument"].values) == ["CTD"] * 3
+
+
+def test_read_wod_padded_investigators(tmp_path):
+    """Empty investigator entries past the casts' (wod_osd_1952) are ignored; others fail."""
+    pis = [[("SMITH", "Temperature")], [], [("LEE", "Oxygen"), ("RUDJAKOV; JURY A.", "")]]
+    padded = wod_file(tmp_path / "in" / "p.nc", Y2000, pis=pis, pi_padding=[("", "")] * 4)
+    assert list(read_wod(padded)["Primary_Investigator"].values) == [
+        "",
+        "LEE (Oxygen); RUDJAKOV; JURY A.",
+        "SMITH (Temperature)",
+    ]
+    extra = wod_file(tmp_path / "in" / "q.nc", Y2000, pis=pis, pi_padding=[("JONES", "")])
+    with pytest.raises(ValueError, match="Primary_Investigator_row_size"):
+        read_wod(extra)
 
 
 def test_read_wod_rejects_misaligned(tmp_path):

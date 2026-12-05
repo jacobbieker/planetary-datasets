@@ -244,6 +244,15 @@ def read_wod(path: str | pathlib.Path) -> xr.Dataset:
             names = _strings(variables["Primary_Investigator"][:])
             what = _strings(variables["Primary_Investigator_VAR"][:])
             rows = variables["Primary_Investigator_row_size"][:].astype("int64")
+            # Some files pad numberofpis past the casts' entries with empty ones
+            # (wod_osd_1952: 1013 entries, row sizes summing to 1009).
+            used = int(rows.sum())
+            if used > len(names) or any(names[used:]) or any(what[used:]):
+                raise ValueError(
+                    f"{path}: Primary_Investigator_row_size sums to {used}, "
+                    f"not the {len(names)} investigators"
+                )
+            names, what = names[:used], what[:used]
             labels = pd.Series([f"{n} ({w})" if w else n for n, w in zip(names, what)])
             joined = labels.groupby(np.repeat(np.arange(n_casts), rows)).agg("; ".join)
             pis[joined.index.to_numpy()] = joined.to_numpy()
