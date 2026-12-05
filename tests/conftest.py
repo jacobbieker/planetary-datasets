@@ -56,6 +56,8 @@ ISOLATED_ENV_VARS = [
     "NREL_EMAIL",
     "PC_SDK_SUBSCRIPTION_KEY",
     "VIRES_TOKEN",
+    "PVOUTPUT_API_KEY",
+    "PVOUTPUT_SYSTEM_ID",
     # Archive and staging roots, private buckets, and the images that fill them.
     "UK_RADAR_ARCHIVE_DIR",
     "FMI_RADAR_ARCHIVE_DIR",
