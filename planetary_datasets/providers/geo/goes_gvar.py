@@ -82,9 +82,13 @@ def _scalar(ds: xr.Dataset, name: str) -> int:
 
 
 def image_time(ds: xr.Dataset) -> pd.Timestamp:
-    """Nominal image time from McIDAS ``imageDate`` (CYYDDD) and ``imageTime`` (HHMMSS)."""
+    """Nominal image time from McIDAS ``imageDate`` and ``imageTime`` (HHMMSS).
+
+    ``imageDate`` is CCYYDDD in CLASS NetCDF (2010152) and CYYDDD in McIDAS AREA headers
+    (110152, years since 1900); both are read.
+    """
     date, hms = _scalar(ds, "imageDate"), _scalar(ds, "imageTime")
-    year = 1900 + date // 1000
+    year = date // 1000 if date >= 1_000_000 else 1900 + date // 1000
     day = pd.Timestamp(year=year, month=1, day=1) + pd.Timedelta(days=date % 1000 - 1)
     return day + pd.Timedelta(hours=hms // 10000, minutes=hms // 100 % 100, seconds=hms % 100)
 
