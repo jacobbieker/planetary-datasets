@@ -99,6 +99,8 @@ LICENCE = (
 )
 #: Stored for a missing flag or one-character code.
 FLAG_FILL = -127
+#: Milliseconds from 1970 that datetime64[ns] holds (just inside its +-2**63 ns).
+MAX_TIME_MS = 9.2e12
 #: Measured vertical positions: kept, but alone they do not make a row worth keeping.
 VERTICAL = ("DEPH", "PRES", "ZPOS", "DEPTH", "HEIGHT")
 #: Size-one dimensions a variable may carry beyond time and depth.
@@ -207,15 +209,16 @@ def _times(variable: xr.Variable) -> np.ndarray:
     bad = ~np.isfinite(values)
     if fill is not None:
         bad |= values == float(np.asarray(fill))
-    ms = np.where(bad, 0.0, values) * seconds * 1e3
-    # Beyond what datetime64[ns] holds once the epoch is added: decoded wrongly, so dropped.
-    # (Overflowing the addition instead crashes numpy 2.5.3 in a worker thread.)
-    origin_ms = float(origin.astype("datetime64[ms]").astype("int64"))
-    bad |= np.abs(ms + origin_ms) > 9.2e15
-    ms = np.round(np.where(bad, 0.0, ms)).astype("int64")
-    out = origin + ms.astype("timedelta64[ms]").astype("timedelta64[ns]")
-    out[bad] = np.datetime64("NaT", "ns")
-    return out
+    # Milliseconds since 1970 as floats, then nanoseconds as int64 viewed as datetime64[ns].
+    # Times beyond what datetime64[ns] holds (years 1677-2262) were decoded wrongly, so are
+    # dropped. No datetime64/timedelta64 cast is done on them: numpy 2.5.3 segfaults when
+    # such a cast raises its OverflowError.
+    origin_ms = float(origin.view("int64")) / 1e6
+    total_ms = np.where(bad, 0.0, values) * seconds * 1e3 + origin_ms
+    bad |= ~(np.abs(total_ms) < MAX_TIME_MS)
+    ns = np.round(np.where(bad, 0.0, total_ms)).astype("int64") * 1_000_000
+    ns[bad] = np.iinfo("int64").min
+    return ns.view("datetime64[ns]")
 
 
 def _floats(variable: xr.Variable) -> np.ndarray:

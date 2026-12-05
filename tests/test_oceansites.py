@@ -296,3 +296,20 @@ def test_a_time_past_the_datetime64_range_after_the_epoch_is_dropped():
     times = oceansites._times(variable)
     assert times[0] == np.datetime64("2000-01-02", "ns")
     assert np.isnat(times[1])
+
+
+def test_times_out_of_the_datetime64_range_are_dropped_without_a_cast():
+    """FRAM F10-11 has TIME back to year 18 (days since 1950): NaT, not an overflow.
+
+    The earlier bound was in microseconds, so such a time reached the ms -> ns cast, whose
+    OverflowError segfaults numpy 2.5.3.
+    """
+    attrs = {"units": "days since 1950-01-01T00:00:00Z", "_FillValue": 99999.0}
+    days = [-705570.5416666666, 22825.416666666628, 99999.0, np.nan, -100000.0, 113000.0]
+    times = oceansites._times(xr.Variable(("TIME",), days, attrs=attrs))
+    epoch = np.datetime64("1950-01-01", "D")
+    assert np.isnat(times[0])
+    assert times[1] == np.datetime64("2012-06-29T10:00", "ns")
+    assert np.isnat(times[2]) and np.isnat(times[3]) and np.isnat(times[4])
+    assert times[5] == (epoch + np.timedelta64(113000, "D")).astype("datetime64[ns]")
+    assert times.dtype == np.dtype("datetime64[ns]")
