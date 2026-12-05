@@ -109,6 +109,61 @@ def clip_to_window(ds: xr.Dataset, start, end, dim: str = "time") -> xr.Dataset:
     return ds.isel({dim: keep})
 
 
+def read_station_days(
+    repo: icechunk.Repository,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    station_columns: Sequence[str],
+    bbox: tuple[float, float, float, float] | None = None,
+) -> xr.Dataset:
+    """Rows of a day-indexed ragged station store between two times, as one table.
+
+    The store has an ``observation`` dim with ``time`` and ``station_index``, a ``station``
+    dim with ``station_columns`` (including ``latitude`` and ``longitude``), and a ``day``
+    index (``day_date``, ``day_start``, ``day_count``); only the days covering the window
+    are read.
+
+    Args:
+        repo: The store.
+        start: First time, UTC, inclusive.
+        end: Last time, UTC, exclusive.
+        station_columns: Station variables to attach to each row.
+        bbox: Keep only stations inside ``(west, south, east, north)``, degrees.
+
+    Returns:
+        A dataset on ``observation`` with every observation variable and the row's station
+        columns, ordered by time.
+    """
+    start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
+    session = repo.readonly_session("main")
+    group = zarr.open_group(session.store, mode="r")
+    store = xr.open_zarr(session.store, consolidated=False)
+    days = store["day_date"].values
+    wanted = (days >= np.datetime64(start.floor("D"), "ns")) & (days < np.datetime64(end, "ns"))
+    first = np.asarray(group["day_start"][:])[wanted]
+    count = np.asarray(group["day_count"][:])[wanted]
+    rows = np.concatenate(
+        [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
+        or [np.array([], "int64")]
+    )
+    obs = store[[n for n in store.data_vars if store[n].dims == ("observation",)]]
+    obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
+    times = obs["time"].values
+    keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
+    stations = store[list(station_columns)].load()
+    index = obs["station_index"].values.astype("int64")
+    if bbox is not None:
+        west, south, east, north = bbox
+        lat, lon = stations["latitude"].values[index], stations["longitude"].values[index]
+        keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
+    obs = obs.isel(observation=np.flatnonzero(keep))
+    attrs = stations.isel(station=obs["station_index"].values.astype("int64")).rename(
+        station="observation"
+    )
+    out = xr.merge([obs.drop_vars("station_index"), attrs], combine_attrs="override")
+    return out.isel(observation=np.argsort(out["time"].values, kind="stable"))
+
+
 def append_point_observations(
     repo: icechunk.Repository,
     ds: xr.Dataset,
