@@ -296,7 +296,8 @@ class GMLRadiationProvider(StationObservationProvider):
         day = pd.Timestamp(it).normalize()
         dest = temp_dir / self.station_filename(station, day)
         if station.id not in MONTHLY_SITES:
-            return download_or_none(daily_url(station.id, day), dest)
+            # The archive answers 403, not 404, for a day a station has no file.
+            return download_or_none(daily_url(station.id, day), dest, missing=(403, 404))
         # A month's table ends with 00:00 of the next month's first day, so the first of
         # a month also needs the month before.
         months = [day - pd.offsets.MonthBegin(1)] if day.day == 1 else []
