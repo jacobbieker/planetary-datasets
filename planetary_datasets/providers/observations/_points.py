@@ -109,30 +109,25 @@ def clip_to_window(ds: xr.Dataset, start, end, dim: str = "time") -> xr.Dataset:
     return ds.isel({dim: keep})
 
 
-def read_station_days(
+def read_days(
     repo: icechunk.Repository,
     start: pd.Timestamp,
     end: pd.Timestamp,
-    station_columns: Sequence[str],
-    bbox: tuple[float, float, float, float] | None = None,
-) -> xr.Dataset:
-    """Rows of a day-indexed ragged station store between two times, as one table.
+    names: Sequence[str] | None = None,
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """The rows of a day-indexed ragged store between two times.
 
-    The store has an ``observation`` dim with ``time`` and ``station_index``, a ``station``
-    dim with ``station_columns`` (including ``latitude`` and ``longitude``), and a ``day``
-    index (``day_date``, ``day_start``, ``day_count``); only the days covering the window
-    are read.
+    The store has an ``observation`` dim with ``time`` and a ``day`` index (``day_date``,
+    ``day_start``, ``day_count``); only the days covering the window are read.
 
     Args:
         repo: The store.
         start: First time, UTC, inclusive.
         end: Last time, UTC, exclusive.
-        station_columns: Station variables to attach to each row.
-        bbox: Keep only stations inside ``(west, south, east, north)``, degrees.
+        names: Observation variables to read (``time`` is always read); defaults to all.
 
     Returns:
-        A dataset on ``observation`` with every observation variable and the row's station
-        columns, ordered by time.
+        The opened store, and its rows in the window, loaded, in stored order.
     """
     start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
     session = repo.readonly_session("main")
@@ -146,21 +141,56 @@ def read_station_days(
         [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
         or [np.array([], "int64")]
     )
-    obs = store[[n for n in store.data_vars if store[n].dims == ("observation",)]]
+    if names is None:
+        names = [n for n in store.data_vars if store[n].dims == ("observation",)]
+    obs = store[list(dict.fromkeys(["time", *names]))]
     obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
     times = obs["time"].values
     keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
+    return store, obs.isel(observation=np.flatnonzero(keep))
+
+
+def read_station_days(
+    repo: icechunk.Repository,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    station_columns: Sequence[str],
+    bbox: tuple[float, float, float, float] | None = None,
+    names: Sequence[str] | None = None,
+    dim: str = "station",
+) -> xr.Dataset:
+    """Rows of a day-indexed ragged station store between two times, as one table.
+
+    The store is laid out as :func:`read_days` reads it, plus a ``dim`` dimension holding
+    ``station_columns`` that each row points into with ``<dim>_index``, and ``latitude`` and
+    ``longitude`` on it for ``bbox``.
+
+    Args:
+        repo: The store.
+        start: First time, UTC, inclusive.
+        end: Last time, UTC, exclusive.
+        station_columns: Station variables to attach to each row.
+        bbox: Keep only stations inside ``(west, south, east, north)``, degrees.
+        names: Observation variables to read; defaults to all.
+        dim: The station dimension's name.
+
+    Returns:
+        A dataset on ``observation`` with the observation variables and the row's station
+        columns, ordered by time.
+    """
+    index_name = f"{dim}_index"
+    if names is not None:
+        names = [*names, index_name]
+    store, obs = read_days(repo, start, end, names)
     stations = store[list(station_columns)].load()
-    index = obs["station_index"].values.astype("int64")
+    index = obs[index_name].values.astype("int64")
     if bbox is not None:
         west, south, east, north = bbox
-        lat, lon = stations["latitude"].values[index], stations["longitude"].values[index]
-        keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
-    obs = obs.isel(observation=np.flatnonzero(keep))
-    attrs = stations.isel(station=obs["station_index"].values.astype("int64")).rename(
-        station="observation"
-    )
-    out = xr.merge([obs.drop_vars("station_index"), attrs], combine_attrs="override")
+        lat, lon = store["latitude"].values[index], store["longitude"].values[index]
+        keep = (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
+        obs, index = obs.isel(observation=np.flatnonzero(keep)), index[keep]
+    attrs = stations.isel({dim: index}).rename({dim: "observation"})
+    out = xr.merge([obs.drop_vars(index_name), attrs], combine_attrs="override")
     return out.isel(observation=np.argsort(out["time"].values, kind="stable"))
 
 

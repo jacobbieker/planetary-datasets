@@ -88,7 +88,7 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import read_bytes
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc
+from planetary_datasets.providers.observations._points import naive_utc, read_days
 
 SERVICE_URL = "https://www.ioc-sealevelmonitoring.org/service.php"
 STORE_PREFIX = "bkr/obs/ioc_slsmf.icechunk"
@@ -663,22 +663,8 @@ def open_ioc_sealevel(
         from planetary_datasets.config import get_config
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
-    start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
-    session = repo.readonly_session("main")
-    group = zarr.open_group(session.store, mode="r")
-    store = xr.open_zarr(session.store, consolidated=False)
-    days = store["day_date"].values
-    wanted = (days >= np.datetime64(start.floor("D"), "ns")) & (days < np.datetime64(end, "ns"))
-    first = np.asarray(group["day_start"][:])[wanted]
-    count = np.asarray(group["day_count"][:])[wanted]
-    rows = np.concatenate(
-        [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
-        or [np.array([], "int64")]
-    )
-    obs = store[["time", "value", "station_index", "sensor_index"]]
-    obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
-    times = obs["time"].values
-    keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
+    store, obs = read_days(repo, start, end, ["time", "value", "station_index", "sensor_index"])
+    keep = np.ones(obs.sizes["observation"], dtype=bool)
     stations = store[list(STATION_COLUMNS)].load()
     sensors = store[list(SENSOR_COLUMNS)].load()
     st = obs["station_index"].values.astype("int64")

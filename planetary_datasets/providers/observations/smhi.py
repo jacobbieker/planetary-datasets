@@ -59,7 +59,7 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import download_one
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc
+from planetary_datasets.providers.observations._points import naive_utc, read_station_days
 
 API = "https://opendata-download-metobs.smhi.se/api/version/1.0"
 STORE_PREFIX = "bkr/obs/smhi_radiation.icechunk"
@@ -556,37 +556,8 @@ def open_smhi_radiation(
         from planetary_datasets.config import get_config
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
-    start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
-    session = repo.readonly_session("main")
-    group = zarr.open_group(session.store, mode="r")
-    store = xr.open_zarr(session.store, consolidated=False)
-    days = store["day_date"].values
-    wanted = (days >= np.datetime64(start.floor("D"), "ns")) & (days < np.datetime64(end, "ns"))
-    first = np.asarray(group["day_start"][:])[wanted]
-    count = np.asarray(group["day_count"][:])[wanted]
-    rows = np.concatenate(
-        [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
-        or [np.array([], "int64")]
-    )
-    names = ["time", "station_index"] + [
-        n for p in PARAMETERS for n in (p.name, f"{p.name}_quality")
-    ]
-    obs = store[names]
-    obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
-    times = obs["time"].values
-    keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
-    stations = store[list(STATION_COLUMNS)].load()
-    index = obs["station_index"].values.astype("int64")
-    if bbox is not None:
-        west, south, east, north = bbox
-        lat, lon = stations["latitude"].values[index], stations["longitude"].values[index]
-        keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
-    obs = obs.isel(observation=np.flatnonzero(keep))
-    attrs = stations.isel(station=obs["station_index"].values.astype("int64")).rename(
-        station="observation"
-    )
-    out = xr.merge([obs.drop_vars("station_index"), attrs], combine_attrs="override")
-    return out.isel(observation=np.argsort(out["time"].values, kind="stable"))
+    names = [n for p in PARAMETERS for n in (p.name, f"{p.name}_quality")]
+    return read_station_days(repo, start, end, STATION_COLUMNS, bbox, names=names)
 
 
 __all__ = [

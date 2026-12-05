@@ -75,7 +75,7 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import download_one
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc
+from planetary_datasets.providers.observations._points import naive_utc, read_days
 
 VERSION = "v2026"
 ARCHIVE = f"SOCAT{VERSION}.tsv.zip"
@@ -697,22 +697,8 @@ def open_socat(
         from planetary_datasets.config import get_config
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
-    start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
-    session = repo.readonly_session("main")
-    group = zarr.open_group(session.store, mode="r")
-    store = xr.open_zarr(session.store, consolidated=False)
-    days = store["day_date"].values
-    wanted = (days >= np.datetime64(start.floor("D"), "ns")) & (days < np.datetime64(end, "ns"))
-    first = np.asarray(group["day_start"][:])[wanted]
-    count = np.asarray(group["day_count"][:])[wanted]
-    rows = np.concatenate(
-        [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
-        or [np.array([], "int64")]
-    )
-    obs = store[list(OBSERVATION_COLUMNS)]
-    obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
-    times_ = obs["time"].values
-    keep = (times_ >= np.datetime64(start, "ns")) & (times_ < np.datetime64(end, "ns"))
+    store, obs = read_days(repo, start, end, list(OBSERVATION_COLUMNS))
+    keep = np.ones(obs.sizes["observation"], dtype=bool)
     if bbox is not None:
         keep &= in_bbox(obs["longitude"].values, obs["latitude"].values, bbox)
     obs = obs.isel(observation=np.flatnonzero(keep))
