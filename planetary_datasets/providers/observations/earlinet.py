@@ -225,7 +225,7 @@ def download_url(product_id: int) -> str:
 
 
 def _md5(path: pathlib.Path) -> str:
-    digest = hashlib.md5()  # noqa: S324 - ARES publishes md5 checksums.
+    digest = hashlib.md5(usedforsecurity=False)  # noqa: S324 - ARES publishes md5 checksums.
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(2**20), b""):
             digest.update(block)
