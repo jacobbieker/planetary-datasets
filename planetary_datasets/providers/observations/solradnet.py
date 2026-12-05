@@ -64,7 +64,7 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import read_bytes
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc
+from planetary_datasets.providers.observations._points import naive_utc, read_station_days
 
 BASE_URL = "https://aeronet.gsfc.nasa.gov"
 STORE_PREFIX = "bkr/obs/solradnet.icechunk"
@@ -466,35 +466,7 @@ def open_solradnet(
         from planetary_datasets.config import get_config
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
-    start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
-    session = repo.readonly_session("main")
-    group = zarr.open_group(session.store, mode="r")
-    store = xr.open_zarr(session.store, consolidated=False)
-    days = store["day_date"].values
-    wanted = (days >= np.datetime64(start.floor("D"), "ns")) & (days < np.datetime64(end, "ns"))
-    first = np.asarray(group["day_start"][:])[wanted]
-    count = np.asarray(group["day_count"][:])[wanted]
-    rows = np.concatenate(
-        [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
-        or [np.array([], "int64")]
-    )
-    names = [n for n in store.data_vars if store[n].dims == ("observation",)]
-    obs = store[names]
-    obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
-    times = obs["time"].values
-    keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
-    series = store[list(SERIES_COLUMNS)].load()
-    index = obs["series_index"].values.astype("int64")
-    if bbox is not None:
-        west, south, east, north = bbox
-        lat, lon = series["latitude"].values[index], series["longitude"].values[index]
-        keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
-    obs = obs.isel(observation=np.flatnonzero(keep))
-    attrs = series.isel(series=obs["series_index"].values.astype("int64")).rename(
-        series="observation"
-    )
-    out = xr.merge([obs.drop_vars("series_index"), attrs], combine_attrs="override")
-    return out.isel(observation=np.argsort(out["time"].values, kind="stable"))
+    return read_station_days(repo, start, end, SERIES_COLUMNS, bbox, dim="series")
 
 
 __all__ = [

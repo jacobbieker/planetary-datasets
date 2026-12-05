@@ -72,7 +72,7 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import download_one
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc
+from planetary_datasets.providers.observations._points import naive_utc, read_station_days
 
 ENDPOINT = "https://meteofrance.s3.sbg.io.cloud.ovh.net"
 HOURLY_PREFIX = "data/synchro_ftp/BASE/HOR/"
@@ -658,38 +658,12 @@ def open_meteofrance_hourly(
         from planetary_datasets.config import get_config
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
-    start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
-    session = repo.readonly_session("main")
-    group = zarr.open_group(session.store, mode="r")
-    store = xr.open_zarr(session.store, consolidated=False)
-    days = store["day_date"].values
-    wanted = (days >= np.datetime64(start.floor("D"), "ns")) & (days < np.datetime64(end, "ns"))
-    first = np.asarray(group["day_start"][:])[wanted]
-    count = np.asarray(group["day_count"][:])[wanted]
-    rows = np.concatenate(
-        [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
-        or [np.array([], "int64")]
-    )
-    observed = [n for n in store.data_vars if store[n].dims == ("observation",)]
+    names = None
     if variables is not None:
-        keep_names = set(variables) | {f"Q{v}" for v in variables} | {"time", "station_index"}
-        observed = [n for n in observed if n in keep_names]
-    obs = store[[n for n in observed if n not in ("time",)] + ["time"]]
-    obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
-    times = obs["time"].values
-    keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
-    stations = store[list(STATION_FIELDS.values())].load()
-    index = obs["station_index"].values.astype("int64")
-    if bbox is not None:
-        west, south, east, north = bbox
-        lat, lon = stations["latitude"].values[index], stations["longitude"].values[index]
-        keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
-    obs = obs.isel(observation=np.flatnonzero(keep))
-    attrs = stations.isel(station=obs["station_index"].values.astype("int64")).rename(
-        station="observation"
-    )
-    out = xr.merge([obs.drop_vars("station_index"), attrs], combine_attrs="override")
-    return out.isel(observation=np.argsort(out["time"].values, kind="stable"))
+        wanted = set(variables) | {f"Q{v}" for v in variables}
+        store = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+        names = [n for n in store.data_vars if store[n].dims == ("observation",) and n in wanted]
+    return read_station_days(repo, start, end, list(STATION_FIELDS.values()), bbox, names=names)
 
 
 __all__ = [
