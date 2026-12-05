@@ -69,6 +69,8 @@ LICENSE = "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); attribution
 EMPTY_SOURCE = "empty:"
 #: Seconds a downloaded archive or station list is reused for.
 CACHE_TTL = 24 * 3600
+#: Least width a fixed-width ``station_name`` array is widened to, in characters.
+NAME_WIDTH = 64
 
 
 @dataclass(frozen=True)
@@ -353,7 +355,10 @@ def to_dataset(frame: pd.DataFrame, stored: pd.DataFrame, start: int, first: boo
     known = _station_key(stored)
     new = np.flatnonzero(~seen_key.isin(known))
     index = known.append(seen_key[new])
-    station_index = index.get_indexer(_station_key(frame))
+    # A station row can be in the store twice (station names cut short by a fixed-width
+    # array once failed to match); rows point at its first.
+    unique = np.flatnonzero(~index.duplicated(keep="first"))
+    station_index = index[unique].get_indexer(_station_key(frame))
     if (station_index < 0).any():
         raise ValueError("smhi: a row's station is missing from the station table")
     obs = "observation"
@@ -363,9 +368,11 @@ def to_dataset(frame: pd.DataFrame, stored: pd.DataFrame, start: int, first: boo
     new_rows = seen.iloc[new]
     data = {
         "time": (obs, times),
-        "station_index": (obs, station_index.astype("int32")),
+        "station_index": (obs, unique[station_index].astype("int32")),
         "station_id": ("station", new_rows["station_id"].to_numpy("int64")),
-        "station_name": ("station", new_rows["station_name"].to_numpy(str)),
+        # Object, so stored as variable-length strings: a fixed width taken from the
+        # first month cuts a later station's longer name short.
+        "station_name": ("station", new_rows["station_name"].astype(str).to_numpy(object)),
         **{
             c: ("station", new_rows[c].to_numpy("float64"))
             for c in ("latitude", "longitude", "elevation")
@@ -412,6 +419,47 @@ def _stored(repo: icechunk.Repository) -> Tuple[pd.DataFrame, int, bool]:
     store = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
     stations = pd.DataFrame({c: store[c].values for c in STATION_COLUMNS})
     return stations, int(group["time"].shape[0]), True
+
+
+def fit_station_names(repo: icechunk.Repository, names: Dict[int, str], label: str) -> None:
+    """Let a fixed-width ``station_name`` array hold ``names``, and undo earlier cuts.
+
+    Stores first written before ``station_name`` was variable-length hold it at the width
+    of the longest name of their first month; a longer name appended later was cut to it
+    (``Svenska Högarn``). The array is widened to hold every name in ``names`` (station
+    id to name), and stored names that are exactly such a cut of their station's name are
+    restored.
+    """
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError):
+        return
+    if "station_name" not in group or group["station_name"].dtype.kind != "U":
+        return
+    width = group["station_name"].dtype.itemsize // 4
+    longest = max((len(n) for n in names.values()), default=0)
+    if longest > width:
+        multidim.widen(repo, "station_name", np.dtype(f"<U{max(longest, NAME_WIDTH)}"), label)
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, mode="a")
+    array = group["station_name"]
+    cut = [
+        (row, names[int(sid)])
+        for row, (sid, name) in enumerate(zip(group["station_id"][:], array[:]))
+        if int(sid) in names
+        and len(name) == width
+        and names[int(sid)] != name
+        and names[int(sid)].startswith(name)
+    ]
+    if not cut:
+        return
+    for row, name in cut:
+        array[row] = name
+    session.commit(
+        f"{label}: restore {len(cut)} station name(s) cut to {width} characters",
+        rebase_with=icechunk.ConflictDetector(),
+    )
+    logger.info(f"{label}: restored station names cut short: {sorted({n for _, n in cut})}")
 
 
 class SMHIRadiationProvider(BaseProvider):
@@ -527,8 +575,13 @@ class SMHIRadiationProvider(BaseProvider):
                 multidim.mark_written(repo, month, label=self.name)
                 logger.info(f"{self.name}: {month} has no rows; recorded as empty")
             return False
-        stations, start, exists = _stored(repo)
         frame = processed.to_dataframe().reset_index(drop=True)
+        fit_station_names(
+            repo,
+            dict(zip(frame["station_id"].astype(int), frame["station_name"].astype(str))),
+            self.name,
+        )
+        stations, start, exists = _stored(repo)
         return multidim.append_partition(
             repo, to_dataset(frame, stations, start, not exists), month, label=self.name
         )
@@ -576,6 +629,8 @@ def open_smhi_radiation(
     times = obs["time"].values
     keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
     stations = store[list(STATION_COLUMNS)].load()
+    # Variable-length strings read as StringDType, which xarray's where() cannot fill.
+    stations["station_name"] = stations["station_name"].astype(object)
     index = obs["station_index"].values.astype("int64")
     if bbox is not None:
         west, south, east, north = bbox
