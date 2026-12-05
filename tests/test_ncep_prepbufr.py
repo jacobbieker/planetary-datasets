@@ -408,6 +408,9 @@ def test_prefetch_decodes_the_following_cycles(local_config, monkeypatch):
     staged = []
     monkeypatch.setattr(provider, "stage", lambda it: staged.append(it) or [])
     provider.fetch(pd.Timestamp("2020-01-01T00"))
+    # close() cancels decodes still queued, so let the prefetched ones finish first.
+    for future in list(provider._pending.values()):
+        future.result()
     provider.close()
     assert sorted(staged) == list(pd.date_range("2020-01-01T00", periods=3, freq="6h"))
 

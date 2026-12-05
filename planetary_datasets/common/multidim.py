@@ -230,6 +230,26 @@ def _create_array(group: zarr.Group, name: str, variable: xr.Variable, rows: int
     )
 
 
+def _fill_rows(array: zarr.Array, start: int, stop: int) -> None:
+    """Write an integer array's ``_FillValue`` into rows a partition left without values.
+
+    Rows added by a resize read as the zarr array's own fill value, which for an array
+    xarray created is 0 whatever its ``_FillValue`` attribute says: a missing flag would
+    read back as a real 0. Floats read as NaN (or their fill) already; strings as "".
+    """
+    from xarray.backends.zarr import FillValueCoder
+
+    fill = array.attrs.get("_FillValue")
+    if array.dtype.kind not in "iub" or fill is None:
+        return
+    if isinstance(fill, str):
+        fill = FillValueCoder.decode(fill, array.dtype)
+    fill = np.asarray(fill).astype(array.dtype)[()]
+    if array.fill_value is not None and np.asarray(array.fill_value).astype(array.dtype) == fill:
+        return
+    array[start:stop] = np.full((stop - start, *array.shape[1:]), fill, dtype=array.dtype)
+
+
 #: Units every datetime array is created with: int64 nanoseconds hold any datetime64[ns].
 TIME_UNITS = "nanoseconds since 1970-01-01"
 _UNIT_NS = {
@@ -367,6 +387,8 @@ def _append(
         for name in existing:
             array = group[name]
             array.resize((stop, *array.shape[1:]))
+            if name not in names:
+                _fill_rows(array, start, stop)
         # The values are already in the store's encoding (read raw, cast exactly), so they
         # go to zarr as they are. A region write through xarray would re-encode them with
         # the store's attributes: dividing by a stored scale_factor, and putting the fill

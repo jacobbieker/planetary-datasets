@@ -217,3 +217,17 @@ def test_padding_an_integer_array_uses_its_stored_fill_value(repo):
         repo.readonly_session("main").store, consolidated=False, mask_and_scale=False
     )
     assert raw["n"].values[1].tolist() == [7, 7, -1]
+
+
+def test_an_integer_variable_the_partition_lacks_reads_as_its_fill_value(repo):
+    """Rows appended without a variable hold its fill value, not the array's default 0."""
+    first = xr.Dataset(
+        {"v": ("x", np.array([1.0, 2.0])), "flag": ("x", np.array([3, 4], dtype="int8"))}
+    )
+    first["flag"].attrs["_FillValue"] = np.int8(-1)
+    append_partition(repo, first, "p0")
+    append_partition(repo, xr.Dataset({"v": ("x", np.array([5.0]))}), "p1")
+    raw = xr.open_zarr(
+        repo.readonly_session("main").store, consolidated=False, mask_and_scale=False
+    )
+    assert raw["flag"].values.tolist() == [3, 4, -1]
