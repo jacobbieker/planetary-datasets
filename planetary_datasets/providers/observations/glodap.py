@@ -639,7 +639,7 @@ def _stored(repo: icechunk.Repository) -> Tuple[bool, int]:
 
 
 def _md5(path: pathlib.Path) -> str:
-    digest = hashlib.md5()  # noqa: S324 - the checksum of a known release
+    digest = hashlib.md5(usedforsecurity=False)  # noqa: S324 - the checksum of a known release
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(2**24), b""):
             digest.update(block)
