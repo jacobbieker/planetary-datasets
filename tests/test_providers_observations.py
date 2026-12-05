@@ -963,6 +963,7 @@ def test_every_network_is_exposed_as_a_dagster_asset():
         "aeronet_aod",
         "asos_one_minute",
         "ghcn_hourly",
+        "globes_waves",
         "gnss_water_vapour",
         "isd_hourly",
         "meteostat_hourly",

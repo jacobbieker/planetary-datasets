@@ -19,6 +19,8 @@ import datetime as dt
 import dagster as dg
 import pandas as pd
 
+from dags.factory import SCHEDULE_TAG
+from planetary_datasets.providers.observations import globes
 from planetary_datasets.providers.observations.aeronet import AeronetProvider
 from planetary_datasets.providers.observations.asos import ASOSOneMinuteProvider
 from planetary_datasets.providers.observations.ghcn import GHCNHourlyProvider
@@ -57,6 +59,14 @@ QUARTERLY_GHCN = dg.TimeWindowPartitionsDefinition(
     cron_schedule="0 0 1 1,4,7,10 *",
     fmt="%Y-%m-%d",
     end_offset=-1,
+)
+
+# GLOBES is a fixed release: one partition per calendar year it covers.
+YEARLY_GLOBES = dg.TimeWindowPartitionsDefinition(
+    start=f"{globes.FIRST_YEAR}",
+    end=f"{globes.LAST_YEAR + 1}",
+    cron_schedule="0 0 1 1 *",
+    fmt="%Y",
 )
 
 # The Met Office bucket is a rolling window of roughly ten days, so an hour that is not
@@ -303,3 +313,25 @@ def uk_marine(context: dg.AssetExecutionContext) -> dg.Output[bool]:
 )
 def openaq(context: dg.AssetExecutionContext) -> dg.Output[bool]:
     return _run(OpenAQProvider(), context)
+
+
+@dg.asset(
+    name="globes_waves",
+    description=(
+        "GLOBES moored-buoy wave observations (Hs, Hmax, Tp, Tz, Tm, direction, spread and "
+        "the GLOBES flags) from 1,745 series of 27 providers, 1969-2026, copied from the "
+        "Zenodo release into one ragged store with observation, series and day "
+        "dimensions, a calendar year per partition. Usage terms differ by series and are "
+        "kept in the usage variable. Load with "
+        "planetary_datasets.providers.observations.globes.open_globes."
+    ),
+    key_prefix=["observation"],
+    compute_kind="python",
+    partitions_def=YEARLY_GLOBES,
+    op_tags=HTTP_TAGS,
+    metadata=_metadata("zenodo.org/records/23600705", "globes"),
+    # A fixed release: backfilled once by hand, never on a timer.
+    tags={SCHEDULE_TAG: "manual"},
+)
+def globes_waves(context: dg.AssetExecutionContext) -> dg.Output[bool]:
+    return _run(globes.GlobesProvider(), context)
