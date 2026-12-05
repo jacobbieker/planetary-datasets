@@ -300,8 +300,14 @@ def test_long_rows_keep_the_aggregate_flag_and_drop_missing_values():
 
 def test_a_platform_id_variable_splits_series():
     ds = station(["2024-02-01", "2024-02-02"], [1.0, 2.0], station_fill=False)
-    _, series = to_long(ds, "buoy_a")
-    assert list(series["platform_code"]) == ["7"]
+    # One constant numeric id says nothing the dataset id does not.
+    assert set(to_long(ds, "buoy_a")[1]["platform_code"]) == {"buoy_a"}
+    ds["station"] = ("row", np.array([7.0, 8.0]), {"cf_role": "timeseries_id"})
+    rows, series = to_long(ds, "multi")
+    assert list(series["platform_code"]) == ["7", "8"]
+    assert rows["series_key"].tolist() == [0, 1]
+    ds["station"] = ("row", np.array(["A1", "A1"], dtype=object), {"cf_role": "timeseries_id"})
+    assert list(to_long(ds, "multi")[1]["platform_code"]) == ["A1"]
 
 
 def test_profiles_are_runs_of_rows_with_their_levels():

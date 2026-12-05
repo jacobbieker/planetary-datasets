@@ -512,9 +512,10 @@ def dataset_record(ds: xr.Dataset, dataset_id: str, attrs: Sequence[str]) -> Dic
 def platform_codes(ds: xr.Dataset, name: str, dataset_id: str) -> np.ndarray:
     """Each row's platform id, from the ``name`` variable, else the dataset id.
 
-    A numeric id is written without a fractional part when it is whole. Missing ids
-    (empty, or the variable's fill: the IOOS sensor catalogue's ``station`` is a byte
-    holding only its fill) fall back to the dataset id.
+    A numeric id is written without a fractional part when it is whole, and is used only
+    when it tells platforms apart (differs between rows): the IOOS sensor catalogue's
+    ``station`` is a byte holding 127 on every row, which the dataset id names better.
+    Missing ids (empty, or the variable's fill) fall back to the dataset id.
     """
     n = ds.sizes.get("row", 0)
     if not name:
@@ -522,6 +523,8 @@ def platform_codes(ds: xr.Dataset, name: str, dataset_id: str) -> np.ndarray:
     values = ds[name].values
     if values.dtype.kind in "iuf":
         numbers = _float(values, ds[name].attrs)
+        if np.unique(numbers[~np.isnan(numbers)]).size <= 1:
+            return np.full(n, dataset_id, dtype=object)
         out = np.array(
             ["" if np.isnan(v) else (str(int(v)) if v == int(v) else repr(v)) for v in numbers],
             dtype=object,
