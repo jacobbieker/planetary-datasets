@@ -137,7 +137,7 @@ STORE_ATTRS = {
         "for Mean Sea Level, J. Coastal Res. 29(3), 493-504, "
         "doi:10.2112/JCOASTRES-D-12-00175.1; Permanent Service for Mean Sea Level "
         "(PSMSL), <year>, 'Tide Gauge Data', Retrieved <extracted date> from "
-        "http://www.psmsl.org/data/obtaining/"
+        "https://psmsl.org/data/obtaining/"
     ),
     "license": (
         "Provided free of charge by the PSMSL; cite Holgate et al. (2013) and the data "
