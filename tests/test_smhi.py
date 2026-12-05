@@ -193,3 +193,74 @@ def test_empty_and_unfinished_months(local_config, api):
     provider.run_partition(pd.Timestamp("2016-01-01"))
     assert not provider.run_partition(pd.Timestamp("1982-06-01"))
     assert "1982-06" in multidim.ledger(provider.get_icechunk_repo())
+
+
+def _write_month(provider, directory, stations, month):
+    """Process and write a month of global irradiance at ``stations`` (id: name)."""
+    hours = pd.date_range(month, periods=48, freq="h")
+    inputs = []
+    for station, name in stations.items():
+        path = directory / f"archive-11-{station}.csv"
+        path.write_text(
+            archive_csv(
+                11,
+                station,
+                name,
+                [("1983-01-01", "2026-11-02", 10.0, 60.0 + station, 15.0)],
+                [(h, "100.00", "G") for h in hours],
+                "2026-11-02 00:00:00",
+            )
+        )
+        inputs.append(f"11:{path}")
+    processed = provider.process(inputs, pd.Timestamp(month))
+    return provider.write_to_icechunk(provider.get_icechunk_repo(), processed)
+
+
+def _station_table(provider):
+    store = xr.open_zarr(provider.get_icechunk_repo().readonly_session("main").store)
+    return store["station_name"].values.tolist(), store["station_index"].values
+
+
+def test_long_station_name_after_first_month(local_config, tmp_path):
+    """A name longer than any of the first month's is stored whole, and matched again."""
+    provider = smhi.SMHIRadiationProvider()
+    assert _write_month(provider, tmp_path, {1: "Ab Sol"}, "2007-01-01")
+    for month in ("2007-02-01", "2007-03-01"):
+        assert _write_month(provider, tmp_path, {1: "Ab Sol", 2: "Svenska Högarna Sol"}, month)
+    names, index = _station_table(provider)
+    assert names == ["Ab Sol", "Svenska Högarna Sol"]
+    assert index.tolist() == [0] * 48 + [0, 1] * 96
+
+
+def test_names_cut_by_a_fixed_width_store(local_config, tmp_path, monkeypatch):
+    """A store whose fixed-width names cut a station's short is repaired, and grows again.
+
+    Stores first written before ``station_name`` was variable-length hold it at the first
+    month's widest name. A longer one was cut to it, matched no stored row the next month
+    and was added again; the duplicate rows then failed every later month.
+    """
+    provider = smhi.SMHIRadiationProvider()
+    to_dataset = smhi.to_dataset
+
+    def old_to_dataset(*args):
+        ds = to_dataset(*args)
+        return ds.assign(station_name=ds["station_name"].astype(str))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(smhi, "to_dataset", old_to_dataset)
+        patch.setattr(smhi, "fit_station_names", lambda *args: None)
+        stations = {1: "Ab Sol", 2: "Svenska Högarna Sol"}
+        assert _write_month(provider, tmp_path, {1: "Ab Sol"}, "2007-01-01")
+        assert _write_month(provider, tmp_path, stations, "2007-02-01")
+        assert _write_month(provider, tmp_path, stations, "2007-03-01")
+    names, _ = _station_table(provider)
+    assert names == ["Ab Sol", "Svensk", "Svensk"]
+
+    assert _write_month(provider, tmp_path, stations, "2007-04-01")
+    names, index = _station_table(provider)
+    assert names == ["Ab Sol", "Svenska Högarna Sol", "Svenska Högarna Sol"]
+    assert index[-96:].tolist() == [0, 1] * 48
+    assert _write_month(provider, tmp_path, {**stations, 3: "A much longer name Sol"}, "2007-05-01")
+    names, index = _station_table(provider)
+    assert names[3:] == ["A much longer name Sol"]
+    assert index[-144:].tolist() == [0, 1, 3] * 48
