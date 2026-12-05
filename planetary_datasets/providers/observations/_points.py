@@ -183,6 +183,10 @@ def read_station_days(
         names = [*names, index_name]
     store, obs = read_days(repo, start, end, names)
     stations = store[list(station_columns)].load()
+    # Variable-length strings read as StringDType, which xarray's where() cannot fill.
+    for name in station_columns:
+        if stations[name].dtype.kind == "T":
+            stations[name] = stations[name].astype(object)
     index = obs[index_name].values.astype("int64")
     if bbox is not None:
         west, south, east, north = bbox
