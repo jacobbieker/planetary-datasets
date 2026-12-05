@@ -727,6 +727,23 @@ def test_download_or_none_returns_none_on_404(tmp_path, monkeypatch):
     assert base_module.download_or_none("https://example.invalid/x", tmp_path / "x") is None
 
 
+def test_download_or_none_treats_listed_statuses_as_missing(tmp_path, monkeypatch):
+    import requests
+
+    class Response:
+        status_code = 403
+
+        def raise_for_status(self):
+            raise requests.HTTPError("403 Client Error")
+
+    monkeypatch.setattr("requests.get", lambda *a, **k: Response())
+    monkeypatch.setattr(base_module.time, "sleep", lambda _s: None)
+    dest = tmp_path / "x"
+    assert base_module.download_or_none("https://example.invalid/x", dest, missing=(403, 404)) is None
+    with pytest.raises(RuntimeError, match="attempts failed"):
+        base_module.download_or_none("https://example.invalid/x", dest, retries=1)
+
+
 def test_download_or_none_raises_after_retries(tmp_path, monkeypatch):
     import requests
 

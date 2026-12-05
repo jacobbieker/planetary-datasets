@@ -184,8 +184,12 @@ def download_or_none(
     timeout: float = 120.0,
     retries: int = 3,
     backoff: float = 2.0,
+    missing: tuple[int, ...] = (404,),
 ) -> pathlib.Path | None:
     """Download ``url`` to ``dest``, returning None only for a genuine 404.
+
+    ``missing`` lists the statuses meaning "no file here", for servers that answer an
+    absent file with something other than 404.
 
     Distinguishing "the archive has no file here" from "the server is having a bad day"
     matters: an empty fetch is recorded as a completed partition and never retried, so
@@ -199,7 +203,7 @@ def download_or_none(
     for attempt in range(1, retries + 1):
         try:
             response = requests.get(url, timeout=timeout)
-            if response.status_code == 404:
+            if response.status_code in missing:
                 return None
             response.raise_for_status()
             part.write_bytes(response.content)
