@@ -6,7 +6,7 @@ moorings (MOVE, FRAM, SOTS, PAP, the IMOS arrays), and repeat ship stations (BAT
 DYFAMED, ESTOC). Its two Global Data Assembly Centres hold the same files; the NDBC one is
 read over HTTPS through THREDDS (:data:`BASE_URL`, no login), with the GDAC index
 :data:`INDEX_URL` listing every file with its time range. Ifremer's
-``ftp://ftp.ifremer.fr/ifremer/oceansites`` mirrors it (:data:`MIRROR_URL`); the
+FTP server mirrors it at ``ftp.ifremer.fr/ifremer/oceansites`` (not used); the
 ``data-oceansites.ifremer.fr`` site was unreachable.
 
 What is copied. Every time-series file under ``DATA/<site>/`` (one file per deployment,
@@ -79,7 +79,6 @@ from planetary_datasets.providers.observations._points import naive_utc
 
 BASE_URL = "https://dods.ndbc.noaa.gov/thredds/fileServer/oceansites"
 INDEX_URL = f"{BASE_URL}/oceansites_index.txt"
-MIRROR_URL = "ftp://ftp.ifremer.fr/ifremer/oceansites"
 STORE_PREFIX = "bkr/obs/oceansites.icechunk"
 #: First partition; the index's earliest real start dates are in the 1940s-1980s.
 FIRST_YEAR = 1940
@@ -95,7 +94,7 @@ INDEX_TTL = 6 * 3600
 EXCLUDED = re.compile(r"/OS_ACO_[^/]*_(ADP5|CTD3)-[^/]*\.nc$")
 LICENCE = (
     "OceanSITES data are free and unrestricted (OceanSITES / CLIVAR data policy, "
-    "http://www.oceansites.org/data/); each file's license and citation attributes are kept "
+    "www.oceansites.org/data/); each file's license and citation attributes are kept "
     "on the file dimension and should be followed (acknowledge OceanSITES and the site PI)."
 )
 #: Stored for a missing flag or one-character code.
@@ -724,7 +723,6 @@ __all__ = [
     "FIRST_YEAR",
     "INDEX_URL",
     "LICENCE",
-    "MIRROR_URL",
     "OceanSITESProvider",
     "SETTLE_DAYS",
     "STORE_PREFIX",
