@@ -34,6 +34,11 @@ Stations are those the metadata API lists now (``type=waterlevels`` for the wate
 groups, ``type=met`` for ``met``), each asked for only from its ``established`` date on.
 Discontinued stations are not in those lists and are not read.
 
+Requests are spaced :data:`REQUEST_INTERVAL` apart. The API answers "no data" with a JSON
+error and status 200, so a refused request (401/403/404/410, which :func:`read_bytes`
+returns as None) is never taken for an empty month: it is retried after a long wait, and
+then fails the month (:class:`COOPSRefused`) so nothing is recorded in the ledger.
+
 CO-OPS data are public domain (US Government work); see
 https://tidesandcurrents.noaa.gov/disclaimers.html.
 """
@@ -41,6 +46,7 @@ https://tidesandcurrents.noaa.gov/disclaimers.html.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterable, List, Tuple
@@ -65,6 +71,13 @@ MDAPI_URL = "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi"
 APPLICATION = "planetary_datasets"
 #: Concurrent API requests. CO-OPS publishes no limit; four keeps well clear of trouble.
 WORKERS = 4
+#: Least seconds between requests across the workers. Unpaced "no data" answers ran at
+#: ~25 a second, and the API then refused every request from the address for hours.
+REQUEST_INTERVAL = 0.2
+#: A refused data request waits this long (doubling) before each of its retries.
+REFUSED_BACKOFF = 300.0
+#: Tries of a data request the API refuses before its month fails.
+REFUSED_ATTEMPTS = 4
 #: The oldest station's established date: the first month with any data.
 FIRST_MONTH = "1853-07-01"
 #: Whole months after a month ends that it is taken (September in December): verified
@@ -234,12 +247,19 @@ def data_url(station: str, product: str, start: pd.Timestamp, end: pd.Timestamp)
     return url
 
 
+class COOPSRefused(RuntimeError):
+    """The data API refused a request (401/403/404/410), e.g. while blocking the address."""
+
+
 def parse_response(raw: bytes | None) -> List[dict]:
     """The ``data`` records of an API response; empty for "No data was found".
 
     Raises:
+        COOPSRefused: There was no response (``read_bytes`` got a 401/403/404/410).
         RuntimeError: The API answered with an error other than no data.
     """
+    if raw is None:
+        raise COOPSRefused("coops: request refused")
     if not raw:
         return []
     payload = json.loads(raw)
@@ -502,15 +522,49 @@ class COOPSProvider(BaseProvider):
     #: Written by :func:`multidim.append_partition`, under the names it gives them.
     names_in_writer = True
 
+    request_interval = REQUEST_INTERVAL
+    refused_backoff = REFUSED_BACKOFF
+    refused_attempts = REFUSED_ATTEMPTS
+
     def __init__(self, config=None, groups: Iterable[str] | None = None, workers: int = WORKERS):
         """A provider writing ``groups`` with ``workers`` concurrent requests."""
         super().__init__(config=config)
         self.groups = list(groups) if groups is not None else list(GROUPS)
         self.workers = workers
         self._stations: Dict[str, pd.DataFrame] = {}
+        self._pace_lock = threading.Lock()
+        self._next_request = 0.0
+        self._refused = threading.Event()
 
     def _get(self, url: str) -> bytes | None:
+        """``url``'s body, in turn after :attr:`request_interval`; None if refused."""
+        with self._pace_lock:
+            now = time.monotonic()
+            turn = max(now, self._next_request)
+            self._next_request = turn + self.request_interval
+        if turn > now:
+            time.sleep(turn - now)
         return read_bytes(url, retries=5, backoff=5.0, timeout=120.0)
+
+    def _get_data(self, url: str) -> bytes:
+        """A data API answer, waiting out refusals.
+
+        Raises:
+            COOPSRefused: Refused :attr:`refused_attempts` times, or another request of
+                the month already was.
+        """
+        for attempt in range(self.refused_attempts):
+            if self._refused.is_set():
+                break
+            raw = self._get(url)
+            if raw is not None:
+                return raw
+            if attempt + 1 < self.refused_attempts:
+                wait = self.refused_backoff * 2**attempt
+                logger.warning(f"{self.name}: {url} refused; retrying in {wait:.0f} s")
+                time.sleep(wait)
+        self._refused.set()
+        raise COOPSRefused(f"{self.name}: data API refused {url}")
 
     def stations(self, kind: str) -> pd.DataFrame:
         """The current station list of ``kind`` (``waterlevels``/``met``), read once."""
@@ -564,7 +618,7 @@ class COOPSProvider(BaseProvider):
         group, product, station, url = request.split("|", 3)
         if not url:
             return group, product, _empty_rows(group)
-        records = parse_response(self._get(url))
+        records = parse_response(self._get_data(url))
         if group == "met":
             return group, product, met_rows(records, station, product)
         return group, product, water_level_rows(records, station, group == "hourly_height")
@@ -573,6 +627,7 @@ class COOPSProvider(BaseProvider):
         """Every request's rows, merged per group, with the station tables."""
         start, _ = month_bounds(it)
         started = time.monotonic()
+        self._refused.clear()
         with ThreadPoolExecutor(self.workers) as pool:
             results = list(pool.map(self._one, input_files))
         groups = sorted({r.split("|", 1)[0] for r in input_files})

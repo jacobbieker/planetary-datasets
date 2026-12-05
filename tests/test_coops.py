@@ -131,6 +131,8 @@ def api(monkeypatch):
         return responses.get((station, product), NO_DATA)
 
     monkeypatch.setattr(coops, "read_bytes", fake)
+    monkeypatch.setattr(COOPSProvider, "request_interval", 0.0)
+    monkeypatch.setattr(COOPSProvider, "refused_backoff", 0.0)
     return seen
 
 
@@ -145,7 +147,8 @@ def test_a_month_is_one_request_in_gmt_metres_above_station_datum():
 
 def test_no_data_is_empty_and_other_errors_raise():
     assert parse_response(NO_DATA) == []
-    assert parse_response(None) == []
+    with pytest.raises(coops.COOPSRefused):
+        parse_response(None)
     with pytest.raises(RuntimeError, match="Range Limit"):
         parse_response(b'{"error": {"message": "Range Limit Exceeded"}}')
 
@@ -242,3 +245,38 @@ def test_open_coops_selects_time_and_box(local_config, api):
     assert east["station_name"].values.tolist() == ["The Battery"]
     met = open_coops("2024-01-01", "2024-01-02", group="met", repo=repo)
     assert met["wind_speed"].values.tolist()[1] == 6.8
+
+
+def test_a_refused_month_fails_and_is_not_recorded(local_config, api, monkeypatch):
+    """On pbox the API refused (403) every request for hours; each read as "no data"."""
+    provider = COOPSProvider()
+    assert provider.run_partition(pd.Timestamp("2024-01-01"))
+    fake = coops.read_bytes
+
+    def refusing(url, **kwargs):
+        return None if "datagetter" in url else fake(url, **kwargs)
+
+    monkeypatch.setattr(coops, "read_bytes", refusing)
+    with pytest.raises(coops.COOPSRefused):
+        provider.run_partition(pd.Timestamp("2024-02-01"))
+    repo = provider.get_icechunk_repo()
+    for group in coops.GROUPS:
+        assert multidim.ledger(repo, group) == {"2024-01"}
+    assert provider.missing_timesteps([pd.Timestamp("2024-02-01")])
+
+
+def test_a_refused_request_is_retried(local_config, api, monkeypatch):
+    fake = coops.read_bytes
+    refused = set()
+
+    def refusing_once(url, **kwargs):
+        if "datagetter" in url and url not in refused:
+            refused.add(url)
+            return None
+        return fake(url, **kwargs)
+
+    monkeypatch.setattr(coops, "read_bytes", refusing_once)
+    provider = COOPSProvider()
+    assert provider.run_partition(pd.Timestamp("2024-01-01"))
+    repo = provider.get_icechunk_repo()
+    assert multidim.ledger(repo, "water_level") == {"2024-01"}
