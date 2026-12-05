@@ -386,6 +386,24 @@ def year_table(cache_dir: pathlib.Path, year: int) -> pd.DataFrame:
     return frame.sort_values(["time", "series_index"], kind="stable").reset_index(drop=True)
 
 
+def year_inputs(series: pd.DataFrame, cache_dir: pathlib.Path, year: int) -> List[str]:
+    """``[cache_dir]`` if any series covers ``year``, else ``[EMPTY_SOURCE]``."""
+    first = pd.to_datetime(series["first_time"]).dt.year
+    last = pd.to_datetime(series["last_time"]).dt.year
+    if not ((first <= year) & (last >= year)).any():
+        return [EMPTY_SOURCE]
+    return [str(cache_dir)]
+
+
+def year_rows(input_files: List[str], year: int) -> xr.Dataset:
+    """The year's rows from :func:`year_inputs`' result, on ``row`` (none for an empty source)."""
+    if input_files == [EMPTY_SOURCE]:
+        rows = pd.DataFrame(columns=["time"])
+    else:
+        rows = year_table(pathlib.Path(input_files[0]), year)
+    return xr.Dataset({name: ("row", rows[name].to_numpy()) for name in rows.columns})
+
+
 def series_dataset(
     series: pd.DataFrame,
     columns: Sequence[str] = SERIES_COLUMNS,
@@ -543,13 +561,7 @@ class GlobesProvider(BaseProvider):
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """The parsed release, or :data:`EMPTY_SOURCE` for a year no series covers."""
-        year = naive_utc(it).year
-        series = self.series()
-        first = pd.to_datetime(series["first_time"]).dt.year
-        last = pd.to_datetime(series["last_time"]).dt.year
-        if not ((first <= year) & (last >= year)).any():
-            return [EMPTY_SOURCE]
-        return [str(self.cache_dir)]
+        return year_inputs(self.series(), self.cache_dir, naive_utc(it).year)
 
     def process(
         self,
@@ -560,13 +572,9 @@ class GlobesProvider(BaseProvider):
     ) -> xr.Dataset:
         """The year's rows, ordered by time, then series, on ``row``."""
         year = naive_utc(it).year
-        if input_files == [EMPTY_SOURCE]:
-            rows = pd.DataFrame(columns=["time"])
-        else:
-            rows = year_table(pathlib.Path(input_files[0]), year)
-        ds = xr.Dataset({name: ("row", rows[name].to_numpy()) for name in rows.columns})
+        ds = year_rows(input_files, year)
         ds.attrs["globes_year"] = f"{year}"
-        logger.info(f"{self.name}: {len(rows)} observation(s) in {year}")
+        logger.info(f"{self.name}: {ds.sizes.get('row', 0)} observation(s) in {year}")
         return ds
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:

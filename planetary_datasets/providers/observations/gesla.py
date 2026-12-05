@@ -339,15 +339,10 @@ class GeslaProvider(BaseProvider):
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """The parsed release, or :data:`EMPTY_SOURCE` for a year no record covers."""
-        year = naive_utc(it).year
         series = pd.read_parquet(
             self.build_cache() / "series.parquet", columns=["first_time", "last_time"]
         )
-        first = pd.to_datetime(series["first_time"]).dt.year
-        last = pd.to_datetime(series["last_time"]).dt.year
-        if not ((first <= year) & (last >= year)).any():
-            return [EMPTY_SOURCE]
-        return [str(self.cache_dir)]
+        return globes.year_inputs(series, self.cache_dir, naive_utc(it).year)
 
     def process(
         self,
@@ -358,13 +353,9 @@ class GeslaProvider(BaseProvider):
     ) -> xr.Dataset:
         """The year's rows, ordered by time, then series, on ``row``."""
         year = naive_utc(it).year
-        if input_files == [EMPTY_SOURCE]:
-            rows = pd.DataFrame(columns=["time"])
-        else:
-            rows = globes.year_table(pathlib.Path(input_files[0]), year)
-        ds = xr.Dataset({name: ("row", rows[name].to_numpy()) for name in rows.columns})
+        ds = globes.year_rows(input_files, year)
         ds.attrs["gesla_year"] = f"{year}"
-        logger.info(f"{self.name}: {len(rows)} observation(s) in {year}")
+        logger.info(f"{self.name}: {ds.sizes.get('row', 0)} observation(s) in {year}")
         return ds
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
