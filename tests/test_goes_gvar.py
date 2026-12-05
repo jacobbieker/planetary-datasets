@@ -178,5 +178,6 @@ def test_a_scan_delivered_as_a_tar_is_unpacked(tmp_path):
 
 @pytest.mark.parametrize("date", [2010152, 110152])
 def test_image_time_reads_both_date_forms(date):
+    """CLASS NetCDF has CCYYDDD dates; McIDAS AREA headers have CYYDDD."""
     ds = xr.Dataset({"imageDate": ((), np.int32(date)), "imageTime": ((), np.int32(24500))})
     assert goes_gvar.image_time(ds) == pd.Timestamp("2010-06-01T02:45:00")
