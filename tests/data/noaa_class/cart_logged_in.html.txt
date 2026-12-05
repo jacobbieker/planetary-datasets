@@ -1,0 +1,1135 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    
+    <title>NOAA's Comprehensive Large Array-data Stewardship System</title>
+    <META http-equiv="Content-Type" content="text/html; charset=ISO-8859-1" />
+    <META name="title"
+        content="NOAA's Comprehensive Large Array-data Stewardship System (CLASS) at www.class.noaa.gov" />
+    <META name="description"
+        content="NOAA's CLASS is a digital library of real-time and historical satellite data from NOAA's Polar-orbiting Operational Environmental Satellites (POES)." />
+    <META name="keywords"
+        content="CLASS, Satellite Active Archive, SAA, satellite data, poes, goes, avhrr, level 1b, gac, lac, hrpt, tovs, atovs, dmsp, ssmi, ssmt-1, ssmt-2, tiros, noaa, nesdis, ncdc, weather, climate, remote sensing, aerosol, SST, meteorolgy, earth, pathfinder, NASA, soundings, GOES, ocean color, ozone, sea ice, SAR" />
+
+    <link rel="stylesheet" type="text/css" href="/styles/styles.css">
+    <link rel="shortcut icon" href="/favicon.ico" type="image/x-icon" />
+
+    <script src="/js/jquery-4.0.0.js"></script>
+    <script src="/js/jquery-ui-1.14.2/jquery-ui.js"></script>
+    <link rel="stylesheet" href="/js/jquery-ui-1.14.2/jquery-ui.css" />
+
+    <script language="JavaScript">
+
+        function extLink(url) {
+            if (confirm(url + " is outside of the CLASS domain.  You may want to check that site's privacy policy.  Do you want to continue?")) window.open(url);
+        }
+
+        function newWindow(url) {
+            window.open(url);
+        }
+
+    </script>
+    <script>
+        // Opens a newly formatted window for the help pages
+        function helpOpen(url) {
+            // Standardized window features
+            var width = 800;
+            var height = 600;
+            var left = (window.screen.width / 2) - (width / 2);
+            var top = (window.screen.height / 2) - (height / 2);
+
+            var features = `width=${width},height=${height},top=${top},left=${left},scrollbars=yes,resizable=yes`;
+
+            var helpWindow = window.open(url, 'HelpWindow', features);
+
+            if (helpWindow) {
+                helpWindow.focus();
+            } else {
+                alert("Pop-up blocked! Please allow pop-ups for this site to view help.");
+            }
+        }
+        $(document).ready(function () {
+            $('.help-link').on('click', function (e) {
+                e.preventDefault(); // Stop the browser from navigating
+                var url = $(this).attr('href'); // Get the URL from the href
+                helpOpen(url); // Run your pop-up function
+            });
+        });
+    </script>
+    
+    <script language="JavaScript" src="/js/Utils.js"></script>
+    <script>
+
+        function ChannelCheck(bits) {
+            var n = bits.form.elements.length;
+            var chn_num = n;
+            var i;
+            var columnValue = element.getAttribute('data-column');
+            alert("columnValue")
+            //Find which element position is the bits control
+            for (i = 0; i < n; i++) {
+
+                if (bits.data - column == bits.form.elements[i].data - column) {
+                    //The channel selection control that goes with the bits selection
+                    //will be the next consecutive control.
+                    chn_num = i + 1;
+                    alert("hi")
+                    break;
+                }
+            }
+
+            if (chn_num < n) {
+                if (bits.selectedIndex == '1') {  // 2nd location:  '10'
+                    bits.form.elements[chn_num].options[0].selected = 'Y';
+                    bits.form.elements[chn_num].options[1].selected = 'Y';
+                    bits.form.elements[chn_num].options[2].selected = 'Y';
+                    bits.form.elements[chn_num].options[3].selected = 'Y';
+                    bits.form.elements[chn_num].options[4].selected = 'Y';
+
+                }
+            }
+        }
+
+        function checkPreferenceControls(control) {
+            // Ensure geolocation is selected when package geolocation is set to Yes.
+            // Ensure package geolocation is set to No when geolocation is unselected.
+            checkSelectFromCbRbInput(control, "geoPack", "Y", "CompOpt", "geolocation", true, false, false);
+            checkCbRbInputFromSelect(control, "CompOpt", "geolocation", "GeoPack", "", "N", false);
+
+            // Do not allow aggregate and de-aggregate to be selected
+            // at the same time.
+            checkRadioButtons(control, "np_agg", "true", "np_subset", "false", true);
+            checkRadioButtons(control, "np_subset", "true", "np_agg", "false", true);
+
+            // Do not allow manifest to be "N" and checksum to be "Y".
+            // The user cannot receive the checksum without opting for the manifest..
+            checkRadioButtons(control, "delivManifestOpt", "false", "delivChecksumOpt", "false", true);
+            checkRadioButtons(control, "delivChecksumOpt", "true", "delivManifestOpt", "true", true);
+
+        } // checkPreferenceControls()
+
+
+
+
+
+        document.addEventListener('change', function (e) {
+            const el = e.target;
+
+            if (!el.matches('select[data-column], input[data-column]')) return;
+
+            checkAllColumns(el);
+        });
+
+
+
+        function syncColumn(master) {
+            const column = master.getAttribute('data-column');
+            const group = master.getAttribute('data-group');
+
+            // Find all items that match BOTH the column and the product group
+            const selector = `.column-item[data-column="${column}"][data-group="${group}"]`;
+            const items = document.querySelectorAll(selector);
+
+            items.forEach(item => {
+                if (master.type === 'checkbox') {
+                    item.checked = master.checked;
+                } else if (master.tagName === 'SELECT') {
+                    //item.value = master.value;
+                    if (master.multiple) {
+
+                        const selectedValues = Array.from(master.selectedOptions)
+                            .map(option => option.value);
+
+                        Array.from(item.options).forEach(option => {
+                            option.selected = selectedValues.includes(option.value);
+                        });
+
+                    } else {
+
+                        // Normal select
+                        item.value = master.value;
+                    }
+                }
+
+                // Trigger 'change' event in case you have other logic (like the original 10-bit check)
+                item.dispatchEvent(new Event('change'));
+            });
+        }
+
+        //When "Raw" is selected for output format, other delivery options are disabled.
+        //When "NetCDF" or "Area" is selected, "map_overlay" gets disabled.
+        //When "GIF" or "JPG" is selected, 8 bpp is selected.
+        function rawSelected(select) {
+            const row = select.closest('tr');
+            const format = select.value;
+            const controls = row.querySelectorAll(`
+                [data-column="map"],
+                [data-column="bits"],
+                [data-column="bands"],
+                [data-column="geo"],
+                [data-column="vis"],
+                [data-column="ir"],
+                [data-column="channels"],
+                [data-column="scanLineSelection"]
+            `);
+            const mapCheckbox = row.querySelector('[data-column="map"]');
+            const bitsSelect = row.querySelector('[data-column="bits"]');
+
+            if (format === 'Raw') {
+                controls.forEach(control => {
+                    control.disabled = true;
+                });
+            }
+            else {
+                controls.forEach(control => {
+                    control.disabled = false;
+                });
+            }
+            if (format === 'Area' || format === 'NetCDF') {
+
+                if (mapCheckbox) {
+                    mapCheckbox.checked = false;
+                    mapCheckbox.disabled = true;
+                }
+            }
+            else if (format !== 'Raw') {
+
+                if (mapCheckbox) {
+                    mapCheckbox.disabled = false;
+                }
+            }
+
+            if (format === 'GIF' || format === 'JPG') {
+                bitsSelect.value = "8";
+            }
+        }
+
+        function checkAllColumns(el) {
+
+            const column = el.dataset.column;
+            const row = el.closest('tr');
+            const table = row.closest('table');
+
+            // FIRST bits select = global controller
+            const globalBits = table.querySelector('select[data-column="bits"]');
+            const isGlobal = el === globalBits;
+
+            console.log("GLOBAL:", isGlobal, "COLUMN:", column);
+
+            // only global
+            if (isGlobal) {
+
+                const rows = table.querySelectorAll('tr');
+
+                rows.forEach(r => {
+                    const bits = r.querySelector('select[data-column="bits"]');
+                    const channels = r.querySelector('select[data-column="channels"]');
+                    const scan = r.querySelector('input[data-column="scanLineSelection"]');
+
+                    if (column === 'bits' && bits) {
+                        bits.value = el.value;
+                    }
+
+                    if (column === 'scanLineSelection' && scan) {
+                        scan.checked = el.checked;
+                    }
+
+
+                    if (bits && channels) {
+
+                        const isTen = bits.value === '10';
+
+                        // reset selection first
+                        //    Array.from(channels.options).forEach(o => o.selected = false);
+
+                        // select all if 10-bit
+                        if (isTen) {
+                            Array.from(channels.options).forEach(o => o.selected = true);
+                        }
+
+                        // lock/unlock 
+                        //  channels.disabled = isTen;
+                    }
+                });
+
+                return;
+            }
+
+            //ROW LEVEL CONTROL
+
+            if (column === 'bits') {
+                const channels = row.querySelector('select[data-column="channels"]');
+                if (!channels) return;
+
+                const isTen = el.value === '10';
+
+                // reset selection
+                //   Array.from(channels.options).forEach(o => o.selected = false);
+
+                // select all if 10-bit
+                if (isTen) {
+                    Array.from(channels.options).forEach(o => o.selected = true);
+                }
+
+                // lock/unlock 
+                //channels.disabled = isTen;
+            }
+        }
+
+
+
+        function ValidateForm(form) {
+
+            const errorDiv = document.getElementById('formError');
+            errorDiv.innerHTML = '';
+
+            const emailInput = form.querySelector('[name="notificationEmail"]');
+            const email = emailInput.value.trim();
+            if (email === '') {
+                emailInput.focus();
+            }
+            // basic email regex
+            const emailPattern =
+                /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+            if (!emailPattern.test(email)) {
+                alert('Please enter a valid email address');
+                emailInput.focus();
+                return false;
+            }
+
+            const commentInput = form.querySelector('[name="orderComment"]');
+            const comment = commentInput.value.trim();
+
+
+            if (!/^[A-Za-z0-9 ]*$/.test(comment)) {
+                errorDiv.innerHTML = `
+   <p> Error! Order comments may only contain letters, digits, and spaces. </p>
+   <p> Please contact 
+    <a href="mailto:class.help@noaa.gov"
+       style="color:blue; text-decoration:underline;">
+       CLASS Help Desk
+    </a>
+    for assistance. </p>
+`;
+                commentInput.focus();
+                return false;
+            }
+            return true;
+        }
+
+
+        function RemoveAll(me) {
+            var choice = confirm("This will remove items from your shopping cart.  Are you sure you want to empty your shopping cart?");
+            if (!choice) return;
+
+            document.querySelectorAll('.column-item[data-column="order"]')
+                .forEach(cb => cb.checked = false);
+
+            // document.querySelectorAll('.column-item')
+            //     .forEach(cb => cb.checked = false);
+        }
+    </script>
+</head>
+
+<div id="container">
+
+    <body onload="if(window.jsLoad != null) jsLoad();">
+        
+        <div>
+
+    <noscript>
+        <div id="noScript">
+            <h1>There is a problem with your browser or your browser's settings.</h1>
+            <p>Your browser or your browser's settings are not supported. In order to access this site, please download
+                a compatible browser. If you know your browser is compatible, please ensure that javascript is enabled.
+            </p>
+            <p>
+                <a target="_blank">
+                    <xsl:attribute name="href"><xsl:value-of select="page/noJavascript/url_ref" /></xsl:attribute>
+                    <xsl:value-of select="page/noJavascript/url_name" />
+                </a>
+            </p>
+        </div>
+    </noscript>
+    <div id="topNav" class="dotGovSub">
+        <ul id="topNavElements">
+            <li id="topNavHome"><a href="https://www.noaa.gov/">NOAA HOME</a></li>
+            <li id="topNavWeather"><a href="https://www.noaa.gov/weather">WEATHER</a></li>
+            <li id="topNavOceans"><a href="https://www.noaa.gov/ocean-coasts">OCEANS &amp; COASTS</a></li>
+            <li id="topNavFisheries"><a href="https://www.noaa.gov/fisheries">FISHERIES</a></li>
+            <li id="topNavCharting"><a href="https://www.noaa.gov/charting">CHARTING</a></li>
+            <li id="topNavSatellites"><a href="https://www.noaa.gov/satellites">SATELLITES</a></li>
+            <li id="topNavClimate"><a href="https://www.noaa.gov/climate">CLIMATE</a></li>
+            <li id="topNavResearch"><a href="https://www.noaa.gov/research">RESEARCH</a></li>
+            <li id="topNavCareers"><a href="http://www.careers.noaa.gov">CAREERS</a></li>
+        </ul>
+        <a href="http://www.noaa.gov" title="NOAA Home" id="topNavStamp"> </a>
+    </div>
+    <div id="headTitle">
+	<a href="/"><img src="/images/OneNOAA/head_title.png"
+                alt="National Oceanic and Atmospheric Administration, United States Department of Commerce" width="611"
+                height="69" /></a>
+        <a href="http://www.commerce.gov" id="headDOC"
+            title="DOC Seal.  Click to visit the U.S. Department of Commerce Website."></a>
+    </div>
+    <div id="midBlock">
+        <ul id="midNavElements">
+            <li><a href="/">CLASS Home</a></li>
+            
+            
+            <li><a href="/logout">Logout</a></li>
+            <li><a class="help-link" href="/release/index.htm">Help</a></li>
+            <li><a href="/about">About CLASS</a></li>
+            <li><a href="/rssFeed"><img src="/images/rss.gif" style="margin-top: 3px; position: absolute;" /></a>
+            </li>
+        </ul>
+        <div id="searchBox">
+            <form id="searchForm" method="get" action="https://search.usa.gov/search">
+                <fieldset id="searchFieldSet">
+                    <input type="radio" name="affiliate" value="class.noaa.gov" checked="checked"
+                        id="localSearchOption" />
+                    <label for="localSearchOption" class="searchOption">CLASS Help</label>
+                    <input type="radio" name="affiliate" value="noaa.gov" id="globalSearchOption" />
+                    <label for="globalSearchOption" class="searchOption">All NOAA</label>
+                    <input type="hidden" name="v:project" value="firstgov" />
+                    <input type="text" name="query" id="query-field" />
+                    <input type="image" src="/images/OneNOAA/search_submit.png" id="searchsubmit"
+                        alt="Click to Search NOAA.gov" />
+                </fieldset>
+            </form>
+        </div><!-- searchBox -->
+    </div><!-- midBlock -->
+</div>
+        
+
+        <div id="leftNav">
+            
+            <div>
+      <ul id="leftNavElements">
+            <li id="leftNavWeather">
+                  <nobr>Around CLASS</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/">Home</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/subscriptions">Subscriptions</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/catSearch">Search for Data</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/upload">Upload Search</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/blank_results">Search Results</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/shopping_cart">Shopping Cart</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/order_list">Order Status</a>
+            </li>
+            <li>
+                  
+                  
+                   <a href="javascript:helpOpen(&#39;/release/index.htm&#39;)">Help</a>
+                  
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>User Account</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/user_profile">User Profile</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/user_preferences">User Preferences</a>
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>Release Info</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   <a href="javascript:helpOpen(&#39;/notification/release.htm&#39;)">Version 8.3.17 October 7, 2026</a>
+                  
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>Advanced Options</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   <a href="javascript:newWindow(&#39;/savekeys&#39;);">Download Keys</a>
+                  
+            </li>
+            <li id="leftNavWeather">
+                  <nobr>Other Links</nobr>
+                  
+                   
+                  
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="/">CLASS Home Page</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.ncei.noaa.gov/">NCEI</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.nesdis.noaa.gov">NESDIS</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.noaa.gov">NOAA</a>
+            </li>
+            <li>
+                  
+                  
+                   
+                  <a href="http://www.commerce.gov">Department of Commerce</a>
+            </li>
+      </ul>
+</div>
+            
+        </div>
+
+        <div id="contentArea" class="front">
+            
+            <div>
+    <script>
+        function navigateToPage(baseUrl) {
+            const select = document.getElementById('df_search_select');
+            const selectedValue = select.value;
+            if (selectedValue) {
+                // Appends the value as a parameter: /webapp-root/search?item=electronics
+                window.location.href = baseUrl + '/' + selectedValue;
+            } else {
+                alert("Please select a product name first, then click the GO button.")
+            }
+        }
+    </script>
+    <input value="0" name="sub_id" type="hidden">
+    <table align="center" border="0" cellpadding="0" cellspacing="0" style="margin-bottom: 15px">
+        <tr>
+            <td align="center">
+                <select name="datatype_family" id="df_search_select">
+                    <option value="">Please select a product to search</option>
+                    <option value="">----------------------------------</option>
+                    <option value="ACSPO">Advanced Clear-Sky Products over Oceans (ACSPO)</option><option value="ASCAT">Advanced Scatterometer Level 1B (ASCAT)</option><option value="ASCAT_L2">Advanced Scatterometer Level 2 (ASCAT_L2)</option><option value="AVHRR">Advanced Very High Resolution Radiometer (AVHRR)</option><option value="AERO100">Aerosol Optical Thickness (100 KM) (AERO100)</option><option value="CLOUDS">AVHRR Enterprise Clouds (CLOUDS)</option><option value="WINDS">AVHRR Enterprise Winds (WINDS)</option><option value="BLENDHYDRO">Blended Hydrometeorological (BLENDHYDRO)</option><option value="CFS-R">Climate Forecast System - Reanalysis (CFS-R)</option><option value="CW_SWATH">Coast Watch full resolution swath files in hdf format (CW_SWATH)</option><option value="CW_REGION">CoastWatch Regions in HDF format (CW_REGION)</option><option value="CWALA">CoastWatch, Alaska Regional Node (CWALA)</option><option value="CWCAR">CoastWatch, Caribbean Regional Node (CWCAR)</option><option value="CWGRL">CoastWatch, Great Lakes Node (CWGRL)</option><option value="CWGOM">CoastWatch, Gulf of America (CWGOM)</option><option value="CWHAW">CoastWatch, Hawaii Regional Node (CWHAW)</option><option value="CWNOE">CoastWatch, Northeast Regional Node (CWNOE)</option><option value="CWSOE">CoastWatch, Southeast Regional Node (CWSOE)</option><option value="CWWEC">CoastWatch, West Coast Regional Node (CWWEC)</option><option value="CORS">Continuously Operating Reference Stations (CORS)</option><option value="CORBL">Coral Bleaching Monitoring Products (CORBL)</option><option value="DMSP">Defense Meteorological Satellite Program (DMSP)</option><option value="FIRES">Enterprise Fire and Emissions Products (FIRES)</option><option value="EDRMAPNH14">Environmental Data Record Map NH DMSP-14 (EDRMAPNH14)</option><option value="EDRMAPNH15">Environmental Data Record Map NH DMSP-15 (EDRMAPNH15)</option><option value="EDRMAPSH14">Environmental Data Record Map SH DMSP-14 (EDRMAPSH14)</option><option value="EDRMAPSH15">Environmental Data Record Map SH DMSP-15 (EDRMAPSH15)</option><option value="AMSR2_L2">GCOM-W AMSR-2 Level 2 Products (AMSR2_L2)</option><option value="GW1A2RTLE">GCOM-W1 AMSR-2 RDR and TLE (GW1A2RTLE) (restricted)</option><option value="GRAS">Global Navigation Satellite System Receiver for Atmospheric Sounding Level 1B (GRAS)</option><option value="GOME_DAILY">Global Ozone Monitoring Experiment-2 Daily Data (GOME_DAILY)</option><option value="GOME">Global Ozone Monitoring Experiment-2 Level 1B (GOME)</option><option value="GOME_L2">Global Ozone Monitoring Experiment-2 Level 2 (GOME_L2)</option><option value="GVAR_B11">GOES Satellite Data - Block 11 (GVAR_B11)</option><option value="GVAR_IMG" 
+                        selected="selected">GOES Satellite Data - Imager (GVAR_IMG)</option><option value="GVAR_SND">GOES Satellite Data - Sounder (GVAR_SND)</option><option value="PRE_GVAR">GOES Satellite Data - VISSR/VAS (GOES-7 and earlier) (PRE_GVAR)</option><option value="GSIP">GOES Surface and Insolation Products (GSIP)</option><option value="GRICABI">GOES-R Series ABI Instrument Calibration Data (GRICABI)</option><option value="GRABIREG">GOES-R Series ABI L2+ Enterprise Products - Region (GRABIREG)</option><option value="GRABINDE">GOES-R Series ABI L2+ Enterprise Products (GRABINDE)</option><option value="GRABIPRD">GOES-R Series ABI Products (GRABIPRD) (partially restricted L1b and L2+ Data Products)</option><option value="ADRSANC">GOES-R Series ADRS Ancillary Data (ADRSANC)</option><option value="GREXISPRD">GOES-R Series EXIS L1b Products (GREXISPRD)</option><option value="GRGLMPROD">GOES-R Series GLM L2+ Data Product (GRGLMPROD)</option><option value="GRBINFO">GOES-R Series GRB Info packets (GRBINFO) (restricted)</option><option value="GRIC">GOES-R Series Instrument Calibration - all other instruments (GRIC) (partially restricted)</option><option value="GRL1ALGPKG">GOES-R Series L1b Algorithm Package (GRL1ALGPKG)</option><option value="GRL1PP">GOES-R Series L1b Processing Parameters (GRL1PP)</option><option value="GRL2ALGPKG">GOES-R Series L2 Algorithm Packages (GRL2ALGPKG)</option><option value="GRL2PP">GOES-R Series L2+ Processing Parameters (GRL2PP)</option><option value="GRMAGPRD">GOES-R Series MAG L1b Data Products (GRMAGPRD)</option><option value="GRICSAT">GOES-R Series Satellite Instrument Calibration Ephemeris Data (GRICSAT)</option><option value="GRSEISPRD">GOES-R Series SEISS L1b Data Products (GRSEISPRD)</option><option value="GRSUVIPROD">GOES-R Series SUVI L1b Data Products (GRSUVIPROD)</option><option value="AMSR3_L2">GOSAT-GW AMSR3 Level 2 Products (AMSR3_L2)</option><option value="GOSAT-GW">GOSAT-GW AMSR3 RDR and TLE (GOSAT-GW) (restricted)</option><option value="IJPS_COMP">IJPS Companion File (IJPS_COMP)</option><option value="IASI3X3">Infrared Atmospheric Sounding Interferometer 3X3  (IASI3X3)</option><option value="IASI">Infrared Atmospheric Sounding Interferometer Granule Data (IASI)</option><option value="JASON-ANC">Jason: Ancillary Files (JASON-ANC)</option><option value="JASON-AUX">Jason: Auxiliary Files (partially restricted)(JASON-AUX)</option><option value="JASON-XGDR">Jason: Level-2 Geophysical Data Records (partially restricted)(JASON-XGDR)</option><option value="JASON-QA">Jason: NRTAVS QA Reports (JASON-QA)</option><option value="JASON-ORB">Jason: Orbit Information (JASON-ORB)</option><option value="JASON-TEL">Jason: Telemetry (restricted)(JASON-TEL)</option><option value="ATMS_RDR">JPSS ATMS RDR (ATMS_RDR)</option><option value="ATMS_SDR">JPSS ATMS SDR Operational (ATMS_SDR)</option><option value="RPATMSSDR">JPSS ATMS SDR Reprocessed (RPATMSSDR)</option><option value="ATMS_TDR">JPSS ATMS TDR Operational (ATMS_TDR)</option><option value="RPATMSTDR">JPSS ATMS TDR Reprocessed (RPATMSTDR)</option><option value="NP_AUX">JPSS Auxiliary Files (NP_AUX)</option><option value="NPCONTRAIP">JPSS Cal/Val Investigator Containers (NPCONTRAIP)</option><option value="CERES_RDR">JPSS CERES RDR (CERES_RDR)</option><option value="CRIS_IP">JPSS CrIS IP (CrIS_IP)</option><option value="CRIS_RDR">JPSS CrIS RDR (CrIS_RDR)</option><option value="CRIS_SDR">JPSS CrIS SDR Operational (CrIS_SDR)</option><option value="RPCRISSDR">JPSS CrIS SDR Reprocessed (RPCRISSDR)</option><option value="CRIMSS_EDR">JPSS CrIS with the ATMS EDR (CRIMSS_EDR)</option><option value="CRIMSS_IP">JPSS CrIS with the ATMS IP (CRIMSS_IP)</option><option value="NP_DOC">JPSS Documentation Release Pkg (NP_DOC)</option><option value="NP_MSNNTCE">JPSS Mission Notices (NP_MSNNTCE)</option><option value="NP_ODAD">JPSS Official Dynamic Ancillary Data (NP_ODAD)</option><option value="OMPS_EDR">JPSS OMPS EDR (OMPS_EDR)</option><option value="OMPS_IP">JPSS OMPS IP (OMPS_IP)</option><option value="OMPS_RDR">JPSS OMPS RDR (OMPS_RDR)</option><option value="OMPS_SDR">JPSS OMPS SDR Operational (OMPS_SDR)</option><option value="RPOMPSSDR">JPSS OMPS SDR Reprocessed (RPOMPSSDR)</option><option value="JPSS_OZONE">JPSS Ozone Products (JPSS_OZONE)</option><option value="NP_SW">JPSS Software Release Pkg (NP_SW)</option><option value="JPSS_SND">JPSS Sounder Products (JPSS_SND)</option><option value="NP_SPCRFT">JPSS Spacecraft (NP_SPCRFT)</option><option value="NP_SD">JPSS Supporting Data Release Pkg (NP_SD)</option><option value="NP_TD">JPSS Test Data Release Pkg (NP_TD)</option><option value="VIIRS_EDR">JPSS VIIRS EDR (VIIRS_EDR)</option><option value="VIIRSI_EDR">JPSS VIIRS Imagery Band EDR (VIIRSI_EDR)</option><option value="VIIRS_IPGD">JPSS VIIRS IP (VIIRS_IPGD) Gridded</option><option value="VIIRS_IPNG">JPSS VIIRS IP Operational (VIIRS_IPNG) Non-Gridded</option><option value="RPVIIRSNG">JPSS VIIRS IP Reprocessed (RPVIIRSNG) Non-Gridded</option><option value="JPSS_OCL2">JPSS VIIRS Level 2 Operational Ocean Color Products (JPSS_OCL2)</option><option value="JPSS_GRAN">JPSS VIIRS Products (Granule)(JPSS_GRAN)</option><option value="JPSS_NGRN">JPSS VIIRS Products (Non-Granule) (JPSS_NGRN)</option><option value="VIIRS_RDR">JPSS VIIRS RDR (VIIRS_RDR)</option><option value="VIIRS_SDR">JPSS VIIRS SDR Operational (VIIRS_SDR)</option><option value="RPVIIRSSDR">JPSS VIIRS SDR Reprocessed (RPVIIRSSDR)</option><option value="MW_TC">Microwave Sounder-based Tropical Cyclone Products (MW_TC)</option><option value="MIRS_MAP">MIRS Daily Mapped Data (MIRS_MAP)</option><option value="MIRS_ORB">MIRS Orbital Data (MIRS_ORB)</option><option value="MSPPS_FXAR">MSPPS Mapped Data (MSPPS_FXAR)</option><option value="MSPPS_ORB">MSPPS Orbital Data (MSPPS_ORB)</option><option value="MTCSWA">Multi-platform Tropical Cyclone Surface Wind Analysis (MTCSWA)</option><option value="OC_NOVIIRS">Ocean Color Data Products non-VIIRS (OC_NOVIIRS)</option><option value="OC_FRONTAL">Ocean Color Frontal Products (OC_FRONTAL)</option><option value="OSCATWINDS">OSCAT Level-2 Ocean Surface Wind (OSCATWINDS)</option><option value="AVHRRPF">Pathfinder (from AVHRR) (AVHRRPF)</option><option value="PRECIP">Precipitation Products (PRECIP)</option><option value="RBUD">Radiation Budget Data (RBUD)</option><option value="RSVFM">River and Surface Flood Map Products (RSVFM)</option><option value="SST100">Sea Surface Temperature (100 KM Global) (SST100)</option><option value="SST14NA">Sea Surface Temperature (14 KM North America) (SST14NA)</option><option value="SST50">Sea Surface Temperature (50 KM) (SST50)</option><option value="GOESSST">Sea Surface Temperature (from GOES) (GOESSST)</option><option value="SNOW_ICE">Snow and Ice products (SNOW_ICE)</option><option value="SMOPS">Soil Moisture Operational Product System (SMOPS)</option><option value="SBUV">Solar Backscatter Ultraviolet Spectral Radiometer Version2 (SBUV/2)</option><option value="SAR">Synthetic Aperture Radar (restricted data) (SAR)</option><option value="SAR_L2">Synthetic Aperture Radar Level 2 Products (SAR_L2)</option><option value="TOVS">TIROS Operational Vertical Sounder (TOVS)</option><option value="TOAST">Total Ozone from Analysis of Stratospheric and Tropospheric components (TOAST)</option>
+                </select>
+            </td>
+            <td align="center">
+                <button type="button" onclick="navigateToPage(&#39;/search&#39;)"
+                    style="background: none; border: none; cursor: pointer; padding: 0;">
+                    <img src="/images/go.gif" alt="Go to the search page for the selected product">
+                </button>
+            </td>
+        </tr>
+    </table>
+</div>
+            
+
+            
+            <div>
+    <h1>Shopping Cart</h1>
+    <form class="center" onsubmit="return ValidateForm(this)" method="post" action="shop"
+        name="shop"><input type="hidden" name="_csrf" value="test-csrf-token"/>
+
+        <div id="formError" style="color:red; margin-bottom:10px;  text-align:center;"></div>
+        <br />
+
+        <table cellpadding="0" cellspacing="0" width="100%">
+            <tr>
+                <td class="shopping_cart_info2">
+                    Total size of selected data sets:
+                </td>
+                <td class="shopping_cart_info">
+                    <nbr>356,761,600 Bytes</nbr>
+                </td>
+                <td class="shopping_cart_info2">You will be notified at:</td>
+                <td class="shopping_cart_info1">
+                    <input title="Clear the email field if you do not want to receive email notification" size="40"
+                        type="text" id="notificationEmail" name="notificationEmail" value="user@example.org" />
+                </td>
+            </tr>
+            <tr>
+                <td class="shopping_cart_info2">
+                    Number of data sets:
+                </td>
+                <td class="shopping_cart_info">1</td>
+                <td class="shopping_cart_info2"> Order Comment: </td>
+                <td class="shopping_cart_info1"><input size="40" type="text" id="orderComment" name="orderComment" value="" /></td>
+            </tr>
+            
+
+        </table><br />
+        <h2 class="center_text"><a onClick="swap_image ('plus_img', 'plus.gif', 'minus.gif');"
+                href="javascript:toggler('advanced');"><img src="../images/plus.gif" border="0" name="plus_img"
+                    style="margin-right: 2px;" /></a>
+            Advanced Options
+        </h2>
+        <div style="display:none;" id="advanced">
+            <table cellpadding="0" cellspacing="0" align="center" width="100%">
+                <tr>
+                    <td width="50%" class="shopping_cart_info2">Include delivery manifest:
+                    </td>
+                    <td width="50%" class="shopping_cart_info1">
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="false" id="delivManifestOpt1" name="delivManifestOpt" checked="checked">No</input>
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="true" id="delivManifestOpt2" name="delivManifestOpt">Yes</input>
+                    </td>
+                </tr>
+                <tr>
+                    <td width="50%" class="shopping_cart_info2">Include checksum in delivery manifest:
+                    </td>
+                    <td width="50%" class="shopping_cart_info1">
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="false" id="delivChecksumOpt1" name="delivChecksumOpt" checked="checked">No</input>
+                        <input type="radio" onClick="checkPreferenceControls(this);"
+                            value="true" id="delivChecksumOpt2" name="delivChecksumOpt">Yes</input>
+                    </td>
+                </tr>
+                
+                
+
+                
+                
+                
+
+            </table>
+        </div><br /><br />
+        <div class="center_text">
+            
+            <button onClick="return(ValidateKey(this.form))" title="Place your order" value="PlaceOrder" name="action" class="ui-button ui-widget ui-corner-all"
+                type="submit">Place
+                Order</button>
+            <button title="Save all changes to your shopping cart" value="Commit Changes" name="action"
+                class="ui-button ui-widget ui-corner-all" type="submit">Commit Changes</button>
+            <button title="Remove all items from your shopping cart" onClick="return(RemoveAll(this))" name="action"
+                class="ui-button ui-widget ui-corner-all" type="submit">Remove All</button>
+            <button title="Reset page to original values" value="Reset" class="ui-button ui-widget ui-corner-all"
+                type="reset">Reset</button>
+        </div>
+        <br /><br />
+
+        <table width="100%" cellpadding="0" cellspacing="0">
+            <td>
+                
+
+                    <h1>GVAR_IMG</h1>
+                
+                
+                
+                <table class="center">
+                    <tr>
+                        <td>
+                            <a title="Switch to the summary search results page"
+                                class="ui-button ui-widget ui-corner-all" type="button"
+                                href="/results/GVAR_IMG/1">GVAR_IMG Results</a>
+                        </td>
+                        <td>
+                            <a title="Switch to Search Page" class="ui-button ui-widget ui-corner-all" type="button"
+                                href="/search/GVAR_IMG">GVAR_IMG Search Page</a>
+                        </td>
+                    </tr>
+                </table>
+            </td>
+            <tr>
+                <td>
+                    <table class="zebra center" width="95%" cellpadding="2" cellspacing="0">
+                        <tr>
+                            
+                            
+
+                            
+
+                            
+
+                            
+
+                            
+                                <th rowspan="2">
+                                    Order
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Dataset Name">
+                                        Dataset Name
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/release/system_help/dig_sig/index.htm">
+                                        Include Digital Signature
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Geographic Subset">
+                                        Geog. Subset
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Output Format">
+                                        Output Format
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Bits/Pixel">
+                                        Bits/Pixel
+                                    </a>
+                                </th>
+                                <th colspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Spatial Resolution">
+                                        Spatial Resolution*
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Bands">
+                                        Bands
+                                    </a>
+                                </th>
+                                <th rowspan="2">
+                                    <a class="help-link" href="/glossary/GVAR_IMG.htm#Map Overlay">
+                                        Map Overlay
+                                    </a>
+                                </th>
+                            
+
+                            
+
+                        </tr>
+
+                        
+                            <tr>
+                                <th>VIS</th>
+                                <th>IR</th>
+                            </tr>
+                        
+
+
+
+                        <tr>
+                            <th>
+                                <input type="checkbox" data-column="order"
+                                    data-group="GVAR_IMG" class="column-master" onClick="syncColumn(this)" checked="checked" />
+                            </th>
+                            <th>
+                                Click on a dataset name to see the dataset details
+                            </th>
+                            <th>
+                                <input type="checkbox" data-column="digSig" data-group="GVAR_IMG"
+                                    class="column-master" onClick="syncColumn(this)" />
+                            </th>
+
+                            
+                            
+
+                            
+
+                            
+                                <th>
+                                    <input type="checkbox" data-column="geo" data-group="GVAR_IMG"
+                                        class="column-master" onClick="syncColumn(this)" />
+                                </th>
+                                <th>
+                                    <select size="5" data-column="format" data-group="GVAR_IMG"
+                                        onChange="syncColumn(this)">
+                                        <option value="Area" selected="selected">
+                                            Area
+                                        </option>
+                                        <option value="NetCDF">
+                                            NetCDF
+                                        </option>
+                                        <option value="GIF">
+                                            GIF
+                                        </option>
+                                        <option value="JPG">
+                                            JPG
+                                        </option>
+                                        <option value="Raw">
+                                            Raw
+                                        </option>
+                                    </select>
+                                </th>
+                                <th>
+                                    <select size="2" data-column="bits" data-group="GVAR_IMG"
+                                        class="column-master" onClick="syncColumn(this)">
+                                        <option value="8"> 8</option>
+                                        <option value="16" selected="selected"> 16</option>
+                                    </select>
+                                </th>
+
+                                
+                                    <th>
+                                        <select size="4" data-column="vis" data-group="GVAR_IMG"
+                                            class="column-master" onClick="syncColumn(this)">
+                                            <option value="1">1</option>
+                                            <option value="2">2</option>
+                                            <option value="4">4</option>
+                                            <option value="8">8</option>
+                                            <option value="16">16</option>
+                                        </select>
+                                    </th>
+                                    <th>
+                                        <select size="4" data-column="ir" data-group="GVAR_IMG"
+                                            class="column-master" onClick="syncColumn(this)">
+                                            <option value="1">1</option>
+                                            <option value="2">2</option>
+                                            <option value="4">4</option>
+                                        </select>
+                                    </th>
+                                    <th>
+                                        <select multiple="Y" size="5" data-column="bands" data-group="GVAR_IMG"
+                                            class="column-master" onClick="syncColumn(this)">
+                                            <option value="1">1</option>
+                                            <option value="2">2</option>
+                                            <option value="3">3</option>
+                                            <option value="4">4</option>
+                                            <option value="5">5</option>
+                                            <option value="6">6</option>
+                                        </select>
+                                    </th>
+                                    <th>
+                                        <input type="checkbox" data-column="map" data-group="GVAR_IMG" class="column-master"
+                                            onClick="syncColumn(this)" disabled="disabled">
+                                    </th>
+                                
+                                
+                            
+
+                            
+
+
+                        </tr>
+
+                        <tr class="white">
+                            <td>
+                                <input type="checkbox" data-column="order" data-group="GVAR_IMG"
+                                    class="column-item" id="items'GVAR_IMG'0.ordered1" name="items['GVAR_IMG'][0].ordered" value="true" checked="checked" /><input type="hidden" name="_items['GVAR_IMG'][0].ordered" value="on"/>
+                            </td>
+                            <td>
+                                <span></span>
+                                <br />
+                                <a href="/details/GVAR_IMG/d1288626-8e0e-11e3-9a5e-5cf3fce58aa8">goes13.2010.152.024518.tar</a>
+                            </td>
+                            <td>
+                                <input type="checkbox" data-column="digSig" data-group="GVAR_IMG"
+                                    class="column-item" id="items'GVAR_IMG'0.digSig1" name="items['GVAR_IMG'][0].digSig" value="true" /><input type="hidden" name="_items['GVAR_IMG'][0].digSig" value="on"/>
+                            </td>
+
+                            
+
+                            
+
+                            
+
+
+                            
+
+
+
+                            
+                                <td>
+                                    
+                                        <input type="checkbox" data-column="geo" data-group="GVAR_IMG"
+                                            class="column-item" id="items'GVAR_IMG'0.geo1" name="items['GVAR_IMG'][0].geo" value="true" /><input type="hidden" name="_items['GVAR_IMG'][0].geo" value="on"/>
+                                    
+                                    
+                                </td>
+                                <td>
+                                    <select onChange="rawSelected(this)" size="5" data-column="format"
+                                        data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.format" name="items['GVAR_IMG'][0].format">
+                                        <option value="Area" selected="selected">Area</option>
+                                        <option value="NetCDF">NetCDF</option>
+                                        <option value="GIF">GIF</option>
+                                        <option value="JPG">JPG</option>
+                                        <option value="Raw">Raw</option>
+                                    </select>
+                                </td>
+
+                                <td>
+                                    <select size="2" data-column="bits" data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.bits" name="items['GVAR_IMG'][0].bits">
+                                        <option value="8"> 8</option>
+                                        <option value="16" selected="selected"> 16</option>
+                                    </select>
+                                </td>
+
+                                <td>
+                                    <select size="4" data-column="vis" data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.vis" name="items['GVAR_IMG'][0].vis">
+                                        <option value="1" selected="selected"> 1</option>
+                                        <option value="2"> 2</option>
+                                        <option value="4"> 4</option>
+                                        <option value="8"> 8</option>
+                                        <option value="16">16</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <select size="4" data-column="ir" data-group="GVAR_IMG" class="column-item" id="items'GVAR_IMG'0.ir" name="items['GVAR_IMG'][0].ir">
+                                        <option value="1" selected="selected">1</option>
+                                        <option value="2">2</option>
+                                        <option value="4">4</option>
+                                    </select>
+                                </td>
+
+                                <td>
+                                    <input type="hidden" name="_items['GVAR_IMG'][0].bands" value="1"/><select multiple="Y" size="5" data-column="bands" data-group="GVAR_IMG"
+                                        class="column-item" id="items'GVAR_IMG'0.bands" name="items['GVAR_IMG'][0].bands">
+                                        <option value="1" selected="selected">1</option>
+                                        <option value="2" selected="selected">2</option>
+                                        <option value="3" selected="selected">3</option>
+                                        <option value="4" selected="selected">4</option>
+                                        
+                                        <option value="6" selected="selected">
+                                            6</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <input type="checkbox" data-column="map" data-group="GVAR_IMG" class="column-item"
+                                        disabled="disabled" id="items'GVAR_IMG'0.map1" name="items['GVAR_IMG'][0].map" value="true" />
+                                </td>
+                            
+
+                            
+
+
+
+                        </tr>
+
+                    </table>
+                </td>
+            </tr>
+
+            
+                <tr>
+                    <td>
+                        <table>
+                            <tr>
+                                <td valign="top">* Note: The spatial resolutions for GVAR data are no longer measured in
+                                    kilometers (KM).
+                                    These resolutions are now factors of the native resolution of a scan. Ex: A Spatial
+                                    Resolution of 2 is a resolution 2
+                                    times greater than the native resolution of the selected scan.
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+            
+            
+                <tr>
+                    <td>
+                        <table>
+                            <tr>
+                                <td valign="top">** Note: Bit/Pixel selection for netCDF may be misleading. Pixel sizes
+                                    for both are 32bits,
+                                    however 8 and 16 refer to the bit unsigned int.
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+            
+
+
+        </table>
+        <br />
+
+        <!--quickSearch-->
+        
+        <!--QuickSearch-->
+    </form>
+</div>
+            
+        </div>
+    </body>
+</div>
+<!-- search results page no footer -->
+<div id="footer">
+    
+    <div align="center">
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/">Home</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/subscriptions">Subscriptions</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/catSearch">Search for Data</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/upload">Upload Search</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/blank_results">Search Results</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/shopping_cart">Shopping Cart</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/order_list">Order Status</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  <a href="javascript:helpOpen(&#39;/release/index.htm&#39;)">Help</a>
+                  
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/user_profile">User Profile</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  
+                  <a href="/user_preferences">User Preferences</a>
+         &nbsp; &nbsp; </font>
+                  
+    
+        <br/>
+        <font class="bottom_links">
+                  
+
+                  <!-- Regular Links -->
+                  <a href="javascript:newWindow(&#39;/savekeys&#39;);">Download Keys</a>
+                  
+         &nbsp; &nbsp; </font>
+                  
+    
+    
+        <font class="bottom_links"><a href="mailto:class.help@noaa.gov" target="_blank">CLASS Help Desk</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="mailto:class.help@noaa.gov" target="_blank">Suggestions</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="mailto:class.help@noaa.gov" target="_blank">Contact help desk support to request access to restricted data.</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="/websurvey" target="_blank">Web Survey</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="https://www.noaa.gov/protecting-your-privacy" target="_blank">Privacy Policy</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="https://www.noaa.gov/disclaimer" target="_blank">Disclaimer</a></font>&nbsp; &nbsp;
+    
+        <font class="bottom_links"><a href="https://www.aev.class.noaa.gov/privacy_act_statement.html" target="_blank">Privacy Act Statement</a></font>&nbsp; &nbsp;
+    
+
+
+</div>
+    
+</div>
+
+
+</html>

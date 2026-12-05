@@ -1,0 +1,342 @@
+<html><body>
+<form name="search_frm" id="search_frm" method="post">
+            <input type="hidden" name="_csrf" value="test-csrf-token" />
+            <input type="hidden" id="datatypeFamily" name="datatypeFamily" value="GVAR_IMG">
+                <div>
+    <a href="/glossary/GVAR_IMG.htm#Spatial" class="help-link">
+        <h2>Spatial</h2>
+    </a>
+        <div id="map">
+        <div id="olMap"></div>
+        <div id="mapControls">
+            <div>
+                <div>
+                    <input type="text" name="nlat" size="10"
+                        onchange="updateMapFromForm(selection)" id="nlat" value="90.0">
+                </div>
+                <div>
+                    <input type="text" name="wlon" size="10"
+                        onchange="updateMapFromForm(selection)" id="wlon" value="-180.0">
+                    <input type="text" name="elon" size="10"
+                        onchange="updateMapFromForm(selection)" id="elon" value="180.0">
+                </div>
+                <div>
+                    <input type="text" name="slat" size="10"
+                        onchange="updateMapFromForm(selection)" id="slat" value="-90.0">
+                </div>
+            </div>
+            <div>
+                <button type="button" onclick="resetMap(selection)" class="ui-button ui-widget ui-corner-all"
+                    title="Reset the selected area on the map to be the max area.">Max Area</button>
+            </div>
+        </div>
+    <div id="mapMinDiff">
+        <input type="hidden" name="minDiff" value="0.0">
+    </div>
+     <br>
+</div>
+</div>
+                <div class="temporal-container">
+    <a href="/glossary/GVAR_IMG.htm#Temporal" class="help-link">
+        <h2>Temporal</h2>
+    </a>
+    <span class="range-limit"> (maximum range is 366 days) </span>
+    <input type="hidden" name="maxSearchDays" value="366">
+    <div id="time_date" class="temp-section"
+        style="display:block">
+        <div class="datetime-grid">
+            <div class="datetime-row">
+                <div class="input-group">
+                    <span class="label-text">Start Date</span>
+                    <span class="format-hint">yyyy-MM-dd</span>
+                </div>
+                <div class="datetime-row">
+                    <input type="text"
+                        size="12"
+                        data-min-date="1993-09-01"
+                        data-max-date="2020-03-02"
+                        data-max-range="366" data-rule-dateISO="true"
+                        data-rule-lessThanEqual="#endDate" id="startDate" name="startDate" value="2020-03-01">
+                </div>
+                <div class="spacer"></div>
+                <div class="input-group">
+                    <span class="label-text">Start Time <a class="link_glossary help-link"
+                            href="/glossary/GVAR_IMG.htm#UTC">(UTC)</a></span>
+                    <span class="format-hint">(HH:MM:SS)</span>
+                </div>
+                <div class="datetime-row">
+                    <input type="text" size="10"
+                        pattern="^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$" id="startTime" name="startTime" value="00:00:00">
+                </div>
+            </div>
+            <div class="datetime-row">
+                <div class="input-group">
+                    <span class="label-text">End Date</span>
+                    <span class="format-hint">yyyy-MM-dd</span>
+                </div>
+                <div class="datetime-row">
+                    <input type="text" size="12" data-min-date="1993-09-01"
+                        data-max-date="2020-03-02"
+                        data-max-range="366" data-rule-dateISO="true"
+                        data-rule-lessThanEqual="#endDate" id="endDate" name="endDate" value="2020-03-02">
+                </div>
+                <div class="spacer">
+                    <div style="width: 25px;"></div>
+                </div>
+                <div class="input-group">
+                    <span class="label-text">End Time <a class="link_glossary help-link"
+                            href="/glossary/GVAR_IMG.htm#UTC">(UTC)</a></span>
+                    <span class="format-hint">(HH:MM:SS)</span>
+                </div>
+                <div class="datetime-row">
+                    <input type="text" size="10"
+                        pattern="^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$" id="endTime" name="endTime" value="23:59:59">
+                </div>
+            </div>
+            <div class="radio-section">
+                Specify the range of the times for:
+                <label>
+                    <input type="radio" value="B" id="betweenThrough1" name="betweenThrough"> Each Day
+                </label>
+                Or
+                <label>
+                    <input type="radio" value="T" id="betweenThrough2" name="betweenThrough" checked="checked"> The Entire
+                    Range Of Days
+                </label>
+            </div>
+        </div>
+    </div>
+</div>
+            <br>
+            <div id="advanced_search" class="advanced-search-container">
+                <h2>Advanced Search</h2>
+                <div id="advanced" class="criteria-grid">
+                    <div class="criteria-column">
+                        <div>
+                            <div>
+    <a class="search_criteria help-link" href="/glossary/GVAR_IMG.htm#Coverage"
+        id="Coverage">Coverage</a>
+    <br />
+    <div>
+        <div>
+            <div>
+                <div>
+                    <input type="checkbox" value="CONUS"
+                        class="checkbox_descriptions" id="criteriaCoverage1" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Continental United States</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="FD"
+                        class="checkbox_descriptions" id="criteriaCoverage2" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Full Disk</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="NH"
+                        class="checkbox_descriptions" id="criteriaCoverage3" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Northern Hemisphere</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="NH-E"
+                        class="checkbox_descriptions" id="criteriaCoverage4" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Northern Hemisphere Extended</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="O"
+                        class="checkbox_descriptions" id="criteriaCoverage5" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Other</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="PAC7"
+                        class="checkbox_descriptions" id="criteriaCoverage6" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>15 Minute Full Disk</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="PAC9"
+                        class="checkbox_descriptions" id="criteriaCoverage7" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>9.5 Minute Sector</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="PACUS"
+                        class="checkbox_descriptions" id="criteriaCoverage8" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Pacific United States</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="SH"
+                        class="checkbox_descriptions" id="criteriaCoverage9" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Southern Hemisphere</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="SH-SS"
+                        class="checkbox_descriptions" id="criteriaCoverage10" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Southern Hemisphere Small Sect</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="SHORT FD"
+                        class="checkbox_descriptions" id="criteriaCoverage11" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Short Full Disk</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="SRSO-HAW"
+                        class="checkbox_descriptions" id="criteriaCoverage12" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Super Rapid Scan Over Hawaii</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="SRSO-MD"
+                        class="checkbox_descriptions" id="criteriaCoverage13" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Super Rapid Scan Over Maryland</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="SUB-CONUS"
+                        class="checkbox_descriptions" id="criteriaCoverage14" name="criteria[Coverage]" ><input type="hidden" name="_criteria[Coverage]" value="on"/>Sub Continental United States</input>
+                </div>
+            </div>
+        </div>
+    </div>
+    <br />
+</div>
+                        </div>
+                        <div>
+                            <div>
+    <a class="search_criteria help-link" href="/glossary/GVAR_IMG.htm#Satellite"
+        id="Satellite">Satellite</a>
+    <br />
+    <div>
+            <input type="hidden" name="_criteria[Satellite]" value="1"/><select size="4" multiple="multiple" id="criteriaSatellite" name="criteria[Satellite]">
+                <option value="G08">GOES-08</option>
+                <option value="G09">GOES-09</option>
+                <option value="G10">GOES-10</option>
+                <option value="G11">GOES-11</option>
+                <option value="G12">GOES-12</option>
+                <option value="G13">GOES-13</option>
+                <option value="G14">GOES-14</option>
+                <option value="G15">GOES-15</option>
+            </select>
+    </div>
+    <br />
+</div>
+                        </div>
+                    </div>
+                    <div class="criteria-column">
+                        <div>
+                            <div>
+    <a class="search_criteria help-link" href="/glossary/GVAR_IMG.htm#Satellite Schedule"
+        id="Satellite Schedule">Satellite Schedule</a>
+    <br />
+    <div>
+        <div>
+            <div>
+                <div>
+                    <input type="checkbox" value="R"
+                        class="checkbox_descriptions" id="criteriaSatellite Schedule1" name="criteria[Satellite Schedule]" ><input type="hidden" name="_criteria[Satellite Schedule]" value="on"/>Routine</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="RSO"
+                        class="checkbox_descriptions" id="criteriaSatellite Schedule2" name="criteria[Satellite Schedule]" ><input type="hidden" name="_criteria[Satellite Schedule]" value="on"/>Rapid Scan Operation</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="SRSO"
+                        class="checkbox_descriptions" id="criteriaSatellite Schedule3" name="criteria[Satellite Schedule]" ><input type="hidden" name="_criteria[Satellite Schedule]" value="on"/>Super Rapid Scan Operation</input>
+                </div>
+            </div>
+            <div>
+                <div>
+                    <input type="checkbox" value="O"
+                        class="checkbox_descriptions" id="criteriaSatellite Schedule4" name="criteria[Satellite Schedule]" ><input type="hidden" name="_criteria[Satellite Schedule]" value="on"/>Other</input>
+                </div>
+            </div>
+        </div>
+    </div>
+    <br />
+</div>
+                        </div>
+                        <div>
+                            <div>
+    <a class="search_criteria help-link" href="/glossary/GVAR_IMG.htm#Minimum Dataset Size (bytes)"
+        id="Minimum Dataset Size (bytes)">Minimum Dataset Size (bytes)</a>
+    <br />
+    <div>
+        <div>
+            <input type="text" pattern="^([1-9][0-9]*|)$" id="criteriaMinimum Dataset Size (bytes)" name="criteria[Minimum Dataset Size (bytes)]" value="">
+        </div>
+    </div>
+    <br />
+</div>
+                        </div>
+                        <div>
+                            <div>
+    <a class="search_criteria help-link" href="/glossary/GVAR_IMG.htm#Maximum Dataset Size (bytes)"
+        id="Maximum Dataset Size (bytes)">Maximum Dataset Size (bytes)</a>
+    <br />
+    <div>
+        <div>
+            <input type="text" pattern="^([1-9][0-9]*|)$" id="criteriaMaximum Dataset Size (bytes)" name="criteria[Maximum Dataset Size (bytes)]" value="">
+        </div>
+    </div>
+    <br />
+</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div>
+    <br>
+    <nbr>
+        <div class="search-actions">
+            <div class="action-row">
+                <div class="button-container">
+                    <button class="ui-button ui-widget ui-corner-all actionButton" name="quickSearch"
+                        title="Order data using the current search criteria" data-mode="quickSearch">Quick Search &
+                        Order</button>
+                </div>
+                <div class="description-text">
+                    to place large order without reviewing inventory or granule (file) metadata.
+                </div>
+                <div style="display: none;" id="quickSearchDialog">
+                    <div style="justify-content: center; color: red;"><b>Quick Search in Progress...</b></div>
+                </div>
+            </div>
+            <div class="action-row">
+                <div class="button-container">
+                    <button class="ui-button ui-widget ui-corner-all actionButton" id="searchButton"
+                        title="Search for data using the current search criteria" data-mode="search">Search</button>
+                </div>
+                <div class="description-text">
+                    to place small order after reviewing inventory and granule metadata,
+                    including browse images when available.
+                </div>
+            </div>
+            <div>
+                <button class="ui-button ui-widget ui-corner-all"
+                    formaction="/search/GVAR_IMG/save"
+                    title="Save the current search criteria to a disk file" name="save">Save Criteria</button>
+                <a class="ui-button ui-widget ui-corner-all" href="/upload"
+                    title="Load a previously saved search criteria file">
+                    Load Criteria</a>
+                <a type="button" class="ui-button ui-widget ui-corner-all"
+                    href="/search/GVAR_IMG/name"
+                    title="Switch to searching by dataset name, granule id, and/or beginning orbit number.">Dataset NameView</a>
+                <button type="reset" class="ui-button ui-widget ui-corner-all" id="resetButton"
+                    title="Reset everything on this page to the original value">Reset</button>
+            </div>
+        </div>
+    </nbr>
+</div>
+        </form>
+</body></html>
