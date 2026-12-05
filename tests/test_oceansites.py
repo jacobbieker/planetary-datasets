@@ -287,3 +287,12 @@ def test_real_index_and_file(tmp_path):
     columns, record = read_file(path, name=small["file"].removeprefix("DATA/"))
     assert len(columns["time"]) > 0
     assert record["file_name"].startswith(small["site"])
+
+
+def test_a_time_past_the_datetime64_range_after_the_epoch_is_dropped():
+    """Within range as an offset but not once the epoch is added: NaT, not an overflow."""
+    days = 9.1999e15 / 86400e3
+    variable = xr.Variable(("TIME",), [1.0, days], attrs={"units": "days since 2000-01-01"})
+    times = oceansites._times(variable)
+    assert times[0] == np.datetime64("2000-01-02", "ns")
+    assert np.isnat(times[1])
