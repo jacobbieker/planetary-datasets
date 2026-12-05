@@ -52,7 +52,7 @@ import os
 import pathlib
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
-from typing import Dict, Iterator, List, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Sequence, Tuple
 
 import icechunk
 import numpy as np
@@ -184,27 +184,38 @@ STORE_ATTRS = {
 }
 
 
-def parse_header(lines: List[str]) -> Dict[str, object]:
+def parse_header(
+    lines: List[str],
+    header_fields: Dict[str, str] | None = None,
+    numeric_fields: Iterable[str] | None = None,
+) -> Dict[str, object]:
     """The :data:`HEADER_FIELDS` of a GLOBES header, from its ``#`` lines.
+
+    GESLA files share this header layout; :mod:`.gesla` reads them with its own fields.
 
     Args:
         lines: The header lines, with or without their leading ``#``.
+        header_fields: Header key to stored name; defaults to :data:`HEADER_FIELDS`.
+            Several keys may share a name (a misspelt key, say); the first one found wins.
+        numeric_fields: Stored names parsed as floats; defaults to :data:`NUMERIC_FIELDS`.
 
     Returns:
-        Stored name to value: floats for :data:`NUMERIC_FIELDS` (NaN if not a number),
+        Stored name to value: floats for the numeric fields (NaN if not a number),
         strings otherwise, empty for a field the header lacks.
     """
-    fields: Dict[str, object] = dict.fromkeys(HEADER_FIELDS.values(), "")
+    header_fields = HEADER_FIELDS if header_fields is None else header_fields
+    numeric_fields = NUMERIC_FIELDS if numeric_fields is None else numeric_fields
+    fields: Dict[str, object] = dict.fromkeys(header_fields.values(), "")
     # Longer keys first, so "CONTRIBUTOR WEBSITE" is not read as "CONTRIBUTOR".
-    keys = sorted(HEADER_FIELDS, key=len, reverse=True)
+    keys = sorted(header_fields, key=len, reverse=True)
     for line in lines:
         text = line.lstrip("#").strip()
         for key in keys:
             if text == key or text.startswith(key + " "):
-                if not fields[HEADER_FIELDS[key]]:
-                    fields[HEADER_FIELDS[key]] = text[len(key) :].strip()
+                if not fields[header_fields[key]]:
+                    fields[header_fields[key]] = text[len(key) :].strip()
                 break
-    for name in NUMERIC_FIELDS:
+    for name in numeric_fields:
         fields[name] = pd.to_numeric(fields[name], errors="coerce")
         fields[name] = float(fields[name]) if pd.notna(fields[name]) else float("nan")
     return fields
@@ -277,12 +288,18 @@ class Source:
             return archive.read(member)
 
 
-def _cache_series(source: str, name: str, index: int, out_dir: str) -> Dict[str, object]:
-    """Parse one series into ``out_dir/<index>.parquet``, a row group per year.
+#: A parser from a file's bytes to its header fields and rows, like :func:`read_series`.
+Reader = Callable[[bytes], Tuple[Dict[str, object], pd.DataFrame]]
+
+
+def _cache_series(
+    source: str, name: str, index: int, out_dir: str, read: Reader = read_series
+) -> Dict[str, object]:
+    """Parse one series with ``read`` into ``out_dir/<index>.parquet``, a row group per year.
 
     Returns the series' row of the series table.
     """
-    header, rows = read_series(Source(pathlib.Path(source)).read(name))
+    header, rows = read(Source(pathlib.Path(source)).read(name))
     rows.insert(1, "series_index", np.full(len(rows), index, dtype="int16"))
     years = rows["time"].dt.year.to_numpy()
     table = pa.Table.from_pandas(rows, preserve_index=False)
@@ -309,13 +326,26 @@ def _locked(path: pathlib.Path) -> Iterator[None]:
 
 
 def build_cache(
-    source: pathlib.Path, cache_dir: pathlib.Path, workers: int = CACHE_WORKERS
+    source: pathlib.Path,
+    cache_dir: pathlib.Path,
+    workers: int = CACHE_WORKERS,
+    read: Reader = read_series,
+    columns: Sequence[str] = SERIES_COLUMNS,
+    label: str = "globes",
 ) -> None:
     """Parse every series of ``source`` into ``cache_dir`` unless that was done already.
 
     ``cache_dir`` ends up with ``rows/<index>.parquet`` per series and ``series.parquet``
     (the series table, row ``i`` for ``series_index`` ``i``). ``series.parquet`` is
     written last, so its presence means the cache is complete.
+
+    Args:
+        source: The release: a zip, or a directory of its files.
+        cache_dir: Where the cache goes.
+        workers: Processes parsing series.
+        read: A module-level :data:`Reader`; defaults to :func:`read_series`.
+        columns: The series table's columns; defaults to :data:`SERIES_COLUMNS`.
+        label: Name for the log.
     """
     done = cache_dir / "series.parquet"
     with _locked(cache_dir.with_suffix(".lock")):
@@ -324,17 +354,17 @@ def build_cache(
         rows_dir = cache_dir / "rows"
         rows_dir.mkdir(parents=True, exist_ok=True)
         names = Source(source).names()
-        logger.info(f"globes: parsing {len(names)} series from {source} into {cache_dir}")
+        logger.info(f"{label}: parsing {len(names)} series from {source} into {cache_dir}")
         with ProcessPoolExecutor(workers) as pool:
             futures = [
-                pool.submit(_cache_series, str(source), name, i, str(rows_dir))
+                pool.submit(_cache_series, str(source), name, i, str(rows_dir), read)
                 for i, name in enumerate(names)
             ]
             series = [f.result() for f in futures]
-        table = pd.DataFrame(series, columns=list(SERIES_COLUMNS))
+        table = pd.DataFrame(series, columns=list(columns))
         table.to_parquet(done.with_suffix(".tmp"), index=False)
         done.with_suffix(".tmp").rename(done)
-        logger.info(f"globes: cached {len(names)} series")
+        logger.info(f"{label}: cached {len(names)} series")
 
 
 def _md5(path: pathlib.Path) -> str:
@@ -356,12 +386,21 @@ def year_table(cache_dir: pathlib.Path, year: int) -> pd.DataFrame:
     return frame.sort_values(["time", "series_index"], kind="stable").reset_index(drop=True)
 
 
-def series_dataset(series: pd.DataFrame) -> xr.Dataset:
-    """The series table as variables on ``series``."""
+def series_dataset(
+    series: pd.DataFrame,
+    columns: Sequence[str] = SERIES_COLUMNS,
+    numeric_fields: Iterable[str] = NUMERIC_FIELDS,
+) -> xr.Dataset:
+    """The series table's ``columns`` as variables on ``series``.
+
+    ``numeric_fields`` are float64, ``first_time`` and ``last_time`` datetimes, the rest
+    strings.
+    """
+    numeric_fields = set(numeric_fields)
     data = {}
-    for column in SERIES_COLUMNS:
+    for column in columns:
         values = series[column]
-        if column in NUMERIC_FIELDS:
+        if column in numeric_fields:
             data[column] = ("series", values.to_numpy("float64"))
         elif column in ("first_time", "last_time"):
             data[column] = ("series", pd.to_datetime(values).to_numpy(NS))
@@ -382,20 +421,7 @@ def to_dataset(rows: pd.DataFrame, start: int, series: pd.DataFrame | None) -> x
         Variables on ``observation``, on ``day`` (one row per day with rows) and, with
         ``series``, on ``series``.
     """
-    obs = "observation"
-    days = rows["time"].dt.floor("D").to_numpy(NS)
-    day_dates, day_first, day_counts = np.unique(days, return_index=True, return_counts=True)
-    ds = xr.Dataset(
-        {
-            "time": (obs, rows["time"].to_numpy(NS)),
-            "series_index": (obs, rows["series_index"].to_numpy("int16")),
-            **{name: (obs, rows[name].to_numpy("float32")) for name in WAVE_COLUMNS.values()},
-            **{name: (obs, rows[name].to_numpy("uint8")) for name in FLAG_COLUMNS.values()},
-            "day_date": ("day", day_dates),
-            "day_start": ("day", (start + day_first).astype("int64")),
-            "day_count": ("day", day_counts.astype("int64")),
-        }
-    )
+    ds = observation_dataset(rows, start, WAVE_COLUMNS.values(), FLAG_COLUMNS.values())
     if series is not None:
         ds = ds.merge(series_dataset(series))
         ds.attrs.update(STORE_ATTRS)
@@ -403,6 +429,42 @@ def to_dataset(rows: pd.DataFrame, start: int, series: pd.DataFrame | None) -> x
         if name in ds:
             ds[name].attrs.update(attrs)
     return ds
+
+
+def observation_dataset(
+    rows: pd.DataFrame,
+    start: int,
+    values: Iterable[str],
+    flags: Iterable[str],
+    values_dtype: str = "float32",
+) -> xr.Dataset:
+    """A year's rows on ``observation``, with their ``day`` index.
+
+    Args:
+        rows: From :func:`year_table`.
+        start: The store's length on ``observation``, where the rows will begin.
+        values: Columns of ``rows`` stored as ``values_dtype``.
+        flags: Columns of ``rows`` stored as uint8.
+        values_dtype: The dtype of ``values``.
+
+    Returns:
+        ``time``, ``series_index``, ``values`` and ``flags`` on ``observation``, and
+        ``day_date``, ``day_start`` and ``day_count`` on ``day``.
+    """
+    obs = "observation"
+    days = rows["time"].dt.floor("D").to_numpy(NS)
+    day_dates, day_first, day_counts = np.unique(days, return_index=True, return_counts=True)
+    return xr.Dataset(
+        {
+            "time": (obs, rows["time"].to_numpy(NS)),
+            "series_index": (obs, rows["series_index"].to_numpy("int16")),
+            **{name: (obs, rows[name].to_numpy(values_dtype)) for name in values},
+            **{name: (obs, rows[name].to_numpy("uint8")) for name in flags},
+            "day_date": ("day", day_dates),
+            "day_start": ("day", (start + day_first).astype("int64")),
+            "day_count": ("day", day_counts.astype("int64")),
+        }
+    )
 
 
 def _stored(repo: icechunk.Repository) -> Tuple[bool, int]:
@@ -556,6 +618,35 @@ def open_globes(
         from planetary_datasets.config import get_config
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
+    names = [*WAVE_COLUMNS.values(), *FLAG_COLUMNS.values()]
+    series_names = ["series_id", "site_name", "latitude", "longitude", "usage"]
+    return open_ragged(repo, start, end, names, series_names, bbox)
+
+
+def open_ragged(
+    repo: icechunk.Repository,
+    start,
+    end,
+    names: Sequence[str],
+    series_names: Sequence[str],
+    bbox: tuple[float, float, float, float] | None = None,
+) -> xr.Dataset:
+    """Rows between two times of a store laid out like this one, with series attributes.
+
+    Only the days that hold such times are read, through the ``day`` index.
+
+    Args:
+        repo: The store.
+        start: First time, UTC, inclusive.
+        end: Last time, UTC, exclusive.
+        names: Variables on ``observation`` to return besides ``time``.
+        series_names: Variables on ``series`` to attach to each row; ``latitude`` and
+            ``longitude`` are read from the store for ``bbox`` either way.
+        bbox: Keep only series inside ``(west, south, east, north)``, degrees.
+
+    Returns:
+        A dataset on ``observation``, ordered by time.
+    """
     start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
     session = repo.readonly_session("main")
     group = zarr.open_group(session.store, mode="r")
@@ -568,16 +659,15 @@ def open_globes(
         [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
         or [np.array([], "int64")]
     )
-    names = ["time", "series_index", *WAVE_COLUMNS.values(), *FLAG_COLUMNS.values()]
-    obs = store[names]
+    obs = store[["time", "series_index", *names]]
     obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
     times = obs["time"].values
     keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
-    series = store[["series_id", "site_name", "latitude", "longitude", "usage"]].load()
+    series = store[list(series_names)].load()
     index = obs["series_index"].values.astype("int64")
     if bbox is not None:
         west, south, east, north = bbox
-        lat, lon = series["latitude"].values[index], series["longitude"].values[index]
+        lat, lon = store["latitude"].values[index], store["longitude"].values[index]
         keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
     obs = obs.isel(observation=np.flatnonzero(keep))
     attrs = series.isel(series=obs["series_index"].values.astype("int64")).rename(
@@ -594,7 +684,9 @@ __all__ = [
     "LAST_YEAR",
     "STORE_PREFIX",
     "build_cache",
+    "observation_dataset",
     "open_globes",
+    "open_ragged",
     "parse_header",
     "read_series",
     "to_dataset",
