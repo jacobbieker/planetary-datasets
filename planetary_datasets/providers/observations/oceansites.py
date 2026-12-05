@@ -208,8 +208,10 @@ def _times(variable: xr.Variable) -> np.ndarray:
     if fill is not None:
         bad |= values == float(np.asarray(fill))
     ms = np.where(bad, 0.0, values) * seconds * 1e3
-    # Beyond what datetime64[ns] holds: decoded wrongly, so dropped.
-    bad |= np.abs(ms) > 9.2e15
+    # Beyond what datetime64[ns] holds once the epoch is added: decoded wrongly, so dropped.
+    # (Overflowing the addition instead crashes numpy 2.5.3 in a worker thread.)
+    origin_ms = float(origin.astype("datetime64[ms]").astype("int64"))
+    bad |= np.abs(ms + origin_ms) > 9.2e15
     ms = np.round(np.where(bad, 0.0, ms)).astype("int64")
     out = origin + ms.astype("timedelta64[ms]").astype("timedelta64[ns]")
     out[bad] = np.datetime64("NaT", "ns")
