@@ -247,3 +247,68 @@ def test_unknown_columns_kept(local_config, tmp_path, monkeypatch):
     )
     assert store["NEWVAR"].values.tolist() == [1.5] * 3
     assert store["QNEWVAR"].values.tolist() == [0] * 3
+
+
+def _write_month(provider, directory, stations, month):
+    """Process and write two hours of ``month`` at ``stations`` (id: name)."""
+    hours = pd.date_range(month, periods=2, freq="h")
+    path = directory / f"H_01_{month[:7]}.csv.gz"
+    path.write_bytes(
+        csv_file([row(s, name, 46.0, h, 5.0) for h in hours for s, name in stations.items()])
+    )
+    cached = path.with_suffix(".parquet")
+    mf.write_month_groups(mf.read_csv(path), cached)
+    processed = provider.process([str(cached)], pd.Timestamp(month))
+    return provider.write_to_icechunk(provider.get_icechunk_repo(), processed)
+
+
+def _station_table(provider):
+    store = xr.open_zarr(provider.get_icechunk_repo().readonly_session("main").store)
+    return store["station_name"].values.tolist(), store["station_index"].values
+
+
+def test_long_station_name_after_first_month(local_config, tmp_path):
+    """A name longer than any of the first month's is stored whole, and matched again."""
+    provider = mf.MeteoFranceHourlyProvider()
+    stations = {"01000001": "LA ROCHELLE", "01000002": "LONS - ECOLE NORMALE"}
+    assert _write_month(provider, tmp_path, {"01000001": "LA ROCHELLE"}, "1808-08-01")
+    for month in ("1808-10-01", "1808-12-01"):
+        assert _write_month(provider, tmp_path, stations, month)
+    names, index = _station_table(provider)
+    assert names == list(stations.values())
+    assert index.tolist() == [0] * 2 + [0, 1] * 4
+
+
+def test_names_cut_by_a_fixed_width_store(local_config, tmp_path, monkeypatch):
+    """A store whose fixed-width names cut a station's short is repaired, and grows again.
+
+    Stores first written before the station strings were variable-length hold them at the
+    first month's widest. A longer name was cut to it, matched no stored row the next
+    month and was added again; the duplicate rows then failed every later month.
+    """
+    provider = mf.MeteoFranceHourlyProvider()
+    to_dataset = mf.to_dataset
+
+    def old_to_dataset(*args):
+        ds = to_dataset(*args)
+        return ds.assign({c: ds[c].astype(str) for c in ("station_id", "station_name")})
+
+    stations = {"01000001": "LA ROCHELLE", "01000002": "LONS - ECOLE NORMALE"}
+    with monkeypatch.context() as patch:
+        patch.setattr(mf, "to_dataset", old_to_dataset)
+        patch.setattr(mf, "fit_station_names", lambda *args: None)
+        assert _write_month(provider, tmp_path, {"01000001": "LA ROCHELLE"}, "1808-08-01")
+        assert _write_month(provider, tmp_path, stations, "1808-10-01")
+        assert _write_month(provider, tmp_path, stations, "1808-12-01")
+    names, _ = _station_table(provider)
+    assert names == ["LA ROCHELLE", "LONS - ECOL", "LONS - ECOL"]
+
+    assert _write_month(provider, tmp_path, stations, "1809-01-01")
+    names, index = _station_table(provider)
+    assert names == ["LA ROCHELLE", *["LONS - ECOLE NORMALE"] * 2]
+    assert index[-4:].tolist() == [0, 1] * 2
+    more = {**stations, "01000003": "A MUCH LONGER STATION NAME"}
+    assert _write_month(provider, tmp_path, more, "1809-02-01")
+    names, index = _station_table(provider)
+    assert names[3:] == ["A MUCH LONGER STATION NAME"]
+    assert index[-6:].tolist() == [0, 1, 3] * 2

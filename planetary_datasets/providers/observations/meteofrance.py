@@ -86,6 +86,8 @@ SETTLE_DAYS = 5
 EMPTY_SOURCE = "empty:"
 #: Seconds a bucket listing is reused for.
 LISTING_TTL = 6 * 3600
+#: Least width a fixed-width station string array is widened to, in characters.
+NAME_WIDTH = 64
 LICENSE = "Etalab Open Licence 2.0 (https://www.etalab.gouv.fr/licence-ouverte-open-licence)"
 
 FILE_RE = re.compile(
@@ -457,7 +459,10 @@ def to_dataset(frame: pd.DataFrame, stored: pd.DataFrame, start: int, first: boo
     new = np.flatnonzero(~seen_key.isin(known))
     index = known.append(seen_key[new])
     rows = _station_key(frame[list(STATION_FIELDS)].rename(columns=STATION_FIELDS))
-    station_index = index.get_indexer(rows)
+    # A station row can be in the store twice (names cut short by a fixed-width array
+    # once failed to match); rows point at its first.
+    unique = np.flatnonzero(~index.duplicated(keep="first"))
+    station_index = index[unique].get_indexer(rows)
     if (station_index < 0).any():
         raise ValueError("meteofrance: a row's station is missing from the station table")
     obs = "observation"
@@ -469,11 +474,15 @@ def to_dataset(frame: pd.DataFrame, stored: pd.DataFrame, start: int, first: boo
     day_dates, day_first, day_counts = np.unique(days, return_index=True, return_counts=True)
     data = {
         "time": (obs, times),
-        "station_index": (obs, station_index.astype("int32")),
+        "station_index": (obs, unique[station_index].astype("int32")),
         **{c: (obs, frame[c].to_numpy("float32", na_value=np.nan)) for c in values},
         **{c: (obs, frame[c].fillna(NO_CODE).to_numpy("int8")) for c in quality},
-        "station_id": ("station", seen["station_id"].to_numpy(str)[new]),
-        "station_name": ("station", seen["station_name"].to_numpy(str)[new]),
+        # Object, so stored as variable-length strings: a fixed width taken from the
+        # first month cuts a later station's longer name short.
+        **{
+            c: ("station", seen[c].astype(str).to_numpy(object)[new])
+            for c in ("station_id", "station_name")
+        },
         **{
             c: ("station", seen[c].to_numpy("float64")[new])
             for c in ("latitude", "longitude", "altitude")
@@ -511,6 +520,53 @@ def _stored(repo: icechunk.Repository) -> Tuple[pd.DataFrame, int, bool]:
         return empty, 0, False
     stations = pd.DataFrame({c: group[c][:] for c in STATION_FIELDS.values()})
     return stations, int(group["time"].shape[0]), True
+
+
+def fit_station_names(repo: icechunk.Repository, seen: pd.DataFrame, label: str) -> None:
+    """Let fixed-width station string arrays hold ``seen``'s, and undo earlier cuts.
+
+    Stores first written before ``station_id`` and ``station_name`` were variable-length
+    hold them at the width of the first month's longest; a longer name appended later was
+    cut to it (``LONS - ECOLE NORMA``). Each such array is widened to hold every value in
+    ``seen`` (:func:`station_table`), and stored names that are exactly a cut of their
+    station's name in ``seen`` are restored.
+    """
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError):
+        return
+    widths = {}
+    for name in ("station_id", "station_name"):
+        if name not in group or group[name].dtype.kind != "U":
+            continue
+        widths[name] = group[name].dtype.itemsize // 4
+        longest = int(seen[name].astype(str).str.len().max()) if len(seen) else 0
+        if longest > widths[name]:
+            multidim.widen(repo, name, np.dtype(f"<U{max(longest, NAME_WIDTH)}"), label)
+    if "station_name" not in widths:
+        return
+    width = widths["station_name"]
+    names = dict(zip(seen["station_id"].astype(str), seen["station_name"].astype(str)))
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, mode="a")
+    array = group["station_name"]
+    cut = [
+        (row, names[sid])
+        for row, (sid, name) in enumerate(zip(group["station_id"][:].astype(str), array[:]))
+        if sid in names
+        and len(name) == width
+        and names[sid] != name
+        and names[sid].startswith(name)
+    ]
+    if not cut:
+        return
+    for row, name in cut:
+        array[row] = name
+    session.commit(
+        f"{label}: restore {len(cut)} station name(s) cut to {width} characters",
+        rebase_with=icechunk.ConflictDetector(),
+    )
+    logger.info(f"{label}: restored station names cut short: {sorted({n for _, n in cut})}")
 
 
 def settled(month: pd.Timestamp, now: pd.Timestamp | None = None) -> bool:
@@ -623,8 +679,9 @@ class MeteoFranceHourlyProvider(BaseProvider):
                 multidim.mark_written(repo, month, label=self.name)
                 logger.info(f"{self.name}: {month} has no rows; recorded as empty")
             return False
-        stations, start, exists = _stored(repo)
         frame = processed.to_dataframe().reset_index(drop=True)
+        fit_station_names(repo, station_table(frame), self.name)
+        stations, start, exists = _stored(repo)
         return multidim.append_partition(
             repo, to_dataset(frame, stations, start, not exists), month, label=self.name
         )
