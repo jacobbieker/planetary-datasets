@@ -434,9 +434,48 @@ def kind_columns(kind: str) -> List[str]:
 # Parsing
 
 
-def _header(lines: List[str]) -> Tuple[List[str], int]:
-    """The column names and the number of header lines."""
+class MissingHeader(ValueError):
+    """A file that starts with data, not a header line, and is not an ADCP file.
+
+    Its columns cannot be known (for the spectral files they are the frequencies), so
+    :func:`read_station_files` skips it with a warning. Seen upstream in
+    ``historical/swdir2/46084i2020.txt.gz``.
+    """
+
+
+def _is_number(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _adcp_names(width: int) -> List[str]:
+    """Column names of a header-less ADCP file whose widest row has ``width`` fields.
+
+    Rows are the time (with or without minutes) and a depth, direction and speed per
+    bin; ``5 + 3n`` and ``4 + 3n`` never coincide, so the width tells which.
+    """
+    time = ["YY", "MM", "DD", "hh", "mm"] if (width - 5) % 3 == 0 else ["YY", "MM", "DD", "hh"]
+    bins = (width - len(time)) // 3
+    return time + [f"{p}{b:02d}" for b in range(1, bins + 1) for p in ("DEP", "DIR", "SPD")]
+
+
+def _header(lines: List[str], component: Component) -> Tuple[List[str], int]:
+    """The column names and the number of header lines.
+
+    Some ADCP files (2008 historical, a few monthly ones) have no header line at all:
+    their names are made up from the widest row (:func:`_adcp_names`).
+
+    Raises:
+        MissingHeader: A file of another type without a header.
+    """
     names = lines[0].lstrip("#").split()
+    if names and _is_number(names[0]):
+        if component.layout != "adcp":
+            raise MissingHeader(f"ndbc: {component.name} file without a header line")
+        return _adcp_names(max(len(line.split()) for line in lines)), 0
     skip = 1
     while skip < len(lines) and lines[skip].startswith("#"):
         skip += 1
@@ -487,8 +526,15 @@ def read_text(raw: bytes, component: Component) -> pd.DataFrame:
     lines = text.splitlines()
     if not lines:
         return _empty(component)
-    names, skip = _header(lines)
+    names, skip = _header(lines, component)
     names = [component.aliases.get(n, n) for n in names]
+    # Names beyond the widest row are dropped: they would be all-NaN anyway, and with
+    # many more names than fields pandas' C parser fails with "Buffer overflow caught"
+    # (ADCP files whose header lists 20 bins but whose rows hold one).
+    width = max((len(line.split()) for line in lines[skip:]), default=0)
+    if width == 0:
+        return _empty(component)
+    names = names[:width]
     body = "\n".join(lines[skip:])
     options = dict(
         sep=r"\s+",
@@ -849,14 +895,39 @@ def _schema(component: Component) -> pa.Schema:
     return pa.schema(fields)
 
 
-def read_station_files(component: Component, station: str, raws: Sequence[bytes]) -> pd.DataFrame:
+def read_station_files(
+    component: Component,
+    station: str,
+    raws: Sequence[bytes],
+    names: Sequence[str] | None = None,
+) -> pd.DataFrame:
     """A station's files of one period (a year's file and its ``b`` file, say) as one frame.
+
+    A file without a header (:class:`MissingHeader`, an upstream defect) is skipped with a
+    warning.
+
+    Args:
+        component: The files' type.
+        station: Their station.
+        raws: The files' decompressed bytes.
+        names: The files' names, for the warning.
 
     Returns:
         ``station_id`` and the :func:`read_text` columns, one row per time (and bin or
         frequency), the first file's row kept where two give the same key.
     """
-    frames = [read_text(raw, component) for raw in raws]
+    names = list(names) if names is not None else ["?"] * len(raws)
+    frames = []
+    for name, raw in zip(names, raws):
+        try:
+            frames.append(read_text(raw, component))
+        except MissingHeader:
+            logger.warning(
+                f"ndbc: {component.name} file {name} of station {station} has no header "
+                "line, so its columns are unknown (upstream defect); skipped"
+            )
+    if not frames:
+        frames = [_empty(component)]
     frame = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
     keys = ["time", *{"adcp": ["bin"], "spectral": ["frequency"]}.get(component.layout, [])]
     keys += list(component.key)
@@ -891,14 +962,15 @@ def build_year_cache(component: Component, year: int, names: Sequence[str], path
 
         def one(item: Tuple[str, List[str]]) -> pd.DataFrame:
             station, files = item
-            raws = []
+            raws, found = [], []
             for name in files:
                 raw = _get(historical_url(component, name))
                 if raw is None:
                     logger.warning(f"ndbc: {historical_url(component, name)} listed but missing")
                     continue
                 raws.append(_decompress(raw))
-            return read_station_files(component, station, raws) if raws else None
+                found.append(name)
+            return read_station_files(component, station, raws, found) if raws else None
 
         partial = path.with_name(path.name + ".partial")
         schema = _schema(component)
@@ -1123,7 +1195,9 @@ class NDBCProvider(BaseProvider):
             station = parse_monthly_name(file.name, month.year, month.month)
             if station is None:
                 continue
-            frame = read_station_files(component, station, [_decompress(file.read_bytes())])
+            frame = read_station_files(
+                component, station, [_decompress(file.read_bytes())], [file.name]
+            )
             frames.append(frame[frame["time"].dt.to_period("M") == month.to_period("M")])
         return pd.concat(frames, ignore_index=True) if frames else None
 
@@ -1338,6 +1412,7 @@ def open_ndbc(
 __all__ = [
     "FIRST_MONTH",
     "KINDS",
+    "MissingHeader",
     "NDBCAdcpProvider",
     "NDBCCwindProvider",
     "NDBCDartProvider",

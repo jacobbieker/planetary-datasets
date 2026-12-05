@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from loguru import logger
 
 from planetary_datasets.common import multidim
 from planetary_datasets.providers.observations import ndbc
@@ -140,6 +141,74 @@ def test_adcp_bins_become_rows():
         np.float32(5.9),
         np.float32(34.6),
     ]
+
+
+def test_adcp_header_much_wider_than_the_rows():
+    """A 20-bin header over one-bin rows (adcp/44014a2007 and others on pbox).
+
+    pandas' C parser failed with "Buffer overflow caught" on these.
+    """
+    header = "#YY  MM DD hh mm " + " ".join(
+        f"DEP{b:02d} DIR{b:02d} SPD{b:02d}" for b in range(1, 21)
+    )
+    units = "#yr  mo dy hr mn" + "     m  degT  cm/s" * 20
+    rows = [
+        f"2007 03 {1 + i // 24:02d} {i % 24:02d} 00     4 {(i * 37) % 360:5d} {(i * 7) % 60:5.1f}"
+        for i in range(300)
+    ]
+    frame = read_text("\n".join([header, units, *rows]).encode(), ADCP)
+    assert len(frame) == 300 and set(frame["bin"]) == {1}
+    assert frame["current_direction"].iloc[1] == 37
+    assert frame["current_speed"].iloc[1] == np.float32(7.0)
+
+
+def test_adcp_files_without_a_header():
+    """2008 historical and some monthly ADCP files start with data, no header line.
+
+    The first row was taken for names: "Duplicate names are not allowed" when two of its
+    values were equal, or KeyError 'YY' otherwise.
+    """
+    text = (
+        "2008 06 02 11 00     1.0     0   0.0     5.0     0   0.0\n"
+        "2008 06 10 05 00     1.0    60  33.0     5.0    50  56.0     9.0    70  45.0\n"
+        "2008 06 10 06 00     1.0    65  30.0\n"
+    )
+    frame = read_text(text.encode(), ADCP)
+    assert frame["time"].iloc[0] == pd.Timestamp("2008-06-02 11:00")
+    assert frame[["bin", "depth"]].values.tolist() == [
+        [1, 1],
+        [2, 5],
+        [1, 1],
+        [2, 5],
+        [3, 9],
+        [1, 1],
+    ]
+    assert frame["current_speed"].iloc[4] == np.float32(45.0)
+    # Without a minute column: 4 + 3n fields.
+    frame = read_text(b"2008 06 10 05     1.0    60  33.0     5.0    50  56.0\n", ADCP)
+    assert frame["time"].tolist() == [pd.Timestamp("2008-06-10 05:00")] * 2
+
+
+def test_other_files_without_a_header_are_skipped_with_a_warning():
+    """historical/swdir2/46084i2020 has no header: its frequencies are unknown."""
+    swdir2 = SPECTRAL_PARTS["swdir2"]
+    headerless = b"2020 01 01 00 00     55    224    101\n"
+    with pytest.raises(ndbc.MissingHeader):
+        read_text(headerless, swdir2)
+    messages = []
+    handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        frame = ndbc.read_station_files(swdir2, "46084", [headerless], ["46084i2020.txt"])
+    finally:
+        logger.remove(handler)
+    assert frame.empty and "station_id" in frame
+    assert any("46084i2020.txt" in m and "no header" in m for m in messages)
+    # The station's other file of the period is still read.
+    good = SWDEN.encode()
+    frame = ndbc.read_station_files(
+        SPECTRAL_PARTS["swden"], "46084", [headerless, good], ["a", "b"]
+    )
+    assert len(frame) == len(read_text(good, SPECTRAL_PARTS["swden"]))
 
 
 def test_dart_keeps_measurement_type_and_drops_missing_heights():
