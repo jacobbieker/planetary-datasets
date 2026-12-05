@@ -311,3 +311,37 @@ def test_empty_months_and_old_deployments(local_config, server):
     provider.fetch(pd.Timestamp("2025-01-01"))
     assert not list(tao.rglob("*.nc"))
     assert len(list((local_config.data_dir / "gtmba" / "PIRATA").rglob("*.nc"))) == 2
+
+
+def test_an_empty_upstream_file_fails_the_month_and_is_not_cached(
+    local_config, server, monkeypatch
+):
+    """NDBC served a 0 byte long-series file while regenerating it (pbox, 2026-12-05).
+
+    The month fails with a clear error, the empty file is not kept, and a cached empty
+    copy is downloaded again rather than reused.
+    """
+    provider = GTMBAProvider()
+    remote = next(f for f in gtmba.long_files() if f.name == "OS_2n10w_199911_D_TM_10m.nc")
+    cached = provider.cache_path(remote)
+    real_download = gtmba._download
+
+    def empty_download(url, dest):
+        dest = real_download(url, dest)
+        if url == remote.url:
+            dest.write_bytes(b"")
+        return dest
+
+    with monkeypatch.context() as m:
+        m.setattr(gtmba, "_download", empty_download)
+        with pytest.raises(gtmba.SourceFileUnavailable, match="0 bytes"):
+            provider.fetch(pd.Timestamp("2020-02-01"))
+    assert not cached.exists()
+
+    # A settled but empty cached copy is replaced, not reused.
+    cached.write_bytes(b"")
+    before = len(server)
+    paths = provider.fetch(pd.Timestamp("2020-02-01"))
+    assert str(cached) in paths and cached.stat().st_size > 0
+    assert server[before:].count(remote.url) == 1
+    assert provider.run_partition(pd.Timestamp("2020-02-01"))
