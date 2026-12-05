@@ -347,8 +347,7 @@ def parse_file(text: str) -> EbasFile:
         if description.lower().startswith("end_time"):
             out["end_time"] = seconds(values)
             continue
-        if scales[i - 1] != 1.0:
-            values = values * scales[i - 1]
+        values = values * scales[i - 1]
         name, units = variable_name(description)
         if name in seen:
             seen[name] += 1
