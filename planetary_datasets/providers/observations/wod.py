@@ -353,7 +353,7 @@ def fill_absent(ds: xr.Dataset, arrays: Dict[str, tuple[str, np.dtype, object]])
 
 
 def _md5(path: pathlib.Path) -> str:
-    digest = hashlib.md5()
+    digest = hashlib.md5(usedforsecurity=False)
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 24), b""):
             digest.update(block)
