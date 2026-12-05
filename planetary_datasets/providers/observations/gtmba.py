@@ -257,6 +257,25 @@ def _download(url: str, dest: pathlib.Path) -> pathlib.Path | None:
     return download_one(url, dest, retries=5, backoff=5.0, overwrite=True, timeout=600)
 
 
+#: Leading bytes of a NetCDF file: classic/64-bit offset (``CDF``) or NetCDF-4 (HDF5).
+NETCDF_MAGIC = (b"CDF", b"\x89HDF\r\n\x1a\n")
+
+
+class SourceFileUnavailable(RuntimeError):
+    """A listed file downloaded as something other than a NetCDF file.
+
+    NDBC regenerates the long-series files in place and serves an empty (0 byte) file
+    while it does; the month fails and is retried on the next run.
+    """
+
+
+def is_netcdf(path: pathlib.Path) -> bool:
+    """Whether ``path`` starts like a NetCDF file (an empty file does not)."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+    return head.startswith(NETCDF_MAGIC)
+
+
 def list_directory(url: str, pattern: str = r"[^\"?/][^\"/]*\.nc") -> List[str]:
     """Names in a directory listing; empty if the directory is not there."""
 
@@ -687,13 +706,25 @@ class GTMBAProvider(BaseProvider):
         return self.cache_dir / f.array / f.site / f.name
 
     def _ensure(self, f: SourceFile, fresh_after: pd.Timestamp) -> pathlib.Path:
-        """A cached copy of ``f`` downloaded after ``fresh_after``, downloading if needed."""
+        """A cached copy of ``f`` downloaded after ``fresh_after``, downloading if needed.
+
+        Raises:
+            SourceFileUnavailable: The download is not a NetCDF file; it is not kept.
+        """
         path = self.cache_path(f)
         with _locked(path.with_name(f".{path.name}.lock")):
-            if path.exists() and pd.Timestamp(path.stat().st_mtime, unit="s") >= fresh_after:
+            fresh = path.exists() and pd.Timestamp(path.stat().st_mtime, unit="s") >= fresh_after
+            if fresh and is_netcdf(path):
                 return path
             if _download(f.url, path) is None:
                 raise RuntimeError(f"{self.name}: could not download {f.url}")
+            if not is_netcdf(path):
+                size = path.stat().st_size
+                path.unlink(missing_ok=True)
+                raise SourceFileUnavailable(
+                    f"{self.name}: {f.url} is not a NetCDF file ({size} bytes); "
+                    "upstream is probably regenerating it, retry later"
+                )
         return path
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
@@ -910,6 +941,7 @@ __all__ = [
     "FIRST_MONTH",
     "GTMBAProvider",
     "SourceFile",
+    "SourceFileUnavailable",
     "STORE_PREFIX",
     "combine",
     "long_files",
