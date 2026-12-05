@@ -82,12 +82,16 @@ class Granule:
 
 @dataclass(frozen=True)
 class OrderItem:
-    """One line item of an order: one granule, delivered as one file."""
+    """One line item of an order: one granule, delivered as one or more files.
+
+    ``name`` is the first file; ``files`` the rest. ``links`` has every file's link.
+    """
 
     number: str
     name: str
     status: str
     links: List[str] = field(default_factory=list)
+    files: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -236,21 +240,27 @@ def parse_order_status(html: str, order: str, base_url: str = BASE_URL) -> Order
         value = th.getnext()
         if label.endswith(":") and value is not None and value.tag == "td":
             fields[label[:-1]] = _text(value)
-    items = []
+    items: List[OrderItem] = []
     for row in doc.iter("tr"):
         cells = row.findall("td")
         if row.find(".//tr") is not None or len(cells) < 5:
             continue
         number = _text(cells[0])
-        if not number.isdigit():
+        # An item delivered as several files has a row per file; only the first is numbered.
+        if not number.isdigit() and not (items and not number):
             continue
+        # Links are in data-url (opened by script); the ftp twin of each is skipped.
         links = [
-            urljoin(base_url, href)
-            for href in cells[4].xpath(".//a/@href")
-            if not href.startswith("javascript")
+            urljoin(base_url, url)
+            for url in cells[4].xpath(".//a/@data-url | .//a/@href")
+            if url.startswith(("http", "/"))
         ]
         name = "".join(cells[1].itertext()).strip()
-        items.append(OrderItem(number, name, _text(cells[3]), links))
+        if number:
+            items.append(OrderItem(number, name, _text(cells[3]), links))
+        else:
+            items[-1].files.append(name)
+            items[-1].links.extend(links)
     state = fields.get("Order Status", "")
     total = _int(fields.get("Total Items", "")) or len(items)
     ready = _int(fields.get("Available Items", "")) + _int(fields.get("Delivered Items", ""))

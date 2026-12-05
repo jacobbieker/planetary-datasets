@@ -11,7 +11,6 @@ from __future__ import annotations
 import datetime
 import json
 import pathlib
-import re
 from urllib.parse import urljoin
 
 import numpy as np
@@ -40,19 +39,7 @@ CART = (DATA / "cart_logged_in.html.txt").read_text()
 LOGIN = '<form name="frmLogin"><input type="hidden" name="_csrf" value="login-csrf"/></form>'
 CONFIRMATION = (DATA / "order_confirmation.html.txt").read_text()
 IN_PROGRESS = (DATA / "order_details_in_progress.html.txt").read_text()
-# Not yet seen live: the same page once the item is ready, with a link in its Download
-# cell. The link's shape is assumed.
-READY = re.sub(
-    r"(Available Items:</th>\s*<td[^>]*><span>)0(</span>)",
-    r"\g<1>1\2",
-    IN_PROGRESS.replace("<span>Order In Progress</span>", "<span>Order Complete</span>")
-    .replace("<span>Retrieving</span>", "<span>Available</span>")
-    .replace(
-        '<td class="oq_table_line_item_row">\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n',
-        '<td class="oq_table_line_item_row"><a href="https://download.class.noaa.gov/download/'
-        '8590167538/001/goes13.2010.152.024518.tar">goes13.2010.152.024518.tar</a>\n',
-    ),
-)
+READY = (DATA / "order_details_ready.html.txt").read_text()
 LISTING = """<html><body><a href="../">Parent</a>
 <a href="goes13.2010.152.024518.BAND_01.nc">goes13.2010.152.024518.BAND_01.nc</a>
 <a href="goes13.2010.152.024518.BAND_02.nc">goes13.2010.152.024518.BAND_02.nc</a>
@@ -194,9 +181,21 @@ def test_order_status_is_read_from_the_order_details_page():
     client = ClassClient("user", "secret", session=FakeSite())
     status = client.order_status("8590167538")
     assert status.done and not status.failed
-    assert client.order_files(status) == [
-        "https://download.class.noaa.gov/download/8590167538/001/goes13.2010.152.024518.tar"
+    assert status.state == "Order Ready: 1/1 ready, 0 failed"
+    (item,) = status.items
+    assert (item.number, item.name, item.status) == (
+        "9816899548",
+        "goes13.2010.152.024518.BAND_01.nc",
+        "Pull Ready",
+    )
+    # A scan comes as one file per band plus a .meta; only the https links are kept.
+    names = [item.name, *item.files]
+    assert sorted(names) == [
+        f"goes13.2010.152.024518.{suffix}"
+        for suffix in ("BAND_01.nc", "BAND_02.nc", "BAND_03.nc", "BAND_04.nc", "BAND_06.nc", "meta")
     ]
+    public = "https://order.class.noaa.gov/public/8590167538/001/"
+    assert client.order_files(status) == [public + name for name in names]
 
 
 def test_the_order_number_is_read_from_the_confirmation_page():

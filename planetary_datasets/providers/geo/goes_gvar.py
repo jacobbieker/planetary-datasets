@@ -8,7 +8,7 @@ scan. Partitions are days: each orders that day's full disks not yet stored.
 **What is ordered.** Full-disk scans (coverage ``FD``) on every schedule, as NetCDF at 16
 bits per pixel, with the visible band reduced by a factor of 4 to the infrared bands'
 resolution so all bands share one grid, and every band the scan has. CLASS delivers each
-scan as one ``.tar``; inside, each band is its own NetCDF file, a McIDAS AREA converted to
+scan as one NetCDF file per band (plus a ``.meta`` text file), each a McIDAS AREA converted to
 NetCDF: ``data(time, yc, xc)`` with 2-D ``lat``/``lon`` and scalars describing the image
 (``imageDate``, ``imageTime``, ``startLine``, ``startElem``, ``lineRes``, ``elemRes``,
 ``bands``).
@@ -169,8 +169,12 @@ class GoesGvarImagerProvider(NoaaClassProvider):
     def fetch(
         self, it: pd.Timestamp, temp_dir: Optional[pathlib.Path] = None, **kwargs
     ) -> List[str]:
-        """The day's band files: CLASS delivers each scan as one ``.tar`` of them."""
-        return unpack(super().fetch(it, temp_dir, **kwargs))
+        """The day's band files.
+
+        CLASS delivers a scan's bands as separate NetCDF files plus a ``.meta`` text
+        file, which is dropped; a scan delivered as one ``.tar`` of them is unpacked.
+        """
+        return [f for f in unpack(super().fetch(it, temp_dir, **kwargs)) if _FILE.search(f)]
 
     def process(
         self,
