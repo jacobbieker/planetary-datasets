@@ -58,6 +58,7 @@ ISOLATED_ENV_VARS = [
     "VIRES_TOKEN",
     "PVOUTPUT_API_KEY",
     "PVOUTPUT_SYSTEM_ID",
+    "KNMI_API_KEY",
     # Archive and staging roots, private buckets, and the images that fill them.
     "UK_RADAR_ARCHIVE_DIR",
     "FMI_RADAR_ARCHIVE_DIR",
