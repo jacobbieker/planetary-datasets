@@ -422,8 +422,15 @@ def open_response(paths: str | pathlib.Path | Sequence[str | pathlib.Path]) -> x
         pieces.append(ds)
     if len(pieces) == 1:
         return pieces[0]
-    return xr.concat(pieces, dim="row", data_vars="minimal", coords="minimal",
-                     compat="override", join="outer", combine_attrs="override")  # fmt: skip
+    return xr.concat(
+        pieces,
+        dim="row",
+        data_vars="minimal",
+        coords="minimal",
+        compat="override",
+        join="outer",
+        combine_attrs="override",
+    )
 
 
 def _attr(ds: xr.Dataset, name: str, key: str) -> str:
