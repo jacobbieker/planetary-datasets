@@ -33,9 +33,12 @@ from planetary_datasets.providers.observations.fluxnet import (
 BIF_HEADER = ["SITE_ID", "GROUP_ID", "VARIABLE_GROUP", "VARIABLE", "DATAVALUE"]
 
 
-def bif_rows(site: str, lat: float, lon: float, offset: float, resolution: str) -> list:
-    """BIF records of a site: (GROUP_ID, VARIABLE_GROUP, VARIABLE, DATAVALUE)."""
-    return [
+def bif_rows(site: str, lat: float, lon: float, offset: float | None, resolution: str) -> list:
+    """BIF records of a site: (GROUP_ID, VARIABLE_GROUP, VARIABLE, DATAVALUE).
+
+    An ``offset`` of None leaves out the UTC_OFFSET record, as ID-PaD's BIF does.
+    """
+    rows = [
         (1, "GRP_ONEFLUX", "PRODUCT_TIME_RESOLUTION", resolution),
         (1, "GRP_ONEFLUX", "PRODUCT_SOURCE_NETWORK", "AMF"),
         (1, "GRP_ONEFLUX", "PRODUCT_ONEFLUX_VERSION", "1.3.5-rc"),
@@ -50,6 +53,7 @@ def bif_rows(site: str, lat: float, lon: float, offset: float, resolution: str) 
         (7, "TEAM_MEMBER", "TEAM_MEMBER_NAME", "A. Person"),
         (7, "TEAM_MEMBER", "TEAM_MEMBER_EMAIL", "a.person@example.org"),
     ]
+    return [r for r in rows if offset is not None or r[2] != "UTC_OFFSET"]
 
 
 def csv_text(header: list, rows: list) -> str:
@@ -62,7 +66,7 @@ def write_zip(
     site: str,
     first: int,
     last: int,
-    offset: float = -3.0,
+    offset: float | None = -3.0,
     resolution: str = "HH",
     lat: float = -37.75,
     lon: float = -58.3,
@@ -194,6 +198,17 @@ def test_read_fluxmet_utc_and_missing():
     assert np.isnan(rows["NEE_VUT_REF"][1])
     daily = read_fluxmet(b"TIMESTAMP,TA_F\n20160101,3.5\n", -3, daily=True)
     assert daily["time"][0] == pd.Timestamp("2016-01-01 03:00")
+
+
+def test_missing_utc_offset(tmp_path):
+    """ID-PaD's BIF has no UTC_OFFSET: its known offset is used; another site's fails."""
+    (tmp_path / "zips").mkdir()
+    pad = write_zip(tmp_path / "zips", "ID-PaD", 2016, 2016, offset=None, network="JPF")
+    site = fluxnet._cache_site(str(pad), "ID-PaD", 0, str(tmp_path / "cache"))["site"]
+    assert site["utc_offset_hours"] == 7.0
+    other = write_zip(tmp_path / "zips", "XX-Abc", 2016, 2016, offset=None)
+    with pytest.raises(ValueError, match="XX-Abc has no UTC_OFFSET"):
+        fluxnet._cache_site(str(other), "XX-Abc", 1, str(tmp_path / "cache"))
 
 
 def test_float32_exact_and_restore():

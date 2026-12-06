@@ -106,6 +106,9 @@ MISSING_TEXT = ["-9999", "-9999.0", "-9999.00", "nan", "NaN", "NAN", ""]
 NS = "datetime64[ns]"
 #: Processes parsing site zips into the cache.
 CACHE_WORKERS = 4
+#: UTC offsets (hours) of sites whose BIF has no ``UTC_OFFSET``. ID-PaD (JapanFlux,
+#: Palangkaraya, Central Kalimantan) keeps Western Indonesian Time, UTC+7.
+UTC_OFFSET_FALLBACK = {"ID-PaD": 7.0}
 #: The two resolutions stored, as groups of the store.
 GROUPS = ("hh", "dd")
 #: Store groups to the FLUXMET file resolutions they hold.
@@ -455,6 +458,8 @@ def _cache_site(zip_path: str, site_id: str, index: int, out_dir: str) -> Dict[s
         site = {"site_id": site_id, "network": match["network"] if match else ""}
         site.update(site_metadata(read_bif(archive.read(bif_name))))
         offset = site["utc_offset_hours"]
+        if not np.isfinite(offset) and site_id in UTC_OFFSET_FALLBACK:
+            offset = site["utc_offset_hours"] = UTC_OFFSET_FALLBACK[site_id]
         if not np.isfinite(offset):
             raise ValueError(f"fluxnet: {site_id} has no UTC_OFFSET in its BIF")
         columns: Dict[str, Dict[str, bool]] = {}
