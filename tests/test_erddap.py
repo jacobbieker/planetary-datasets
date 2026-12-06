@@ -495,3 +495,105 @@ def test_empty_batches_before_the_store_exists_are_ledgered_with_the_month(
     assert provider.run_partition(pd.Timestamp("2024-02-01"))
     done = multidim.ledger(provider.get_icechunk_repo())
     assert done == {"2024-02", *(f"2024-02/b{b:02d}" for b in range(8))}
+
+
+# ---------------------------------------------------------------------- too-large requests
+
+
+class WindowServer:
+    """Answers with the rows of the requested window; refuses windows over ``max_window``."""
+
+    def __init__(self, responses: dict[str, xr.Dataset], max_window=None):
+        self.responses = responses
+        self.max_window = max_window
+        self.windows: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+
+    def get(self, url, dest=None, timeout=None, **kwargs):
+        lo, hi = erddap.window_of(url)
+        self.windows.append((lo, hi))
+        if self.max_window is not None and hi - lo > self.max_window:
+            raise erddap.ErddapTooLargeError(f"{url}: HTTP 413: Payload Too Large")
+        ds = self.responses[dataset_id_of(url)]
+        times = ds["time"].values
+        inside = (times >= np.datetime64(lo, "ns")) & (times < np.datetime64(hi, "ns"))
+        if not inside.any():
+            return None
+        ds.isel(row=np.flatnonzero(inside)).to_netcdf(dest)
+        return dest
+
+
+class WholeProfiles(Profiles):
+    store_prefix = "bkr/obs/erddap_profiles_whole.icechunk"
+
+
+def test_a_too_large_answer_raises_without_retrying(no_sleep):
+    body = b'Error {\n code=413;\n message="Payload Too Large: Your query produced too much."\n}'
+    session = Session([Response(413, body)])
+    with pytest.raises(erddap.ErddapTooLargeError, match="413"):
+        erddap.erddap_get(SERVER + "/x", session=session)
+    assert session.calls == 1
+
+
+def test_a_window_survives_a_round_trip_through_its_url():
+    feb, mar = pd.Timestamp("2024-02-01"), pd.Timestamp("2024-03-01")
+    url = tabledap_url(SERVER, "g1", feb, mar, ["time", "depth"])
+    assert erddap.window_of(url) == (feb, mar)
+    mid = pd.Timestamp("2024-02-15T12:00")
+    assert erddap.with_window(url, mid, mar) == tabledap_url(
+        SERVER, "g1", mid, mar, ["time", "depth"]
+    )
+
+
+def test_a_month_too_large_to_request_is_split_into_half_open_pieces(
+    local_config, monkeypatch, now_settled
+):
+    # February 2024 halves at 15 Feb 12:00 and quarters at 8 Feb 06:00 and 22 Feb 18:00:
+    # profiles on those instants must land in exactly one piece.
+    responses = {
+        "g1": glider(["2024-02-01T00:00", "2024-02-08T06:00", "2024-02-15T12:00",
+                      "2024-02-22T18:00", "2024-02-29T23:59:59"], levels=3),
+        "g2": glider(["2024-02-15T11:59:59", "2024-02-15T12:00:01"], levels=2, dataset_id="g2"),
+    }  # fmt: skip
+    whole = WholeProfiles()
+    whole._catalogue = (float("inf"), catalogue(*responses))
+    monkeypatch.setattr(erddap, "erddap_get", WindowServer(responses).get)
+    assert whole.run_partition(pd.Timestamp("2024-02-01"))
+
+    split = Profiles()
+    split._catalogue = (float("inf"), catalogue(*responses))
+    server = WindowServer(responses, max_window=pd.Timedelta(8, "D"))
+    monkeypatch.setattr(erddap, "erddap_get", server.get)
+    assert split.run_partition(pd.Timestamp("2024-02-01"))
+    answered = sorted({w for w in server.windows if w[1] - w[0] <= pd.Timedelta(8, "D")})
+    assert answered == [
+        (pd.Timestamp("2024-02-01T00:00"), pd.Timestamp("2024-02-08T06:00")),
+        (pd.Timestamp("2024-02-08T06:00"), pd.Timestamp("2024-02-15T12:00")),
+        (pd.Timestamp("2024-02-15T12:00"), pd.Timestamp("2024-02-22T18:00")),
+        (pd.Timestamp("2024-02-22T18:00"), pd.Timestamp("2024-03-01T00:00")),
+    ]
+    assert "2024-02" in multidim.ledger(split.get_icechunk_repo())
+
+    got = open_profiles(
+        split.store_prefix, "2024-02-01", "2024-03-01", repo=split.get_icechunk_repo()
+    )
+    want = open_profiles(
+        whole.store_prefix, "2024-02-01", "2024-03-01", repo=whole.get_icechunk_repo()
+    )
+    assert got.sizes["profile"] == 7
+    assert sorted(got["profile_level_count"].values.tolist()) == [2, 2, 3, 3, 3, 3, 3]
+    xr.testing.assert_equal(got, want)
+
+
+def test_a_request_still_too_large_at_the_shortest_window_fails_the_month(
+    local_config, monkeypatch, now_settled
+):
+    provider = Profiles()
+    provider._catalogue = (float("inf"), catalogue("g1"))
+    server = WindowServer({"g1": glider(["2024-02-01T06:00"])}, pd.Timedelta(10, "min"))
+    monkeypatch.setattr(erddap, "erddap_get", server.get)
+    with pytest.raises(ErddapRequestError, match="1 of 1"):
+        provider.run_partition(pd.Timestamp("2024-02-01"))
+    lo, hi = server.windows[-1]
+    assert erddap.MIN_SPLIT / 2 <= hi - lo <= erddap.MIN_SPLIT
+    assert len(server.windows) < 15
+    assert "2024-02" not in multidim.ledger(provider.get_icechunk_repo())
