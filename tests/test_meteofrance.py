@@ -296,7 +296,7 @@ def test_names_cut_by_a_fixed_width_store(local_config, tmp_path, monkeypatch):
     stations = {"01000001": "LA ROCHELLE", "01000002": "LONS - ECOLE NORMALE"}
     with monkeypatch.context() as patch:
         patch.setattr(mf, "to_dataset", old_to_dataset)
-        patch.setattr(mf, "fit_station_names", lambda *args: None)
+        patch.setattr(mf, "fit_station_strings", lambda *args: None)
         assert _write_month(provider, tmp_path, {"01000001": "LA ROCHELLE"}, "1808-08-01")
         assert _write_month(provider, tmp_path, stations, "1808-10-01")
         assert _write_month(provider, tmp_path, stations, "1808-12-01")

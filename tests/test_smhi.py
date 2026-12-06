@@ -248,7 +248,7 @@ def test_names_cut_by_a_fixed_width_store(local_config, tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(smhi, "to_dataset", old_to_dataset)
-        patch.setattr(smhi, "fit_station_names", lambda *args: None)
+        patch.setattr(smhi, "fit_station_strings", lambda *args: None)
         stations = {1: "Ab Sol", 2: "Svenska Högarna Sol"}
         assert _write_month(provider, tmp_path, {1: "Ab Sol"}, "2007-01-01")
         assert _write_month(provider, tmp_path, stations, "2007-02-01")

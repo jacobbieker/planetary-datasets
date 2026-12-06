@@ -154,3 +154,70 @@ def test_unsettled_and_empty(local_config, server):
     assert "2001-01" in multidim.ledger(provider.get_icechunk_repo())
     with pytest.raises(ValueError):
         solradnet.SolRadNetProvider(level="3.0")
+
+
+def _write_month(provider, directory, sites, month):
+    """Process and write two hours of pyranometer data at ``sites`` (name: PI)."""
+    times = pd.date_range(month, periods=2, freq="h")
+    inputs = []
+    for site, pi in sites.items():
+        text = flux_file(site, 38.992, -76.84, "Pyranometer", "W/m^2", times, [100.0, 101.0])
+        path = directory / f"P_{month[:7]}_{site}.lev15"
+        path.write_text(text.replace("PI=Jane_Doe", f"PI={pi}"))
+        inputs.append(f"P:{path}")
+    processed = provider.process(inputs, pd.Timestamp(month))
+    return provider.write_to_icechunk(provider.get_icechunk_repo(), processed)
+
+
+def _series_table(provider):
+    store = xr.open_zarr(provider.get_icechunk_repo().readonly_session("main").store)
+    names = list(zip(store["site"].values.tolist(), store["pi"].values.tolist()))
+    return names, store["series_index"].values
+
+
+def test_long_series_strings_after_first_month(local_config, tmp_path):
+    """Strings longer than any of the first month's are stored whole, and matched again."""
+    provider = solradnet.SolRadNetProvider(sensors=["P"])
+    sites = {"GSFC": "Jane_Doe", "Rome_Tor_Vergata": "Anna_Maria_Siani"}
+    assert _write_month(provider, tmp_path, {"GSFC": "Jane_Doe"}, "2024-05-01")
+    for month in ("2024-06-01", "2024-07-01"):
+        assert _write_month(provider, tmp_path, sites, month)
+    names, index = _series_table(provider)
+    assert names == [("GSFC", "Jane Doe"), ("Rome_Tor_Vergata", "Anna Maria Siani")]
+    assert index.tolist() == [0] * 2 + [0, 1] * 4
+
+
+def test_strings_cut_by_a_fixed_width_store(local_config, tmp_path, monkeypatch):
+    """A store whose fixed-width strings cut a series' short is repaired, and grows again.
+
+    Stores first written before the series strings were variable-length hold them at the
+    first month's widest. A longer site or PI was cut to it, matched no stored series the
+    next month and was added again; the duplicate rows then failed every later month.
+    """
+    provider = solradnet.SolRadNetProvider(sensors=["P"])
+    to_dataset = solradnet.to_dataset
+
+    def old_to_dataset(*args):
+        ds = to_dataset(*args)
+        strings = [c for c in solradnet.SERIES_COLUMNS if ds[c].dtype.kind in "OU"]
+        return ds.assign({c: ds[c].astype(str) for c in strings})
+
+    sites = {"GSFC": "Jane_Doe", "Rome_Tor_Vergata": "Anna_Maria_Siani"}
+    with monkeypatch.context() as patch:
+        patch.setattr(solradnet, "to_dataset", old_to_dataset)
+        patch.setattr(solradnet, "fit_station_strings", lambda *args: None)
+        assert _write_month(provider, tmp_path, {"GSFC": "Jane_Doe"}, "2024-05-01")
+        assert _write_month(provider, tmp_path, sites, "2024-06-01")
+        assert _write_month(provider, tmp_path, sites, "2024-07-01")
+    names, _ = _series_table(provider)
+    assert names == [("GSFC", "Jane Doe"), ("Rome", "Anna Mar"), ("Rome", "Anna Mar")]
+
+    assert _write_month(provider, tmp_path, sites, "2024-08-01")
+    names, index = _series_table(provider)
+    full = ("Rome_Tor_Vergata", "Anna Maria Siani")
+    assert names == [("GSFC", "Jane Doe"), full, full]
+    assert index[-4:].tolist() == [0, 1] * 2
+    assert _write_month(provider, tmp_path, {**sites, "Ilorin_University": "X"}, "2024-09-01")
+    names, index = _series_table(provider)
+    assert names[3:] == [("Ilorin_University", "X")]
+    assert index[-6:].tolist() == [0, 3, 1] * 2

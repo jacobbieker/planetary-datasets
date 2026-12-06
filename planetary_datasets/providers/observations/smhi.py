@@ -59,7 +59,11 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import download_one
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc, read_station_days
+from planetary_datasets.providers.observations._points import (
+    fit_station_strings,
+    naive_utc,
+    read_station_days,
+)
 
 API = "https://opendata-download-metobs.smhi.se/api/version/1.0"
 STORE_PREFIX = "bkr/obs/smhi_radiation.icechunk"
@@ -69,8 +73,6 @@ LICENSE = "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); attribution
 EMPTY_SOURCE = "empty:"
 #: Seconds a downloaded archive or station list is reused for.
 CACHE_TTL = 24 * 3600
-#: Least width a fixed-width ``station_name`` array is widened to, in characters.
-NAME_WIDTH = 64
 
 
 @dataclass(frozen=True)
@@ -421,47 +423,6 @@ def _stored(repo: icechunk.Repository) -> Tuple[pd.DataFrame, int, bool]:
     return stations, int(group["time"].shape[0]), True
 
 
-def fit_station_names(repo: icechunk.Repository, names: Dict[int, str], label: str) -> None:
-    """Let a fixed-width ``station_name`` array hold ``names``, and undo earlier cuts.
-
-    Stores first written before ``station_name`` was variable-length hold it at the width
-    of the longest name of their first month; a longer name appended later was cut to it
-    (``Svenska Högarn``). The array is widened to hold every name in ``names`` (station
-    id to name), and stored names that are exactly such a cut of their station's name are
-    restored.
-    """
-    try:
-        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError):
-        return
-    if "station_name" not in group or group["station_name"].dtype.kind != "U":
-        return
-    width = group["station_name"].dtype.itemsize // 4
-    longest = max((len(n) for n in names.values()), default=0)
-    if longest > width:
-        multidim.widen(repo, "station_name", np.dtype(f"<U{max(longest, NAME_WIDTH)}"), label)
-    session = repo.writable_session("main")
-    group = zarr.open_group(session.store, mode="a")
-    array = group["station_name"]
-    cut = [
-        (row, names[int(sid)])
-        for row, (sid, name) in enumerate(zip(group["station_id"][:], array[:]))
-        if int(sid) in names
-        and len(name) == width
-        and names[int(sid)] != name
-        and names[int(sid)].startswith(name)
-    ]
-    if not cut:
-        return
-    for row, name in cut:
-        array[row] = name
-    session.commit(
-        f"{label}: restore {len(cut)} station name(s) cut to {width} characters",
-        rebase_with=icechunk.ConflictDetector(),
-    )
-    logger.info(f"{label}: restored station names cut short: {sorted({n for _, n in cut})}")
-
-
 class SMHIRadiationProvider(BaseProvider):
     """One month of SMHI's checked hourly radiation into ``bkr/obs/smhi_radiation``."""
 
@@ -576,11 +537,8 @@ class SMHIRadiationProvider(BaseProvider):
                 logger.info(f"{self.name}: {month} has no rows; recorded as empty")
             return False
         frame = processed.to_dataframe().reset_index(drop=True)
-        fit_station_names(
-            repo,
-            dict(zip(frame["station_id"].astype(int), frame["station_name"].astype(str))),
-            self.name,
-        )
+        seen = frame[["station_id", "station_name"]].drop_duplicates()
+        fit_station_strings(repo, seen, ["station_id"], self.name)
         stations, start, exists = _stored(repo)
         return multidim.append_partition(
             repo, to_dataset(frame, stations, start, not exists), month, label=self.name

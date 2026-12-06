@@ -64,7 +64,11 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import read_bytes
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc, read_station_days
+from planetary_datasets.providers.observations._points import (
+    fit_station_strings,
+    naive_utc,
+    read_station_days,
+)
 
 BASE_URL = "https://aeronet.gsfc.nasa.gov"
 STORE_PREFIX = "bkr/obs/solradnet.icechunk"
@@ -256,7 +260,10 @@ def to_dataset(rows: pd.DataFrame, stored: pd.DataFrame, start: int, first: bool
     known = _series_key(stored)
     new = np.flatnonzero(~seen_key.isin(known))
     index = known.append(seen_key[new])
-    series_index = index.get_indexer(_series_key(rows))
+    # A series can be in the store twice (strings cut short by a fixed-width array once
+    # failed to match); rows point at its first.
+    unique = np.flatnonzero(~index.duplicated(keep="first"))
+    series_index = index[unique].get_indexer(_series_key(rows))
     if (series_index < 0).any():
         raise ValueError("solradnet: a row's series is missing from the series table")
     obs = "observation"
@@ -267,14 +274,16 @@ def to_dataset(rows: pd.DataFrame, stored: pd.DataFrame, start: int, first: bool
     new_rows = seen.iloc[new]
     data = {
         "time": (obs, times),
-        "series_index": (obs, series_index.astype("int32")),
+        "series_index": (obs, unique[series_index].astype("int32")),
         **{c: (obs, rows[c].to_numpy("float64")) for c in measured},
         **{
             c: (
                 "series",
                 new_rows[c].to_numpy("float64")
                 if c in ("latitude", "longitude", "elevation")
-                else new_rows[c].astype(str).to_numpy(str),
+                # Object, so stored as variable-length strings: a fixed width taken from
+                # the first month cuts a later series' longer site or PI short.
+                else new_rows[c].astype(str).to_numpy(object),
             )
             for c in SERIES_COLUMNS
         },
@@ -437,8 +446,10 @@ class SolRadNetProvider(BaseProvider):
                 multidim.mark_written(repo, month, label=self.name)
                 logger.info(f"{self.name}: {month} has no rows; recorded as empty")
             return False
-        series, start, exists = _stored(repo)
         rows = processed.to_dataframe().reset_index(drop=True)
+        seen = rows[list(SERIES_COLUMNS)].drop_duplicates()
+        fit_station_strings(repo, seen, SERIES_COLUMNS, self.name)
+        series, start, exists = _stored(repo)
         return multidim.append_partition(
             repo, to_dataset(rows, series, start, not exists), month, label=self.name
         )
