@@ -273,6 +273,32 @@ def test_client_waits_for_the_allowance():
     assert client.remaining == 999 and client.limit == 1000
 
 
+def test_client_waits_out_a_spent_quota():
+    """A 403 "Quota exceeded" with no headers waits and retries; it gives up eventually."""
+    quota = {"error": "Quota exceeded"}
+    clock = Clock()
+    session = FakeSession(
+        [
+            FakeResponse(403, quota),
+            FakeResponse(403, quota),
+            FakeResponse(200, {"temporaryDownloadUrl": "https://s3/a"}, limits(999)),
+        ]
+    )
+    client = knmi.KNMIClient("k", session=session, sleep=clock.sleep, clock=clock)
+    assert client.download_url("a.nc") == "https://s3/a"
+    assert clock.slept == [pytest.approx(knmi.QUOTA_WAIT + 1)] * 2
+
+    stuck = knmi.KNMIClient(
+        "k",
+        session=FakeSession([FakeResponse(403, quota)] * 3),
+        max_quota_waits=2,
+        sleep=clock.sleep,
+        clock=clock,
+    )
+    with pytest.raises(knmi.KNMIError, match="quota"):
+        stuck.download_url("a.nc")
+
+
 def test_client_errors_and_pages():
     """A refused key fails at once; 5xx is retried; listings follow nextPageToken."""
     clock = Clock()

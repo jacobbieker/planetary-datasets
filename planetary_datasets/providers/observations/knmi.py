@@ -23,6 +23,9 @@ temporary S3 URL, whose download is not counted. A registered key allows 1000 re
 hour, so a day costs 145 of them and one key copies about 6.9 days an hour. Every
 response carries ``X-Ratelimit-Limit``, ``-Remaining`` and ``-Reset`` (Unix seconds);
 :class:`KNMIClient` sleeps until the reset once the allowance is spent, and after a 429.
+A spent quota can also come back as a 403 ``{"error": "Quota exceeded"}`` with no
+rate-limit headers (after a restart, say); the client then waits :data:`QUOTA_WAIT` at a
+time, up to :data:`MAX_QUOTA_WAITS` times.
 At most :data:`MAX_CONCURRENT` requests are in flight at once.
 
 KNMI issues a file a few minutes after its time and replaces it about ten minutes later
@@ -77,6 +80,10 @@ FIRST_DAY = "2012-01-01"
 SETTLE = pd.Timedelta(2, "h")
 #: Requests in flight at once, and files downloaded at once.
 MAX_CONCURRENT = 4
+#: Seconds to wait after a 403 "Quota exceeded" that names no reset.
+QUOTA_WAIT = 300
+#: Waits for a spent quota before giving up: just over the hourly window.
+MAX_QUOTA_WAITS = 15
 #: Files asked for per listing page (a day has 144).
 PAGE_SIZE = 500
 LICENSE = "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); attribution: KNMI"
@@ -145,13 +152,15 @@ class KNMIClient:
 
     Thread-safe: one client is shared by every download thread. Before each request the
     client checks the allowance the last response reported, sleeping until its reset once
-    none is left; a 429 is retried after the reset (or ``Retry-After``).
+    none is left; a 429 is retried after the reset (or ``Retry-After``), and a 403
+    "Quota exceeded" after the reset or :data:`QUOTA_WAIT`.
 
     Args:
         api_key: The key, sent as the ``Authorization`` header. Never logged.
         session: A ``requests.Session``-like object; a new session by default.
         retries: Attempts for a transport error or a 5xx.
         max_rate_waits: Times a request may wait for the allowance to reset.
+        max_quota_waits: Times a request may wait after a 403 "Quota exceeded".
         sleep: Called to wait, in seconds (tests replace it).
         clock: The current Unix time (tests replace it).
     """
@@ -162,6 +171,7 @@ class KNMIClient:
         session=None,
         retries: int = 5,
         max_rate_waits: int = 3,
+        max_quota_waits: int = MAX_QUOTA_WAITS,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
     ):
@@ -170,6 +180,7 @@ class KNMIClient:
         self.session = session if session is not None else requests.Session()
         self.retries = retries
         self.max_rate_waits = max_rate_waits
+        self.max_quota_waits = max_quota_waits
         self.sleep = sleep
         self.clock = clock
         self.limit: int | None = None
@@ -211,15 +222,15 @@ class KNMIClient:
             if self.remaining is not None:
                 self.remaining -= 1
 
-    def _rate_limited(self, response) -> None:
-        """Note a 429: no allowance until the reset (or ``Retry-After``)."""
+    def _rate_limited(self, response, default_wait: float = 60) -> None:
+        """Note a 429 or spent quota: no allowance until the reset (or ``Retry-After``)."""
         with self._lock:
             self.remaining = 0
             retry_after = response.headers.get("Retry-After")
             if retry_after and retry_after.isdigit():
                 self.reset = self.clock() + int(retry_after)
             elif self.reset is None or self.reset <= self.clock():
-                self.reset = self.clock() + 60
+                self.reset = self.clock() + default_wait
 
     def get(self, url: str, params: Mapping[str, object] | None = None) -> dict:
         """GET ``url`` and return its JSON.
@@ -228,7 +239,7 @@ class KNMIClient:
             KNMIError: The key was refused, the file does not exist, the allowance did
                 not come back, or every attempt failed.
         """
-        failures = rate_waits = 0
+        failures = rate_waits = quota_waits = 0
         while True:
             self._take_allowance()
             try:
@@ -250,6 +261,12 @@ class KNMIClient:
                 if rate_waits > self.max_rate_waits:
                     raise KNMIError("knmi: still rate-limited after waiting for the reset")
                 self._rate_limited(response)
+                continue
+            if status == 403 and "quota exceeded" in response.text.lower():
+                quota_waits += 1
+                if quota_waits > self.max_quota_waits:
+                    raise KNMIError("knmi: the request quota stayed exceeded")
+                self._rate_limited(response, QUOTA_WAIT)
                 continue
             if status in (401, 403):
                 raise KNMIError(f"knmi: the API key was refused ({status})")
