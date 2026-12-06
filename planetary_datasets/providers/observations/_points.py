@@ -33,6 +33,7 @@ from loguru import logger
 from xarray.coding.times import decode_cf_datetime
 
 from planetary_datasets.base import BaseProvider
+from planetary_datasets.common import multidim
 from planetary_datasets.common.store import (
     STORE_READ_ERRORS,
     StoreReadError,
@@ -45,6 +46,8 @@ from planetary_datasets.common.store import (
 #: Appending a ``<U32`` array onto a store created from ``<U16`` data truncates silently,
 #: so every write declares the same width up front.
 STRING_WIDTH = 64
+#: Least width :func:`fit_station_strings` widens a fixed-width station string array to.
+NAME_WIDTH = 64
 
 
 def naive_utc(value) -> pd.Timestamp:
@@ -196,6 +199,83 @@ def read_station_days(
     attrs = stations.isel({dim: index}).rename({dim: "observation"})
     out = xr.merge([obs.drop_vars(index_name), attrs], combine_attrs="override")
     return out.isel(observation=np.argsort(out["time"].values, kind="stable"))
+
+
+def _matches(seen: pd.Series, value) -> np.ndarray:
+    """Where ``seen`` equals ``value``, a missing number matching a missing one."""
+    if isinstance(value, (float, np.floating)) and np.isnan(value):
+        return seen.isna().to_numpy()
+    return (seen == value).to_numpy()
+
+
+def fit_station_strings(
+    repo: icechunk.Repository, seen: pd.DataFrame, key: Sequence[str], label: str
+) -> None:
+    """Let a station table's fixed-width strings hold ``seen``'s, and undo earlier cuts.
+
+    Stores first written with station strings as numpy ``str`` hold each at the width of
+    the first partition's longest value; a longer one appended later was cut to it. It then
+    matched no stored row, was appended again, and the duplicate rows failed every later
+    partition. Each fixed-width array among ``seen``'s columns is widened to hold every
+    value in ``seen`` (at least :data:`NAME_WIDTH`), and a stored value at the old width is
+    restored to the one longer value in ``seen`` it starts, among the rows of ``seen``
+    whose ``key`` columns equal the stored row's (or are such a cut of them).
+
+    Args:
+        repo: The store.
+        seen: The partition's station rows, under the stored variables' names.
+        key: Columns identifying a station row.
+        label: Prefix of commit messages and log lines.
+    """
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError):
+        return
+    widths = {
+        name: group[name].dtype.itemsize // 4
+        for name in seen.columns
+        if isinstance(group.get(name), zarr.Array) and group[name].dtype.kind == "U"
+    }
+    if not widths:
+        return
+    text = {name: seen[name].astype(str) for name in seen.columns}
+    for name, width in widths.items():
+        longest = int(text[name].str.len().max()) if len(seen) else 0
+        if longest > width:
+            multidim.widen(repo, name, np.dtype(f"<U{max(longest, NAME_WIDTH)}"), label)
+    cuts = {name: {v[:w] for v in text[name] if len(v) > w} for name, w in widths.items()}
+    session = repo.writable_session("main")
+    stored = xr.open_zarr(session.store, consolidated=False)
+    columns = {name: stored[name].values for name in {*key, *widths}}
+    repairs = []
+    for row in range(stored.sizes[stored[next(iter(widths))].dims[0]]):
+        cut = [name for name in widths if columns[name][row] in cuts[name]]
+        if not cut:
+            continue
+        match = np.ones(len(seen), dtype=bool)
+        for name in key:
+            value = columns[name][row]
+            if name in cut:
+                match &= text[name].str.startswith(value).to_numpy()
+            elif columns[name].dtype.kind in "OTU":
+                match &= (text[name] == str(value)).to_numpy()
+            else:
+                match &= _matches(seen[name], value)
+        for name in cut:
+            value = str(columns[name][row])
+            found = {v for v in text[name][match] if len(v) > len(value) and v.startswith(value)}
+            if len(found) == 1:
+                repairs.append((name, row, found.pop()))
+    if not repairs:
+        return
+    group = zarr.open_group(session.store, mode="a")
+    for name, row, value in repairs:
+        group[name][row] = value
+    session.commit(
+        f"{label}: restore {len(repairs)} station string(s) cut short",
+        rebase_with=icechunk.ConflictDetector(),
+    )
+    logger.info(f"{label}: restored station strings cut short: {sorted({v for *_, v in repairs})}")
 
 
 def append_point_observations(
@@ -355,9 +435,7 @@ class PointObservationProvider(BaseProvider):
         """
         desired = list(desired)
         windows = [self.partition_bounds(it) for it in desired]
-        covered = stored_windows(
-            self.get_icechunk_repo(), windows, append_dim=self.append_dim
-        )
+        covered = stored_windows(self.get_icechunk_repo(), windows, append_dim=self.append_dim)
         return [it for it, done in zip(desired, covered) if not done]
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:

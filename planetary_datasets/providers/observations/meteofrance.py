@@ -72,7 +72,11 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import download_one
 from planetary_datasets.common.store import STORE_READ_ERRORS
-from planetary_datasets.providers.observations._points import naive_utc, read_station_days
+from planetary_datasets.providers.observations._points import (
+    fit_station_strings,
+    naive_utc,
+    read_station_days,
+)
 
 ENDPOINT = "https://meteofrance.s3.sbg.io.cloud.ovh.net"
 HOURLY_PREFIX = "data/synchro_ftp/BASE/HOR/"
@@ -86,8 +90,6 @@ SETTLE_DAYS = 5
 EMPTY_SOURCE = "empty:"
 #: Seconds a bucket listing is reused for.
 LISTING_TTL = 6 * 3600
-#: Least width a fixed-width station string array is widened to, in characters.
-NAME_WIDTH = 64
 LICENSE = "Etalab Open Licence 2.0 (https://www.etalab.gouv.fr/licence-ouverte-open-licence)"
 
 FILE_RE = re.compile(
@@ -522,53 +524,6 @@ def _stored(repo: icechunk.Repository) -> Tuple[pd.DataFrame, int, bool]:
     return stations, int(group["time"].shape[0]), True
 
 
-def fit_station_names(repo: icechunk.Repository, seen: pd.DataFrame, label: str) -> None:
-    """Let fixed-width station string arrays hold ``seen``'s, and undo earlier cuts.
-
-    Stores first written before ``station_id`` and ``station_name`` were variable-length
-    hold them at the width of the first month's longest; a longer name appended later was
-    cut to it (``LONS - ECOLE NORMA``). Each such array is widened to hold every value in
-    ``seen`` (:func:`station_table`), and stored names that are exactly a cut of their
-    station's name in ``seen`` are restored.
-    """
-    try:
-        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError):
-        return
-    widths = {}
-    for name in ("station_id", "station_name"):
-        if name not in group or group[name].dtype.kind != "U":
-            continue
-        widths[name] = group[name].dtype.itemsize // 4
-        longest = int(seen[name].astype(str).str.len().max()) if len(seen) else 0
-        if longest > widths[name]:
-            multidim.widen(repo, name, np.dtype(f"<U{max(longest, NAME_WIDTH)}"), label)
-    if "station_name" not in widths:
-        return
-    width = widths["station_name"]
-    names = dict(zip(seen["station_id"].astype(str), seen["station_name"].astype(str)))
-    session = repo.writable_session("main")
-    group = zarr.open_group(session.store, mode="a")
-    array = group["station_name"]
-    cut = [
-        (row, names[sid])
-        for row, (sid, name) in enumerate(zip(group["station_id"][:].astype(str), array[:]))
-        if sid in names
-        and len(name) == width
-        and names[sid] != name
-        and names[sid].startswith(name)
-    ]
-    if not cut:
-        return
-    for row, name in cut:
-        array[row] = name
-    session.commit(
-        f"{label}: restore {len(cut)} station name(s) cut to {width} characters",
-        rebase_with=icechunk.ConflictDetector(),
-    )
-    logger.info(f"{label}: restored station names cut short: {sorted({n for _, n in cut})}")
-
-
 def settled(month: pd.Timestamp, now: pd.Timestamp | None = None) -> bool:
     """Whether ``month`` ended at least :data:`SETTLE_DAYS` ago."""
     now = naive_utc(pd.Timestamp.now(tz="UTC") if now is None else now)
@@ -680,7 +635,7 @@ class MeteoFranceHourlyProvider(BaseProvider):
                 logger.info(f"{self.name}: {month} has no rows; recorded as empty")
             return False
         frame = processed.to_dataframe().reset_index(drop=True)
-        fit_station_names(repo, station_table(frame), self.name)
+        fit_station_strings(repo, station_table(frame), ["station_id"], self.name)
         stations, start, exists = _stored(repo)
         return multidim.append_partition(
             repo, to_dataset(frame, stations, start, not exists), month, label=self.name
