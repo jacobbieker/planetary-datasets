@@ -435,7 +435,9 @@ class PointObservationProvider(BaseProvider):
         """
         desired = list(desired)
         windows = [self.partition_bounds(it) for it in desired]
-        covered = stored_windows(self.get_icechunk_repo(), windows, append_dim=self.append_dim)
+        covered = stored_windows(
+            self.get_icechunk_repo(), windows, append_dim=self.append_dim
+        )
         return [it for it, done in zip(desired, covered) if not done]
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
