@@ -15,8 +15,11 @@ Requests. A partition is one calendar month. For every dataset whose ``minTime``
 attributes, so no separate metadata request is needed. Each server gets at most
 :data:`HOST_CONCURRENCY` requests at once from a process, 429 and 5xx answers are retried
 after the server's ``Retry-After`` or an exponential backoff, and ERDDAP's "no matching
-results" (HTTP 404 with that text) is an empty answer, not an error. A dataset that still
-fails after every attempt is skipped with a warning; if more than
+results" (HTTP 404 with that text) is an empty answer, not an error. A request the server
+refuses as too large (HTTP 413) is split into two halves of its window, recursively down
+to :data:`MIN_SPLIT`; the halves are half-open like the month, so a row on a boundary is
+in exactly one piece, and a dataset's pieces are read back as one response. A dataset that
+still fails after every attempt is skipped with a warning; if more than
 :data:`MAX_FAILED_FRACTION` of a batch fails the batch raises, so an outage is retried
 rather than recorded as empty.
 
@@ -103,6 +106,8 @@ ATTEMPTS = 6
 BACKOFF = 5.0
 #: Longest wait honoured from a ``Retry-After`` header, seconds.
 MAX_RETRY_AFTER = 600.0
+#: Shortest window a request refused as too large (HTTP 413) is split down to.
+MIN_SPLIT = pd.Timedelta(1, "h")
 #: Share of a batch's datasets that may fail outright before the batch raises.
 MAX_FAILED_FRACTION = 0.1
 #: Seconds a server's ``allDatasets`` listing is reused before it is taken again.
@@ -139,6 +144,10 @@ _SLOTS_LOCK = threading.Lock()
 
 class ErddapRequestError(RuntimeError):
     """A tabledap request that failed after every attempt."""
+
+
+class ErddapTooLargeError(ErddapRequestError):
+    """The server refused a request as too large (HTTP 413, "Payload Too Large")."""
 
 
 def host_slots(url: str) -> threading.BoundedSemaphore:
@@ -193,6 +202,7 @@ def erddap_get(
         ``dest`` or the body, or None when the query matched nothing.
 
     Raises:
+        ErddapTooLargeError: The server refused the request as too large (HTTP 413).
         ErddapRequestError: Every attempt failed, or the server refused the request (any
             other 4xx).
     """
@@ -207,6 +217,8 @@ def erddap_get(
                 if response.status_code in RETRY_STATUSES:
                     last = f"HTTP {response.status_code}: {response.text[:200]!r}"
                     wait = retry_after(response, wait)
+                elif response.status_code == 413:
+                    raise ErddapTooLargeError(f"{url}: HTTP 413: {response.text[:300]!r}")
                 elif response.status_code != 200:
                     raise ErddapRequestError(
                         f"{url}: HTTP {response.status_code}: {response.text[:300]!r}"
@@ -358,6 +370,25 @@ def tabledap_url(
     )
 
 
+_WINDOW = re.compile(r"&time%3E=([^&]*)&time%3C([^&]*)")
+
+
+def window_of(url: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The ``[start, end)`` a :func:`tabledap_url` asks for."""
+    match = _WINDOW.search(url)
+    if match is None:
+        raise ValueError(f"no time window in {url}")
+    lo, hi = (naive_utc(pd.Timestamp(unquote(g))) for g in match.groups())
+    return lo, hi
+
+
+def with_window(url: str, start: pd.Timestamp, end: pd.Timestamp) -> str:
+    """``url`` asking for ``[start, end)`` instead of its own window."""
+    lo = quote(f"{naive_utc(start):%Y-%m-%dT%H:%M:%SZ}")
+    hi = quote(f"{naive_utc(end):%Y-%m-%dT%H:%M:%SZ}")
+    return _WINDOW.sub(lambda _: f"&time%3E={lo}&time%3C{hi}", url, count=1)
+
+
 def dataset_id_of(url: str) -> str:
     """The dataset id a :func:`tabledap_url` asks for."""
     path = urlsplit(url).path
@@ -373,14 +404,26 @@ def bucket_of(dataset_id: str, batches: int) -> int:
 # ---------------------------------------------------------------------- reading
 
 
-def open_response(path: str | pathlib.Path) -> xr.Dataset:
-    """A tabledap ``.nc`` answer, loaded, every variable a data variable on ``row``."""
-    with xr.open_dataset(path) as handle:
-        ds = handle.load()
-    ds = ds.reset_coords()
-    if "row" not in ds.dims and ds.dims:
-        ds = ds.rename({next(iter(ds.dims)): "row"})
-    return ds
+def open_response(paths: str | pathlib.Path | Sequence[str | pathlib.Path]) -> xr.Dataset:
+    """A tabledap ``.nc`` answer, loaded, every variable a data variable on ``row``.
+
+    Several paths are pieces of one dataset's window in time order (see
+    :meth:`ErddapTabledapProvider._download`); their rows are concatenated.
+    """
+    if isinstance(paths, (str, pathlib.Path)):
+        paths = [paths]
+    pieces = []
+    for path in paths:
+        with xr.open_dataset(path) as handle:
+            ds = handle.load()
+        ds = ds.reset_coords()
+        if "row" not in ds.dims and ds.dims:
+            ds = ds.rename({next(iter(ds.dims)): "row"})
+        pieces.append(ds)
+    if len(pieces) == 1:
+        return pieces[0]
+    return xr.concat(pieces, dim="row", data_vars="minimal", coords="minimal",
+                     compat="override", join="outer", combine_attrs="override")  # fmt: skip
 
 
 def _attr(ds: xr.Dataset, name: str, key: str) -> str:
@@ -811,24 +854,57 @@ class ErddapTabledapProvider(BaseProvider):
         ]
         return urls or [EMPTY_SOURCE]
 
-    def _download(self, url: str, temp_dir: pathlib.Path) -> tuple[str, pathlib.Path | None]:
+    def _download(self, url: str, temp_dir: pathlib.Path) -> tuple[str, List[pathlib.Path]]:
+        """One dataset's window as files in time order; none if it has no rows.
+
+        A request refused as too large is split in two halves of its window, recursively
+        down to :data:`MIN_SPLIT`. The halves are half-open, ``[start, mid)`` and
+        ``[mid, end)``, so every row is in exactly one piece.
+
+        Raises:
+            ErddapRequestError: A request failed, or a piece of :data:`MIN_SPLIT` or
+                less was still too large.
+        """
         dataset_id = dataset_id_of(url)
-        dest = temp_dir / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', dataset_id)}.nc"
-        return dataset_id, erddap_get(url, dest, timeout=self.request_timeout)
+        stem = re.sub(r"[^A-Za-z0-9_.-]", "_", dataset_id)
+        paths: List[pathlib.Path] = []
+
+        def get(piece: str, start: pd.Timestamp, end: pd.Timestamp, tag: str) -> None:
+            try:
+                path = erddap_get(piece, temp_dir / f"{stem}{tag}.nc", timeout=self.request_timeout)
+            except ErddapTooLargeError:
+                if end - start <= MIN_SPLIT:
+                    raise
+                mid = (start + (end - start) / 2).floor("s")
+                logger.info(f"{self.name}: {dataset_id} {start} to {end} too large; split")
+                get(with_window(piece, start, mid), start, mid, f"{tag}@0")
+                get(with_window(piece, mid, end), mid, end, f"{tag}@1")
+                return
+            if path is not None:
+                paths.append(path)
+
+        try:
+            get(url, *window_of(url), "")
+        except ErddapRequestError:
+            for path in paths:
+                path.unlink(missing_ok=True)
+            raise
+        return dataset_id, paths
 
     def download_all(
         self, urls: Sequence[str], temp_dir: pathlib.Path
-    ) -> List[tuple[str, pathlib.Path]]:
+    ) -> List[tuple[str, List[pathlib.Path]]]:
         """Request every URL, at most :data:`HOST_CONCURRENCY` per server at once.
 
         Returns:
-            ``(dataset_id, path)`` for each dataset that has rows in the window.
+            ``(dataset_id, paths)`` for each dataset that has rows in the window: one
+            file, or the pieces of a request split for being too large, in time order.
 
         Raises:
             ErddapRequestError: More than :data:`MAX_FAILED_FRACTION` of them failed.
         """
         urls = [u for u in urls if u != EMPTY_SOURCE]
-        done: List[tuple[str, pathlib.Path]] = []
+        done: List[tuple[str, List[pathlib.Path]]] = []
         failed: List[str] = []
 
         def one(url: str):
@@ -841,8 +917,8 @@ class ErddapTabledapProvider(BaseProvider):
 
         with ThreadPoolExecutor(max(1, self.workers)) as pool:
             for result in pool.map(one, urls):
-                if result is not None and result[1] is not None:
-                    done.append((result[0], result[1]))
+                if result is not None and result[1]:
+                    done.append(result)
         if failed and len(failed) > MAX_FAILED_FRACTION * len(urls):
             raise ErddapRequestError(
                 f"{self.name}: {len(failed)} of {len(urls)} request(s) failed: {failed[:10]}"
@@ -851,9 +927,9 @@ class ErddapTabledapProvider(BaseProvider):
             logger.warning(f"{self.name}: skipped {len(failed)} failed dataset(s): {failed}")
         return done
 
-    def read_one(self, dataset_id: str, path: pathlib.Path):
+    def read_one(self, dataset_id: str, paths: Sequence[pathlib.Path]):
         """One response, as :func:`to_long` makes it, with its dataset record."""
-        ds = open_response(path)
+        ds = open_response(paths)
         rows, series = to_long(ds, dataset_id, self.exclude_variables)
         return rows, series, dataset_record(ds, dataset_id, self.dataset_attrs)
 
@@ -874,14 +950,15 @@ class ErddapTabledapProvider(BaseProvider):
         start = month_start(it)
         end = start + pd.offsets.MonthBegin(1)
         rows, series, records = [], [], []
-        for dataset_id, path in self.download_all(input_files, temp_dir):
+        for dataset_id, paths in self.download_all(input_files, temp_dir):
             try:
-                r, s, record = self.read_one(dataset_id, path)
+                r, s, record = self.read_one(dataset_id, paths)
             except (OSError, ValueError, KeyError) as exc:
                 logger.warning(f"{self.name}: skipped unreadable {dataset_id}: {exc}")
                 continue
             finally:
-                path.unlink(missing_ok=True)
+                for path in paths:
+                    path.unlink(missing_ok=True)
             if r.empty:
                 continue
             times = r["time"].to_numpy("datetime64[ns]")
@@ -1069,9 +1146,9 @@ class ErddapProfileProvider(ErddapTabledapProvider):
         """Every variable: a dataset lacking one of the listed ones would refuse the query."""
         return None
 
-    def read_one(self, dataset_id: str, path: pathlib.Path):
+    def read_one(self, dataset_id: str, paths: Sequence[pathlib.Path]):
         """One response as profile rows and level rows, with its dataset record."""
-        ds = open_response(path)
+        ds = open_response(paths)
         return (*to_profiles(ds, self.profile_variables, self.level_variables),
                 dataset_record(ds, dataset_id, self.dataset_attrs))  # fmt: skip
 
@@ -1087,14 +1164,15 @@ class ErddapProfileProvider(ErddapTabledapProvider):
         start = month_start(it)
         end = start + pd.offsets.MonthBegin(1)
         profiles, levels, records = [], [], []
-        for dataset_id, path in self.download_all(input_files, temp_dir):
+        for dataset_id, paths in self.download_all(input_files, temp_dir):
             try:
-                p, lv, record = self.read_one(dataset_id, path)
+                p, lv, record = self.read_one(dataset_id, paths)
             except (OSError, ValueError, KeyError) as exc:
                 logger.warning(f"{self.name}: skipped unreadable {dataset_id}: {exc}")
                 continue
             finally:
-                path.unlink(missing_ok=True)
+                for path in paths:
+                    path.unlink(missing_ok=True)
             times = p["time"].to_numpy("datetime64[ns]")
             inside = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
             if not inside.any():
@@ -1396,6 +1474,7 @@ __all__ = [
     "ErddapProfileProvider",
     "ErddapRequestError",
     "ErddapTabledapProvider",
+    "ErddapTooLargeError",
     "bucket_of",
     "erddap_get",
     "list_datasets",
