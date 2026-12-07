@@ -85,8 +85,9 @@ FAMILIES = {
 #: of events, so it goes six hours at a time.
 BLOCK_HOURS = {"DMW": 24, "DMWV": 24, "GLM": 6}
 #: The source's per-file list dimensions, and what they are called here. The second
-#: half are the MTG Lightning Imager's (:mod:`planetary_datasets.providers.eumetsat.mtg_li`),
-#: which no GOES file has; that module copies its files with the functions here.
+#: half are the MTG Lightning Imager's (:mod:`planetary_datasets.providers.eumetsat.mtg_li`)
+#: and the Lightning Imaging Sensor's (:mod:`planetary_datasets.providers.polar.lis`),
+#: which no GOES file has; those modules copy their files with the functions here.
 RAGGED = {
     "nMeasures": "wind",
     "number_of_events": "event",
@@ -98,6 +99,11 @@ RAGGED = {
     "truncated_flash": "truncated_flash",
     "pixels": "pixel",
     "accumulations": "accumulation",
+    "event_dim": "event",
+    "group_dim": "group",
+    "flash_dim": "flash",
+    "area_dim": "area",
+    "viewtime_dim": "viewtime",
 }
 FILE_DIM = "file"
 RENAMES = {"lat": "latitude", "lon": "longitude", "DQF": "data_quality_flag"}
