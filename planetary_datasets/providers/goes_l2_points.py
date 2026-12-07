@@ -84,12 +84,20 @@ FAMILIES = {
 #: Hours per partition: a day of winds is small; a day of lightning is tens of millions
 #: of events, so it goes six hours at a time.
 BLOCK_HOURS = {"DMW": 24, "DMWV": 24, "GLM": 6}
-#: The source's per-file list dimensions, and what they are called here.
+#: The source's per-file list dimensions, and what they are called here. The second
+#: half are the MTG Lightning Imager's (:mod:`planetary_datasets.providers.eumetsat.mtg_li`),
+#: which no GOES file has; that module copies its files with the functions here.
 RAGGED = {
     "nMeasures": "wind",
     "number_of_events": "event",
     "number_of_groups": "group",
     "number_of_flashes": "flash",
+    "events": "event",
+    "groups": "group",
+    "flashes": "flash",
+    "truncated_flash": "truncated_flash",
+    "pixels": "pixel",
+    "accumulations": "accumulation",
 }
 FILE_DIM = "file"
 RENAMES = {"lat": "latitude", "lon": "longitude", "DQF": "data_quality_flag"}
@@ -341,6 +349,11 @@ def combine(files: Sequence[dict], first_file: int) -> xr.Dataset:
 def ensure_root(repo: icechunk.Repository, satellite: int) -> None:
     """Create the root group once, before any product group, so group writers never meet."""
     attrs = {k: v.replace("{NN}", str(satellite)) for k, v in ROOT_ATTRS.items()}
+    ensure_root_attrs(repo, attrs, "goes l2 points")
+
+
+def ensure_root_attrs(repo: icechunk.Repository, attrs: dict, label: str) -> None:
+    """Give the root group ``attrs`` (creating it) unless it has them already."""
     for attempt in range(1, 6):
         try:
             root = zarr.open_group(repo.readonly_session("main").store, mode="r")
@@ -351,7 +364,7 @@ def ensure_root(repo: icechunk.Repository, satellite: int) -> None:
         session = repo.writable_session("main")
         zarr.open_group(session.store, mode="a").attrs.update(attrs)
         try:
-            session.commit("goes l2 points: root group", rebase_with=icechunk.ConflictDetector())
+            session.commit(f"{label}: root group", rebase_with=icechunk.ConflictDetector())
             return
         except (icechunk.ConflictError, icechunk.RebaseFailedError):
             if attempt == 5:
@@ -458,17 +471,20 @@ def _collect(futures: dict, results: dict) -> list:
     return lost
 
 
-def _parse(bodies: Sequence[tuple[str, bytes]]) -> list:
-    """:func:`_read_safely` over ``bodies``, in worker processes for more than a few.
+def _parse(bodies: Sequence[tuple[str, bytes]], read=None) -> list:
+    """``read`` over ``bodies``, in worker processes for more than a few.
+
+    ``read`` defaults to :func:`_read_safely`; it must be a module-level function, so
+    workers can import it.
 
     When a worker dies the pool breaks and the jobs it held are lost. They are parsed
     again on a fresh pool while each round loses fewer, then one file per process, so a
     file that crashes the reader is isolated and comes back as :data:`CRASHED` instead
     of failing the partition.
     """
+    read = read or _read_safely
     if len(bodies) <= PARSE_CHUNK:
-        return [_read_safely(item) for item in bodies]
-    read = _read_safely
+        return [read(item) for item in bodies]
     results: dict[int, object] = {}
     pending = [
         list(range(i, min(i + PARSE_CHUNK, len(bodies))))
@@ -597,13 +613,21 @@ def packing_runs(parsed: Sequence[dict]) -> list[list[dict]]:
 
 
 def write_partition(
-    repo: icechunk.Repository, group: str, partition: str, bodies: Sequence[tuple[str, bytes]]
+    repo: icechunk.Repository,
+    group: str,
+    partition: str,
+    bodies: Sequence[tuple[str, bytes]],
+    read=None,
 ) -> int:
     """Copy one partition's files into ``group``, or the generation of it they are packed
-    like; one commit. Returns files written."""
+    like; one commit. Returns files written.
+
+    ``read`` parses one ``(key, body)`` as :func:`_read_safely` does (the default); see
+    :func:`_parse`.
+    """
     parsed = []
     crashed = []
-    for key, result in zip((k for k, _ in bodies), _parse(bodies)):
+    for key, result in zip((k for k, _ in bodies), _parse(bodies, read)):
         if result == CRASHED:
             crashed.append(key)
             logger.warning(f"{group}: {key}: {result}; left out")

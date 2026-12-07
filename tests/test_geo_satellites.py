@@ -378,6 +378,7 @@ def test_definitions_build_from_the_assets():
         "mtg_hub_upload",
         "mtg_irs_l1",
         "mtg_irs_l1_lac4_hourly",
+        "mtg_li_l2",
         "eumetsat_iodc_lrv",
     }
 

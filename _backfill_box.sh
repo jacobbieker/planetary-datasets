@@ -165,6 +165,9 @@ declare -A LANES=(
   # the MetOp-SG lanes share that allowance.
   [mtg_irs_l1]="_backfill_mtg_irs.py mtg_irs_l1 --follow --threads 32 --downloads 8"
   [mtg_irs_l1_lac4_hourly]="_backfill_mtg_irs.py mtg_irs_l1_lac4_hourly --follow --threads 12 --downloads 8"
+  # MTG Lightning Imager L2, six products into bkr/geo/mtg_li_l2.icechunk: 2 downloads per
+  # product, 12 connections in all, inside the same Data Store allowance.
+  [mtg_li_l2]="-m planetary_datasets.providers.eumetsat.mtg_li --follow --downloads 2"
   # GMGSI and GEOS-CF v2 are near-realtime: once caught up, a pass every two hours.
   [gmgsi_v3]="_backfill_gmgsi.py --follow --period 7200"
   [geos_v2]="_backfill_lanes.py geos_v2 --threads 8 --pause 7200"
@@ -261,6 +264,7 @@ declare -A LANE_ENV=(
   [goes18_l2_meso]="MALLOC_ARENA_MAX=4" [goes19_l2_meso]="MALLOC_ARENA_MAX=4"
   # ~180 threads: two hours in 1370 s at a 4.94 GB peak, against 1445 s and 5.65 GB.
   [mtg_irs_l1]="MALLOC_ARENA_MAX=4"
+  [mtg_li_l2]="MALLOC_ARENA_MAX=4"
 )
 
 # Jobs with launchers of their own, which do their own restarting: the MARS archive (stops

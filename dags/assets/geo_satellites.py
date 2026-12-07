@@ -12,6 +12,9 @@ Four archives, four shapes of work:
 * **MTG IRS** L1 spectral soundings are pulled from the same Data Store and written to
   Icechunk stores under ``bkr/geo`` by the providers in
   :mod:`planetary_datasets.providers.eumetsat.mtg_irs`, one store per collection.
+* **MTG LI** Level 2 lightning products come from the same Data Store, a day at a time,
+  into one store with a group per product
+  (:mod:`planetary_datasets.providers.eumetsat.mtg_li`).
 * **MSG RSS (IODC)** is produced by the ``sat-etl`` container, which this
   module only drives through Dagster Pipes.
 
@@ -41,7 +44,7 @@ from loguru import logger
 
 from planetary_datasets.config import get_config
 from planetary_datasets.providers.eumetsat import mtg as mtg_provider
-from planetary_datasets.providers.eumetsat import mtg_irs
+from planetary_datasets.providers.eumetsat import mtg_irs, mtg_li
 from planetary_datasets.providers.virtualized import gk2a_ami_fd, himawari_isatss
 
 # =============================================================================
@@ -327,6 +330,40 @@ mtg_irs_l1_lac4_hourly_asset = _mtg_irs_asset(mtg_irs.MtgIrsL1Lac4HourlyProvider
 
 
 # =============================================================================
+# MTG Lightning Imager L2 (EUMETSAT Data Store -> bkr/geo/mtg_li_l2.icechunk)
+# =============================================================================
+mtg_li_partitions = dg.DailyPartitionsDefinition(
+    start_date=mtg_li.ARCHIVE_START.strftime("%Y-%m-%d"), end_offset=-1
+)
+
+
+@dg.asset(
+    name="mtg_li_l2",
+    description=(mtg_li.__doc__ or "").split("\n")[0],
+    metadata={
+        "source": dg.MetadataValue.text("eumetsat-datastore"),
+        "collections": dg.MetadataValue.text(", ".join(c for c, _ in mtg_li.PRODUCTS.values())),
+        "store": dg.MetadataValue.text(mtg_li.STORE_PREFIX),
+    },
+    partitions_def=mtg_li_partitions,
+    # One writer for the store: its own pool, also kept by the box lane.
+    tags={**_LONG_RUNNING, "dagster/concurrency_key": "mtg-li-l2"},
+    retry_policy=dg.RetryPolicy(max_retries=2, delay=300),
+)
+def mtg_li_l2_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
+    """Copy one day of every LI product; partitions already stored are skipped."""
+    start = pd.Timestamp(context.partition_time_window.start).tz_localize(None).to_pydatetime()
+    files = mtg_li.run(list(mtg_li.PRODUCTS), get_config(), start, start + dt.timedelta(days=1))
+    return dg.MaterializeResult(
+        metadata={
+            "store": dg.MetadataValue.text(mtg_li.STORE_PREFIX),
+            "day": dg.MetadataValue.text(f"{start:%Y-%m-%d}"),
+            "files": dg.MetadataValue.int(files),
+        }
+    )
+
+
+# =============================================================================
 # MSG SEVIRI Rapid Scan Service, Indian Ocean (EUMETSAT, via the sat-etl image)
 # =============================================================================
 #: Where the sat-etl container writes, inside the container.
@@ -377,5 +414,6 @@ ASSETS = [
     mtg_hub_upload_asset,
     mtg_irs_l1_asset,
     mtg_irs_l1_lac4_hourly_asset,
+    mtg_li_l2_asset,
     eumetsat_iodc_lrv_asset,
 ]
