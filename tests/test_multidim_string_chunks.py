@@ -93,3 +93,19 @@ def test_an_interrupted_rechunk_is_finished(repo):
     assert sorted(stored.array_keys()) == ["station", "value"]
     ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
     assert list(ds["station"].values) == [f"s{i}" for i in range(7)]
+
+
+def test_rechunk_reads_through_a_handle_with_a_large_cache(repo, monkeypatch):
+    """Regression: ``reopen`` kept the 2 million reference cache, so ICOADS crawled."""
+    opened = []
+    real_open = icechunk.Repository.open
+
+    def spy(storage, config=None, **kwargs):
+        opened.append(config.caching.num_chunk_refs)
+        return real_open(storage, config=config, **kwargs)
+
+    monkeypatch.setattr(icechunk.Repository, "open", spy)
+    monkeypatch.setattr(multidim, "RECHUNK_MIN_CHUNKS", 3)
+    tiny_chunked_store(repo, 5)
+    assert append_partition(repo, rows(2, start=5), "p1")
+    assert opened == [multidim.RECHUNK_CACHED_CHUNK_REFS]

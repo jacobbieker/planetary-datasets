@@ -449,10 +449,13 @@ def rechunk(
     its place in a session of its own; a rechunk interrupted between the two commits is
     finished by the next call.
     """
-    repo = repo.reopen(
+    # A handle of its own: ``reopen`` reports the new cache size but keeps reading through
+    # the old cache (1,000 ICOADS rows took 187 s through it, 2.3 s through this).
+    repo = icechunk.Repository.open(
+        repo.storage,
         config=icechunk.RepositoryConfig(
             caching=icechunk.CachingConfig(num_chunk_refs=RECHUNK_CACHED_CHUNK_REFS)
-        )
+        ),
     )
     copy = name + RECHUNKING
     path = group
