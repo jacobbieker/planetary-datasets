@@ -130,3 +130,37 @@ def test_days_are_written_once_and_gaps_ledgered(local_config):
 def test_the_lane_rejects_an_unknown_mission():
     with pytest.raises(SystemExit):
         lis.main(["--missions", "otd"])
+
+
+class ExpiringS3:
+    """Earthdata credentials that change between calls, as GHRC's hourly ones do."""
+
+    def __init__(self, files):
+        self.calls = 0
+        self.files = files
+
+    def filesystem(self):
+        self.calls += 1
+        return FakeFs(self.files)
+
+
+def test_each_day_reads_on_current_credentials(local_config, monkeypatch):
+    files = {
+        ISS_KEY.format("20170301", "011617"): orbit_body(762484587.0, 2, 3),
+        ISS_KEY.format("20170302", "011617"): orbit_body(762570987.0, 1, 1),
+    }
+    s3 = ExpiringS3(files)
+    monkeypatch.setattr(lis, "EarthdataS3", lambda daac, config: s3)
+    assert lis.run_mission("iss_lis", local_config, end=dt.date(2017, 3, 2)) == 2
+    assert s3.calls == 3  # the listing, then one per day written
+
+
+def test_a_refused_read_ends_the_pass(local_config):
+    class Refusing(FakeFs):
+        def cat_file(self, key):
+            raise PermissionError("The provided token has expired.")
+
+    fs = Refusing({ISS_KEY.format(d, "011617"): b"" for d in ("20170301", "20170302")})
+    with pytest.raises(PermissionError):
+        lis.run_mission("iss_lis", local_config, end=dt.date(2017, 3, 2), fs=fs)
+    assert fs.read == []
