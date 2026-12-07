@@ -108,7 +108,8 @@ def test_daily_v1_has_no_aqi_or_position():
     rows = parse_daily(b"01/01/14|000010102|St. John's|OZONE-8HR|PPB|35|8|Newfoundland DEC\n")
     assert rows["date_local"].iloc[0] == pd.Timestamp("2014-01-01")
     assert rows["averaging_period_hours"].iloc[0] == 8
-    assert np.isnan(rows["aqi"].iloc[0]) and rows["aqi_category"].iloc[0] == -1
+    assert np.isnan(rows["aqi"].iloc[0])
+    assert rows["aqi_category"].iloc[0] == -1
     assert np.isnan(rows["latitude"].iloc[0])
 
 
@@ -177,10 +178,12 @@ def test_a_day_is_written_to_both_groups_once(local_config, archive):
     # Local midnight of a UTC-8 site, from its hourly offset, is 08Z.
     assert rafael["time"].values == np.datetime64("2024-07-01T08:00", "ns")
     assert str(rafael["gmt_offset_source"].values) == "hourly"
-    assert float(rafael["aqi"]) == 29.0 and int(rafael["aqi_category"]) == 0
+    assert float(rafael["aqi"]) == 29.0
+    assert int(rafael["aqi_category"]) == 0
     assert str(rafael["location_source"].values) == "daily"
     johns = daily.isel(observation=rows["000010102"])
-    assert np.isnan(float(johns["aqi"])) and int(johns["aqi_category"]) == -1
+    assert np.isnan(float(johns["aqi"]))
+    assert int(johns["aqi_category"]) == -1
     assert johns["time"].values == np.datetime64("2024-07-01T03:30", "ns")
 
 

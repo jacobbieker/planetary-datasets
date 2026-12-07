@@ -72,15 +72,20 @@ import icechunk
 import numpy as np
 import pandas as pd
 import xarray as xr
-import zarr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import download_one, read_bytes
-from planetary_datasets.common.store import STORE_READ_ERRORS
 from planetary_datasets.memory import memory_guard
 from planetary_datasets.providers.observations._points import naive_utc
+from planetary_datasets.providers.observations._series import (
+    describe,
+    join_keys,
+    open_series,
+    series_dataset,
+    stored_series,
+)
 
 BASE_URL = "https://aqs.epa.gov/aqsweb/airdata"
 FILE_LIST_URL = f"{BASE_URL}/file_list.csv"
@@ -475,14 +480,7 @@ def gmt_offsets(
 
 def series_keys(rows: pd.DataFrame) -> pd.Series:
     """The :data:`SERIES_KEY` columns of each row, joined into one string by ``|``."""
-    parts = [
-        rows[name].map(repr) if name in ("latitude", "longitude") else rows[name].astype(str)
-        for name in SERIES_KEY
-    ]
-    key = parts[0]
-    for part in parts[1:]:
-        key = key + "|" + part
-    return key
+    return join_keys(rows, SERIES_KEY)
 
 
 def series_table(rows: pd.DataFrame, sites: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
@@ -538,53 +536,21 @@ def to_dataset(
         Variables on ``observation``, on ``series`` (series new to the group only) and on
         ``day``.
     """
-    known = pd.Index(stored_keys)
     table, codes = series_table(rows, sites)
-    new = table[~table["series_key"].isin(known)]
-    index = known.append(pd.Index(new["series_key"]))
-    if not index.is_unique:
-        raise ValueError(f"epa_aqs: duplicate series keys in the {group} series table")
-    series_index = index.get_indexer(table["series_key"]).astype("int32")[codes]
-    days = rows["time"].dt.floor("D").to_numpy("datetime64[ns]")
-    times = rows["time"].to_numpy("datetime64[ns]")
-    order = np.lexsort((times, series_index, days))
-    days = days[order]
-    day_dates, day_first, day_counts = np.unique(days, return_index=True, return_counts=True)
-    obs = "observation"
-    data = {
-        "time": (obs, times[order]),
-        "series_index": (obs, series_index[order]),
-    }
-    for name in OBS_COLUMNS[group]:
-        column = rows[name]
-        if column.dtype.kind in "fiuM":
-            data[name] = (obs, column.to_numpy()[order])
-        else:
-            data[name] = (obs, column.astype(str).to_numpy(object)[order])
-    for name in SERIES_COLUMNS:
-        data[name] = ("series", new[name].to_numpy())
-    data["day_date"] = ("day", day_dates)
-    data["day_start"] = ("day", (start + day_first).astype("int64"))
-    data["day_count"] = ("day", day_counts.astype("int64"))
-    ds = xr.Dataset(data)
+    ds = series_dataset(
+        rows,
+        table,
+        codes,
+        stored_keys,
+        start,
+        OBS_COLUMNS[group],
+        SERIES_COLUMNS,
+        f"epa_aqs {group}",
+    )
     if first_write:
         ds.attrs.update(STORE_ATTRS)
         ds.attrs["group"] = group
-    for name, attrs in DESCRIPTIONS.items():
-        if name in ds:
-            ds[name].attrs.update(attrs)
-    return ds
-
-
-def _stored(repo: icechunk.Repository, group: str) -> tuple[np.ndarray, int, bool]:
-    """The group's ``series_key``, its length on ``observation`` and whether it exists."""
-    try:
-        node = zarr.open_group(repo.readonly_session("main").store, path=group, mode="r")
-    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError):
-        return np.array([], dtype=object), 0, False
-    if "series_key" not in node:
-        return np.array([], dtype=object), 0, False
-    return np.asarray(node["series_key"][:], dtype=object), int(node["time"].shape[0]), True
+    return describe(ds, DESCRIPTIONS)
 
 
 class EPAAQSProvider(BaseProvider):
@@ -679,7 +645,7 @@ class EPAAQSProvider(BaseProvider):
         started = time.monotonic()
         with memory_guard(what=f"{self.name} {name}"):
             rows = to_rows(read_csv(path, group), group, self.sites())
-        stored_keys, start, exists = _stored(repo, group)
+        stored_keys, start, exists = stored_series(repo, group)
         ds = to_dataset(rows, group, self.sites(), stored_keys, start, not exists)
         del rows
         written = multidim.append_partition(
@@ -740,37 +706,20 @@ def open_epa_aqs(
         from planetary_datasets.config import get_config
 
         repo = get_config().icechunk_repo(STORE_PREFIX)
-    start, end = naive_utc(pd.Timestamp(start)), naive_utc(pd.Timestamp(end))
-    session = repo.readonly_session("main")
-    node = zarr.open_group(session.store, path=group, mode="r")
-    store = xr.open_zarr(session.store, group=group, consolidated=False)
-    days = store["day_date"].values
-    wanted = (days >= np.datetime64(start.floor("D"), "ns")) & (days < np.datetime64(end, "ns"))
-    first = np.asarray(node["day_start"][:])[wanted]
-    count = np.asarray(node["day_count"][:])[wanted]
-    rows = np.concatenate(
-        [np.arange(a, a + n, dtype="int64") for a, n in zip(first, count)]
-        or [np.array([], "int64")]
-    )
-    obs = store[["time", "series_index", *OBS_COLUMNS[group]]]
-    obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
-    times = obs["time"].values
-    keep = (times >= np.datetime64(start, "ns")) & (times < np.datetime64(end, "ns"))
-    series = store[[c for c in SERIES_COLUMNS if c != "series_key"]].load()
-    index = obs["series_index"].values.astype("int64")
+    select = {}
     if parameter is not None:
         codes = [parameter] if isinstance(parameter, (int, np.integer)) else list(parameter)
-        keep &= np.isin(series["parameter_code"].values[index], codes)
-    if bbox is not None:
-        west, south, east, north = bbox
-        lat, lon = series["latitude"].values[index], series["longitude"].values[index]
-        keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
-    obs = obs.isel(observation=np.flatnonzero(keep))
-    attrs = series.isel(series=obs["series_index"].values.astype("int64")).rename(
-        series="observation"
+        select["parameter_code"] = codes
+    return open_series(
+        repo,
+        group,
+        start,
+        end,
+        OBS_COLUMNS[group],
+        [c for c in SERIES_COLUMNS if c != "series_key"],
+        select=select,
+        bbox=bbox,
     )
-    out = xr.merge([obs.drop_vars("series_index"), attrs], combine_attrs="override")
-    return out.isel(observation=np.argsort(out["time"].values, kind="stable"))
 
 
 __all__ = [
