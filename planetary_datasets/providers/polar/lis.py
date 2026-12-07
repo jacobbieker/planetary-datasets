@@ -208,15 +208,22 @@ def run_mission(
     """Write every day of ``group`` in ``[start, end]`` not yet stored. Returns files written.
 
     A day the archive has no orbit for is ledgered once the group exists. A day that fails
-    is logged and left for the next pass.
+    is logged and left for the next pass; a refused read (credentials) ends the pass.
+
+    ``fs`` stands in for the bucket (tests); otherwise each day reads through a filesystem
+    on GHRC's current credentials, which last an hour.
     """
     mission = MISSIONS[group]
     start, end = max(start or mission.first, mission.first), min(end or mission.last, mission.last)
-    fs = fs or EarthdataS3("ghrc", config).filesystem()
+    s3 = None if fs is not None else EarthdataS3("ghrc", config)
+
+    def bucket():
+        return fs if s3 is None else s3.filesystem()
+
     repo = open_repo(config)
     points.ensure_root_attrs(repo, ROOT_ATTRS, "lis")
     done = points.written_partitions(repo, group)
-    files = orbit_files(fs, mission)
+    files = orbit_files(bucket(), mission)
     logger.info(
         f"lis {group}: {sum(map(len, files.values()))} orbit files over {len(files)} days; "
         f"{len(done)} days stored"
@@ -235,10 +242,14 @@ def run_mission(
                     done.add(label)
                 logger.info(f"lis {group} {label}: no orbits")
             else:
-                bodies = download(fs, keys)
+                bodies = download(bucket(), keys)
                 total += points.write_partition(repo, group, label, bodies, read=read_safely)
                 done.add(label)
                 logger.info(f"lis {group} {label}: {len(keys)} orbit(s)")
+        except PermissionError:
+            # Every later day would be refused too; stop rather than log each one.
+            logger.error(f"lis {group} {label}: the bucket refused the read; ending the pass")
+            raise
         except Exception as exc:  # noqa: BLE001 - one bad day must not stop the rest
             logger.exception(f"lis {group} {label}: {type(exc).__name__}: {exc}")
         day += dt.timedelta(days=1)
