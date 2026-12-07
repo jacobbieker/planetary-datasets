@@ -40,7 +40,11 @@ def tiny_chunked_store(repo, n: int) -> None:
 
 
 def test_a_one_row_first_partition_does_not_set_the_string_chunk(repo):
-    """A store created from one row chunks its strings like any other column."""
+    """Regression: one-row string chunks broke ICOADS's commits.
+
+    Its first month had one report, so its strings took 124 million one-row chunks and a
+    commit outgrew icechunk's 2 GiB manifest limit.
+    """
     append_partition(repo, rows(1), "p0")
     assert group(repo)["station"].chunks == (multidim._string_rows(),)
 
