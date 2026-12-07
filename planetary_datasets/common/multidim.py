@@ -47,6 +47,14 @@ LEDGER_ATTR = "partitions_written"
 
 #: Target uncompressed bytes per chunk along a growing dimension.
 CHUNK_BYTES = 4 * 2**20
+#: A string array with more chunks than this, each well under a full chunk's rows, is
+#: rechunked before the next append: one row per chunk (the first partition's length, as
+#: xarray chose before) put 124 million chunks into ICOADS, more than a commit can hold.
+RECHUNK_MIN_CHUNKS = 1000
+#: Chunk references cached while :func:`rechunk` reads: ICOADS keeps 10.6 million in one
+#: manifest, and with the usual 2 million each read loaded it again (65,536 rows took over
+#: 15 minutes; with this, 524,288 took 100 s in 2 GB).
+RECHUNK_CACHED_CHUNK_REFS = 50_000_000
 #: zstd level. Still lossless; level 9 compressed an EarthCARE frame 5% smaller than this
 #: but took 15 times as long (151 s against 10 s), which no backfill can afford.
 CLEVEL = 5
@@ -91,6 +99,9 @@ def _encoding(ds: xr.Dataset, fixed: set[str]) -> dict:
     for name, variable in ds.variables.items():
         if variable.dtype.kind in "OUS":
             encoding.pop(name, None)
+            if variable.ndim and variable.dims[0] not in fixed:
+                # Otherwise xarray makes the first partition's length the chunk.
+                encoding[name] = {"chunks": (_chunk_rows(variable), *variable.shape[1:])}
             continue
         entry = encoding.setdefault(name, {})
         if "_FillValue" in variable.attrs:
@@ -411,6 +422,75 @@ def _append(
 
 #: Suffix of an array's wider copy while :func:`widen` replaces it.
 WIDENING = ".__widening"
+#: Suffix of an array's rechunked copy while :func:`rechunk` replaces it.
+RECHUNKING = ".__rechunking"
+
+
+def _string_rows() -> int:
+    """Rows per chunk for a 1-d string array (8 bytes a row, as an object array)."""
+    return _chunk_rows(xr.Variable(("row",), np.empty(0, dtype=object)))
+
+
+def _needs_rechunk(array: zarr.Array, fixed: set[str]) -> bool:
+    """Whether ``array`` holds strings along a growing dimension in too many small chunks."""
+    dims = _array_dims(array)
+    if array.dtype.kind not in "OUST" or not dims or dims[0] in fixed:
+        return False
+    chunks = -(-array.shape[0] // array.chunks[0])
+    return chunks > RECHUNK_MIN_CHUNKS and array.chunks[0] < _string_rows() // 16
+
+
+def rechunk(
+    repo: icechunk.Repository, name: str, rows: int, label: str = "store", group: str | None = None
+) -> None:
+    """Rewrite array ``name`` with ``rows`` rows per chunk, values unchanged.
+
+    Like :func:`widen`: the array is copied, the original removed and the copy moved into
+    its place in a session of its own; a rechunk interrupted between the two commits is
+    finished by the next call.
+    """
+    repo = repo.reopen(
+        config=icechunk.RepositoryConfig(
+            caching=icechunk.CachingConfig(num_chunk_refs=RECHUNK_CACHED_CHUNK_REFS)
+        )
+    )
+    copy = name + RECHUNKING
+    path = group
+    prefix = f"/{path}/" if path else "/"
+    group = _open(repo.readonly_session("main").store, path, "r")
+    if name in group:
+        session = repo.writable_session("main")
+        group = _open(session.store, path, "a")
+        old = group[name]
+        new = group.create_array(
+            copy,
+            shape=old.shape,
+            chunks=(rows, *old.chunks[1:]),
+            dtype=old.dtype,
+            serializer=old.serializer,
+            compressors=old.compressors,
+            filters=old.filters,
+            fill_value=old.fill_value,
+            dimension_names=old.metadata.dimension_names,
+            attributes=dict(old.attrs),
+        )
+        for start in range(0, old.shape[0], rows):
+            new[start : start + rows] = old[start : start + rows]
+            logger.debug(
+                f"{label}: rechunk {name}: {min(start + rows, old.shape[0])}/{old.shape[0]}"
+            )
+        del group[name]
+        session.commit(
+            f"{label}: rechunk {name} to {rows} rows (copy)",
+            rebase_with=icechunk.ConflictDetector(),
+        )
+    if copy in _open(repo.readonly_session("main").store, path, "r"):
+        session = repo.rearrange_session("main")
+        session.move(f"{prefix}{copy}", f"{prefix}{name}")
+        session.commit(
+            f"{label}: rechunk {name} to {rows} rows", rebase_with=icechunk.ConflictDetector()
+        )
+    logger.info(f"{label}: rechunked {name} to {rows} rows")
 
 
 def widen(
@@ -544,6 +624,17 @@ def _append_once(
     written = list(attrs.get(LEDGER_ATTR, []))
     if partition is not None and partition in written:
         return False
+    if exists:
+        small = [name for name in group.array_keys() if _needs_rechunk(group[name], fixed)]
+        unfinished = [
+            name.removesuffix(RECHUNKING)
+            for name in group.array_keys()
+            if name.endswith(RECHUNKING)
+        ]
+        if small or unfinished:
+            for name in dict.fromkeys(unfinished + small):
+                rechunk(repo, name, _string_rows(), label, path)
+            return _append_once(repo, ds, partition, fixed, label, path, keep)
 
     with quiet_timedelta_decoding():
         present = set(group.array_keys()) & set(ds.variables) if exists else set()
