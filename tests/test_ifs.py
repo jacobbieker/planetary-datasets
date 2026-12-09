@@ -242,6 +242,23 @@ def test_run_partition_round_trips_through_a_local_store(monkeypatch, merged, lo
     assert provider.run_partition(DAY) is False
 
 
+def test_appends_follow_the_axis_order_of_the_old_scripts_store(merged, local_config):
+    """The public store runs 0..180,-180..0 in longitude and ascending in level."""
+    provider = IFSAnalysisProvider(config=local_config)
+    old = merged.isel(level=slice(None, None, -1))
+    old = old.isel(longitude=np.argsort(old.longitude.values % 360))
+    assert provider.write_to_icechunk(provider.get_icechunk_repo(), old)
+
+    later = merged.assign_coords(time=merged.time + pd.Timedelta(1, "D"))
+    assert provider.write_to_icechunk(provider.get_icechunk_repo(), later)
+
+    stored = read_store(provider)
+    np.testing.assert_array_equal(stored.longitude.values, old.longitude.values)
+    np.testing.assert_array_equal(stored.level.values, old.level.values)
+    expected = later.temperature.sel(level=old.level.values, longitude=old.longitude.values)
+    xr.testing.assert_equal(stored.temperature.sel(time=later.time.values).load(), expected.load())
+
+
 def test_regrid_provider_bucket_comes_from_the_environment(monkeypatch, local_config):
     monkeypatch.setenv("IFS_REGRID_BUCKET", "some-other-bucket")
     monkeypatch.setenv("IFS_REGRID_REGION", "eu-west-1")

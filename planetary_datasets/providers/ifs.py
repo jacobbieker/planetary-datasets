@@ -43,6 +43,7 @@ from planetary_datasets.common.dataset import (
     sort_vertical_coords,
 )
 from planetary_datasets.common.download import cleanup_files, download_one
+from planetary_datasets.common.store import STORE_READ_ERRORS
 from planetary_datasets.config import Config
 
 GDEX_BASE_URL = "https://data.gdex.ucar.edu/d113001"
@@ -464,6 +465,41 @@ class IFSAnalysisProvider(BaseProvider):
             surface_suffix=self.surface_suffix,
             float16=self.float16,
         )
+
+    def prepare_for_write(self, processed: xr.Dataset) -> xr.Dataset:
+        """Put each grid axis in the order the store already holds it.
+
+        ``bkr/ifs/hres_analysis.icechunk`` was built by the original scripts, which shifted
+        longitude onto -180..180 without sorting it and kept the archive's ascending
+        pressure levels, so the store runs 0..180 then -180..0 in longitude and 1..1000 hPa
+        in level. :func:`make_lat_lon_coords_consistent` and :func:`sort_vertical_coords`
+        now sort both the other way, and the alignment guard refused every day from
+        2026-09-22 on. An axis holding the same values in another order is permuted to the
+        stored one; a store created in the sorted order is left alone.
+        """
+        processed = super().prepare_for_write(processed)
+        try:
+            stored = xr.open_zarr(
+                self.get_icechunk_repo().readonly_session("main").store, consolidated=False
+            )
+        except STORE_READ_ERRORS:
+            return processed
+        for axis in self.alignment_coords:
+            if axis not in stored.dims or axis not in processed.dims:
+                continue
+            want = stored[axis].values
+            have = processed[axis].values
+            if want.shape != have.shape or np.array_equal(want, have):
+                continue
+            order = np.argsort(have)
+            positions = order[np.searchsorted(have, want, sorter=order).clip(0, len(have) - 1)]
+            if not np.array_equal(have[positions], want):
+                # Different values, not a different order: let the alignment guard refuse it.
+                continue
+            processed = processed.isel({axis: positions})
+            if processed.chunks:
+                processed = processed.chunk({axis: -1})
+        return processed
 
     def _open_atmosphere(self, atmosphere_files: List[str]) -> xr.Dataset:
         """Open the pressure-level files, merging per analysis hour then concatenating.
