@@ -84,14 +84,16 @@ def obs(module: str, cls: str, start: str, freq: str, settle_hours: float) -> La
 
 
 LANES: Dict[str, Lane] = {
-    # Met Office archive backfills; peaks 33, 30 and 10 GB, so one at a time.
+    # Met Office archive backfills. The two global lanes peak at 22.5 and 19 GB (pbox,
+    # December 2026), so they take turns; the UK lane peaks at 5 GB and follows the live
+    # edge hourly, so it runs on its own rather than wait out a global pass.
     "metoffice_global_deterministic_10km_6hourly_24hr": box(
-        "metoffice_global_deterministic_10km_6hourly_24hr", 8, group="metoffice"
+        "metoffice_global_deterministic_10km_6hourly_24hr", 8, group="metoffice_global"
     ),
     "metoffice_global_deterministic_10km": box(
-        "metoffice_global_deterministic_10km", 8, group="metoffice"
+        "metoffice_global_deterministic_10km", 8, group="metoffice_global"
     ),
-    "metoffice_uk_deterministic_2km": box("metoffice_uk_deterministic_2km", 8, group="metoffice"),
+    "metoffice_uk_deterministic_2km": box("metoffice_uk_deterministic_2km", 8),
     # NCAR GDEX readers. GDEX resets a host's connections when too many lanes read it at
     # once, so these run gently: few threads, a long pause once caught up.
     "amps_d2": box("amps_d2", 4, pause=21600),

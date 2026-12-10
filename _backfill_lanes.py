@@ -294,7 +294,7 @@ LANES: dict[str, Lane] = {
         _metoffice("metoffice_global_deterministic_10km_6hourly_24hr"), "2025-02-12", "6h", 12
     ),
     "metoffice_uk_deterministic_2km": Lane(
-        _metoffice("metoffice_uk_deterministic_2km"), "2025-04-27T09:00", "1h", 3
+        _metoffice("metoffice_uk_deterministic_2km"), "2025-04-27T09:00", "1h", 4
     ),
     "metoffice_global_wave": Lane(_metoffice("metoffice_global_wave"), "2025-04-09", "1D", 48),
     "metoffice_global_ocean_hourly": Lane(

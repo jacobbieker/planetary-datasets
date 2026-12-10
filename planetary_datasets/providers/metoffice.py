@@ -71,6 +71,12 @@ ATMOSPHERIC_BUCKET = "met-office-atmospheric-model-data"
 #: Anonymous HTTPS endpoint for the bucket, so downloads need no credentials.
 ATMOSPHERIC_BASE_URL = f"https://{ATMOSPHERIC_BUCKET}.s3.amazonaws.com"
 
+#: How long a run's newest file must have been in the bucket before the run is read. The
+#: Met Office uploads a run's files over a minute or so (once, 2026-11-11T08Z, over 15
+#: minutes); reading mid-upload gives a run short of some variables, whose schema then
+#: matches no store and started a one-hour generation five times in November-December 2026.
+SETTLE_MINUTES = 30
+
 #: ``<valid time>-PT<hours>H<minutes>M-<variable>.nc``, the naming of every published file.
 FILENAME_RE = re.compile(
     r"^(?P<valid>\d{8}T\d{4}Z)-PT(?P<hours>\d+)H(?P<minutes>\d+)M-(?P<variable>.+)\.nc$"
@@ -473,6 +479,29 @@ class MetOfficeAtmosphericProvider(MetOfficeKeepbitsMixin, GenerationalStoreMixi
             return []
         return [key.split(f"{ATMOSPHERIC_BUCKET}/", 1)[-1] for key in keys]
 
+    def newest_upload(self, it: pd.Timestamp) -> pd.Timestamp | None:
+        """When the newest file of one initialisation time reached the bucket, in UTC."""
+        import s3fs
+
+        fs = s3fs.S3FileSystem(anon=True)
+        try:
+            entries = fs.ls(f"{ATMOSPHERIC_BUCKET}/{self.source_prefix(it)}", detail=True)
+        except FileNotFoundError:
+            return None
+        stamps = [pd.Timestamp(e["LastModified"]) for e in entries if e.get("LastModified")]
+        if not stamps:
+            return None
+        newest = max(stamps)
+        return newest.tz_convert("UTC") if newest.tzinfo else newest.tz_localize("UTC")
+
+    def still_uploading(self, it: pd.Timestamp, now: pd.Timestamp | None = None) -> bool:
+        """True while a file of the run arrived less than :data:`SETTLE_MINUTES` ago."""
+        newest = self.newest_upload(it)
+        if newest is None:
+            return False
+        now = now if now is not None else pd.Timestamp.now(tz="UTC")
+        return now - newest < pd.Timedelta(minutes=SETTLE_MINUTES)
+
     def missing_steps(self, paths: Sequence[str]) -> List[int]:
         """Configured steps that are not represented in ``paths``.
 
@@ -505,6 +534,9 @@ class MetOfficeAtmosphericProvider(MetOfficeKeepbitsMixin, GenerationalStoreMixi
         missing = self.missing_steps(keys)
         if missing:
             logger.info(f"{self.name}: steps {missing} not published for {it}, skipping")
+            return []
+        if self.still_uploading(it):
+            logger.info(f"{self.name}: {it} is still being uploaded, leaving it for later")
             return []
 
         destination = pathlib.Path(temp_dir or self.config.scratch_dir) / stamp

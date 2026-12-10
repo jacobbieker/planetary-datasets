@@ -15,10 +15,11 @@ def test_every_box_lane_exists_in_backfill_lanes():
             assert lane.args[1] in _backfill_lanes.LANES, name
 
 
-def test_metoffice_lanes_take_turns():
-    """The Met Office lanes share one group, so only one runs at a time."""
-    groups = {n: lane.group for n, lane in mac.LANES.items() if n.startswith("metoffice")}
-    assert set(groups.values()) == {"metoffice"}
+def test_global_metoffice_lanes_take_turns_and_uk_runs_alone():
+    """The two global lanes share a group; the UK lane is not held up behind them."""
+    groups = {n: lane.group for n, lane in mac.LANES.items() if n.startswith("metoffice_global")}
+    assert len(groups) == 2 and set(groups.values()) == {"metoffice_global"}
+    assert mac.LANES["metoffice_uk_deterministic_2km"].group is None
 
 
 def test_group_members_run_one_pass():

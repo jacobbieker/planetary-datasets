@@ -28,6 +28,7 @@ from planetary_datasets.providers.metoffice import (
     MetOfficeNWSOceanSurfaceHourlyProvider,
     MetOfficeNWSWaveProvider,
     MetOfficeUK2kmProvider,
+    SETTLE_MINUTES,
     drop_grid_variables,
     group_files_by_variable,
     parse_filename,
@@ -227,6 +228,27 @@ def test_fetch_returns_nothing_when_the_bucket_is_missing_a_step(local_config, a
     ]
     monkeypatch.setattr(provider, "list_remote", lambda it: published)
     assert provider.fetch(INIT) == [], "an incomplete run must be left for a later attempt"
+
+
+def test_fetch_leaves_a_run_that_is_still_uploading(local_config, archive, monkeypatch):
+    """A run read mid-upload is short of variables and would start a one-hour generation."""
+    provider = MetOfficeUK2kmProvider(config=local_config, archive_dir=archive)
+    published = ["uk-deterministic-2km/20260101T0000Z/20260101T0000Z-PT0000H00M-rainfall_rate.nc"]
+    monkeypatch.setattr(provider, "list_remote", lambda it: published)
+    monkeypatch.setattr(provider, "still_uploading", lambda it: True)
+    assert provider.fetch(INIT) == []
+
+
+def test_still_uploading_waits_for_the_settle_time(local_config, archive, monkeypatch):
+    """A run counts as uploading until its newest file is SETTLE_MINUTES old."""
+    provider = MetOfficeUK2kmProvider(config=local_config, archive_dir=archive)
+    now = pd.Timestamp("2026-12-08T19:20", tz="UTC")
+    for minutes, expected in ((5, True), (SETTLE_MINUTES + 1, False)):
+        newest = now - pd.Timedelta(minutes=minutes)
+        monkeypatch.setattr(provider, "newest_upload", lambda it, newest=newest: newest)
+        assert provider.still_uploading(INIT, now=now) is expected
+    monkeypatch.setattr(provider, "newest_upload", lambda it: None)
+    assert provider.still_uploading(INIT, now=now) is False
 
 
 def test_fetch_falls_back_to_the_bucket_when_the_archive_is_incomplete(
