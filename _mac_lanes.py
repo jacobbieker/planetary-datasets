@@ -95,9 +95,10 @@ LANES: Dict[str, Lane] = {
     ),
     "metoffice_uk_deterministic_2km": box("metoffice_uk_deterministic_2km", 8),
     # NCAR GDEX readers. GDEX resets a host's connections when too many lanes read it at
-    # once, so these run gently: few threads, a long pause once caught up.
+    # once, so these run gently: few threads, a long pause once caught up. ncep_upper_air
+    # is not here: it decodes PREPBUFR with MET's pb2nc (Docker, x86 image), so it runs
+    # on pbox.
     "amps_d2": box("amps_d2", 4, pause=21600),
-    "ncep_upper_air": box("ncep_upper_air", 2, pause=21600),
     "ifs_analysis": box("ifs_analysis", 8),
     # Observation archives bound by their servers (KNMI allows 1000 downloads an hour).
     "knmi_10min": obs("knmi", "KNMI10MinProvider", "2012-01-01", "1D", 2),
