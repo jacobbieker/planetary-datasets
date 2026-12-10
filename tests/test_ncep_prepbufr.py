@@ -372,6 +372,27 @@ def test_fetch_returns_nothing_when_the_archive_has_no_file(provider, monkeypatc
     assert not provider.staged_dir(CYCLE).exists()
 
 
+def test_an_old_absent_cycle_is_recorded_and_skipped(provider, monkeypatch, tmp_path):
+    """A cycle GDEX lacks long after the fact is not asked for again."""
+    monkeypatch.setenv("AMDAR_BUFR_DIR", str(tmp_path / "bufr"))
+    monkeypatch.setattr(ncep, "download_one", lambda url, dest, **kw: None)
+    monkeypatch.setattr(ncep, "url_is_absent", lambda url: True)
+    old = pd.Timestamp("2001-03-06T00")
+    assert provider.fetch(old) == []
+    assert provider.absent_cycles() == {old}
+    monkeypatch.setattr(provider, "get_icechunk_repo", lambda: None)
+    monkeypatch.setattr(ncep, "read_ledger", lambda repo: [])
+    later = old + pd.Timedelta(6, "h")
+    assert provider.missing_timesteps([old, later]) == [later]
+
+
+def test_a_recent_absent_cycle_is_not_recorded(provider, monkeypatch, tmp_path):
+    """A cycle that may still be published is left to be asked for again."""
+    monkeypatch.setenv("AMDAR_BUFR_DIR", str(tmp_path / "bufr"))
+    provider.record_absent(pd.Timestamp("2026-12-01T00"), now=pd.Timestamp("2026-12-10T00"))
+    assert provider.absent_cycles() == set()
+
+
 def test_fetch_raises_when_a_download_fails_for_another_reason(provider, monkeypatch):
     monkeypatch.setattr(ncep, "download_one", lambda url, dest, **kw: None)
     monkeypatch.setattr(ncep, "url_is_absent", lambda url: False)

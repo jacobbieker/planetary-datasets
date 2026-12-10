@@ -103,6 +103,12 @@ ARCHIVE_START = pd.Timestamp("1997-05-01T00")
 NR_START = pd.Timestamp("2008-07-01T00")
 #: First 48-hour file, which restores the aircraft data the ``.nr`` files strip.
 PREP48H_START = pd.Timestamp("2015-09-04T12")
+
+#: A cycle GDEX still lacks this long after it is recorded in :meth:`NCEPUpperAirProvider.
+#: absent_ledger` and not asked for again. Checking one costs about 20 s (two files, each
+#: retried before it is called absent), and the archive has hundreds of such gaps before
+#: 2022, which every restart of the lane used to walk through again.
+ABSENT_AFTER = pd.Timedelta(days=30)
 #: How long a missing 48-hour file is waited for before the ``.nr`` file is used instead.
 PREP48H_FALLBACK_AGE = pd.Timedelta(30, "D")
 #: Hours after a cycle by which GDEX has published its 48-hour file.
@@ -605,9 +611,37 @@ class NCEPUpperAirProvider(StagedFilesMixin, BaseProvider):
         return repository_config()
 
     def missing_timesteps(self, desired: Iterable) -> List[pd.Timestamp]:
-        """Cycles not in the aircraft store's ledger, which is written last for each."""
+        """Cycles neither in the aircraft store's ledger nor known absent from GDEX."""
         runs = read_ledger(self.get_icechunk_repo())
-        return [as_cycle(it) for it in desired if not ledger_contains(runs, it)]
+        absent = self.absent_cycles()
+        return [
+            as_cycle(it)
+            for it in desired
+            if not ledger_contains(runs, it) and as_cycle(it) not in absent
+        ]
+
+    @property
+    def absent_ledger(self) -> pathlib.Path:
+        """File listing the cycles GDEX has no PREPBUFR for, one ``%Y%m%d%H`` per line."""
+        return self.bufr_dir / "gdex_absent_cycles.txt"
+
+    def absent_cycles(self) -> set:
+        """Cycles recorded in :attr:`absent_ledger`."""
+        try:
+            lines = self.absent_ledger.read_text().split()
+        except FileNotFoundError:
+            return set()
+        return {pd.Timestamp(f"{line[:8]}T{line[8:10]}") for line in lines if len(line) == 10}
+
+    def record_absent(self, cycle: pd.Timestamp, now: pd.Timestamp | None = None) -> None:
+        """Note a cycle GDEX lacks, once it is older than :data:`ABSENT_AFTER`."""
+        now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+        if now - cycle < ABSENT_AFTER:
+            return
+        with self._lock:
+            self.absent_ledger.parent.mkdir(parents=True, exist_ok=True)
+            with self.absent_ledger.open("a") as ledger:
+                ledger.write(f"{cycle:%Y%m%d%H}\n")
 
     def describe_store(self) -> str:
         """Both stores, radiosondes first, for a log line."""
@@ -669,6 +703,7 @@ class NCEPUpperAirProvider(StagedFilesMixin, BaseProvider):
             if not url_is_absent(url):
                 raise PrepbufrUnavailable(f"could not download {url}")
         logger.info(f"{self.name}: GDEX has no PREPBUFR for cycle {cycle}")
+        self.record_absent(cycle)
         return None
 
     def stage(self, it) -> List[pathlib.Path]:
