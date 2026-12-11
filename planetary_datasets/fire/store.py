@@ -36,7 +36,11 @@ def write(repo: icechunk.Repository, ds: xr.Dataset, partition: str | None, labe
         attrs["crs"] = geometry.CRS
         attrs["Conventions"] = "CF-1.8"
     ds.attrs = attrs
-    return multidim.append_partition(repo, ds, partition, label=label)
+    # Every store of a layer keeps the schema's dtypes, rather than the narrowest each
+    # first partition allows, so stores compare and later partitions never widen them.
+    return multidim.append_partition(
+        repo, ds, partition, label=label, keep_dtypes=list(ds.data_vars)
+    )
 
 
 def written(repo: icechunk.Repository) -> set[str]:
