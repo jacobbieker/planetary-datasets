@@ -8,8 +8,8 @@ pixel; this module keeps only the fire pixels, as rows in the detections layout 
 :mod:`planetary_datasets.fire.schema`, so they compare directly with VIIRS, MODIS and the
 other detection sources::
 
-    bkr/fire/detections/goes19_fdc_f.icechunk     full disk
-    bkr/fire/detections/goes19_fdc_c.icechunk     CONUS / PACUS
+    bkr/obs/fire/detections/goes19_fdc_f.icechunk     full disk
+    bkr/obs/fire/detections/goes19_fdc_c.icechunk     CONUS / PACUS
 
 A pixel is kept when its fire mask is one of the fire categories (10-15, and the
 temporally filtered 30-35). The common ``confidence`` is: good, saturated and high
