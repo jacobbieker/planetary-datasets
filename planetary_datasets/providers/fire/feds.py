@@ -9,7 +9,7 @@ over about 4 km². Two sources are kept, each with a perimeters and a firelines 
     bkr/obs/fire/firelines/feds_conus.icechunk      record 22921773, one partition a year
     bkr/obs/fire/perimeters/feds_nrt.icechunk     North America from 2025-03 (S-NPP and
     bkr/obs/fire/firelines/feds_nrt.icechunk        NOAA-20), the OGC API on openveda.cloud,
-                                                one partition per 12-hour step
+                                                    one partition per 12-hour step
 
 Rows follow :mod:`planetary_datasets.fire.schema`: ``kind`` is ``extent`` (all burned so
 far), ``method`` ``satellite_active_fire``, ``fire_id`` ``<region>|<fire id>``,
