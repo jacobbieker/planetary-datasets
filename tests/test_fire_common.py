@@ -83,6 +83,21 @@ def test_perimeter_rows_take_defaults_and_computed_area():
         )
 
 
+def test_source_extras_are_kept_under_their_prefix():
+    frame = pd.DataFrame(
+        {
+            "fire_id": ["a"],
+            "time": [T0],
+            "kind": 0,
+            "method": 1,
+            "src_pixels": [12],
+            "src_label": ["AM"],
+        }
+    )
+    ds = schema.perimeters_dataset(frame, [box(0, 0, 1, 1)], "x")
+    assert ds["src_pixels"].values[0] == 12 and ds["src_label"].values[0] == "AM"
+
+
 def test_detections_need_a_position_and_fill_the_rest():
     frame = pd.DataFrame(
         {

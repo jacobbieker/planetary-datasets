@@ -44,6 +44,9 @@ own grid with ``burn_time`` (UTC, the earliest estimate; NaT where nothing burne
 where the product gives one, ``burn_time_uncertainty``. The grid is described by CF
 ``grid_mapping`` and 1-D ``x``/``y`` (or ``longitude``/``latitude``) cell centres.
 
+A source may keep extra variables of its own, named ``src_*``; the shared variables
+are always present, so code comparing sources uses only those.
+
 Times are naive UTC ``datetime64[ns]`` everywhere. ``source`` is a store attribute and,
 where stores are combined, a variable.
 """
@@ -59,6 +62,9 @@ import xarray as xr
 from planetary_datasets.fire import geometry
 
 STORE_ROOT = "bkr/fire"
+#: Columns with this prefix are a source's own extras (FEDS's pixel counts, say), kept
+#: alongside the shared variables; nothing that compares sources relies on them.
+EXTRA_PREFIX = "src_"
 SCHEMA_VERSION = 1
 
 #: ``confidence`` codes. Each source module documents its mapping.
@@ -156,7 +162,7 @@ def _column(name: str, values, dtype: str) -> np.ndarray:
         times = pd.to_datetime(pd.Series(values), utc=True)
         return times.dt.tz_localize(None).to_numpy(dtype="datetime64[ns]")
     if dtype == "str":
-        return np.asarray(["" if v is None or v != v else str(v) for v in values], dtype=object)
+        return np.asarray(["" if pd.isna(v) else str(v) for v in values], dtype=object)
     return np.asarray(values, dtype=dtype)
 
 
@@ -178,7 +184,7 @@ def _table(
     dim: str,
     required: Sequence[str],
 ) -> xr.Dataset:
-    unknown = set(frame.columns) - set(spec)
+    unknown = {c for c in frame.columns if c not in spec and not c.startswith(EXTRA_PREFIX)}
     if unknown:
         raise ValueError(f"not in the {dim} schema: {sorted(unknown)}")
     missing = [c for c in required if c not in frame.columns]
@@ -196,6 +202,11 @@ def _table(
         if name in _FLAGS:
             attrs.update(_flag_attrs(_FLAGS[name]))
         out[name] = ((dim,), values, attrs)
+    for name in (c for c in frame.columns if c.startswith(EXTRA_PREFIX)):
+        values = frame[name].to_numpy()
+        if values.dtype == object:
+            values = _column(name, values, "str")
+        out[name] = ((dim,), values, {"comment": "source-specific; not in the shared schema"})
     return xr.Dataset(out)
 
 
