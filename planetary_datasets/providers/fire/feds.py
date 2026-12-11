@@ -5,10 +5,10 @@ The Fire Event Data Suite (Chen et al. 2022, ESSD; FEDS algorithm v1.4.1) cluste
 shape around its pixels) and its actively spreading part every 12 hours, for every fire
 over about 4 km². Two sources are kept, each with a perimeters and a firelines store::
 
-    bkr/fire/perimeters/feds_conus.icechunk   CONUS archive 2012-2025 (S-NPP), Zenodo
-    bkr/fire/firelines/feds_conus.icechunk      record 22921773, one partition a year
-    bkr/fire/perimeters/feds_nrt.icechunk     North America from 2025-03 (S-NPP and
-    bkr/fire/firelines/feds_nrt.icechunk        NOAA-20), the OGC API on openveda.cloud,
+    bkr/obs/fire/perimeters/feds_conus.icechunk   CONUS archive 2012-2025 (S-NPP), Zenodo
+    bkr/obs/fire/firelines/feds_conus.icechunk      record 22921773, one partition a year
+    bkr/obs/fire/perimeters/feds_nrt.icechunk     North America from 2025-03 (S-NPP and
+    bkr/obs/fire/firelines/feds_nrt.icechunk        NOAA-20), the OGC API on openveda.cloud,
                                                 one partition per 12-hour step
 
 Rows follow :mod:`planetary_datasets.fire.schema`: ``kind`` is ``extent`` (all burned so

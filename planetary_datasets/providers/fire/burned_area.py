@@ -5,7 +5,7 @@ the MODIS sinusoidal grid, the day a cell burned, from daily surface-reflectance
 guided by active-fire detections. It is the longest consistent global burned-area record
 (November 2000 on) and the one fire-spread verification usually starts from. The store::
 
-    bkr/fire/burn_date/mcd64a1.icechunk
+    bkr/obs/fire/burn_date/mcd64a1.icechunk
 
 is the whole global grid (86,400 x 43,200 cells, ``x``/``y`` cell centres in metres on
 the MODIS sinusoidal projection, ``crs`` its CF grid mapping), one ``time`` step per
