@@ -29,6 +29,7 @@ def granule(
     channel: int | None = None,
     x0: float = -0.1,
     bounds_coordinate: bool = False,
+    power: bool = False,
 ) -> pathlib.Path:
     """One file laid out like NOAA's: a scalar t, a chunked zlib grid, small metadata.
 
@@ -65,6 +66,17 @@ def granule(
         },
         "t": {"units": "seconds since 2000-01-01 12:00:00"},
     }
+    if power:
+        # As the fire product's Power: unpacked float32 with a -9 fill.
+        values = np.full((rows, 6), -9.0, dtype="float32")
+        values[0, 0] = 273.9
+        ds["Power"] = (("y", "x"), values)
+        ds["Power"].attrs.update(units="MW")
+        encoding["Power"] = {
+            "chunksizes": (chunk_rows, 6),
+            "zlib": True,
+            "_FillValue": np.float32(-9.0),
+        }
     ds.to_netcdf(path, engine="netcdf4", encoding=encoding)
     if bounds_coordinate:
         import h5py
@@ -682,6 +694,28 @@ def test_a_day_whose_second_group_fails_is_retried_without_repeating_the_first(
     stores = g.generations(local_config, product.store_prefix)
     assert sorted(read(product, local_config, p).sizes["t"] for p in stores) == [1, 2]
     assert g.run_product(product, local_config, now=now) == 0, "the day is recorded done"
+
+
+def test_a_virtual_float_keeps_its_fill_value_and_opens_masked(archive, local_config):
+    """The fire product's Power is float32 with a -9 fill; it must open and mask."""
+    start = dt.datetime.combine(DAY, dt.time())
+    granule(archive, "FDCF", start, power=True)
+    product = g.Product(19, "FDC", "F")
+    now = dt.datetime.combine(DAY + dt.timedelta(days=2), dt.time())
+    assert g.run_product(product, local_config, now=now) == 1
+    power = read(product, local_config)["Power"].isel(t=0).values
+    assert power[0, 0] == np.float32(273.9)
+    assert np.isnan(power).sum() == power.size - 1
+
+
+def test_skipped_products_are_left_to_their_own_lane(monkeypatch):
+    listing = ["ABI-L2-ACMF", "ABI-L2-FDCC", "ABI-L2-FDCF", "ABI-L2-TPWF"]
+    monkeypatch.setattr(g, "source", lambda product: ("s3://x", None))
+    monkeypatch.setattr(g, "_children", lambda store, prefix: listing)
+    kept = {p.code for p in g.list_products(19, ("F", "C"), None, ["FDC"])}
+    assert kept == {"ACM", "TPW"}
+    only = g.list_products(19, ("F", "C"), ["FDC"])
+    assert {(p.code, p.sector) for p in only} == {("FDC", "F"), ("FDC", "C")}
 
 
 def test_follow_releases_freed_memory_before_sleeping(monkeypatch):
