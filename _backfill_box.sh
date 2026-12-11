@@ -224,6 +224,8 @@ declare -A LANES=(
   # archive once (a pass re-checks every 6 h), and North America NRT steps as they settle.
   [feds_archive]="-m planetary_datasets.providers.fire.feds archive --follow"
   [feds_nrt]="-m planetary_datasets.providers.fire.feds nrt --follow"
+  # MCD64A1 monthly burn dates (bkr/fire/burn_date/mcd64a1.icechunk), ~1 min a month.
+  [mcd64a1]="-m planetary_datasets.providers.fire.burned_area --follow"
   # GOES ABI L2 as virtual references (bkr/geo/virtualized/goes{NN}_l2/), full disk and
   # CONUS, every gridded product; last week first, then the backlog. See goes_l2.py.
   [goes16_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --follow --workers 2"
