@@ -220,7 +220,7 @@ declare -A LANES=(
   # WIS2 Global Cache: at 00Z/12Z, the previous 12 h of arrivals as one tar in bkr/obs/wis2.
   [wis2_archive]="-m planetary_datasets.providers.observations.wis2_archive --follow"
   # NASA FEDS 12-hourly fire perimeters and active fronts in the shared fire layout
-  # (bkr/fire/{perimeters,firelines}/feds_{conus,nrt}.icechunk): the 2012-2025 CONUS
+  # (bkr/obs/fire/{perimeters,firelines}/feds_{conus,nrt}.icechunk): the 2012-2025 CONUS
   # archive once (a pass re-checks every 6 h), and North America NRT steps as they settle.
   [feds_archive]="-m planetary_datasets.providers.fire.feds archive --follow"
   [feds_nrt]="-m planetary_datasets.providers.fire.feds nrt --follow"

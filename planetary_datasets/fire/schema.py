@@ -5,7 +5,7 @@ fits it, with the same variable names, units, codes and time conventions, so any
 sources (and any model) can be compared directly. :mod:`planetary_datasets.fire.scoring`
 turns all three into arrival times on a model's grid.
 
-**Detections** (``bkr/fire/detections/<source>.icechunk``), one row per fire pixel along
+**Detections** (``bkr/obs/fire/detections/<source>.icechunk``), one row per fire pixel along
 ``detection``: satellite active-fire products (GOES ABI FDC, VIIRS, MODIS, Landsat via
 FIRMS, the new fire pixels FEDS tracks). Variables, see :data:`DETECTION_VARIABLES`:
 
@@ -21,7 +21,7 @@ FIRMS, the new fire pixels FEDS tracks). Variables, see :data:`DETECTION_VARIABL
   VIIRS class, GOES mask code).
 * ``platform`` -- :data:`PLATFORMS`; ``day_night`` 1 by day, 0 by night.
 
-**Perimeters** (``bkr/fire/perimeters/<source>.icechunk``), one polygon per row along
+**Perimeters** (``bkr/obs/fire/perimeters/<source>.icechunk``), one polygon per row along
 ``perimeter`` as CF-1.8 geometry arrays (:mod:`planetary_datasets.fire.geometry`):
 agency perimeters (WFIGS, MTBS, CAL FIRE, NBAC, EFFIS), airborne infrared (NIROPS),
 satellite-derived progression (FEDS, GOFER, GlobFire). Variables, see
@@ -38,12 +38,12 @@ satellite-derived progression (FEDS, GOFER, GlobFire). Variables, see
   ``area_km2_reported`` -- the source's own figure (NaN if none).
 * ``name`` -- the fire's name, if any.
 
-**Firelines** (``bkr/fire/firelines/<source>.icechunk``), the actively spreading part
+**Firelines** (``bkr/obs/fire/firelines/<source>.icechunk``), the actively spreading part
 of a perimeter at ``time``, one line per row along ``fireline`` (CF-1.8 line geometry):
 ``fire_id``, ``name``, ``time``, ``time_start``, ``method`` as for perimeters. These are
 the fronts a spread model should reproduce, where a source maps them (FEDS, GOFER).
 
-**Burn dates** (``bkr/fire/burn_date/<source>.icechunk``): gridded products giving the
+**Burn dates** (``bkr/obs/fire/burn_date/<source>.icechunk``): gridded products giving the
 time each cell burned (MCD64A1, VNP64A1, FireCCI, CFSDS, Global Fire Atlas), each on its
 own grid with ``burn_time`` (UTC, the earliest estimate; NaT where nothing burned) and,
 where the product gives one, ``burn_time_uncertainty``. The grid is described by CF
@@ -66,7 +66,7 @@ import xarray as xr
 
 from planetary_datasets.fire import geometry
 
-STORE_ROOT = "bkr/fire"
+STORE_ROOT = "bkr/obs/fire"
 #: Columns with this prefix are a source's own extras (FEDS's pixel counts, say), kept
 #: alongside the shared variables; nothing that compares sources relies on them.
 EXTRA_PREFIX = "src_"
