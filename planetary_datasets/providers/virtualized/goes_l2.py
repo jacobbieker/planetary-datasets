@@ -304,6 +304,9 @@ def _add_time(ds):
     for var in new.variables.values():
         if (
             "_FillValue" not in var.encoding
+            # A referenced float keeps its file's fill (the fire product's Power: -9);
+            # clearing it writes a null _FillValue that xarray cannot open.
+            and "_FillValue" not in var.attrs
             and np.dtype(var.encoding.get("dtype", var.dtype)).kind == "f"
         ):
             var.encoding["_FillValue"] = None
@@ -826,12 +829,17 @@ def run_product(
 
 
 def list_products(
-    satellite: int, sectors: Sequence[str], codes: Sequence[str] | None
+    satellite: int,
+    sectors: Sequence[str],
+    codes: Sequence[str] | None,
+    skip: Sequence[str] = (),
 ) -> list[Product]:
+    """The stores to keep; ``skip`` leaves out products another lane writes."""
     _, store = source(Product(satellite, "", ""))
     found = products_from_listing(satellite, _children(store, ""), sectors)
     if codes:
         found = [p for p in found if p.code in codes]
+    found = [p for p in found if p.code not in skip]
     # Newest year first, so a long backlog never holds back the live edge.
     out = []
     for product in found:
@@ -844,6 +852,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--satellite", type=int, required=True, choices=sorted(SATELLITES))
     parser.add_argument("--sectors", default=",".join(SECTORS))
     parser.add_argument("--products", help="comma-separated product codes (default: all)")
+    parser.add_argument(
+        "--skip-products",
+        default="",
+        help="comma-separated product codes another lane writes (one writer per store)",
+    )
     parser.add_argument("--start", type=dt.date.fromisoformat)
     parser.add_argument("--end", type=dt.date.fromisoformat)
     parser.add_argument("--workers", type=int, default=4, help="products written at once")
@@ -852,8 +865,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = get_config()
     sectors = args.sectors.split(",")
     codes = args.products.split(",") if args.products else None
+    skip = [c for c in args.skip_products.split(",") if c]
     while True:
-        products = list_products(args.satellite, sectors, codes)
+        products = list_products(args.satellite, sectors, codes, skip)
         logger.info(f"goes{args.satellite} L2: {len(products)} store(s) to keep")
         with ThreadPoolExecutor(args.workers) as pool:
             written = sum(
