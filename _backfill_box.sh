@@ -219,6 +219,11 @@ declare -A LANES=(
   [icon_v1_mirror]="-m planetary_datasets.providers.icon_v1_mirror icon-art icon-art-eu --pause 10800"
   # WIS2 Global Cache: at 00Z/12Z, the previous 12 h of arrivals as one tar in bkr/obs/wis2.
   [wis2_archive]="-m planetary_datasets.providers.observations.wis2_archive --follow"
+  # NASA FEDS 12-hourly fire perimeters and active fronts in the shared fire layout
+  # (bkr/obs/fire/{perimeters,firelines}/feds_{conus,nrt}.icechunk): the 2012-2025 CONUS
+  # archive once (a pass re-checks every 6 h), and North America NRT steps as they settle.
+  [feds_archive]="-m planetary_datasets.providers.fire.feds archive --follow"
+  [feds_nrt]="-m planetary_datasets.providers.fire.feds nrt --follow"
   # GOES ABI L2 as virtual references (bkr/geo/virtualized/goes{NN}_l2/), full disk and
   # CONUS, every gridded product; last week first, then the backlog. See goes_l2.py.
   [goes16_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --skip-products FDC --follow --workers 2"

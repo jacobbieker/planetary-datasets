@@ -38,6 +38,11 @@ satellite-derived progression (FEDS, GOFER, GlobFire). Variables, see
   ``area_km2_reported`` -- the source's own figure (NaN if none).
 * ``name`` -- the fire's name, if any.
 
+**Firelines** (``bkr/obs/fire/firelines/<source>.icechunk``), the actively spreading part
+of a perimeter at ``time``, one line per row along ``fireline`` (CF-1.8 line geometry):
+``fire_id``, ``name``, ``time``, ``time_start``, ``method`` as for perimeters. These are
+the fronts a spread model should reproduce, where a source maps them (FEDS, GOFER).
+
 **Burn dates** (``bkr/obs/fire/burn_date/<source>.icechunk``): gridded products giving the
 time each cell burned (MCD64A1, VNP64A1, FireCCI, CFSDS, Global Fire Atlas), each on its
 own grid with ``burn_time`` (UTC, the earliest estimate; NaT where nothing burned) and,
@@ -138,6 +143,11 @@ PERIMETER_VARIABLES: dict[str, tuple[str, dict]] = {
     "method": ("int8", {"long_name": "how the perimeter was mapped"}),
     "area_km2": ("float64", {"units": "km2", "long_name": "area on the WGS 84 ellipsoid"}),
     "area_km2_reported": ("float64", {"units": "km2", "long_name": "area the source gives"}),
+}
+
+#: Fireline variables along ``fireline`` (line geometry added by :func:`firelines_dataset`).
+FIRELINE_VARIABLES: dict[str, tuple[str, dict]] = {
+    name: PERIMETER_VARIABLES[name] for name in ("fire_id", "name", "time", "time_start", "method")
 }
 
 
@@ -248,9 +258,29 @@ def perimeters_dataset(frame: pd.DataFrame, geometries: Sequence, source: str) -
     return ds
 
 
+def firelines_dataset(frame: pd.DataFrame, geometries: Sequence, source: str) -> xr.Dataset:
+    """Active fire fronts in the common layout, one line (or multi-line) per row.
+
+    ``frame`` holds :data:`FIRELINE_VARIABLES` columns (``fire_id``, ``time`` and
+    ``method`` required); ``geometries`` are Shapely lines in lon/lat degrees.
+    """
+    if len(frame) != len(geometries):
+        raise ValueError(f"{len(frame)} row(s) but {len(geometries)} geometries")
+    ds = _table(
+        frame.reset_index(drop=True), FIRELINE_VARIABLES, "fireline", ("fire_id", "time", "method")
+    )
+    ds = ds.merge(geometry.encode(list(geometries), "line", "fireline"))
+    ds["geometry_container"] = ((), np.int8(0), geometry.container_attrs("line"))
+    ds.attrs.update(source=source, fire_schema="firelines", fire_schema_version=SCHEMA_VERSION)
+    return ds
+
+
+LAYERS = ("detections", "perimeters", "firelines", "burn_date")
+
+
 def store_prefix(layer: str, source: str) -> str:
-    """Where a source's store of one layer (detections, perimeters, burn_date) lives."""
-    if layer not in ("detections", "perimeters", "burn_date"):
+    """Where a source's store of one layer (see :data:`LAYERS`) lives."""
+    if layer not in LAYERS:
         raise ValueError(f"unknown layer {layer!r}")
     return f"{STORE_ROOT}/{layer}/{source}.icechunk"
 

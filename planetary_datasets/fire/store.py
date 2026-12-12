@@ -29,10 +29,11 @@ def write(repo: icechunk.Repository, ds: xr.Dataset, partition: str | None, labe
     """Append one partition of a common-layout dataset; False if already written."""
     ds = ds.drop_vars([v for v in _SCALARS if v in ds.variables])
     attrs = dict(ds.attrs)
-    if attrs.get("fire_schema") == "perimeters":
+    kind = {"perimeters": "polygon", "firelines": "line"}.get(attrs.get("fire_schema"))
+    if kind:
         # The CF container's attributes, flattened (store attributes hold no mappings):
         # geometry_type, node_count, node_coordinates, part_node_count, interior_ring.
-        attrs.update(geometry.container_attrs("polygon"))
+        attrs.update(geometry.container_attrs(kind))
         attrs["crs"] = geometry.CRS
         attrs["Conventions"] = "CF-1.8"
     ds.attrs = attrs
