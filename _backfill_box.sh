@@ -221,16 +221,22 @@ declare -A LANES=(
   [wis2_archive]="-m planetary_datasets.providers.observations.wis2_archive --follow"
   # GOES ABI L2 as virtual references (bkr/geo/virtualized/goes{NN}_l2/), full disk and
   # CONUS, every gridded product; last week first, then the backlog. See goes_l2.py.
-  [goes16_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --follow --workers 2"
-  [goes17_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 17 --follow --workers 2"
-  [goes18_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 18 --follow --workers 2"
-  [goes19_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 19 --follow --workers 2"
+  [goes16_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --skip-products FDC --follow --workers 2"
+  [goes17_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 17 --skip-products FDC --follow --workers 2"
+  [goes18_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 18 --skip-products FDC --follow --workers 2"
+  [goes19_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 19 --skip-products FDC --follow --workers 2"
   # Mesoscale sectors M1/M2, one store per product, sector and year
   # (bkr/geo/virtualized/goes{NN}_l2_meso/), each time with its own box position.
-  [goes16_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --sectors M1,M2 --follow --workers 2"
-  [goes17_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 17 --sectors M1,M2 --follow --workers 2"
-  [goes18_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 18 --sectors M1,M2 --follow --workers 2"
-  [goes19_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 19 --sectors M1,M2 --follow --workers 2"
+  [goes16_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --sectors M1,M2 --skip-products FDC --follow --workers 2"
+  [goes17_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 17 --sectors M1,M2 --skip-products FDC --follow --workers 2"
+  [goes18_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 18 --sectors M1,M2 --skip-products FDC --follow --workers 2"
+  [goes19_l2_meso]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 19 --sectors M1,M2 --skip-products FDC --follow --workers 2"
+  # The fire product (ABI-L2-FDC*) in every sector, in its own lanes so fire detection
+  # is not queued behind the other products; the lanes above skip it (one writer each).
+  [goes16_fdc]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --products FDC --sectors F,C,M1,M2 --follow --workers 2"
+  [goes17_fdc]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 17 --products FDC --sectors F,C,M1,M2 --follow --workers 2"
+  [goes18_fdc]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 18 --products FDC --sectors F,C,M1,M2 --follow --workers 2"
+  [goes19_fdc]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 19 --products FDC --sectors F,C,M1,M2 --follow --workers 2"
   # Full-disk L1b radiance, all 16 channels: each pass appends every scan since the
   # live store's last commit, one commit per channel. The three-day lookback only
   # matters when the lane has been down; a current store lists from its last scan.
@@ -268,6 +274,8 @@ declare -A LANE_ENV=(
   [goes18_l2]="MALLOC_ARENA_MAX=4" [goes19_l2]="MALLOC_ARENA_MAX=4"
   [goes16_l2_meso]="MALLOC_ARENA_MAX=4" [goes17_l2_meso]="MALLOC_ARENA_MAX=4"
   [goes18_l2_meso]="MALLOC_ARENA_MAX=4" [goes19_l2_meso]="MALLOC_ARENA_MAX=4"
+  [goes16_fdc]="MALLOC_ARENA_MAX=4" [goes17_fdc]="MALLOC_ARENA_MAX=4"
+  [goes18_fdc]="MALLOC_ARENA_MAX=4" [goes19_fdc]="MALLOC_ARENA_MAX=4"
   # ~180 threads: two hours in 1370 s at a 4.94 GB peak, against 1445 s and 5.65 GB.
   [mtg_irs_l1]="MALLOC_ARENA_MAX=4"
   [mtg_li_l2]="MALLOC_ARENA_MAX=4"
