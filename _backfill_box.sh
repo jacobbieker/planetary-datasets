@@ -247,6 +247,12 @@ declare -A LANES=(
   [goes17_l2_points]="-m planetary_datasets.providers.goes_l2_points --satellite 17 --follow --workers 2"
   [goes18_l2_points]="-m planetary_datasets.providers.goes_l2_points --satellite 18 --follow --workers 2"
   [goes19_l2_points]="-m planetary_datasets.providers.goes_l2_points --satellite 19 --follow --workers 2"
+  # GOES fire pixels (ABI-L2-FDCF/FDCC) as rows of the shared fire detections layout
+  # (bkr/obs/fire/detections/goes{NN}_fdc_{f,c}.icechunk); see planetary_datasets/fire.
+  [goes16_fire]="-m planetary_datasets.providers.fire.goes_fdc --satellite 16 --follow"
+  [goes17_fire]="-m planetary_datasets.providers.fire.goes_fdc --satellite 17 --follow"
+  [goes18_fire]="-m planetary_datasets.providers.fire.goes_fdc --satellite 18 --follow"
+  [goes19_fire]="-m planetary_datasets.providers.fire.goes_fdc --satellite 19 --follow"
   [icon_d2_ruc_60min]="_backfill_lanes.py icon_d2_ruc_60min --threads 4 --pause 7200"
   [icon_d2_ruc_15min]="_backfill_lanes.py icon_d2_ruc_15min --threads 4 --pause 7200"
   [icon_d2_ruc_5min]="_backfill_lanes.py icon_d2_ruc_5min --threads 2 --pause 7200"
