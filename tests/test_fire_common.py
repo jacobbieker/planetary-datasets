@@ -59,6 +59,12 @@ def test_area_is_geodesic():
     assert one_degree == pytest.approx(12_309, rel=1e-3)
 
 
+def test_area_of_a_ring_that_repairs_into_a_polygon_and_a_line():
+    # A square with a spike: make_valid gives the square plus the spike as a line.
+    spiked = Polygon([(0, 0), (1, 0), (1, 1), (1, 2), (1, 1), (0, 1)])
+    assert geometry.geodesic_area_km2([spiked])[0] == pytest.approx(12_309, rel=1e-3)
+
+
 def perimeters(times, geoms, kind="extent", fire_id="a"):
     frame = pd.DataFrame(
         {
@@ -134,6 +140,18 @@ def test_perimeters_append_and_decode_across_partitions(local_config):
     assert back[0].equals(holed()) and back[1].equals(box(0, 0, 5, 5)) and len(back[2].geoms) == 2
     assert ds.attrs["geometry_type"] == "polygon" and ds.attrs["crs"] == "EPSG:4326"
     assert store.written(repo) == {"2026-08-01", "2026-08-02"}
+
+
+def test_an_empty_partition_never_creates_a_store(local_config):
+    repo = store.repo("perimeters", "empty", local_config)
+    nothing = perimeters([], [])
+    assert not store.write(repo, nothing, "2026-08-01", "test"), "not recorded yet"
+    assert store.written(repo) == set()
+    assert store.write(repo, perimeters([T0], [holed()], fire_id="named"), "2026-08-02", "t")
+    assert store.write(repo, nothing, "2026-08-01", "test"), "recorded once there are rows"
+    assert store.written(repo) == {"2026-08-01", "2026-08-02"}
+    ds = store.open_layer(repo)
+    assert ds.sizes["perimeter"] == 1 and ds["fire_id"].values[0] == "named"
 
 
 GRID = scoring.Grid.from_coords(np.arange(9.5, -0.5, -1.0), np.arange(0.5, 10.5, 1.0))

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import icechunk
 import xarray as xr
+import zarr
 
 from planetary_datasets.common import multidim
+from planetary_datasets.common.store import STORE_READ_ERRORS
 from planetary_datasets.config import get_config
 from planetary_datasets.fire import geometry, schema
 
@@ -25,8 +27,27 @@ def repo(layer: str, source: str, config=None) -> icechunk.Repository:
     return (config or get_config()).icechunk_repo(schema.store_prefix(layer, source))
 
 
+def _has_rows(repo: icechunk.Repository) -> bool:
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError, FileNotFoundError):
+        return False
+    return "time" in group and group["time"].shape[0] > 0
+
+
 def write(repo: icechunk.Repository, ds: xr.Dataset, partition: str | None, label: str) -> bool:
-    """Append one partition of a common-layout dataset; False if already written."""
+    """Append one partition of a common-layout dataset; False if already written.
+
+    A partition without rows is only recorded in the ledger, and only once the store
+    holds rows: a store created from an empty partition would take its arrays' dtypes
+    from nothing (text columns as floats), and refuse every later row. Until then an
+    empty partition is not recorded, and False is returned, so it is asked for again.
+    """
+    if ds["time"].size == 0:
+        if partition is None or not _has_rows(repo):
+            return False
+        multidim.mark_written(repo, partition, label=label)
+        return True
     ds = ds.drop_vars([v for v in _SCALARS if v in ds.variables])
     attrs = dict(ds.attrs)
     kind = {"perimeters": "polygon", "firelines": "line"}.get(attrs.get("fire_schema"))

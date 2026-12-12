@@ -61,8 +61,15 @@ def _polygons(geom) -> list[Polygon]:
         return [geom]
     if isinstance(geom, MultiPolygon):
         return list(geom.geoms)
-    if hasattr(geom, "geoms"):  # a GeometryCollection: keep its polygons
-        return [p for g in geom.geoms for p in _polygons(g)]
+    if hasattr(geom, "geoms"):
+        # A GeometryCollection, such as make_valid leaves from a self-touching ring: its
+        # polygons, without the lines or points of collapsed slivers beside them.
+        return [
+            p
+            for g in geom.geoms
+            if isinstance(g, (Polygon, MultiPolygon)) or g.geom_type == "GeometryCollection"
+            for p in _polygons(g)
+        ]
     raise TypeError(f"not a polygon: {geom.geom_type}")
 
 
