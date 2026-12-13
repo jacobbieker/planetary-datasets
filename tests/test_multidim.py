@@ -57,6 +57,19 @@ def test_a_written_partition_is_skipped(repo):
     assert read(repo).sizes["wind"] == 4
 
 
+def test_one_write_can_record_several_partitions(repo):
+    """A month of daily partitions in one commit: all are recorded, and none is written
+    again, whether asked for alone or among others."""
+    assert append_partition(repo, partition(4, 2), "d1", fixed_dims=["bin"], also=["d2", "d3"])
+    assert ledger(repo) == {"d1", "d2", "d3"}
+    assert len(list(repo.ancestry(branch="main"))) == 2
+    assert not append_partition(repo, partition(1, 1), "d2", fixed_dims=["bin"])
+    assert not append_partition(repo, partition(1, 1), "d4", fixed_dims=["bin"], also=["d3"])
+    assert read(repo).sizes["wind"] == 4 and ledger(repo) == {"d1", "d2", "d3"}
+    with pytest.raises(ValueError, match="needs a partition"):
+        append_partition(repo, partition(1, 1), None, fixed_dims=["bin"], also=["d5"])
+
+
 def test_a_value_the_store_dtype_cannot_hold_widens_it(repo):
     halves = xr.Dataset({"v": ("x", np.array([0.5, 1.0, 1.5]))})
     halves["v"].attrs["_FillValue"] = -1.0

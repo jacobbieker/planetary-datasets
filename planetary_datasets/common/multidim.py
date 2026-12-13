@@ -564,6 +564,7 @@ def append_partition(
     label: str = "store",
     group: str | None = None,
     keep_dtypes: Iterable[str] = (),
+    also: Iterable[str] = (),
 ) -> bool:
     """Write one partition's rows along every dimension and add it to the ledger.
 
@@ -579,6 +580,11 @@ def append_partition(
     than the narrowest one this partition allows, so a later partition does not have to
     widen them.
 
+    ``also`` names further partitions the rows cover, recorded in the same commit: a
+    month of daily partitions written at once, say, so the store's last chunks are
+    rewritten once rather than once a day. Nothing is written if the ledger already lists
+    any of them.
+
     Raises:
         LossyCastError: A value does not fit the store's dtype exactly.
         StoreReadError: The store holds data but could not be read.
@@ -586,7 +592,7 @@ def append_partition(
     for attempt in range(1, COMMIT_ATTEMPTS + 1):
         try:
             return _append_once(
-                repo, ds, partition, set(fixed_dims), label, group, set(keep_dtypes)
+                repo, ds, partition, set(fixed_dims), label, group, set(keep_dtypes), tuple(also)
             )
         except (icechunk.ConflictError, icechunk.RebaseFailedError) as exc:
             if attempt == COMMIT_ATTEMPTS:
@@ -604,7 +610,10 @@ def _append_once(
     label: str,
     path: str | None = None,
     keep: set[str] = frozenset(),
+    also: tuple[str, ...] = (),
 ) -> bool:
+    if also and partition is None:
+        raise ValueError("also needs a partition")
     ds = ds.drop_indexes(list(ds.indexes))
     clash = [d for d in ds.dims if d in ds.variables and d not in ds.coords]
     if clash:
@@ -625,7 +634,7 @@ def _append_once(
             raise StoreReadError(f"{label}: store holds data but could not be read: {exc}") from exc
         exists, attrs = False, {}
     written = list(attrs.get(LEDGER_ATTR, []))
-    if partition is not None and partition in written:
+    if partition is not None and any(p in written for p in (partition, *also)):
         return False
     if exists:
         small = [name for name in group.array_keys() if _needs_rechunk(group[name], fixed)]
@@ -637,7 +646,7 @@ def _append_once(
         if small or unfinished:
             for name in dict.fromkeys(unfinished + small):
                 rechunk(repo, name, _string_rows(), label, path)
-            return _append_once(repo, ds, partition, fixed, label, path, keep)
+            return _append_once(repo, ds, partition, fixed, label, path, keep, also)
 
     with quiet_timedelta_decoding():
         present = set(group.array_keys()) & set(ds.variables) if exists else set()
@@ -659,7 +668,7 @@ def _append_once(
                 # Narrowed from earlier partitions, but this one needs a wider dtype.
                 for name, wider in narrow.items():
                     widen(repo, name, np.dtype(wider), label, path)
-                return _append_once(repo, ds, partition, fixed, label, path, keep)
+                return _append_once(repo, ds, partition, fixed, label, path, keep, also)
             # Times are encoded into their stored units by encode_times, not cast: a cast of
             # datetime64 to the stored int64 is raw nanoseconds whatever the units say.
             ds = cast_exactly(
@@ -694,14 +703,15 @@ def _append_once(
     # Adding variables with xarray replaces the group's attributes; put them back. Left
     # alone when unchanged, so writers of different variables never touch shared metadata.
     if partition is not None:
-        attrs[LEDGER_ATTR] = sorted(set(written) | {partition})
+        attrs[LEDGER_ATTR] = sorted(set(written) | {partition, *also})
     if dict(group.attrs) != attrs:
         group.attrs.update(attrs)
+    name = f"{partition} .. {max(also)}" if also else partition
     session.commit(
-        f"{label}: {partition or ', '.join(f'{k}={v}' for k, v in ds.sizes.items())}",
+        f"{label}: {name or ', '.join(f'{k}={v}' for k, v in ds.sizes.items())}",
         rebase_with=icechunk.ConflictDetector(),
     )
-    logger.info(f"{label}: wrote {partition or ''} ({dict(ds.sizes)})")
+    logger.info(f"{label}: wrote {name or ''} ({dict(ds.sizes)})")
     return True
 
 

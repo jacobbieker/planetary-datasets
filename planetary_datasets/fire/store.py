@@ -9,6 +9,8 @@ without its vertices.
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import icechunk
 import xarray as xr
 import zarr
@@ -35,8 +37,17 @@ def _has_rows(repo: icechunk.Repository) -> bool:
     return "time" in group and group["time"].shape[0] > 0
 
 
-def write(repo: icechunk.Repository, ds: xr.Dataset, partition: str | None, label: str) -> bool:
+def write(
+    repo: icechunk.Repository,
+    ds: xr.Dataset,
+    partition: str | None,
+    label: str,
+    also: Sequence[str] = (),
+) -> bool:
     """Append one partition of a common-layout dataset; False if already written.
+
+    ``also`` lists further partitions the rows cover, recorded in the same commit (see
+    :func:`planetary_datasets.common.multidim.append_partition`).
 
     A partition without rows is only recorded in the ledger, and only once the store
     holds rows: a store created from an empty partition would take its arrays' dtypes
@@ -46,7 +57,8 @@ def write(repo: icechunk.Repository, ds: xr.Dataset, partition: str | None, labe
     if ds["time"].size == 0:
         if partition is None or not _has_rows(repo):
             return False
-        multidim.mark_written(repo, partition, label=label)
+        for name in (partition, *also):
+            multidim.mark_written(repo, name, label=label)
         return True
     ds = ds.drop_vars([v for v in _SCALARS if v in ds.variables])
     attrs = dict(ds.attrs)
@@ -61,7 +73,7 @@ def write(repo: icechunk.Repository, ds: xr.Dataset, partition: str | None, labe
     # Every store of a layer keeps the schema's dtypes, rather than the narrowest each
     # first partition allows, so stores compare and later partitions never widen them.
     return multidim.append_partition(
-        repo, ds, partition, label=label, keep_dtypes=list(ds.data_vars)
+        repo, ds, partition, label=label, keep_dtypes=list(ds.data_vars), also=also
     )
 
 
