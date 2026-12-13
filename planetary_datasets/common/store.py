@@ -655,6 +655,27 @@ def _sort_batches(
     return [b for b in batches if b]
 
 
+def _sort_parts_done(
+    repo: icechunk.Repository, branch: str, tip: str, message: str, total: int
+) -> int | None:
+    """How many parts of a staged sort ``branch`` already holds, or None if it is not ours.
+
+    The branch is ours when its history leads straight back to ``tip`` through part
+    commits of this same sort (same step count and number of parts), parts 1, 2, ... in
+    order. Anything else is a leftover to discard.
+    """
+    parts = []
+    for snapshot in repo.ancestry(branch=branch):
+        if snapshot.id == tip:
+            break
+        parts.append(snapshot.message)
+    else:
+        return None
+    parts.reverse()
+    expected = [f"{message}, part {i}/{total}" for i in range(1, len(parts) + 1)]
+    return len(parts) if parts == expected and len(parts) <= total else None
+
+
 def _sort_staged(
     repo: icechunk.Repository,
     append_dim: str,
@@ -667,18 +688,41 @@ def _sort_staged(
 
     ``main`` moves once, from ``tip`` to the sorted snapshot, so readers never see a
     half-sorted store; if anything wrote to ``main`` meanwhile the move is refused.
+
+    A sort that was interrupted resumes after its last committed part: the batches depend
+    only on ``tip``, so while ``main`` is still at ``tip`` the parts already on the scratch
+    branch are still right. Scratch branches of other snapshots are stale and dropped.
     """
-    branch = f"sort-{append_dim}-{tip[:12]}"
-    if branch in repo.list_branches():
-        repo.delete_branch(branch)
-    repo.create_branch(branch, tip)
+    prefix = f"sort-{append_dim}-"
+    branch = f"{prefix}{tip[:12]}"
+    message = f"Sort {append_dim} over {len(old)} step(s)"
+    done = 0
+    for name in repo.list_branches():
+        if not name.startswith(prefix):
+            continue
+        if name == branch:
+            found = _sort_parts_done(repo, branch, tip, message, len(batches))
+            if found is not None:
+                done = found
+                continue
+        repo.delete_branch(name)
+    if done:
+        logger.info(f"resuming the {append_dim} sort after part {done}/{len(batches)}")
+    else:
+        repo.create_branch(branch, tip)
     try:
-        for i, batch in enumerate(batches, 1):
+        for i, batch in enumerate(batches[done:], done + 1):
             session = repo.writable_session(branch)
             _reorder_axis(session, append_dim, old, old.sort_values(), source=source, only=batch)
-            session.commit(f"Sort {append_dim} over {len(old)} step(s), part {i}/{len(batches)}")
+            session.commit(f"{message}, part {i}/{len(batches)}")
             logger.info(f"sorted {append_dim}: part {i}/{len(batches)} {batch}")
-        sorted_tip = repo.lookup_branch(branch)
+    except BaseException:
+        # Keep the parts for the next attempt, unless main moved and they are stale.
+        if repo.lookup_branch("main") != tip:
+            repo.delete_branch(branch)
+        raise
+    sorted_tip = repo.lookup_branch(branch)
+    try:
         repo.reset_branch("main", sorted_tip, from_snapshot_id=tip)
     finally:
         repo.delete_branch(branch)
