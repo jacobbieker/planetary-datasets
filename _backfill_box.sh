@@ -228,6 +228,10 @@ declare -A LANES=(
   [feds_nrt]="-m planetary_datasets.providers.fire.feds nrt --follow"
   # MCD64A1 monthly burn dates (bkr/obs/fire/burn_date/mcd64a1.icechunk), ~1 min a month.
   [mcd64a1]="-m planetary_datasets.providers.fire.burned_area --follow"
+  # FIRMS MODIS/VIIRS/Landsat fire pixels (bkr/obs/fire/detections/firms_*.icechunk):
+  # near-real-time days hourly, the yearly archives a year a pass (~4 GB peak); NOAA-21 and
+  # Landsat history need FIRMS_MAP_KEY. See planetary_datasets/providers/fire/firms.py.
+  [firms]="-m planetary_datasets.providers.fire.firms --follow"
   # GOES ABI L2 as virtual references (bkr/geo/virtualized/goes{NN}_l2/), full disk and
   # CONUS, every gridded product; last week first, then the backlog. See goes_l2.py.
   [goes16_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --skip-products FDC --follow --workers 2"
