@@ -57,11 +57,13 @@ GUARD_STALL_MINUTES=${GUARD_STALL_MINUTES:-180}
 declare -A SCRIPT_PAUSE=([kenda]=1800 [icon_v1_global]=43200 [icon_v1_global_art]=43200
   [icon_v1_eu_art]=43200 [sondehub]=86400 [mars_pipeline]=129600)
 #: Lanes whose memory creeps up over a day (the virtual-store writers grow by ~40 GB a
-#: day). guard restarts one once its process holds more than GUARD_LEAKY_GB; a restart
-#: costs at most the run in progress, and frees the memory Himawari would otherwise lose.
-GUARD_LEAKY="hafs_a_parent hafs_a_storm hafs_b_parent hafs_b_storm nam_hawaii
+#: day). guard restarts one once its process holds more than GUARD_LEAKY_GB, or the cap
+#: given as NAME:GB; a restart costs at most the run in progress, and frees the memory
+#: Himawari would otherwise lose. metop_avhrr peaks at 18-21 GB per partition; it was
+#: OOM-killed 7 times on 2026-12-13 at ~20 GB, so it is capped just above its normal peak.
+GUARD_LEAKY=${GUARD_LEAKY-"hafs_a_parent hafs_a_storm hafs_b_parent hafs_b_storm nam_hawaii
   hrrr_alaska_sfc hrrr_alaska_prs hrrr_alaska_nat osmc_ragged
-  goes16_l2_points goes17_l2_points goes18_l2_points goes19_l2_points"
+  goes16_l2_points goes17_l2_points goes18_l2_points goes19_l2_points metop_avhrr:24"}
 GUARD_LEAKY_GB=${GUARD_LEAKY_GB:-25}
 #: guard also removes abandoned planetary-datasets-* scratch untouched for this long, and
 #: at once any whose .pid names a process that has exited.
@@ -586,12 +588,15 @@ guard)
   # Measured over the lane's process group, so lanes run as `python -m ...` (SCRIPTS) are
   # covered as well as `_backfill_lanes.py` ones. Only the Python processes are killed: the
   # lane loop stays and starts the next one straight away.
-  for name in $GUARD_LEAKY; do
+  for entry in $GUARD_LEAKY; do
+    name=${entry%%:*}
+    cap=$GUARD_LEAKY_GB
+    [[ $entry == *:* ]] && cap=${entry#*:}
     running "$name" || continue
     pids=$(lane_pythons "$name")
     [[ -n $pids ]] || continue
     rss=$(ps -o rss= -p "${pids//$'\n'/,}" | awk '{s += $1} END {print int(s / 1048576)}')
-    (( ${rss:-0} > GUARD_LEAKY_GB )) || continue
+    (( ${rss:-0} > cap )) || continue
     if [[ -n ${GUARD_DRY_RUN:-} ]]; then
       echo "would restart $name (${rss} GB)"
       continue
