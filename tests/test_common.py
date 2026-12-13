@@ -570,6 +570,58 @@ def test_a_sort_too_large_for_one_commit_is_staged(local_config):
     assert tip in history and history.index(tip) == len(batches)
 
 
+def test_an_interrupted_staged_sort_resumes_after_its_last_part(local_config, monkeypatch):
+    """Regression: every restart of the GOES-18 RadF sort (24 parts, ~10 h each) deleted its
+    scratch branch and began again at part 1, so OOM kills on plive kept it from ever
+    finishing (2026-12-13).
+    """
+    repo = local_config.icechunk_repo("test/reorder_resume.icechunk")
+    order = [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 7, 8, 9, 14, 15]
+    written = _multistep_store(repo, order)
+    tip = repo.lookup_branch("main")
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    batches = store_helpers._sort_batches(group, "time", 20)
+    assert len(batches) >= 3
+    real = store_helpers._reorder_axis
+    calls = []
+
+    def dies_on_the_third_part(*args, **kwargs):
+        calls.append(kwargs["only"])
+        if len(calls) == 3:
+            raise MemoryError("killed")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(store_helpers, "_reorder_axis", dies_on_the_third_part)
+    with pytest.raises(MemoryError):
+        store_helpers.sort_append_axis(repo, refs_per_commit=20)
+    assert repo.lookup_branch("main") == tip
+    assert repo.list_branches() == {"main", f"sort-time-{tip[:12]}"}
+
+    calls.clear()
+    monkeypatch.setattr(
+        store_helpers, "_reorder_axis", lambda *a, **k: (calls.append(k["only"]), real(*a, **k))
+    )
+    assert store_helpers.sort_append_axis(repo, refs_per_commit=20) is True
+    assert calls == batches[2:]
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+    xr.testing.assert_identical(stored, written.sortby("time"))
+    assert repo.list_branches() == {"main"}
+    history = [s.id for s in repo.ancestry(branch="main")]
+    assert history.index(tip) == len(batches)
+
+
+def test_a_scratch_branch_of_another_snapshot_is_dropped(local_config):
+    """A leftover sort branch from before ``main`` moved is stale, not resumed."""
+    repo = local_config.icechunk_repo("test/reorder_stale_branch.icechunk")
+    order = [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 7, 8, 9, 14, 15]
+    written = _multistep_store(repo, order)
+    repo.create_branch("sort-time-000000000000", repo.lookup_branch("main"))
+    assert store_helpers.sort_append_axis(repo, refs_per_commit=20) is True
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+    xr.testing.assert_identical(stored, written.sortby("time"))
+    assert repo.list_branches() == {"main"}
+
+
 def test_an_array_too_large_for_one_commit_is_sorted_a_block_at_a_time(local_config):
     """An array over the budget on its own is cut into bands of chunk rows.
 
