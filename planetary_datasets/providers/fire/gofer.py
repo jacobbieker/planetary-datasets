@@ -159,7 +159,7 @@ def write_variant(root: pathlib.Path, variant: str, config=None) -> int:
 def _md5(path: pathlib.Path) -> str:
     import hashlib
 
-    digest = hashlib.md5()
+    digest = hashlib.md5(usedforsecurity=False)  # matches the published checksum
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             digest.update(block)
