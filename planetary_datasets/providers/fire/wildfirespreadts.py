@@ -14,7 +14,7 @@ dataset over ``time`` (the day, 00:00), ``y`` and ``x`` (cell centres, metres, i
 zone 10N, EPSG:32610, which the dataset uses for every fire; ``crs`` is its CF grid
 mapping) with the 23 layers as float32 variables named after the archive's band names
 (lower case, ``_`` for spaces). Each fire is one chunk per variable. The root's
-``partitions`` attribute lists the fires written.
+``partitions_written`` attribute lists the fires written.
 
 The 18th band is ``total_precipitation_surface_sum`` in the 2018 files and
 ``..._last`` from 2019 on; it is stored as ``total_precipitation_surface`` with the
