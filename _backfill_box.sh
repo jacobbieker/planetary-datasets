@@ -236,6 +236,13 @@ declare -A LANES=(
   # versions not yet copied, so in-place updates build up a progression. See nifc.py.
   [wfigs]="-m planetary_datasets.providers.fire.nifc --source wfigs --follow"
   [wfigs_daily]="-m planetary_datasets.providers.fire.nifc --source wfigs_daily --follow"
+  # Agency perimeters, each copy adding only new versions of a row: MTBS (daily look for a
+  # new release, ~5 GB peak), CAL FIRE FRAP (weekly), NBAC (daily look for a revised year),
+  # EFFIS (twice daily). GeoMAC and nifc_history are frozen: one-off runs, not lanes.
+  [mtbs]="-m planetary_datasets.providers.fire.mtbs --follow"
+  [frap]="-m planetary_datasets.providers.fire.frap --follow"
+  [nbac]="-m planetary_datasets.providers.fire.nbac --follow"
+  [effis]="-m planetary_datasets.providers.fire.effis --follow"
   # GOES ABI L2 as virtual references (bkr/geo/virtualized/goes{NN}_l2/), full disk and
   # CONUS, every gridded product; last week first, then the backlog. See goes_l2.py.
   [goes16_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --skip-products FDC --follow --workers 2"
