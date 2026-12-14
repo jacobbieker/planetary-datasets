@@ -9,7 +9,7 @@ import pandas as pd
 from shapely.geometry import box
 
 from planetary_datasets.fire import schema, store
-from planetary_datasets.providers.fire import nifc
+from planetary_datasets.providers.fire import agency, nifc
 
 NOW = dt.datetime(2026, 12, 14, 6)
 
@@ -113,9 +113,9 @@ def fake_service(monkeypatch, frames):
         shape_requests.append(list(ids))
         yield {oid: (None if oid == 99 else box(-120, 40, -119.9, 40.1)) for oid in ids}
 
-    monkeypatch.setattr(nifc.arcgis, "object_ids", object_ids)
-    monkeypatch.setattr(nifc.arcgis, "attributes", attributes)
-    monkeypatch.setattr(nifc.arcgis, "shapes", shapes)
+    monkeypatch.setattr(agency.arcgis, "object_ids", object_ids)
+    monkeypatch.setattr(agency.arcgis, "attributes", attributes)
+    monkeypatch.setattr(agency.arcgis, "shapes", shapes)
     return shape_requests
 
 

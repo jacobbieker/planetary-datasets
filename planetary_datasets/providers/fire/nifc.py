@@ -53,7 +53,7 @@ import pandas as pd
 import requests
 from loguru import logger
 
-from planetary_datasets.common import arcgis, multidim
+from planetary_datasets.common import multidim
 from planetary_datasets.config import get_config
 from planetary_datasets.fire import schema, store
 from planetary_datasets.providers.fire import agency
@@ -263,26 +263,15 @@ def copy_service(
 
     ``have`` is updated with what was written.
     """
-    session = session or requests.Session()
-    layer = layer_url(service)
-    id_field, ids = arcgis.object_ids(layer, session=session)
-    if not ids:
-        return 0
-    frame = arcgis.attributes(layer, ids, session=session)
-    frame.columns = [c.lower() for c in frame.columns]
-    rows = SOURCES[source].rows(frame, service, now)
-    rows["_oid"] = frame[id_field.lower()].to_numpy("int64")
-    new = int((~rows["src_version"].isin(have)).sum())
-    logger.info(f"{source}: {service} has {len(frame):,} row(s), {new:,} new")
-
-    def shapes(part: pd.DataFrame) -> list:
-        found: dict[int, object] = {}
-        for batch in arcgis.shapes(layer, id_field, part["_oid"].tolist(), session=session):
-            found.update(batch)
-        return [found.get(int(oid)) for oid in part["_oid"]]
-
-    attrs = _attrs(source, SOURCES[source].services)
-    return agency.write_new(repo, rows, shapes, source, attrs, have)
+    return agency.copy_layer(
+        repo,
+        layer_url(service),
+        lambda frame: SOURCES[source].rows(frame, service, now),
+        source,
+        _attrs(source, SOURCES[source].services),
+        have,
+        session,
+    )
 
 
 def run(source: str, config=None, now: dt.datetime | None = None, session=None) -> int:

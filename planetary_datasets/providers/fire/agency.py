@@ -18,9 +18,11 @@ from typing import Callable, Sequence
 
 import numpy as np
 import pandas as pd
+import requests
 import zarr
 from loguru import logger
 
+from planetary_datasets.common import arcgis
 from planetary_datasets.common.store import STORE_READ_ERRORS
 from planetary_datasets.fire import schema, store
 
@@ -139,3 +141,38 @@ def write_new(
             written += len(part)
             logger.info(f"{source}: {written:,}/{len(rows):,} new row(s) written")
     return written
+
+
+def copy_layer(
+    repo,
+    layer: str,
+    rows: Callable[[pd.DataFrame], pd.DataFrame],
+    source: str,
+    attrs: dict,
+    have: set[str],
+    session: requests.Session | None = None,
+) -> int:
+    """Copy the row versions of an ArcGIS feature layer the store lacks; rows written.
+
+    Every row's attributes are read (cheap), turned into shared-layout columns by
+    ``rows`` (given the table with lower-case field names), and shapes are fetched only
+    for the versions not in ``have``.
+    """
+    session = session or requests.Session()
+    id_field, ids = arcgis.object_ids(layer, session=session)
+    if not ids:
+        return 0
+    frame = arcgis.attributes(layer, ids, session=session)
+    frame.columns = [c.lower() for c in frame.columns]
+    table = rows(frame)
+    table["_oid"] = frame[id_field.lower()].to_numpy("int64")
+    new = int((~table["src_version"].isin(have)).sum())
+    logger.info(f"{source}: {layer.split('/services/')[-1]} has {len(frame):,} row(s), {new:,} new")
+
+    def shapes(part: pd.DataFrame) -> list:
+        found: dict[int, object] = {}
+        for batch in arcgis.shapes(layer, id_field, part["_oid"].tolist(), session=session):
+            found.update(batch)
+        return [found.get(int(oid)) for oid in part["_oid"]]
+
+    return write_new(repo, table, shapes, source, attrs, have)
