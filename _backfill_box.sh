@@ -228,6 +228,8 @@ declare -A LANES=(
   [feds_nrt]="-m planetary_datasets.providers.fire.feds nrt --follow"
   # MCD64A1 monthly burn dates (bkr/obs/fire/burn_date/mcd64a1.icechunk), ~1 min a month.
   [mcd64a1]="-m planetary_datasets.providers.fire.burned_area --follow"
+  # VNP64A1 (same grid and layers, S-NPP VIIRS from 2012-03), LP DAAC via Earthdata login.
+  [vnp64a1]="-m planetary_datasets.providers.fire.burned_area --source vnp64a1 --follow"
   # FIRMS MODIS/VIIRS/Landsat fire pixels (bkr/obs/fire/detections/firms_*.icechunk):
   # near-real-time days hourly, the yearly archives a year a pass (~4 GB peak); NOAA-21 and
   # Landsat history need FIRMS_MAP_KEY. See planetary_datasets/providers/fire/firms.py.
