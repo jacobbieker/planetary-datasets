@@ -56,11 +56,9 @@ from loguru import logger
 from planetary_datasets.common import arcgis, multidim
 from planetary_datasets.config import get_config
 from planetary_datasets.fire import schema, store
+from planetary_datasets.providers.fire import agency
 
 BASE = "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services"
-ACRE_KM2 = 0.0040468564224
-#: Rows written a commit, so a first copy of a large service is not one huge commit.
-COMMIT_ROWS = 2000
 #: How often ``--follow`` copies the live sources again.
 FOLLOW_EVERY = dt.timedelta(hours=6)
 
@@ -68,39 +66,6 @@ FOLLOW_EVERY = dt.timedelta(hours=6)
 def layer_url(service: str) -> str:
     """The feature layer of one NIFC service."""
     return f"{BASE}/{service}/FeatureServer/0"
-
-
-def _text(values: pd.Series) -> pd.Series:
-    """Strings with blanks (NIFC writes ``' '`` for nothing) as empty."""
-    return values.astype(object).where(values.notna(), "").astype(str).str.strip()
-
-
-def fire_ids(irwin: pd.Series, unique: pd.Series) -> pd.Series:
-    """IRWIN id (upper case, no braces) where given, else the unique fire identifier."""
-    irwin = _text(irwin).str.strip("{}").str.upper()
-    return irwin.where(irwin != "", _text(unique))
-
-
-def epoch_ms(values: pd.Series, now: dt.datetime) -> np.ndarray:
-    """ArcGIS dates (ms since 1970, UTC) as naive UTC, NaT where missing or implausible."""
-    ms = pd.to_numeric(pd.Series(values), errors="coerce").astype("float64")
-    # Out-of-range years (0202, 9999) would overflow nanoseconds, so drop them first.
-    lo, hi = (pd.Timestamp(t).value // 1_000_000 for t in ("1900-01-01", "2200-01-01"))
-    times = pd.to_datetime(ms.where((ms >= lo) & (ms < hi)), unit="ms")
-    return _plausible(times, now)
-
-
-def _plausible(times: pd.Series, now: dt.datetime) -> np.ndarray:
-    times = pd.Series(pd.to_datetime(times), dtype="datetime64[ns]")
-    latest = pd.Timestamp(now + dt.timedelta(days=1))
-    bad = (times < pd.Timestamp("1900-01-01")) | (times > latest)
-    return times.mask(bad).to_numpy("datetime64[ns]")
-
-
-def date_strings(values: pd.Series, now: dt.datetime) -> np.ndarray:
-    """``YYYYMMDDhhmmss`` strings as naive times, NaT where missing or implausible."""
-    times = pd.to_datetime(_text(values).str[:14], format="%Y%m%d%H%M%S", errors="coerce")
-    return _plausible(times, now)
 
 
 #: Map-method text, lower case, by its start, to a :data:`schema.METHODS` name. First
@@ -119,7 +84,7 @@ _METHOD_PREFIXES = (
 
 def map_method(text: pd.Series) -> np.ndarray:
     """``method`` codes from NIFC map-method text (anything unrecognised is ``unknown``)."""
-    lowered = _text(text).str.lower()
+    lowered = agency.text(text).str.lower()
     out = np.full(len(lowered), schema.METHODS["unknown"], dtype="int8")
     done = np.zeros(len(lowered), dtype=bool)
     for prefix, method in _METHOD_PREFIXES:
@@ -131,57 +96,43 @@ def map_method(text: pd.Series) -> np.ndarray:
 
 def kinds(category: pd.Series) -> np.ndarray:
     """``final`` for a final fire perimeter, else ``extent``."""
-    final = _text(category).str.lower().str.contains("final").to_numpy()
+    final = agency.text(category).str.lower().str.contains("final").to_numpy()
     return np.where(final, schema.PERIMETER_KINDS["final"], schema.PERIMETER_KINDS["extent"])
 
 
-def _col(frame: pd.DataFrame, name: str) -> pd.Series:
-    return (
-        frame[name] if name in frame.columns else pd.Series([None] * len(frame), index=frame.index)
-    )
-
-
-def _version(frame: pd.DataFrame, service: str, *columns: str) -> pd.Series:
-    parts = [pd.Series(service, index=frame.index)]
-    for name in columns:
-        values = _col(frame, name)
-        if pd.api.types.is_float_dtype(values):
-            values = values.map(lambda v: "" if pd.isna(v) else f"{v:.6g}")
-        parts.append(_text(values))
-    return pd.concat(parts, axis=1).agg("|".join, axis=1)
-
-
 def _acres(values: pd.Series) -> np.ndarray:
-    return pd.to_numeric(values, errors="coerce").to_numpy("float64") * ACRE_KM2
+    return pd.to_numeric(values, errors="coerce").to_numpy("float64") * agency.ACRE_KM2
 
 
 def wfigs_rows(frame: pd.DataFrame, service: str, now: dt.datetime) -> pd.DataFrame:
     """Shared-layout columns of WFIGS rows (lower-cased field names)."""
     out = pd.DataFrame(
         {
-            "fire_id": fire_ids(
-                _col(frame, "poly_irwinid").fillna(_col(frame, "attr_irwinid")),
-                _col(frame, "attr_uniquefireidentifier"),
+            "fire_id": agency.fire_ids(
+                agency.column(frame, "poly_irwinid").fillna(agency.column(frame, "attr_irwinid")),
+                agency.column(frame, "attr_uniquefireidentifier"),
             ).to_numpy(),
-            "name": _text(
-                _col(frame, "poly_incidentname").fillna(_col(frame, "attr_incidentname"))
+            "name": agency.text(
+                agency.column(frame, "poly_incidentname").fillna(
+                    agency.column(frame, "attr_incidentname")
+                )
             ),
-            "time": epoch_ms(_col(frame, "poly_polygondatetime"), now),
-            "time_start": epoch_ms(_col(frame, "attr_firediscoverydatetime"), now),
-            "kind": kinds(_col(frame, "poly_featurecategory")),
-            "method": map_method(_col(frame, "poly_mapmethod")),
-            "area_km2_reported": _acres(_col(frame, "poly_gisacres")),
-            "src_irwin_id": _text(_col(frame, "poly_irwinid")).str.strip("{}").str.upper(),
-            "src_unique_fire_id": _text(_col(frame, "attr_uniquefireidentifier")),
-            "src_feature_category": _text(_col(frame, "poly_featurecategory")),
-            "src_map_method": _text(_col(frame, "poly_mapmethod")),
-            "src_incident_type": _text(_col(frame, "attr_incidenttypecategory")),
-            "src_poly_source": _text(_col(frame, "poly_source")),
-            "src_date_current": epoch_ms(_col(frame, "poly_datecurrent"), now),
-            "src_version": _version(
+            "time": agency.epoch_ms(agency.column(frame, "poly_polygondatetime"), now),
+            "time_start": agency.epoch_ms(agency.column(frame, "attr_firediscoverydatetime"), now),
+            "kind": kinds(agency.column(frame, "poly_featurecategory")),
+            "method": map_method(agency.column(frame, "poly_mapmethod")),
+            "area_km2_reported": _acres(agency.column(frame, "poly_gisacres")),
+            "src_irwin_id": agency.irwin_ids(agency.column(frame, "poly_irwinid")),
+            "src_unique_fire_id": agency.text(agency.column(frame, "attr_uniquefireidentifier")),
+            "src_feature_category": agency.text(agency.column(frame, "poly_featurecategory")),
+            "src_map_method": agency.text(agency.column(frame, "poly_mapmethod")),
+            "src_incident_type": agency.text(agency.column(frame, "attr_incidenttypecategory")),
+            "src_poly_source": agency.text(agency.column(frame, "poly_source")),
+            "src_date_current": agency.epoch_ms(agency.column(frame, "poly_datecurrent"), now),
+            "src_version": agency.versions(
                 frame.assign(
-                    poly_sourceglobalid=_col(frame, "poly_sourceglobalid").fillna(
-                        _col(frame, "globalid")
+                    poly_sourceglobalid=agency.column(frame, "poly_sourceglobalid").fillna(
+                        agency.column(frame, "globalid")
                     )
                 ),
                 service,
@@ -204,19 +155,21 @@ def geomac_rows(frame: pd.DataFrame, service: str, now: dt.datetime) -> pd.DataF
     """Shared-layout columns of Historic GeoMAC rows (lower-cased field names)."""
     return pd.DataFrame(
         {
-            "fire_id": fire_ids(_col(frame, "irwinid"), _col(frame, "uniquefireidentifier")),
-            "name": _text(_col(frame, "incidentname")),
-            "time": epoch_ms(_col(frame, "perimeterdatetime"), now),
+            "fire_id": agency.fire_ids(
+                agency.column(frame, "irwinid"), agency.column(frame, "uniquefireidentifier")
+            ),
+            "name": agency.text(agency.column(frame, "incidentname")),
+            "time": agency.epoch_ms(agency.column(frame, "perimeterdatetime"), now),
             "kind": schema.PERIMETER_KINDS["extent"],
-            "method": map_method(_col(frame, "mapmethod")),
-            "area_km2_reported": _acres(_col(frame, "gisacres")),
-            "src_irwin_id": _text(_col(frame, "irwinid")).str.strip("{}").str.upper(),
-            "src_unique_fire_id": _text(_col(frame, "uniquefireidentifier")),
-            "src_map_method": _text(_col(frame, "mapmethod")),
-            "src_latest": _text(_col(frame, "latest")),
-            "src_agency": _text(_col(frame, "agency")),
-            "src_date_current": epoch_ms(_col(frame, "datecurrent"), now),
-            "src_version": _version(frame, service, "objectid"),
+            "method": map_method(agency.column(frame, "mapmethod")),
+            "area_km2_reported": _acres(agency.column(frame, "gisacres")),
+            "src_irwin_id": agency.irwin_ids(agency.column(frame, "irwinid")),
+            "src_unique_fire_id": agency.text(agency.column(frame, "uniquefireidentifier")),
+            "src_map_method": agency.text(agency.column(frame, "mapmethod")),
+            "src_latest": agency.text(agency.column(frame, "latest")),
+            "src_agency": agency.text(agency.column(frame, "agency")),
+            "src_date_current": agency.epoch_ms(agency.column(frame, "datecurrent"), now),
+            "src_version": agency.versions(frame, service, "objectid"),
         }
     )
 
@@ -225,22 +178,26 @@ def history_rows(frame: pd.DataFrame, service: str, now: dt.datetime) -> pd.Data
     """Shared-layout columns of the pre-2020 history view (lower-cased field names)."""
     return pd.DataFrame(
         {
-            "fire_id": fire_ids(_col(frame, "irwinid"), _col(frame, "unqe_fire_id")),
-            "name": _text(_col(frame, "incident")),
-            "time": date_strings(_col(frame, "date_cur"), now),
+            "fire_id": agency.fire_ids(
+                agency.column(frame, "irwinid"), agency.column(frame, "unqe_fire_id")
+            ),
+            "name": agency.text(agency.column(frame, "incident")),
+            "time": agency.parse_times(
+                agency.column(frame, "date_cur"), "%Y%m%d%H%M%S", now, width=14
+            ),
             "kind": schema.PERIMETER_KINDS["final"],
-            "method": map_method(_col(frame, "map_method")),
-            "area_km2_reported": _acres(_col(frame, "gis_acres")),
-            "src_irwin_id": _text(_col(frame, "irwinid")).str.strip("{}").str.upper(),
-            "src_unique_fire_id": _text(_col(frame, "unqe_fire_id")),
-            "src_feature_category": _text(_col(frame, "feature_ca")),
-            "src_map_method": _text(_col(frame, "map_method")),
-            "src_agency": _text(_col(frame, "agency")),
-            "src_fire_year": pd.to_numeric(_col(frame, "fire_year_int"), errors="coerce")
+            "method": map_method(agency.column(frame, "map_method")),
+            "area_km2_reported": _acres(agency.column(frame, "gis_acres")),
+            "src_irwin_id": agency.irwin_ids(agency.column(frame, "irwinid")),
+            "src_unique_fire_id": agency.text(agency.column(frame, "unqe_fire_id")),
+            "src_feature_category": agency.text(agency.column(frame, "feature_ca")),
+            "src_map_method": agency.text(agency.column(frame, "map_method")),
+            "src_agency": agency.text(agency.column(frame, "agency")),
+            "src_fire_year": pd.to_numeric(agency.column(frame, "fire_year_int"), errors="coerce")
             .fillna(-1)
             .astype("int32")
             .to_numpy(),
-            "src_version": _version(frame, service, "globalid"),
+            "src_version": agency.versions(frame, service, "globalid"),
         }
     )
 
@@ -284,28 +241,14 @@ SOURCES = {
 }
 
 
-def stored_versions(repo) -> set[str]:
-    """``src_version`` of every row the store holds."""
-    import zarr
-
-    try:
-        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    except (zarr.errors.GroupNotFoundError, FileNotFoundError):
-        return set()
-    if "src_version" not in group:
-        return set()
-    return {str(v) for v in group["src_version"][:]}
-
-
-def _attrs(ds, source: str, services: Sequence[str]):
-    ds.attrs.update(
+def _attrs(source: str, services: Sequence[str]) -> dict:
+    return dict(
         title=SOURCES[source].title,
         source_product=", ".join(layer_url(s) for s in services),
         institution="National Interagency Fire Center",
         license="US Government work, public domain (NIFC no-warranty disclaimer)",
         time_note="time = when the polygon was mapped; NaT where missing or implausible",
     )
-    return ds
 
 
 def copy_service(
@@ -329,27 +272,17 @@ def copy_service(
     frame.columns = [c.lower() for c in frame.columns]
     rows = SOURCES[source].rows(frame, service, now)
     rows["_oid"] = frame[id_field.lower()].to_numpy("int64")
-    rows = rows[~rows["src_version"].isin(have)].drop_duplicates("src_version")
-    logger.info(f"{source}: {service} has {len(frame):,} row(s), {len(rows):,} new")
-    written = 0
-    for start in range(0, len(rows), COMMIT_ROWS):
-        part = rows.iloc[start : start + COMMIT_ROWS]
+    new = int((~rows["src_version"].isin(have)).sum())
+    logger.info(f"{source}: {service} has {len(frame):,} row(s), {new:,} new")
+
+    def shapes(part: pd.DataFrame) -> list:
         found: dict[int, object] = {}
         for batch in arcgis.shapes(layer, id_field, part["_oid"].tolist(), session=session):
             found.update(batch)
-        geoms = [found.get(int(oid)) for oid in part["_oid"]]
-        keep = np.array([g is not None and not g.is_empty for g in geoms], dtype=bool)
-        if not keep.all():
-            logger.debug(f"{source}: {int((~keep).sum())} row(s) of {service} without a shape")
-        part = part[keep].drop(columns="_oid")
-        if part.empty:
-            continue
-        ds = schema.perimeters_dataset(part, [g for g, k in zip(geoms, keep) if k], source)
-        if store.write(repo, _attrs(ds, source, SOURCES[source].services), None, source):
-            have.update(part["src_version"])
-            written += len(part)
-            logger.info(f"{source}: {service} {written:,}/{len(rows):,} row(s) written")
-    return written
+        return [found.get(int(oid)) for oid in part["_oid"]]
+
+    attrs = _attrs(source, SOURCES[source].services)
+    return agency.write_new(repo, rows, shapes, source, attrs, have)
 
 
 def run(source: str, config=None, now: dt.datetime | None = None, session=None) -> int:
@@ -361,7 +294,7 @@ def run(source: str, config=None, now: dt.datetime | None = None, session=None) 
     now = now or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     repo = store.repo("perimeters", source, config)
     done = store.written(repo)
-    have = stored_versions(repo)
+    have = agency.stored_versions(repo)
     written = 0
     for service in SOURCES[source].services:
         if service in done:
