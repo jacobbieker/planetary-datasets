@@ -29,6 +29,8 @@ S3_CREDENTIALS = {
     "asdc": "https://data.asdc.earthdata.nasa.gov/s3credentials",
     # MSFC GHRC (the LIS lightning archives): the ``ghrcw-protected`` bucket.
     "ghrc": "https://data.ghrc.earthdata.nasa.gov/s3credentials",
+    # LP DAAC (VNP64A1, ...): the ``lp-prod-protected`` bucket.
+    "lpdaac": "https://data.lpdaac.earthdatacloud.nasa.gov/s3credentials",
 }
 #: Refresh S3 credentials this long before they expire.
 REFRESH_MARGIN_S = 600

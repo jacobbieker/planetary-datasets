@@ -1,6 +1,9 @@
-"""MCD64A1 monthly burned area into the shared burn-date layout."""
+"""MCD64A1/VNP64A1 monthly burned area into the shared burn-date layout."""
 
 from __future__ import annotations
+
+import dataclasses
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -36,7 +39,7 @@ def tile(burn_day: int, water: bool = False):
 
 
 def test_months_append_and_decode_as_dates(local_config):
-    repo = store.repo("burn_date", burned_area.SOURCE, local_config)
+    repo = store.repo("burn_date", burned_area.MCD64A1.source, local_config)
     july, aug = pd.Timestamp("2021-07-01"), pd.Timestamp("2021-08-01")
     assert burned_area.write_month(repo, july, {(1, 0): tile(190)}, grid=GRID, workers=2)
     assert burned_area.write_month(repo, aug, {(1, 0): tile(220, water=True)}, grid=GRID)
@@ -71,16 +74,71 @@ def test_months_append_and_decode_as_dates(local_config):
 
 
 def test_only_complete_months_are_copied(local_config, monkeypatch):
-    monkeypatch.setattr(burned_area, "TILES", 2)
+    product = dataclasses.replace(burned_area.MCD64A1, tiles=2)
     items = {
         pd.Timestamp("2000-11-01"): {(0, 0): None, (1, 0): None},
         pd.Timestamp("2000-12-01"): {(0, 0): None},
         pd.Timestamp("2001-01-01"): {(0, 0): None, (1, 0): None},
     }
-    monkeypatch.setattr(burned_area, "listed", lambda start, end: items)
+    monkeypatch.setattr(burned_area, "listed", lambda product, start, end: items)
     copied = []
     monkeypatch.setattr(
-        burned_area, "write_month", lambda repo, month, readers: copied.append(month) or True
+        burned_area,
+        "write_month",
+        lambda repo, month, readers, product: copied.append(month) or True,
     )
-    assert burned_area.run(local_config, now=pd.Timestamp("2001-02-15")) == 2
+    assert burned_area.run(local_config, now=pd.Timestamp("2001-02-15"), product=product) == 2
     assert copied == [pd.Timestamp("2000-11-01"), pd.Timestamp("2001-01-01")]
+
+
+def test_vnp64a1_tiles_are_listed_from_cmr_by_month(monkeypatch):
+    entries = [
+        {
+            "title": "VNP64A1.A2012061.h07v07.002.2024040132044",
+            "time_start": "2012-03-01T00:00:00.000Z",
+        },
+        {
+            "title": "VNP64A1.A2012092.h23v08.002.2024040132117",
+            "time_start": "2012-04-01T00:00:00.000Z",
+        },
+    ]
+    for e in entries:
+        e["links"] = [{"href": f"s3://lp-prod-protected/VNP64A1.002/{e['title']}/{e['title']}.hdf"}]
+    asked = []
+    monkeypatch.setattr(
+        burned_area.earthdata, "granules", lambda *a: asked.append(a) or iter(entries)
+    )
+    start, end = pd.Timestamp("2012-03-01"), pd.Timestamp("2012-04-01")
+    months = burned_area.listed(burned_area.PRODUCTS["vnp64a1"], start, end)
+    assert asked == [("VNP64A1", "002", start, pd.Timestamp("2012-05-01"))]
+    assert months[start] == {(7, 7): entries[0]["links"][0]["href"]}
+    assert list(months[end]) == [(23, 8)]
+
+
+def test_a_vnp64a1_tile_reads_as_the_mcd64a1_layers(tmp_path):
+    """VNP64A1 names its layers with spaces and stores them big-endian."""
+    import netCDF4
+
+    path = tmp_path / "VNP64A1.A2021182.h01v00.002.1.hdf"
+    with netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("YDim", 4)
+        nc.createDimension("XDim", 4)
+        burn = nc.createVariable("Burn Date", ">i2", ("YDim", "XDim"), endian="big")
+        burn[:] = tile(190)()["Burn_Date"]
+        for name in ("Burn Date Uncertainty", "QA"):
+            nc.createVariable(name, "u1", ("YDim", "XDim"))[:] = np.full((4, 4), 3)
+
+    class Filesystem:
+        def get_file(self, url, local):
+            shutil.copy(path, local)
+
+    class S3:
+        def filesystem(self):
+            return Filesystem()
+
+    read = burned_area._read_hdf(f"s3://bucket/{path.name}", S3())
+    assert set(read) == set(burned_area.ASSETS)
+    assert read["Burn_Date"].dtype == np.dtype("int16") and read["Burn_Date"].dtype.isnative
+    np.testing.assert_array_equal(read["Burn_Date"], tile(190)()["Burn_Date"])
+    encoded = burned_area.encode_tile(read, pd.Timestamp("2021-07-01"))
+    assert (encoded["burn_status"] == 1).sum() == (tile(190)()["Burn_Date"] >= 1).sum()
