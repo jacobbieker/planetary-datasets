@@ -232,6 +232,10 @@ declare -A LANES=(
   # near-real-time days hourly, the yearly archives a year a pass (~4 GB peak); NOAA-21 and
   # Landsat history need FIRMS_MAP_KEY. See planetary_datasets/providers/fire/firms.py.
   [firms]="-m planetary_datasets.providers.fire.firms --follow"
+  # NIFC WFIGS perimeters (bkr/obs/fire/perimeters/wfigs{,_daily}.icechunk): every 6 h, the
+  # versions not yet copied, so in-place updates build up a progression. See nifc.py.
+  [wfigs]="-m planetary_datasets.providers.fire.nifc --source wfigs --follow"
+  [wfigs_daily]="-m planetary_datasets.providers.fire.nifc --source wfigs_daily --follow"
   # GOES ABI L2 as virtual references (bkr/geo/virtualized/goes{NN}_l2/), full disk and
   # CONUS, every gridded product; last week first, then the backlog. See goes_l2.py.
   [goes16_l2]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 16 --skip-products FDC --follow --workers 2"
