@@ -8,7 +8,9 @@ It goes to ``bkr/obs/fire/perimeters/nbac.icechunk``:
 * ``kind`` ``final``. ``time`` is the capture date of the imagery or survey the
   perimeter comes from (``CAPDATE``), else the last hotspot (``HS_EDATE``), else the
   agency's end date (``AG_EDATE``); ``time_start`` the agency's start date
-  (``AG_SDATE``), else the first hotspot (``HS_SDATE``). All are dates only.
+  (``AG_SDATE``), else the first hotspot (``HS_SDATE``). All are dates only, and
+  NaT where NBAC gives none (a third of the rows, mostly older years; ``src_year`` says
+  which season).
 * ``method`` from the mapping source (``FIREMAPS``): satellite and aerial imagery
   ``satellite_imagery``, ground survey ``ground``, anything else (aerial survey,
   undefined) ``unknown``. ``src_map_source`` and ``src_map_method`` keep NBAC's text.
