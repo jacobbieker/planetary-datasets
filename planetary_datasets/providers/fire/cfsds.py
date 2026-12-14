@@ -299,7 +299,7 @@ def listed(session: requests.Session | None = None) -> dict[int, tuple[str, str]
 
 
 def _md5(path: pathlib.Path) -> str:
-    digest = hashlib.md5()
+    digest = hashlib.md5(usedforsecurity=False)  # matches the published checksum
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             digest.update(block)
