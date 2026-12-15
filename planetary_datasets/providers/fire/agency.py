@@ -66,10 +66,14 @@ def plausible(times, now: dt.datetime) -> np.ndarray:
 
 def epoch_ms(values, now: dt.datetime) -> np.ndarray:
     """Milliseconds since 1970 (UTC, as ArcGIS gives dates) as :func:`plausible` times."""
-    ms = pd.to_numeric(pd.Series(values), errors="coerce").astype("float64")
-    # Years like 0202 or 9999 would overflow nanoseconds, so drop them first.
+    ms = pd.to_numeric(pd.Series(values), errors="coerce").to_numpy("float64")
+    # Years like 0202 or 9999 would overflow nanoseconds, so drop them first. The cast is
+    # done here: pandas' unit path once raised FloatingPointError on a valid layer.
     lo, hi = (pd.Timestamp(t).value // 1_000_000 for t in ("1900-01-01", "2200-01-01"))
-    return plausible(pd.to_datetime(ms.where((ms >= lo) & (ms < hi)), unit="ms"), now)
+    ok = (ms >= lo) & (ms < hi)
+    times = np.full(len(ms), np.datetime64("NaT", "ms"))
+    times[ok] = np.round(ms[ok]).astype("int64").astype("datetime64[ms]")
+    return plausible(times, now)
 
 
 def parse_times(values, fmt: str, now: dt.datetime, width: int | None = None) -> np.ndarray:

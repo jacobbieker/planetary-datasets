@@ -46,6 +46,7 @@ import concurrent.futures
 import dataclasses
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -350,6 +351,11 @@ def _read_cog(href: str) -> np.ndarray:
         return src.read(1)
 
 
+#: The netCDF-C library (and HDF4 under it) is not thread-safe: tiles read at once from
+#: the worker threads crashed the process, so files are opened one at a time.
+_NETCDF_LOCK = threading.Lock()
+
+
 def _read_hdf(url: str, s3: earthdata.EarthdataS3) -> Tile:
     """A VNP64A1 tile's layers, from its HDF4 file (netCDF4 reads HDF4; h5py does not)."""
     import netCDF4
@@ -357,7 +363,7 @@ def _read_hdf(url: str, s3: earthdata.EarthdataS3) -> Tile:
     with tempfile.TemporaryDirectory(prefix="vnp64a1-") as scratch:
         path = Path(scratch) / url.rsplit("/", 1)[-1]
         s3.filesystem().get_file(url, str(path))
-        with netCDF4.Dataset(path) as ds:
+        with _NETCDF_LOCK, netCDF4.Dataset(path) as ds:
             ds.set_auto_maskandscale(False)
             # Stored big-endian; native order for the arithmetic in encode_tile.
             return {
