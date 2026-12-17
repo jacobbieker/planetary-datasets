@@ -126,6 +126,7 @@ def copy_file(path: pathlib.Path, repo, now: dt.datetime) -> int:
         f"{SOURCE}: {len(rows):,} boundaries, {int((~rows.src_version.isin(have)).sum()):,} new"
     )
     geometry = gdf.geometry.to_numpy()
+    agency.require_shapes(geometry, SOURCE)
     return agency.write_new(
         repo, rows, lambda part: geometry[part["_row"].to_numpy()], SOURCE, ATTRS, have
     )
