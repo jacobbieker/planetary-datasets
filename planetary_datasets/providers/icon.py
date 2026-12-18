@@ -42,6 +42,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable, List, Sequence
 
+import dask.array
 import icechunk
 import numpy as np
 import pandas as pd
@@ -49,6 +50,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
+from planetary_datasets.common import naming
 from planetary_datasets.common.download import download_one
 from planetary_datasets.common.lazy_fields import bounded_compute
 from planetary_datasets.common.store import STORE_READ_ERRORS, has_committed_data
@@ -1171,6 +1173,12 @@ class ICOND2RUCProvider(BaseProvider):
     #: refused as a variable mismatch.
     STORED_NAMES = {"W": "WZ", "QV": "Q"}
 
+    #: Fields DWD has stopped publishing. A store that already holds one gets NaN for the
+    #: later times; without that, every append is refused as a variable mismatch. VIS has
+    #: been gone from opendata.dwd.de since 2026-12-08, and the 15-minute store went
+    #: unwritten from then on.
+    RETIRED_VARIABLES = ("VIS",)
+
     #: GRIB level dimensions and the names they are stored under.
     LEVEL_DIMS = {
         "isobaricInhPa": "level",
@@ -1348,6 +1356,7 @@ class ICOND2RUCProvider(BaseProvider):
         except STORE_READ_ERRORS:
             existing = None
         if existing is not None:
+            processed = self._fill_retired(existing, processed)
             static = {
                 name: existing[name].variable.load()
                 for name in existing.coords
@@ -1368,6 +1377,39 @@ class ICOND2RUCProvider(BaseProvider):
         # a caller without one would otherwise get one thread per core.
         with bounded_compute(self.write_threads):
             return super().write_to_icechunk(repo, processed)
+
+    def _fill_retired(self, existing: xr.Dataset, processed: xr.Dataset) -> xr.Dataset:
+        """``processed`` with NaN for each retired field the store holds but it lacks.
+
+        Only :attr:`RETIRED_VARIABLES` are filled. Any other field missing from an hour
+        still stops the write, because that usually means the mirror is incomplete, and
+        filling it would store a permanent hole that a later pass could have written.
+        """
+        names = naming.store_names(self.store_prefix)
+        fill = {}
+        for var in self.RETIRED_VARIABLES:
+            name = names.get(var.lower(), var.lower())
+            if name in processed.data_vars or name not in existing.data_vars:
+                continue
+            stored = existing[name]
+            other = [d for d in stored.dims if d != self.append_dim]
+            if (
+                self.append_dim not in stored.dims
+                or not np.issubdtype(stored.dtype, np.floating)
+                or any(processed.sizes.get(d) != stored.sizes[d] for d in other)
+            ):
+                continue
+            shape = tuple(processed.sizes[d] for d in stored.dims)
+            chunks = tuple(1 if d == self.append_dim else -1 for d in stored.dims)
+            data = dask.array.full(shape, np.nan, dtype=stored.dtype, chunks=chunks)
+            fill[name] = xr.Variable(stored.dims, data, attrs=stored.attrs)
+        if fill:
+            logger.warning(
+                f"{self.name}: {sorted(fill)} no longer published by DWD; storing NaN for "
+                f"{np.atleast_1d(processed[self.append_dim].values)[0]}"
+            )
+            processed = processed.assign(fill)
+        return processed
 
     def _matches_cadence(self, ds: xr.Dataset, variable: str) -> bool:
         """True when ``ds`` has the number and spacing of valid times of this cadence.
