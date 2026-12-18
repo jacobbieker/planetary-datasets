@@ -742,6 +742,8 @@ def test_dagster_assets_load():
 
 
 def test_ruc_append_fills_a_field_dwd_stopped_publishing(local_config, monkeypatch):
+    """Regression: DWD dropped VIS on 2026-12-08, and the 15-minute store, which holds it
+    as ``visible``, refused every append as a variable mismatch for ten days."""
     def hour(h, with_vis):
         data = {"tot_prec": (("time", "values"), np.full((1, 3), h, dtype="float32"))}
         if with_vis:
