@@ -186,6 +186,7 @@ from planetary_datasets.providers.icon import IncompleteRun
 from planetary_datasets.providers.icon_v1_catalog import (
     ARCHIVE_ROOT,
     ERAS,
+    LIVE_RETENTION,
     LIVE_ROOT,
     MODELS,
     FieldKey,
@@ -676,6 +677,11 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         min_archive_completeness: Fraction of an archive run's expected fields the mirror
             must list for the run to be written, NaN for the rest; below it the run is
             skipped. See :data:`DEFAULT_MIN_ARCHIVE_COMPLETENESS`.
+        prefer_archive: Read each run from the archive once the archive lists it, rather
+            than from DWD's server while DWD keeps it, for a host with a slow link to DWD.
+            A run DWD still lists is written only when the archive has every file DWD
+            lists for it, so a run the mirror is still copying is retried, not written
+            with gaps (:meth:`_require_mirrored`).
 
     Each run is laid out by the schema of its grid era
     (:func:`~planetary_datasets.providers.icon_v1_catalog.era_for`). Runs of different
@@ -700,6 +706,7 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         max_workers: int = 4,
         min_completeness: float = DEFAULT_MIN_COMPLETENESS,
         min_archive_completeness: float = DEFAULT_MIN_ARCHIVE_COMPLETENESS,
+        prefer_archive: bool = False,
     ) -> None:
         """Build a provider for one variant; see the class docstring for the arguments."""
         super().__init__(config)
@@ -744,6 +751,7 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
                 )
         self.min_completeness = min_completeness
         self.min_archive_completeness = min_archive_completeness
+        self.prefer_archive = prefer_archive
         self._ceiling_gb = ceiling_gb
         self.fetch_workers = fetch_workers
         self.live_fetch_workers = live_fetch_workers
@@ -817,7 +825,9 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         is skipped: an empty list, logged as a warning, and recorded in :attr:`completeness`.
 
         Raises:
-            IncompleteRun: The run is read from the live server and is not fully there:
+            IncompleteRun: With :attr:`prefer_archive`, the archive lacks files of a run
+                DWD's server still lists (:meth:`_require_mirrored`). Otherwise, the run is
+                read from the live server and is not fully there:
                 the last files of the probed variables are absent, or it is below the
                 threshold. Whatever its age - a scheduled partition is always six hours
                 old - since DWD only ever adds to a run, and the live server keeps it for a
@@ -832,6 +842,9 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         present, listed = self.list_run(it, source)
         if source == "live":
             self._require_published(it, present)
+        elif self.prefer_archive:
+            self._require_mirrored(it, present)
+            self.completeness[it] = listed
         threshold = self.threshold_for(source)
         if listed.fraction < threshold:
             if source == "live":
@@ -879,7 +892,7 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
 
     def source_for(self, it: pd.Timestamp) -> Source | None:
         """Where the run at ``it`` would be read from; see ``choose_source``."""
-        return choose_source(self.model, to_naive_utc(it))
+        return choose_source(self.model, to_naive_utc(it), prefer_archive=self.prefer_archive)
 
     def list_run(self, it: pd.Timestamp, source: Source) -> tuple[list[FieldKey], RunCompleteness]:
         """List which of a run's expected fields, and of its CLAT/CLON, ``source`` holds.
@@ -971,6 +984,38 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             raise IncompleteRun(
                 f"{self.name}: live run {it} is {age} old and not fully published; "
                 f"{len(absent)} probe file(s) absent, e.g. {absent[0]}. Retry later."
+            )
+
+    def _require_mirrored(self, it: pd.Timestamp, archived: Iterable[FieldKey]) -> None:
+        """Raise :class:`IncompleteRun` while the archive lacks files DWD lists for a run.
+
+        For :attr:`prefer_archive`: the mirror copies a run while DWD publishes it, in no
+        particular order, so a run part-way through would pass the archive's completeness
+        threshold and be written with NaN where the rest belongs. While DWD's server still
+        lists the run, it must be fully published there and the archive must hold every
+        file DWD lists. A run DWD no longer lists is judged by the archive alone.
+
+        Args:
+            it: The run.
+            archived: The fields :meth:`list_run` found in the archive.
+        """
+        age = pd.Timestamp.now("UTC").tz_localize(None) - it
+        if age > LIVE_RETENTION:
+            return
+        live, listed = self.list_run(it, "live")
+        if not live:
+            return
+        self._require_published(it, live)
+        if listed.fraction < self.min_completeness:
+            raise IncompleteRun(
+                f"{self.name}: live run {it} lists {listed.fraction:.1%} of its fields; "
+                "still being published, retry later."
+            )
+        lacking = set(live) - set(archived)
+        if lacking:
+            raise IncompleteRun(
+                f"{self.name}: the archive lacks {len(lacking):,} of the {len(live):,} files "
+                f"DWD lists for run {it}; the mirror is still copying it. Retry later."
             )
 
     # -- process ------------------------------------------------------------------------

@@ -29,6 +29,6 @@ while true; do
   if [[ ${todo%% *} == 0 ]]; then
     sleep "$PAUSE"
   else
-    sleep 60
+    sleep "${RETRY_SLEEP:-60}"
   fi
 done
