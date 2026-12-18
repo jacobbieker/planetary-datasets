@@ -261,6 +261,14 @@ def test_choose_source_prefers_the_archive_once_live_files_start_expiring():
     assert cat.choose_source("icon", run, now=NOW, listings={"live": [run]}) == "live"
 
 
+def test_choose_source_can_prefer_the_archive_while_live_still_has_the_run():
+    run = pd.Timestamp("2026-10-12T18:00")  # in both, young
+    kwargs = {"now": NOW, "listings": LISTINGS, "prefer_archive": True}
+    assert cat.choose_source("icon", run, **kwargs) == "archive"
+    # Not archived yet: still read live.
+    assert cat.choose_source("icon", pd.Timestamp("2026-10-13T12:00"), **kwargs) == "live"
+
+
 def test_choose_source_does_not_ask_live_about_expired_runs(monkeypatch):
     asked: list[str] = []
 

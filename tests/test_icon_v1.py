@@ -204,7 +204,7 @@ def source(monkeypatch, local_config):
     }
     fake = FakeSource(schemas)
     monkeypatch.setattr(icon_v1, "load_era_schema", fake.load_era_schema)
-    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it: "archive")
+    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it, **kw: "archive")
     monkeypatch.setattr(icon_v1, "read_bytes", fake.read_bytes)
     monkeypatch.setattr(icon_v1, "decode_grib_field", fake.decode)
     monkeypatch.setattr(icon_v1, "grib_field_info", fake.info)
@@ -298,7 +298,7 @@ def cat_param(u: str) -> str:
 
 
 def test_fetch_returns_nothing_when_no_source_has_the_run(source, monkeypatch):
-    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it: None)
+    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it, **kw: None)
     assert ICONV1Provider("eu_art").fetch(RUN_00) == []
     assert ICONV1Provider("eu_art").run_partition(RUN_00) is False
 
@@ -315,9 +315,51 @@ def every_field(provider: ICONV1Provider, it: pd.Timestamp, src: str = "archive"
     }
 
 
+def test_prefer_archive_waits_for_the_mirror_to_copy_what_dwd_lists(source, monkeypatch):
+    it = young_live_run()
+    asked = {}
+
+    def choose(model, it, **kw):
+        asked.update(kw)
+        return "archive"
+
+    monkeypatch.setattr(icon_v1, "choose_source", choose)
+    provider = ICONV1Provider("eu_art", prefer_archive=True)
+    archived = every_field(provider, it, "archive")
+    # The mirror has copied all but one file DWD lists.
+    lacking = sorted(archived)[len(archived) // 2]
+    source.missing.add(lacking)
+    with pytest.raises(IncompleteRun, match="mirror is still copying"):
+        provider.fetch(it)
+    assert asked == {"prefer_archive": True}
+
+    source.missing.discard(lacking)
+    files = provider.fetch(it)
+    assert set(files) == archived
+    assert provider.completeness[it].source == "archive"
+    assert not source.reads
+
+
+def test_prefer_archive_waits_for_dwd_to_finish_publishing(source, monkeypatch):
+    it = young_live_run()
+    provider = ICONV1Provider("eu_art", prefer_archive=True)
+    # DWD lists the run but its probed last files are not there yet.
+    probes = {cat.field_uri("icon-art-eu", k, it, "live") for k in provider._probe_fields(it)}
+    source.missing |= probes
+    with pytest.raises(IncompleteRun, match="not fully published"):
+        provider.fetch(it)
+
+
+def test_prefer_archive_reads_the_archive_alone_once_dwd_lists_nothing(source):
+    it = young_live_run()
+    provider = ICONV1Provider("eu_art", prefer_archive=True)
+    source.missing |= every_field(provider, it, "live")
+    assert set(provider.fetch(it)) == every_field(provider, it, "archive")
+
+
 def test_a_young_live_run_still_arriving_is_refused(source, monkeypatch):
     it = young_live_run()
-    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it: "live")
+    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it, **kw: "live")
     provider = ICONV1Provider("eu_art")
     source.missing |= every_field(provider, it, "live")
     with pytest.raises(IncompleteRun, match="not fully published"):
@@ -346,7 +388,7 @@ def test_archive_runs_are_never_probed_and_late_live_runs_are(source, monkeypatc
     assert provider.fetch(young)
     # A scheduled partition runs once its six hours are up; a run DWD is late with is
     # still refused rather than written with NaN where the late fields belong.
-    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it: "live")
+    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it, **kw: "live")
     late = young - pd.Timedelta(12, "h")
     source.missing |= every_field(provider, late, "live")
     with pytest.raises(IncompleteRun):
@@ -356,7 +398,7 @@ def test_archive_runs_are_never_probed_and_late_live_runs_are(source, monkeypatc
 def test_a_live_run_below_the_threshold_is_retried_whatever_its_age(source, monkeypatch):
     # A scheduled partition is six hours old when it runs, so age cannot tell a late run
     # from a finished one; a live run short of fields is retried, never skipped.
-    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it: "live")
+    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it, **kw: "live")
     provider = ICONV1Provider("eu_art")
     settled = young_live_run() - pd.Timedelta(12, "h")
     tot_prec = {f for f in every_field(provider, settled, "live") if "/p/TOT_PREC/" in f}
@@ -815,7 +857,7 @@ def test_a_run_below_the_threshold_is_skipped_without_a_read(source, local_confi
 def test_a_live_run_keeps_the_strict_threshold(source, monkeypatch):
     """A live run between 50% and 95% is retried, not written."""
     # The archive's 50% would write a run DWD is still publishing, with holes for good.
-    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it: "live")
+    monkeypatch.setattr(icon_v1, "choose_source", lambda model, it, **kw: "live")
     provider = ICONV1Provider("eu_art")
     settled = young_live_run() - pd.Timedelta(12, "h")
     source.missing |= {f for f in every_field(provider, settled, "live") if "/p/T/lvt1/150/" in f}

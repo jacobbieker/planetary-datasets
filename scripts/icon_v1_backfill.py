@@ -329,7 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--archive-only",
         action="store_true",
-        help="consider only archived runs, not those DWD's live server still lists",
+        help="consider only archived runs, and read them from the archive even while DWD's "
+        "live server still lists them (once the mirror has every file DWD lists)",
     )
     parser.add_argument(
         "--in-process",
@@ -346,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         "max_workers": args.max_workers,
         "min_completeness": args.min_completeness,
         "min_archive_completeness": args.min_archive_completeness,
+        "prefer_archive": args.archive_only,
     }
     provider = ICONV1Provider(args.variant, **provider_kwargs)
     skipped_log = args.skipped_log or pathlib.Path("logs") / f"icon_v1_{args.variant}_skipped.tsv"

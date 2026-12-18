@@ -16,7 +16,7 @@ mirrored makes no downloads.
 
 Sizes, measured 2026-10-22: ICON-ART-EU ~15,100 files and 12 GB a run, ICON-ART ~26,900
 files and 33 GB, four runs a day each. ICON-Global (~151,000 files, ~400 GB a run) works
-the same way but is not mirrored by default.
+the same way; it is not in the default models, and runs as its own lane.
 
     python -m planetary_datasets.providers.icon_v1_mirror icon-art icon-art-eu [--once]
 """
@@ -24,6 +24,7 @@ the same way but is not mirrored by default.
 from __future__ import annotations
 
 import argparse
+import itertools
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +42,8 @@ from planetary_datasets.providers.icon_v1_catalog import ARCHIVE_ROOT, LIVE_ROOT
 #: Mirror every step: no lead time is beyond this.
 ALL_STEPS = pd.Timedelta(10_000, "h")
 DEFAULT_MODELS = ("icon-art", "icon-art-eu")
+#: Log a run's progress every this many files.
+PROGRESS_EVERY = 5000
 _RUN_FORMAT = "%Y-%m-%dT%H:%M"
 
 
@@ -105,12 +108,19 @@ class ArchiveMirror(Mirror):
             self.complete.add(run)
             return 0, 0
 
+        done = itertools.count(1)
+
         def attempt(pair: Tuple[str, str]) -> bool:
             try:
                 return self.copy(*pair)
             except Exception as exc:  # noqa: BLE001 - one file must not stop the run
                 logger.warning(f"{self.model}: could not copy {pair[0]}: {exc!r}")
                 return False
+            finally:
+                # An ICON-Global run takes hours; the box guard restarts a silent lane.
+                number = next(done)
+                if number % PROGRESS_EVERY == 0:
+                    logger.info(f"{self.model}: {run}: {number:,}/{len(todo):,} files tried")
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             copied = sum(pool.map(attempt, todo))

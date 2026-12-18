@@ -652,6 +652,7 @@ def choose_source(
     *,
     now: pd.Timestamp | None = None,
     listings: Mapping[str, Iterable[pd.Timestamp]] | None = None,
+    prefer_archive: bool = False,
 ) -> Source | None:
     """Decide where to read one run from.
 
@@ -673,6 +674,10 @@ def choose_source(
         now: Current time (naive UTC), for the live retention check. Defaults to now.
         listings: Run listings per source to use instead of querying, for tests. A source
             missing from the mapping is treated as holding no runs.
+        prefer_archive: Read the run from the archive whenever the archive lists it, even
+            while the live server still has it: for a host whose link to DWD is slow, with
+            the archive mirror copying runs as DWD publishes them. Whether the mirror has
+            finished the run is for the caller to check.
 
     Returns:
         ``"live"``, ``"archive"``, or None if neither source has the run.
@@ -694,6 +699,12 @@ def choose_source(
             return listings.get(source, ())
         return cached_runs(model, source)
 
+    if prefer_archive:
+        try:
+            if init_time in set(runs("archive")):
+                return "archive"
+        except ListingError as exc:
+            logger.warning(f"archive listing for {model} failed, trying the live server: {exc}")
     age = now - init_time
     failure: ListingError | None = None
     in_live = False
