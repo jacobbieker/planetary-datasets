@@ -739,3 +739,36 @@ def test_dagster_assets_load():
     dg.Definitions(assets=icon_assets.icon_assets)
     keys = {a.key.to_user_string() for a in icon_assets.icon_assets}
     assert {"icon_global", "icon_d2_ruc_5min", "icon_global_model_level_half_heights"} <= keys
+
+
+def test_ruc_append_fills_a_field_dwd_stopped_publishing(local_config, monkeypatch):
+    def hour(h, with_vis):
+        data = {"tot_prec": (("time", "values"), np.full((1, 3), h, dtype="float32"))}
+        if with_vis:
+            data["visible"] = (("time", "values"), np.full((1, 3), 1000.0, dtype="float32"))
+        when = pd.Timestamp("2026-12-08") + pd.Timedelta(hours=h)
+        return xr.Dataset(data, coords={"time": [when]})
+
+    provider = icon.ICOND2RUCProvider("15min", config=local_config)
+    monkeypatch.setattr(icon.naming, "store_names", lambda prefix, group=None: {"vis": "visible"})
+    repo = provider.get_icechunk_repo()
+    assert provider.write_to_icechunk(repo, hour(0, with_vis=True))
+    assert provider.write_to_icechunk(repo, hour(1, with_vis=False))
+
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert stored.sizes["time"] == 2
+    assert np.all(stored["visible"].isel(time=0).values == 1000.0)
+    assert np.isnan(stored["visible"].isel(time=1).values).all()
+    assert np.all(stored["tot_prec"].isel(time=1).values == 1.0)
+
+
+def test_ruc_append_still_refuses_a_missing_field_that_is_not_retired(local_config):
+    def hour(h, fields):
+        when = pd.Timestamp("2026-12-08") + pd.Timedelta(hours=h)
+        data = {f: (("time", "values"), np.full((1, 3), h, dtype="float32")) for f in fields}
+        return xr.Dataset(data, coords={"time": [when]})
+
+    provider = icon.ICOND2RUCProvider("15min", config=local_config)
+    repo = provider.get_icechunk_repo()
+    assert provider.write_to_icechunk(repo, hour(0, ["tot_prec", "t_2m"]))
+    assert not provider.write_to_icechunk(repo, hour(1, ["tot_prec"]))
