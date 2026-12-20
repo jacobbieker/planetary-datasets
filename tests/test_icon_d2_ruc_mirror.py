@@ -96,6 +96,28 @@ def test_steps_are_the_union_of_the_oldest_runs(server, tmp_path):
     assert len(fields["LPI"]) == 5
 
 
+def test_an_ensemble_field_is_one_field_per_member(server, tmp_path):
+    """Ensembles list ``r/<run>/e/<member>/s``; each member's steps are mirrored."""
+    server.tree[""].append("EPS")
+    server.tree["EPS"] = ["r"]
+    server.tree["EPS/r"] = [run_dir(r) for r in RUNS]
+    for run in RUNS:
+        name = f"EPS/r/{mod.run_url_name(run)}"
+        server.tree[name] = ["e"]
+        server.tree[f"{name}/e"] = ["01", "02"]
+        server.tree[f"{name}/e/01/s"] = HOURLY
+    mirror = mod.Mirror(tmp_path)
+    eps = [f for f in mirror.discover() if f.path == "EPS"]
+    assert [f.member for f in eps] == ["01", "02"]
+    assert all(len(f.steps) == 2 for f in eps)
+    assert mirror.url(eps[1], RUNS[0], "PT001H00M.grib2").endswith(
+        f"/EPS/r/{mod.run_url_name(RUNS[0])}/e/02/s/PT001H00M.grib2"
+    )
+    assert mirror.local_path(eps[1], RUNS[0], "PT001H00M.grib2") == (
+        tmp_path / "EPS/r" / run_dir(RUNS[0]) / "e/02/s/PT001H00M.grib2"
+    )
+
+
 def test_a_run_is_mirrored_in_the_providers_layout(server, tmp_path):
     mirror = mod.Mirror(tmp_path)
     mirror.discover()

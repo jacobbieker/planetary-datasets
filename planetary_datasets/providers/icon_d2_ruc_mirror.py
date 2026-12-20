@@ -78,15 +78,29 @@ def run_url_name(run: pd.Timestamp) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class Field:
-    """One field directory holding an ``r/<run>/s/`` tree.
+    """One field directory holding an ``r/<run>/s/`` tree, or one member of an ensemble's.
+
+    Ensemble models (``icon-eps``, ``icon-art-eps``, ...) put each member's steps under
+    ``r/<run>/e/<member>/s/``; those fields are mirrored as one :class:`Field` per member.
 
     Attributes:
         path: Path below the ``p/`` root, e.g. ``T/lvt1/150/lv1/40``.
-        steps: First-hour step file names the field publishes for each run.
+        steps: Step file names the field publishes for each run.
+        member: Ensemble member directory, e.g. ``01``; empty for a deterministic model.
     """
 
     path: str
     steps: Tuple[str, ...]
+    member: str = ""
+
+    def run_dir(self, run_name: str) -> str:
+        """Path below the ``p/`` root of the directory holding this field's steps of a run.
+
+        Args:
+            run_name: The run's directory name, encoded or not as the caller needs.
+        """
+        member = f"/e/{self.member}" if self.member else ""
+        return f"{self.path}/r/{run_name}{member}/s"
 
 
 class Mirror:
@@ -136,16 +150,30 @@ class Mirror:
 
         A field's steps are the union over its three oldest listed runs, which DWD has
         finished; the oldest alone may be part-way through being deleted. A field none of
-        whose runs shows a first-hour step yet is skipped until the next walk.
+        whose runs shows a first-hour step yet is skipped until the next walk. An ensemble
+        field's members are the union over the same runs, and its steps are read from its
+        first member, as every member publishes the same steps.
         """
 
-        def describe(path: str) -> Field | None:
+        def describe(path: str) -> List[Field]:
             runs = sorted(pd.Timestamp(name) for name in self.list_dir(f"{path}/r"))
             names: set[str] = set()
+            members: set[str] = set()
             for run in runs[:3]:
-                names.update(self.list_dir(f"{path}/r/{run_url_name(run)}/s"))
-            steps = first_hour_steps(sorted(names), self.max_lead)
-            return Field(path, tuple(steps)) if steps else None
+                run_path = f"{path}/r/{run_url_name(run)}"
+                if "e" in self.list_dir(run_path):
+                    listed = sorted(self.list_dir(f"{run_path}/e"))
+                    members.update(listed)
+                    if listed:
+                        names.update(self.list_dir(f"{run_path}/e/{listed[0]}/s"))
+                else:
+                    names.update(self.list_dir(f"{run_path}/s"))
+            steps = tuple(first_hour_steps(sorted(names), self.max_lead))
+            if not steps:
+                return []
+            if members:
+                return [Field(path, steps, member) for member in sorted(members)]
+            return [Field(path, steps)]
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             layer = self.list_dir("")
@@ -159,7 +187,7 @@ class Mirror:
                     if "r" not in kids
                     for kid in kids
                 ]
-            fields = [f for f in pool.map(describe, sorted(parents)) if f is not None]
+            fields = [f for found in pool.map(describe, sorted(parents)) for f in found]
         logger.info(
             f"{self.label}: {len(fields)} field(s), "
             f"{sum(len(f.steps) for f in fields)} first-hour file(s) per run"
@@ -169,11 +197,11 @@ class Mirror:
 
     def local_path(self, field: Field, run: pd.Timestamp, step: str) -> pathlib.Path:
         """Where a file lands, laid out as the provider reads it."""
-        return self.root / field.path / "r" / run.strftime(_RUN_FORMAT) / "s" / step
+        return self.root / field.run_dir(run.strftime(_RUN_FORMAT)) / step
 
     def url(self, field: Field, run: pd.Timestamp, step: str) -> str:
         """Server URL of one file."""
-        return f"{self.base_url}/{field.path}/r/{run_url_name(run)}/s/{step}"
+        return f"{self.base_url}/{field.run_dir(run_url_name(run))}/{step}"
 
     def missing(self, run: pd.Timestamp) -> List[Tuple[str, pathlib.Path]]:
         """``(url, destination)`` of every first-hour file of ``run`` not yet mirrored."""

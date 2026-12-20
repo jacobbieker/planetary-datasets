@@ -223,6 +223,12 @@ declare -A LANES=(
   # at a time and a pass every half hour: the icon_v1_global lane reads only from the
   # archive and waits for each run to be copied whole. On pb since 2026-12-18.
   [icon_v1_mirror_global]="-m planetary_datasets.providers.icon_v1_mirror icon --workers 32 --pause 1800"
+  # The ensembles the same way, one lane each (2026-12-20, on the live box): ICON-EPS (40
+  # members, ~98,000 files and ~130 GB a run), ICON-ART-EPS (10, ~166,000 and ~260 GB) and
+  # ICON-ART-EU-EPS (10, ~137,000 and ~165 GB), four runs a day each, ~2 TB a day together.
+  [icon_v1_mirror_eps]="-m planetary_datasets.providers.icon_v1_mirror icon-eps --workers 32 --pause 1800"
+  [icon_v1_mirror_art_eps]="-m planetary_datasets.providers.icon_v1_mirror icon-art-eps --workers 32 --pause 1800"
+  [icon_v1_mirror_art_eu_eps]="-m planetary_datasets.providers.icon_v1_mirror icon-art-eu-eps --workers 32 --pause 1800"
   # WIS2 Global Cache: at 00Z/12Z, the previous 12 h of arrivals as one tar in bkr/obs/wis2.
   [wis2_archive]="-m planetary_datasets.providers.observations.wis2_archive --follow"
   # NASA FEDS 12-hourly fire perimeters and active fronts in the shared fire layout
@@ -419,7 +425,8 @@ ROTATE_LANES=${ROTATE_LANES-"mtg_1000m mtg_500m mtg_highres_1000m mtg_2000m_arch
 # everything ("all"), as one box did before. A lane runs on one host only: stop it on the
 # host losing it before setting the role on the host gaining it.
 LIVE_LANES="wis2_archive kenda icon_v1_global icon_v1_global_art icon_v1_eu_art
-  icon_v1_mirror icon_v1_mirror_global icon_d2_ruc_mirror icon_d2_ruc_60min icon_d2_ruc_15min icon_d2_ruc_5min
+  icon_v1_mirror icon_v1_mirror_global icon_v1_mirror_eps icon_v1_mirror_art_eps
+  icon_v1_mirror_art_eu_eps icon_d2_ruc_mirror icon_d2_ruc_60min icon_d2_ruc_15min icon_d2_ruc_5min
   uk_marine uk_radar nordic_radar mars_pipeline"
 #
 # pb, aero and the Mac stand in when the boxes are down, with role "backup": they run only
