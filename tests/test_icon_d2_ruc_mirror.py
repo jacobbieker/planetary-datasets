@@ -105,7 +105,8 @@ def test_an_ensemble_field_is_one_field_per_member(server, tmp_path):
         name = f"EPS/r/{mod.run_url_name(run)}"
         server.tree[name] = ["e"]
         server.tree[f"{name}/e"] = ["01", "02"]
-        server.tree[f"{name}/e/01/s"] = HOURLY
+        server.tree[f"{name}/e/01/s"] = HOURLY[:1]
+        server.tree[f"{name}/e/02/s"] = HOURLY
     mirror = mod.Mirror(tmp_path)
     eps = [f for f in mirror.discover() if f.path == "EPS"]
     assert [f.member for f in eps] == ["01", "02"]

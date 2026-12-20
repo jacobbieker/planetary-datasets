@@ -152,7 +152,8 @@ class Mirror:
         finished; the oldest alone may be part-way through being deleted. A field none of
         whose runs shows a first-hour step yet is skipped until the next walk. An ensemble
         field's members are the union over the same runs, and its steps are read from its
-        first member, as every member publishes the same steps.
+        first and last members, as every member publishes the same steps; reading two
+        guards against one member being part-published or part-deleted.
         """
 
         def describe(path: str) -> List[Field]:
@@ -164,8 +165,8 @@ class Mirror:
                 if "e" in self.list_dir(run_path):
                     listed = sorted(self.list_dir(f"{run_path}/e"))
                     members.update(listed)
-                    if listed:
-                        names.update(self.list_dir(f"{run_path}/e/{listed[0]}/s"))
+                    for member in {listed[0], listed[-1]} if listed else ():
+                        names.update(self.list_dir(f"{run_path}/e/{member}/s"))
                 else:
                     names.update(self.list_dir(f"{run_path}/s"))
             steps = tuple(first_hour_steps(sorted(names), self.max_lead))
