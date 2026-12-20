@@ -35,6 +35,13 @@ forward from the archive's start, the old-grid runs fill the base store
 a generation named after its day (``..._06102026.icechunk``), because its grid, and so its
 schema fingerprint, differs.
 
+**Ensembles.** ``eps``, ``art_eps`` and ``art_eu_eps`` write ICON-EPS, ICON-ART-EPS and
+ICON-ART-EU-EPS with a ``member`` dimension. Their schemas come from the runs since
+2026-12-19; an archived run from before then is written only if it matches its schema
+exactly (grid, variables and levels), and is otherwise skipped and recorded in
+``--skipped-log`` with the reason, so ``--not-skipped`` leaves it out from then on. A run
+is written a few members at a time (``--members-per-write``) into one commit.
+
 Before running it:
 
 * **Make it the only writer.** Pause the variant's Dagster asset (or its schedule and any
@@ -198,6 +205,31 @@ def log_failed(path: pathlib.Path, init_time: pd.Timestamp, error: BaseException
         out.write("\t".join(row) + "\n")
 
 
+def log_mismatch(path: pathlib.Path, completeness: RunCompleteness) -> None:
+    """Record a run skipped for not matching its schema in the skipped-run TSV at ``path``.
+
+    Logged like a run with defective files, without counts and with the reason in the
+    ``most_missing`` column, so ``--not-skipped`` always leaves it out: an archived run's
+    layout does not change.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = not path.exists()
+    message = " ".join(str(completeness.mismatch).split())[:300]
+    with path.open("a", encoding="utf-8") as out:
+        if new:
+            out.write("\t".join(SKIPPED_COLUMNS) + "\n")
+        row = (
+            pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
+            completeness.init_time.isoformat(),
+            completeness.source,
+            "",
+            "",
+            "",
+            f"schema mismatch: {message}",
+        )
+        out.write("\t".join(row) + "\n")
+
+
 def log_skipped(path: pathlib.Path, completeness: RunCompleteness) -> None:
     """Append one skipped run to the TSV at ``path``, writing a header for a new file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,8 +259,11 @@ def report_completeness(provider: ICONV1Provider, runs: list[pd.Timestamp]) -> N
         if source is None:
             logger.info(f"{provider.name}: {it:%Y-%m-%dT%H:%M} is in no source")
             continue
-        _, listed = provider.list_run(it, source)
+        present, listed = provider.list_run(it, source)
         verdict = "write" if listed.fraction >= provider.threshold_for(source) else "SKIP"
+        mismatch = provider.schema_mismatch(it, source, present)
+        if mismatch is not None:
+            verdict = f"SKIP, schema mismatch: {mismatch}"
         era = provider.plan_for(it).era
         logger.info(
             f"{provider.name}: {it:%Y-%m-%dT%H:%M} grid {era.grid_number}, {source}: "
@@ -300,6 +335,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--max-workers", type=int, default=4, help="blocks in flight")
     parser.add_argument(
+        "--members-per-write",
+        type=int,
+        default=1,
+        help="ensemble members per region write of a run; memory does not depend on it",
+    )
+    parser.add_argument(
         "--min-completeness",
         type=float,
         default=DEFAULT_MIN_COMPLETENESS,
@@ -349,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
         "min_archive_completeness": args.min_archive_completeness,
         "prefer_archive": args.archive_only,
     }
+    if VARIANT_MODELS[args.variant].endswith("-eps"):
+        provider_kwargs["members_per_write"] = args.members_per_write
     provider = ICONV1Provider(args.variant, **provider_kwargs)
     skipped_log = args.skipped_log or pathlib.Path("logs") / f"icon_v1_{args.variant}_skipped.tsv"
 
@@ -380,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
 
     written = failed = 0
     skipped: list[RunCompleteness] = []
+    mismatched: list[RunCompleteness] = []
     started = time.monotonic()
     runner = PartitionRunner(
         args.variant, provider_kwargs, isolated=not args.in_process, target=run_partition_child
@@ -409,7 +453,10 @@ def main(argv: list[str] | None = None) -> int:
             continue
         written += int(result.written)
         listed = result.completeness
-        if (
+        if not result.written and listed is not None and listed.mismatch is not None:
+            mismatched.append(listed)
+            log_mismatch(skipped_log, listed)
+        elif (
             not result.written
             and listed is not None
             and listed.fraction < provider.threshold_for(listed.source)
@@ -425,17 +472,21 @@ def main(argv: list[str] | None = None) -> int:
             f"{elapsed / 3600:.1f} h so far, "
             f"~{elapsed / number * (len(missing) - number) / 3600:.1f} h to go"
         )
+    nothing = len(missing) - written - failed - len(skipped) - len(mismatched)
     logger.info(
         f"{provider.name}: {written} run(s) written, {len(skipped)} skipped as incomplete, "
-        f"{failed} failed, {len(missing) - written - failed - len(skipped)} with nothing to "
-        f"do, in {(time.monotonic() - started) / 3600:.1f} h"
+        + (f"{len(mismatched)} skipped as not matching the schema, " if mismatched else "")
+        + f"{failed} failed, {nothing} with nothing to do, in "
+        f"{(time.monotonic() - started) / 3600:.1f} h"
     )
+    for listed in mismatched:
+        logger.info(f"  skipped {listed.init_time:%Y-%m-%dT%H:%M}: {listed.mismatch}")
     for listed in skipped:
         logger.info(
             f"  skipped {listed.init_time:%Y-%m-%dT%H:%M}: {listed.fraction:.1%} "
             f"({listed.present:,}/{listed.expected:,}); most missing {listed.most_missing(5)}"
         )
-    if skipped:
+    if skipped or mismatched:
         logger.info(f"{provider.name}: skipped runs appended to {skipped_log}")
     if written:
         for prefix in provider.generations():

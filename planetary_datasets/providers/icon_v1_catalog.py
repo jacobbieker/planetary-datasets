@@ -7,6 +7,12 @@ DWD publishes ICON-Global (``icon``), ICON-ART (``icon-art``) and ICON-ART-EU
     <model>/p/<PARAM>/lvt1/<typeOfFirstFixedSurface>/lv1/<level>/r/<run>/s/PT<HHH>H00M.grib2
     <model>/p/<PARAM>/wvl1/<nm>/lvt1/<type>/lv1/<level>/r/<run>/s/PT<HHH>H00M.grib2
 
+The ensembles (``icon-eps``, ``icon-art-eps``, ``icon-art-eu-eps``;
+:data:`ENSEMBLE_MODELS`) add a member directory, ``.../r/<run>/e/<NN>/s/...``, and have
+their own schemas. A field may have its own per-level lead times (``level_steps``):
+ICON-ART-EPS publishes ``FI`` and ``RELHUM`` on most pressure levels at only some steps,
+and on those levels not at all in the 06/18Z runs.
+
 The live server (:data:`LIVE_ROOT`) keeps roughly the last day of runs. Source Cooperative
 (:data:`ARCHIVE_ROOT`) holds a byte-for-byte mirror of it going back further, with gaps. The
 mirror includes DWD's ``index.html`` listing pages and, in some trees, macOS ``._*`` files;
@@ -163,12 +169,14 @@ class ICONModelSpec:
         n_cells: Number of cells on the model's icosahedral grid.
         grid_number: GRIB2 ``numberOfGridUsed`` of the cell grid.
         archive_start: First run in the Source Cooperative archive.
+        members: Ensemble members, numbered 1 to ``members``; 0 for a deterministic model.
     """
 
     model: str
     n_cells: int
     grid_number: int
     archive_start: pd.Timestamp
+    members: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -221,6 +229,84 @@ MODELS: dict[str, ICONModelSpec] = {
 }
 
 
+#: The ensembles, published like the deterministic models with one more directory level,
+#: ``r/<run>/e/<NN>/s/``, per member ``01``..``NN``. Kept apart from :data:`ERAS` and
+#: :data:`MODELS`, which are the deterministic models only; :func:`model_spec` and
+#: :func:`model_eras` cover both.
+#:
+#: Each has one era, the grid its runs are on since :data:`ENSEMBLE_REFERENCE_STARTS`,
+#: with a schema discovered from those runs. ICON-ART-EPS and ICON-ART-EU-EPS were on the
+#: old ICON-ART grids before 2026-10-06 (grid 36 and 51, as their archived CLAT headers
+#: show); such runs are not a second era but are skipped, since they do not match the
+#: schema (see :data:`ENSEMBLE_REFERENCE_STARTS`).
+ENSEMBLE_ERAS: dict[str, tuple[ICONEra, ...]] = {
+    "icon-eps": (ICONEra(None, 39, 1_310_720, "icon-eps"),),
+    "icon-art-eps": (ICONEra(None, 39, 1_310_720, "icon-art-eps"),),
+    "icon-art-eu-eps": (ICONEra(None, 61, 1_013_404, "icon-art-eu-eps"),),
+}
+
+#: Members of each ensemble.
+ENSEMBLE_MEMBERS: dict[str, int] = {"icon-eps": 40, "icon-art-eps": 10, "icon-art-eu-eps": 10}
+
+#: First run of each ensemble in the Source Cooperative archive.
+ENSEMBLE_ARCHIVE_STARTS: dict[str, pd.Timestamp] = {
+    "icon-eps": pd.Timestamp("2026-12-19T12:00"),
+    "icon-art-eps": pd.Timestamp("2025-09-30T18:00"),
+    "icon-art-eu-eps": pd.Timestamp("2025-09-30T18:00"),
+}
+
+#: First run each ensemble's schema was taken from. An archived run before it (ICON-ART-EPS
+#: from 2025-09-30 to 2026-12-03, ICON-ART-EU-EPS from 2025-09-30 to 2025-11-11) may hold
+#: other variables or levels, or be on another grid: it is written only if it matches the
+#: schema exactly, and skipped otherwise (``ICONV1Provider.schema_mismatch``).
+ENSEMBLE_REFERENCE_STARTS: dict[str, pd.Timestamp] = {
+    model: pd.Timestamp("2026-12-19T12:00") for model in ENSEMBLE_ERAS
+}
+
+#: Each ensemble as it is now.
+ENSEMBLE_MODELS: dict[str, ICONModelSpec] = {
+    model: ICONModelSpec(
+        model,
+        eras[-1].n_cells,
+        eras[-1].grid_number,
+        ENSEMBLE_ARCHIVE_STARTS[model],
+        ENSEMBLE_MEMBERS[model],
+    )
+    for model, eras in ENSEMBLE_ERAS.items()
+}
+
+_ALL_ERAS: dict[str, tuple[ICONEra, ...]] = {**ERAS, **ENSEMBLE_ERAS}
+_ALL_MODELS: dict[str, ICONModelSpec] = {**MODELS, **ENSEMBLE_MODELS}
+
+
+def model_spec(model: str) -> ICONModelSpec:
+    """The spec of a deterministic or ensemble model.
+
+    Raises:
+        ValueError: If the model is unknown.
+    """
+    return _spec(model)
+
+
+def model_eras(model: str) -> tuple[ICONEra, ...]:
+    """The grid eras of a deterministic or ensemble model, oldest first.
+
+    Raises:
+        ValueError: If the model is unknown.
+    """
+    _spec(model)
+    return _ALL_ERAS[model]
+
+
+def members_of(model: str) -> int:
+    """Ensemble members of ``model``; 0 for a deterministic model.
+
+    Raises:
+        ValueError: If the model is unknown.
+    """
+    return _spec(model).members
+
+
 def current_era(model: str) -> ICONEra:
     """The era a model publishes on now.
 
@@ -228,7 +314,7 @@ def current_era(model: str) -> ICONEra:
         ValueError: If the model is unknown.
     """
     _spec(model)
-    return ERAS[model][-1]
+    return _ALL_ERAS[model][-1]
 
 
 def era_for(model: str, init_time: pd.Timestamp | str | dt.datetime) -> ICONEra:
@@ -243,8 +329,8 @@ def era_for(model: str, init_time: pd.Timestamp | str | dt.datetime) -> ICONEra:
     """
     _spec(model)
     run = _normalize_init_time(init_time)
-    chosen = ERAS[model][0]
-    for era in ERAS[model]:
+    chosen = _ALL_ERAS[model][0]
+    for era in _ALL_ERAS[model]:
         if era.start is None or run >= era.start:
             chosen = era
     return chosen
@@ -257,10 +343,10 @@ def era_by_grid(model: str, grid_number: int) -> ICONEra:
         ValueError: If the model never published on that grid.
     """
     _spec(model)
-    for era in ERAS[model]:
+    for era in _ALL_ERAS[model]:
         if era.grid_number == grid_number:
             return era
-    grids = [e.grid_number for e in ERAS[model]]
+    grids = [e.grid_number for e in _ALL_ERAS[model]]
     raise ValueError(f"{model} has no era on grid {grid_number}; its grids are {grids}")
 
 
@@ -281,6 +367,8 @@ class FieldKey:
         step: Forecast step in hours.
         wavelength: Wavelength in nanometres for the ``wvl1/<nm>/`` trees of the ICON-ART
             backscatter fields, or None for every other field.
+        member: Ensemble member, from 1, for the ``e/<NN>/`` trees of the ensembles; None
+            for a deterministic model.
     """
 
     param: str
@@ -288,6 +376,7 @@ class FieldKey:
     level: str | None
     step: int
     wavelength: int | None = None
+    member: int | None = None
 
     def __post_init__(self) -> None:
         """Reject keys that cannot name a file."""
@@ -297,14 +386,16 @@ class FieldKey:
             raise ValueError(f"step must be non-negative: {self}")
         if self.wavelength is not None and self.wavelength <= 0:
             raise ValueError(f"wavelength must be positive: {self}")
+        if self.member is not None and self.member <= 0:
+            raise ValueError(f"member must be positive: {self}")
 
 
 def _spec(model: str) -> ICONModelSpec:
     try:
-        return MODELS[model]
+        return _ALL_MODELS[model]
     except KeyError:
         raise ValueError(
-            f"unknown ICON model {model!r}, expected one of {sorted(MODELS)}"
+            f"unknown ICON model {model!r}, expected one of {sorted(_ALL_MODELS)}"
         ) from None
 
 
@@ -331,22 +422,34 @@ def _field_dir(key: FieldKey) -> str:
     return f"{base}/lvt1/{key.level_type}/lv1/{key.level}"
 
 
+def _member_dir(member: int | None) -> str:
+    """The ``/e/<NN>`` of an ensemble member's files, or nothing."""
+    return "" if member is None else f"/e/{member:02d}"
+
+
 def field_path(model: str, key: FieldKey, init_time: pd.Timestamp) -> str:
     """Return the path of one field relative to the model directory.
 
     Args:
-        model: Model name, a key of :data:`MODELS`.
-        key: Field to address.
+        model: Model name, a key of :data:`MODELS` or :data:`ENSEMBLE_MODELS`.
+        key: Field to address. Its ``member`` must be set for an ensemble, and must not be
+            for a deterministic model.
         init_time: Model run.
 
     Returns:
-        ``p/<PARAM>[/wvl1/<nm>][/lvt1/<t>/lv1/<l>]/r/<YYYY-MM-DDTHH:MM>/s/PT<HHH>H00M.grib2``.
+        ``p/<PARAM>[/wvl1/<nm>][/lvt1/<t>/lv1/<l>]/r/<YYYY-MM-DDTHH:MM>[/e/<NN>]/s/PT<HHH>H00M.grib2``.
 
     Raises:
-        ValueError: If the model is unknown or ``init_time`` is not a model cycle.
+        ValueError: If the model is unknown, ``init_time`` is not a model cycle, or the
+            key's member does not fit the model.
     """
-    _spec(model)
-    return f"{_field_dir(key)}/r/{_run_name(init_time)}/s/PT{key.step:03d}H00M.grib2"
+    members = _spec(model).members
+    if (key.member is None) != (members == 0) or (key.member or 0) > members:
+        raise ValueError(f"{model} has {members} members; {key} cannot address one of its files")
+    return (
+        f"{_field_dir(key)}/r/{_run_name(init_time)}{_member_dir(key.member)}"
+        f"/s/PT{key.step:03d}H00M.grib2"
+    )
 
 
 def _model_uri(model: str, relative: str, source: Source) -> str:
@@ -543,7 +646,7 @@ def get_lister(model: str, source: Source) -> Lister:
     """Return a :data:`Lister` for one model in one source.
 
     Args:
-        model: Model name, a key of :data:`MODELS`.
+        model: Model name, a key of :data:`MODELS` or :data:`ENSEMBLE_MODELS`.
         source: ``"archive"`` or ``"live"``.
     """
     _spec(model)
@@ -809,9 +912,9 @@ class _Group:
         """What identifies the variable this group becomes."""
         return self.param, self.level_type, self.wavelength
 
-    def field_key(self, level: str | None, step: int) -> FieldKey:
-        """The file of this group at one level and step."""
-        return FieldKey(self.param, self.level_type, level, step, self.wavelength)
+    def field_key(self, level: str | None, step: int, member: int | None = None) -> FieldKey:
+        """The file of this group at one level and step (of one ensemble member)."""
+        return FieldKey(self.param, self.level_type, level, step, self.wavelength, member)
 
 
 def _walk_param(lister: Lister, param: str) -> tuple[list[_Group], list[dict[str, Any]]]:
@@ -879,6 +982,99 @@ def _list_steps(lister: Lister, relative_dir: str) -> set[int]:
     return steps
 
 
+#: Reasons a schema gives for excluding a field that are not about its run coverage: a
+#: field excluded for one of these is no sign of a different layout when an old run has it.
+_LAYOUT_NEUTRAL_EXCLUSIONS = ("not on the cell grid", "edge/vertex grid coordinate")
+
+
+def unexpected_directories(
+    model: str,
+    source: Source,
+    init_time: pd.Timestamp,
+    schema: "ICONSchema",
+    *,
+    params: Collection[str] | None = None,
+    lister: Lister | None = None,
+    max_workers: int = MAX_LISTING_WORKERS,
+) -> list[str]:
+    """Field directories outside ``schema`` that hold the run at ``init_time``.
+
+    The source's tree is walked as :func:`discover_schema` walks it, and each field
+    directory (parameter, level type, level, wavelength) the schema does not have is
+    asked whether it holds the run. A run with any is laid out differently from the
+    schema: a parameter or a level it does not know. Parameters the schema excludes for
+    not being on the cell grid, and the cell coordinates, are not counted.
+
+    Args:
+        model: Model name.
+        source: ``"archive"`` or ``"live"``.
+        init_time: The run.
+        schema: The schema the run should match.
+        params: Only look at these parameters.
+        lister: Listing function to use instead of the network, for tests.
+        max_workers: Concurrent listings, at most :data:`MAX_LISTING_WORKERS`.
+
+    Returns:
+        ``PARAM[@level_type/level][@<nm>nm]`` of each such directory, sorted.
+
+    Raises:
+        ListingError: The source could not be listed.
+    """
+    lister = lister or get_lister(model, source)
+    workers = max(1, min(max_workers, MAX_LISTING_WORKERS))
+    run_name = _run_name(init_time)
+    known: dict[tuple[str, int | None, int | None], set[str | None]] = {}
+    for v in schema.variables:
+        known[(v.param, v.level_type, v.wavelength)] = set(v.levels) or {None}
+    neutral = {
+        (e["param"], e["level_type"] if isinstance(e["level_type"], int) else None)
+        for e in schema.excluded
+        if str(e.get("reason", "")).startswith(_LAYOUT_NEUTRAL_EXCLUSIONS)
+    }
+    candidates = [
+        p
+        for p in _children(lister, "p")
+        if p not in schema.coordinate_params
+        and p not in COORDINATE_PARAMS
+        and p not in NON_CELL_GRID_PARAMS
+        and (params is None or p in params)
+    ]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        groups = [
+            g for found, _ in pool.map(lambda p: _walk_param(lister, p), candidates) for g in found
+        ]
+    extra = [
+        (group, level)
+        for group in groups
+        if (group.param, group.level_type) not in neutral
+        for level in group.levels
+        if level not in known.get(group.key, set())
+    ]
+
+    def holds_run(item: tuple[_Group, str | None]) -> bool:
+        group, level = item
+        return run_name in _children(lister, f"{_field_dir(group.field_key(level, 0))}/r")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        held = list(pool.map(holds_run, extra))
+    found = []
+    for (group, level), has in zip(extra, held):
+        if has:
+            name = group.param + (f"@{group.level_type}/{level}" if group.level_type else "")
+            found.append(name + (f"@{group.wavelength}nm" if group.wavelength else ""))
+    return sorted(found)
+
+
+def header_reader(model: str, source: Source) -> HeaderReader:
+    """Read the first bytes of a model-relative file, enough for :func:`parse_grib2_grid`.
+
+    Raises (from the returned reader):
+        FileNotFoundError: The file does not exist.
+    """
+    _spec(model)
+    return _header_reader(model, source)
+
+
 def _step_set_ids(sets: Iterable[tuple[int, ...]]) -> dict[tuple[int, ...], str]:
     ordered = sorted(set(sets), key=lambda s: (-len(s), s))
     return {steps: f"s{i}" for i, steps in enumerate(ordered)}
@@ -894,13 +1090,16 @@ def discover_schema(
     check_grid: bool = True,
     strict: bool = False,
     max_workers: int = MAX_LISTING_WORKERS,
+    level_schedules: bool | None = None,
 ) -> dict:
     """Discover the fields of a model from reference runs.
 
     Lists ``p/`` and walks every parameter's ``lvt1``/``lv1`` directories with delimiter
     listings, then lists ``r/<run>/s/`` per (param, level, run). Steps are recorded per
-    cycle hour. Give one run per hour: the hours differ beyond the 00/12 vs 06/18 horizon
-    (ICON-ART publishes ``RSTOM`` and ``ALHFL_BS`` at 00Z only). An hour without a reference
+    cycle hour. For an ensemble, the steps are those of member 1 (``r/<run>/e/01/s/``):
+    every member publishes the same fields, and the schema records the member count.
+    Give one run per hour: the hours differ beyond the 00/12 vs 06/18 horizon (ICON-ART
+    publishes ``RSTOM`` and ``ALHFL_BS`` at 00Z only). An hour without a reference
     run copies its partner (:data:`CYCLE_PARTNER`), minus the variables the source has never
     published at that hour, so at least one 00Z or 12Z and one 06Z or 18Z run is needed.
 
@@ -917,6 +1116,12 @@ def discover_schema(
             have. A run still being published or mirrored would otherwise freeze a
             truncated schema.
         max_workers: Concurrent listing requests, capped at :data:`MAX_LISTING_WORKERS`.
+        level_schedules: Let the levels of a variable have steps of their own, recorded
+            per cycle hour as ``level_steps``, rather than reporting the difference as
+            gaps. On by default for the ensembles: ICON-ART-EPS publishes ``FI`` and
+            ``RELHUM`` above 300 hPa only at some steps of the 00/12Z runs and not at all
+            at 06/18Z, while the levels below are hourly. Off by default for the
+            deterministic models, whose schemas have no such levels.
 
     Returns:
         A JSON-serialisable schema, the input of :class:`ICONSchema`. Its ``n_cells`` and
@@ -933,6 +1138,10 @@ def discover_schema(
     if len(eras) != 1:
         raise ValueError(f"reference runs {runs} span {len(eras)} {model} grid eras; pick one")
     spec = eras.pop()
+    members = members_of(model)
+    reference_member = 1 if members else None
+    if level_schedules is None:
+        level_schedules = members > 0
     hours = {run.hour for run in runs}
     derived: dict[int, int] = {}
     for hour in CYCLE_HOURS:
@@ -978,7 +1187,8 @@ def discover_schema(
     def list_task(task: tuple[_Group, str | None, pd.Timestamp]) -> set[int]:
         group, level, run = task
         key = group.field_key(level, 0)
-        return _list_steps(lister, f"{_field_dir(key)}/r/{_run_name(run)}/s")
+        member = _member_dir(reference_member)
+        return _list_steps(lister, f"{_field_dir(key)}/r/{_run_name(run)}{member}/s")
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for (group, level, run), steps in zip(tasks, pool.map(list_task, tasks)):
@@ -987,7 +1197,9 @@ def discover_schema(
     unverified: list[str] = []
     if check_grid:
         reader = header_reader or _header_reader(model, source)
-        off_grid, unverified = _check_grids(model, spec, groups, reader, workers)
+        off_grid, unverified = _check_grids(
+            model, spec, groups, reader, workers, member=reference_member
+        )
         excluded.extend(off_grid)
         bad = {(e["param"], e["level_type"], e.get("wavelength")) for e in off_grid}
         groups = [g for g in groups if g.key not in bad]
@@ -1017,7 +1229,9 @@ def discover_schema(
     gaps: list[str] = list(unverified)
     for group in sorted(groups, key=lambda g: (g.param, g.level_type or -1, g.wavelength or -1)):
         history = histories.get(group.key)
-        entry, group_gaps = _summarise_group(model, group, runs, derived, history, source_hours)
+        entry, group_gaps = _summarise_group(
+            model, group, runs, derived, history, source_hours, level_schedules
+        )
         gaps.extend(group_gaps)
         if entry is None:
             excluded.append(
@@ -1043,15 +1257,32 @@ def discover_schema(
         )
 
     invariant = _invariant_params(variables)
-    ids = _step_set_ids(tuple(s) for v in variables for s in v["steps"].values())
+    ids = _step_set_ids(
+        [tuple(s) for v in variables for s in v["steps"].values()]
+        + [
+            tuple(s)
+            for v in variables
+            for per_hour in v.get("level_steps", {}).values()
+            for s in per_hour.values()
+        ]
+    )
     for v in variables:
         v["steps"] = {hour: ids[tuple(steps)] for hour, steps in v["steps"].items()}
+        if "level_steps" in v:
+            v["level_steps"] = {
+                level: {hour: ids[tuple(steps)] for hour, steps in per_hour.items()}
+                for level, per_hour in v["level_steps"].items()
+            }
 
-    return {
+    schema: dict[str, Any] = {
         "format_version": SCHEMA_FORMAT_VERSION,
         "model": model,
         "n_cells": spec.n_cells,
         "grid_number": spec.grid_number,
+    }
+    if members:
+        schema["members"] = members
+    return schema | {
         "source": source,
         "reference_runs": [run.strftime(_RUN_FORMAT) for run in runs],
         "derived_cycles": {f"{h:02d}": f"{p:02d}" for h, p in sorted(derived.items())},
@@ -1080,8 +1311,9 @@ def _check_grids(
     groups: list[_Group],
     reader: HeaderReader,
     workers: int,
+    member: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Find groups whose first file is not on the model's cell grid.
+    """Find groups whose first file (of ``member``, for an ensemble) is not on the cell grid.
 
     Returns:
         Exclusion entries for the off-grid groups, and messages for groups whose header
@@ -1094,7 +1326,7 @@ def _check_grids(
             for level in group.levels:
                 steps = group.found[run].get(level)
                 if steps:
-                    return field_path(model, group.field_key(level, min(steps)), run)
+                    return field_path(model, group.field_key(level, min(steps), member), run)
         return None
 
     def check(group: _Group) -> dict[str, Any] | str | None:
@@ -1144,6 +1376,7 @@ def _summarise_group(
     derived: Mapping[int, int],
     history: Counter[int] | None = None,
     source_hours: Collection[int] = CYCLE_HOURS,
+    level_schedules: bool = False,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Collapse one group's listings into levels and per-hour steps.
 
@@ -1155,6 +1388,11 @@ def _summarise_group(
         history: Runs per cycle hour the source holds for the variable, if listed.
         source_hours: Cycle hours the source holds any run of. A derived hour drops a
             variable only if the source has runs at that hour, just none of the variable.
+        level_schedules: Levels may have steps of their own. A run lacking some levels,
+            or levels lacking steps, is then the variable's schedule rather than a gap,
+            and each level whose steps differ from the variable's in some hour is given
+            them in ``level_steps``. Same-hour runs disagreeing on a level's steps are
+            still gaps.
 
     Returns:
         The variable entry (None if no reference run has a file) and the gaps found. A gap
@@ -1176,10 +1414,11 @@ def _summarise_group(
 
     gaps: list[str] = []
     by_hour: dict[int, set[int]] = {}
+    level_hours: dict[str | None, dict[int, set[int]]] = {}
     for run in runs:
         per_level = group.found.get(run, {})
         run_steps: set[int] = set().union(*per_level.values()) if per_level else set()
-        if present[run]:
+        if present[run] and not level_schedules:
             missing = sorted((str(lv) for lv in levels - present[run]), key=_level_sort_key)
             if missing:
                 gaps.append(f"{name}: {run:%Y-%m-%dT%H:%M} lacks levels {missing}")
@@ -1193,6 +1432,16 @@ def _summarise_group(
         if hour_steps and run_steps and hour_steps != run_steps:
             gaps.append(f"{name}: {run.hour:02d}Z reference runs disagree on steps")
         hour_steps |= run_steps
+        if level_schedules and present[run]:
+            for level in levels:
+                steps = per_level.get(level) or set()
+                seen = level_hours.setdefault(level, {}).get(run.hour)
+                if seen is not None and seen != steps:
+                    gaps.append(
+                        f"{name}: {run.hour:02d}Z reference runs disagree on the steps of "
+                        f"level {level}"
+                    )
+                level_hours[level][run.hour] = (seen or set()) | steps
 
     for hour in sorted(by_hour):
         hour_runs = [run for run in runs if run.hour == hour]
@@ -1213,13 +1462,25 @@ def _summarise_group(
         else:
             by_hour[hour] = by_hour[partner]
     level_list = sorted((lv for lv in levels if lv is not None), key=_level_sort_key)
-    entry = {
+    entry: dict[str, Any] = {
         "param": group.param,
         "level_type": group.level_type,
         "levels": level_list,
         "steps": {f"{h:02d}": sorted(by_hour.get(h, ())) for h in CYCLE_HOURS},
     }
-    return _with_wavelength(entry, group.wavelength), gaps
+    own: dict[str, dict[str, list[int]]] = {}
+    for level in level_list if level_schedules else ():
+        hours_of = level_hours.get(level, {})
+        steps = {}
+        for hour in CYCLE_HOURS:
+            source = derived.get(hour, hour)
+            steps[f"{hour:02d}"] = sorted(hours_of.get(source, set()) & by_hour.get(hour, set()))
+        if steps != entry["steps"]:
+            own[level] = steps
+    entry = _with_wavelength(entry, group.wavelength)
+    if own:
+        entry["level_steps"] = own
+    return entry, gaps
 
 
 def _invariant_params(variables: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -1266,6 +1527,7 @@ class ICONSchema:
         model: Model name.
         n_cells: Cells on the model grid.
         grid_number: GRIB2 ``numberOfGridUsed``.
+        members: Ensemble members; 0 for a deterministic model.
         variables: One entry per (param, level_type, wavelength), sorted; excludes
             non-cell-grid fields and the coordinate parameters.
         invariant_params: Parameters published at step 0 only (also in ``variables``).
@@ -1290,6 +1552,9 @@ class ICONSchema:
         self.model: str = data["model"]
         self.n_cells: int = int(data["n_cells"])
         self.grid_number: int = int(data["grid_number"])
+        self.members: int = int(data.get("members", 0))
+        if self.members < 0:
+            raise ValueError(f"members must be non-negative, got {self.members}")
         coords = tuple(data.get("coordinate_params", COORDINATE_PARAMS))
         if len(coords) != 2:
             raise ValueError(f"expected two coordinate params, got {coords}")
@@ -1303,6 +1568,9 @@ class ICONSchema:
 
         step_sets = {sid: tuple(int(s) for s in steps) for sid, steps in data["step_sets"].items()}
         cycle_steps: dict[tuple[str, int | None, int | None], dict[int, tuple[int, ...]]] = {}
+        level_steps: dict[
+            tuple[str, int | None, int | None], dict[str, dict[int, tuple[int, ...]]]
+        ] = {}
         variables: list[VariableSpec] = []
         for entry in data["variables"]:
             wavelength = entry.get("wavelength")
@@ -1321,6 +1589,20 @@ class ICONSchema:
             levels = tuple(str(lv) for lv in entry["levels"])
             if (entry["level_type"] is None) != (not levels):
                 raise ValueError(f"{key}: levels must be given exactly for levelled fields")
+            own = {}
+            for level, hours in entry.get("level_steps", {}).items():
+                if str(level) not in levels:
+                    raise ValueError(f"{key}: level_steps for {level!r}, not one of its levels")
+                try:
+                    own[str(level)] = {int(h): step_sets[sid] for h, sid in hours.items()}
+                except KeyError as exc:
+                    raise ValueError(f"{key} references unknown step set {exc}") from None
+                if set(own[str(level)]) != set(CYCLE_HOURS):
+                    raise ValueError(f"{key} level {level} must give steps for hours {CYCLE_HOURS}")
+                if any(set(own[str(level)][h]) - set(per_hour[h]) for h in CYCLE_HOURS):
+                    raise ValueError(f"{key} level {level} has steps the variable does not")
+            if own:
+                level_steps[key] = own
             dtype = entry.get("dtype", FLOAT32)
             if dtype not in STORAGE_DTYPES:
                 raise ValueError(f"{key}: dtype must be one of {STORAGE_DTYPES}, got {dtype!r}")
@@ -1329,6 +1611,7 @@ class ICONSchema:
             )
         self.variables: tuple[VariableSpec, ...] = tuple(variables)
         self._cycle_steps = cycle_steps
+        self._level_steps = level_steps
         self.step_axis: tuple[int, ...] = tuple(sorted(set().union(*(v.steps for v in variables))))
 
     def __repr__(self) -> str:
@@ -1351,7 +1634,12 @@ class ICONSchema:
         raise KeyError((param, level_type, wavelength))
 
     def steps_for_cycle(
-        self, param: str, level_type: int | None, hour: int, wavelength: int | None = None
+        self,
+        param: str,
+        level_type: int | None,
+        hour: int,
+        wavelength: int | None = None,
+        level: str | None = None,
     ) -> tuple[int, ...]:
         """Return the steps one variable has in runs initialised at ``hour``.
 
@@ -1360,6 +1648,8 @@ class ICONSchema:
             level_type: Level type, or None for single-level fields.
             hour: Init hour, one of :data:`CYCLE_HOURS`.
             wavelength: Wavelength in nanometres, for the ``wvl1/`` fields.
+            level: One level, for the steps of that level alone where the schema gives it
+                steps of its own (``level_steps``); otherwise every level's.
 
         Raises:
             KeyError: If the schema has no such variable.
@@ -1367,12 +1657,30 @@ class ICONSchema:
         """
         if hour not in CYCLE_HOURS:
             raise ValueError(f"{hour} is not an ICON cycle hour")
-        return self._cycle_steps[(param, level_type, wavelength)][hour]
+        key = (param, level_type, wavelength)
+        steps = self._cycle_steps[key][hour]
+        if level is not None:
+            own = self._level_steps.get(key, {}).get(level)
+            if own is not None:
+                return own[hour]
+        return steps
+
+    def has_level_steps(
+        self, param: str, level_type: int | None, wavelength: int | None = None
+    ) -> bool:
+        """Whether some level of the variable has steps of its own."""
+        return (param, level_type, wavelength) in self._level_steps
+
+    @property
+    def member_axis(self) -> tuple[int | None, ...]:
+        """The members of a run, ``(1, ..., members)``; ``(None,)`` for a deterministic model."""
+        return tuple(range(1, self.members + 1)) if self.members else (None,)
 
     def expected_fields(self, init_time: pd.Timestamp) -> list[FieldKey]:
         """Return every field a complete run at ``init_time`` publishes.
 
-        Ordered by variable, then level, then step. The coordinate parameters are not
+        Ordered by variable, then level, then member, then step: an ensemble run is
+        complete only with every member's files. The coordinate parameters are not
         included; see :meth:`coordinate_fields`.
 
         Args:
@@ -1381,16 +1689,19 @@ class ICONSchema:
         hour = _normalize_init_time(init_time).hour
         fields: list[FieldKey] = []
         for v in self.variables:
-            steps = self.steps_for_cycle(v.param, v.level_type, hour, v.wavelength)
             for level in v.levels or (None,):
-                fields.extend(
-                    FieldKey(v.param, v.level_type, level, step, v.wavelength) for step in steps
-                )
+                steps = self.steps_for_cycle(v.param, v.level_type, hour, v.wavelength, level)
+                for member in self.member_axis:
+                    fields.extend(
+                        FieldKey(v.param, v.level_type, level, step, v.wavelength, member)
+                        for step in steps
+                    )
         return fields
 
     def coordinate_fields(self) -> list[FieldKey]:
-        """Return the step-0 files of the cell-centre coordinates."""
-        return [FieldKey(p, None, None, 0) for p in self.coordinate_params]
+        """Return the step-0 files of the cell-centre coordinates (member 1's, if any)."""
+        member = 1 if self.members else None
+        return [FieldKey(p, None, None, 0, member=member) for p in self.coordinate_params]
 
 
 def schema_path(model: str, era: ICONEra | None = None) -> pathlib.Path:
@@ -1442,6 +1753,10 @@ def load_era_schema(model: str, era: ICONEra) -> ICONSchema:
             f"{era.schema}.json describes {schema.model} with {schema.n_cells} cells on grid "
             f"{schema.grid_number}, but that era of {model} has {era.n_cells} on grid "
             f"{era.grid_number}"
+        )
+    if schema.members != members_of(model):
+        raise ValueError(
+            f"{era.schema}.json has {schema.members} members, {model} {members_of(model)}"
         )
     return schema
 
@@ -1701,8 +2016,9 @@ def precision_samples(
     """The fields sampled for one variable.
 
     Per run, the first, middle and last step of its cycle, at its top, middle and bottom
-    level: at most nine fields a run.
+    level: at most nine fields a run; of member 1 for an ensemble.
     """
+    member = 1 if schema.members else None
 
     def ends(items: Sequence) -> list:
         return list(dict.fromkeys([items[0], items[len(items) // 2], items[-1]]))
@@ -1713,8 +2029,11 @@ def precision_samples(
         if not steps:
             continue
         for level in ends(spec.levels) if spec.levels else [None]:
-            for step in ends(steps):
-                key = FieldKey(spec.param, spec.level_type, level, step, spec.wavelength)
+            level_steps = schema.steps_for_cycle(
+                spec.param, spec.level_type, run.hour, spec.wavelength, level
+            )
+            for step in ends(level_steps) if level_steps else []:
+                key = FieldKey(spec.param, spec.level_type, level, step, spec.wavelength, member)
                 samples.append((key, run))
     return samples
 
@@ -1874,7 +2193,9 @@ def carry_precision(new: Mapping[str, Any], old: Mapping[str, Any]) -> dict[str,
 
 
 def inherit_precision(
-    data: Mapping[str, Any], references: Sequence[Mapping[str, Any]]
+    data: Mapping[str, Any],
+    references: Sequence[Mapping[str, Any]],
+    reason: str = "inherited from the current era",
 ) -> tuple[dict[str, Any], list[VariableKey]]:
     """Give an era's variables the dtype the same parameter has in other schemas.
 
@@ -1886,6 +2207,7 @@ def inherit_precision(
     Args:
         data: Schema JSON to update.
         references: Schema JSONs whose dtypes are authoritative.
+        reason: Recorded as each inherited variable's ``precision.reason``.
 
     Returns:
         The updated copy, and the variables that had no counterpart and so still need
@@ -1903,7 +2225,7 @@ def inherit_precision(
         found = by_level.get((entry["param"], entry["level_type"]))
         if found and len(found) == 1:
             entry["dtype"] = next(iter(found))
-            entry["precision"] = {"reason": "inherited from the current era"}
+            entry["precision"] = {"reason": reason}
         else:
             unmatched.append(
                 _variable_key(entry["param"], entry["level_type"], entry.get("wavelength"))
@@ -2056,12 +2378,17 @@ def _old_era_precision(
     runs: Sequence[pd.Timestamp] | None,
     source: Source,
     workers: int,
+    reason: str = "inherited from the current era",
 ) -> int:
-    """Inherit an old era's dtypes from the current schemas; measure what has no match."""
+    """Inherit an era's dtypes from the current deterministic schemas; measure the rest.
+
+    Used for the old eras of the deterministic models and for the ensembles, so a
+    parameter is stored at one precision everywhere.
+    """
     output = schema_path(model, era)
     data = json.loads(output.read_text(encoding="utf-8"))
     references = [json.loads(schema_path(m).read_text(encoding="utf-8")) for m in sorted(MODELS)]
-    updated, unmatched = inherit_precision(data, references)
+    updated, unmatched = inherit_precision(data, references, reason)
     logger.info(
         f"{output.name}: {len(data['variables']) - len(unmatched)} variables inherit their "
         f"dtype; measuring {len(unmatched)}: {unmatched}"
@@ -2080,8 +2407,14 @@ def _old_era_precision(
         measured = apply_precision(updated, results)
         keep = set(unmatched)
         for entry, fresh in zip(updated["variables"], measured["variables"]):
-            if _variable_key(entry["param"], entry["level_type"], entry.get("wavelength")) in keep:
-                entry.update(dtype=fresh["dtype"], precision=fresh["precision"])
+            key = _variable_key(entry["param"], entry["level_type"], entry.get("wavelength"))
+            if key not in keep:
+                continue
+            if fresh["precision"].get("samples", 0) == 0 and "dtype" in entry:
+                # Nothing was decoded (the runs lacked it): keep what the schema has.
+                logger.warning(f"{output.name}: no samples of {key}; keeping its {entry['dtype']}")
+                continue
+            entry.update(dtype=fresh["dtype"], precision=fresh["precision"])
     ICONSchema(updated)
     output.write_text(dump_schema(updated), encoding="utf-8")
     _log_dtypes(model, updated)
@@ -2136,7 +2469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     schema_cmd = sub.add_parser("schema", help="discover a model's schema and write its JSON")
-    schema_cmd.add_argument("model", choices=sorted(MODELS))
+    schema_cmd.add_argument("model", choices=sorted(_ALL_MODELS))
     schema_cmd.add_argument("--runs", nargs="+", help="reference runs, e.g. 2026-10-11T00:00")
     schema_cmd.add_argument(
         "--source",
@@ -2178,8 +2511,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     precision_cmd.add_argument(
         "models",
         nargs="+",
-        choices=sorted(MODELS),
-        help="models to measure together; a parameter they share gets one dtype",
+        choices=sorted(_ALL_MODELS),
+        help="models to measure together; a parameter they share gets one dtype. An "
+        "ensemble inherits each parameter's dtype from the deterministic schemas and "
+        "measures only the parameters they lack",
     )
     precision_cmd.add_argument(
         "--source",
@@ -2206,7 +2541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     runs_cmd = sub.add_parser("runs", help="summarise the runs each source holds")
-    runs_cmd.add_argument("models", nargs="*", choices=sorted(MODELS))
+    runs_cmd.add_argument("models", nargs="*", choices=sorted(_ALL_MODELS))
     runs_cmd.add_argument("--source", choices=("archive", "live"), action="append")
 
     args = parser.parse_args(argv)
@@ -2218,6 +2553,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "precision":
         runs = [_normalize_init_time(r) for r in args.runs] if args.runs else None
+        ensembles = [m for m in args.models if m in ENSEMBLE_MODELS]
+        if ensembles:
+            if len(args.models) != 1:
+                parser.error("an ensemble is measured on its own")
+            model = ensembles[0]
+            era = current_era(model) if args.era is None else era_by_grid(model, args.era)
+            source = args.source or "live"
+            if runs is None and source == "live" and args.era is None:
+                now = pd.Timestamp.now("UTC").tz_localize(None)
+                min_age = pd.Timedelta(args.min_age_hours, "h")
+                runs = precision_runs(list_runs(model, source), now, min_age)
+            return _old_era_precision(
+                model,
+                era,
+                runs,
+                source,
+                args.max_workers,
+                reason="inherited from the deterministic models",
+            )
         if args.era is not None:
             if len(args.models) != 1:
                 parser.error("--era takes exactly one model")
