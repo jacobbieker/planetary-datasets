@@ -464,7 +464,8 @@ def test_an_older_run_with_other_fields_is_skipped_and_a_matching_one_written(
         u for u in every_field(provider, lacking_run) if "/p/T/lvt1/100/lv1/50000/" in u
     }
     assert provider.run_partition(lacking_run) is False
-    assert "no files in 1 of" in provider.completeness[lacking_run].mismatch
+    # T on 50000 hPa, absent for both members: two directories.
+    assert "no files in 2 of" in provider.completeness[lacking_run].mismatch
 
     # An older run that matches is written like any other, and newer runs are not checked.
     assert provider.run_partition(LEGACY_RUN) is True
@@ -473,6 +474,25 @@ def test_an_older_run_with_other_fields_is_skipped_and_a_matching_one_written(
     ds = open_store(local_config, provider.store_prefix)
     assert sorted(pd.DatetimeIndex(ds["init_time"].values)) == [LEGACY_RUN, NEW_RUN]
     assert provider.generations() == [provider.store_prefix]
+
+
+def test_an_older_run_missing_a_member_is_skipped_not_padded(headers, ensemble, local_config):
+    """Member 2 absent: every other directory is there, but the run is not written."""
+    provider = ICONV1Provider(VARIANT)
+    ensemble.missing |= {u for u in every_field(provider, LEGACY_RUN) if "/e/02/" in u}
+    assert provider.run_partition(LEGACY_RUN) is False
+    mismatch = provider.completeness[LEGACY_RUN].mismatch
+    assert "member 2" in mismatch and "member 1" not in mismatch
+    assert provider.generations() == []
+
+    # One directory of one member is enough to refuse it.
+    other = LEGACY_RUN + pd.Timedelta(6, "h")
+    ensemble.missing |= {
+        u for u in every_field(provider, other) if "/e/01/" in u and "/p/TOT_PREC/" in u
+    }
+    assert provider.run_partition(other) is False
+    assert "TOT_PREC member 1" in provider.completeness[other].mismatch
+    assert provider.generations() == []
 
 
 def test_backfill_records_mismatched_runs_and_leaves_them_out(
@@ -530,3 +550,34 @@ def test_ensemble_stores_take_the_deterministic_stores_readable_names(ensemble, 
     assert later.run_partition(E06) is True
     ds = open_store(local_config, provider.store_prefix)
     assert ds.sizes["init_time"] == 2
+
+
+def test_precision_keeps_a_dtype_when_nothing_was_sampled(tmp_path, monkeypatch):
+    """A measurement that decoded no field must not overwrite the schema's dtype."""
+    data = ensemble_schema_data()
+    for v in data["variables"]:
+        v["dtype"] = "float16" if v["param"] in {"TOT_PREC", "T_2M"} else "float32"
+        v["precision"] = {"reason": "earlier"}
+    paths = {MODEL: tmp_path / f"{MODEL}.json"}
+    paths[MODEL].write_text(cat.dump_schema(data), encoding="utf-8")
+    reference = {"variables": [{"param": "HSURF", "level_type": None, "dtype": "float32"}]}
+    for model in cat.MODELS:
+        paths[model] = tmp_path / f"{model}.json"
+        paths[model].write_text(json.dumps(reference), encoding="utf-8")
+    monkeypatch.setattr(cat, "schema_path", lambda model, era=None: paths[model])
+
+    def measured(model, runs, source, *, schema, max_workers, only):
+        # T_2M was sampled; TOT_PREC was not found in any sampled run.
+        stats = cat.PrecisionStats()
+        for value in (250.0, 300.0):
+            stats.add(np.full(4, value, dtype=np.float32))
+        return {("T_2M", None, None): stats}
+
+    monkeypatch.setattr(cat, "measure_precision", measured)
+    era = cat.current_era(MODEL)
+    assert cat._old_era_precision(MODEL, era, [E00], "archive", 1, reason="test") == 0
+    written = {v["param"]: v for v in json.loads(paths[MODEL].read_text())["variables"]}
+    assert written["TOT_PREC"]["dtype"] == "float16"
+    assert written["TOT_PREC"]["precision"] == {"reason": "earlier"}
+    assert written["T_2M"]["precision"]["samples"] == 2
+    assert written["HSURF"]["precision"]["reason"] == "test"

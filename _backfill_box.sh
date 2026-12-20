@@ -374,8 +374,8 @@ declare -A SCRIPTS=(
   # The ICON ensembles (ICON-EPS, ICON-ART-EPS, ICON-ART-EU-EPS), read from the archive only
   # (--archive-only), which the icon_v1_mirror_*eps lanes fill. Meant for the live box next
   # to icon_v1_global, but not in LIVE_LANES yet. Until they are, a "bulk" host would start
-  # them: before deploying there, pause them with a logs/<lane>.paused file starting with
-  # "manual", and remove it once they are moved to LIVE_LANES.
+  # them: before deploying there, pause them with a ~/backfill-logs/<lane>.paused file whose
+  # content starts with "manual", and remove it once they are moved to LIVE_LANES.
   [icon_v1_eps]="_backfill_icon_eps.sh"
   [icon_v1_art_eps]="_backfill_icon_art_eps.sh"
   [icon_v1_art_eu_eps]="_backfill_icon_art_eu_eps.sh"

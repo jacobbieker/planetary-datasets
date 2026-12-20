@@ -997,17 +997,27 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
     def _layout_mismatch(
         self, it: pd.Timestamp, source: Source, present: Sequence[FieldKey]
     ) -> str | None:
-        """Compare the field directories holding the run with the schema's."""
+        """Compare the field directories holding the run with the schema's.
+
+        Directories are compared per member, so a run that lacks a member, or a member that
+        lacks a field, is a mismatch rather than a run padded with NaN for it.
+        """
         plan = self.plan_for(it)
         wanted = {
-            (k.param, k.level_type, k.level, k.wavelength)
+            (k.param, k.level_type, k.level, k.wavelength, k.member)
             for k in self._selected(plan.schema.expected_fields(it))
         }
-        found = {(k.param, k.level_type, k.level, k.wavelength) for k in present}
+        found = {(k.param, k.level_type, k.level, k.wavelength, k.member) for k in present}
         lacking = sorted(wanted - found, key=str)
         if lacking:
-            names = [f"{p}" + (f"@{t}/{lv}" if t else "") for p, t, lv, _ in lacking[:5]]
-            return f"no files in {len(lacking)} of the schema's {len(wanted)} fields, e.g. {names}"
+            names = [
+                f"{p}" + (f"@{t}/{lv}" if t else "") + (f" member {m}" if m else "")
+                for p, t, lv, _, m in lacking[:5]
+            ]
+            return (
+                f"no files in {len(lacking)} of the schema's {len(wanted)} field directories, "
+                f"e.g. {names}"
+            )
         extra = unexpected_directories(
             self.model,
             source,

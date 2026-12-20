@@ -2407,8 +2407,14 @@ def _old_era_precision(
         measured = apply_precision(updated, results)
         keep = set(unmatched)
         for entry, fresh in zip(updated["variables"], measured["variables"]):
-            if _variable_key(entry["param"], entry["level_type"], entry.get("wavelength")) in keep:
-                entry.update(dtype=fresh["dtype"], precision=fresh["precision"])
+            key = _variable_key(entry["param"], entry["level_type"], entry.get("wavelength"))
+            if key not in keep:
+                continue
+            if fresh["precision"].get("samples", 0) == 0 and "dtype" in entry:
+                # Nothing was decoded (the runs lacked it): keep what the schema has.
+                logger.warning(f"{output.name}: no samples of {key}; keeping its {entry['dtype']}")
+                continue
+            entry.update(dtype=fresh["dtype"], precision=fresh["precision"])
     ICONSchema(updated)
     output.write_text(dump_schema(updated), encoding="utf-8")
     _log_dtypes(model, updated)
@@ -2553,11 +2559,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parser.error("an ensemble is measured on its own")
             model = ensembles[0]
             era = current_era(model) if args.era is None else era_by_grid(model, args.era)
+            source = args.source or "live"
+            if runs is None and source == "live" and args.era is None:
+                now = pd.Timestamp.now("UTC").tz_localize(None)
+                min_age = pd.Timedelta(args.min_age_hours, "h")
+                runs = precision_runs(list_runs(model, source), now, min_age)
             return _old_era_precision(
                 model,
                 era,
                 runs,
-                args.source or "live",
+                source,
                 args.max_workers,
                 reason="inherited from the deterministic models",
             )
