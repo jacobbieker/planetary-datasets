@@ -71,3 +71,11 @@ def test_a_file_not_yet_published_is_left_for_the_next_pass(mirror):
     mirror.unpublished.clear()
     assert mirror.mirror_run(RUN) == (1, 0)
     assert RUN in mirror.complete
+
+
+def test_an_ensemble_member_keeps_its_member_level_in_the_archive(mirror):
+    mirror.fields = [Field("T_2M", STEPS[:1], "07")]
+    assert mirror.mirror_run(RUN) == (1, 0)
+    key = "bucket/bkr/icon/icon-art/p/T_2M/r/2026-10-22T06:00/e/07/s/PT000H00M.grib2"
+    assert mirror.fs.objects[key].endswith(b"/T_2M/r/2026-10-22T06%3A00/e/07/s/PT000H00M.grib2")
+    assert mirror.mirror_run(RUN) == (0, 0)

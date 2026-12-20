@@ -5,7 +5,7 @@ The archive at :data:`~planetary_datasets.providers.icon_v1_catalog.ARCHIVE_ROOT
 byte-for-byte copy going back further, in the same layout with the run directory's colon
 decoded::
 
-    <model>/p/<PARAM>/[lvt1/<type>/lv1/<level>/]r/<YYYY-MM-DDTHH:MM>/s/PT<HHH>H<MM>M.grib2
+    <model>/p/<PARAM>/[lvt1/<type>/lv1/<level>/]r/<YYYY-MM-DDTHH:MM>/[e/<member>/]s/PT<HHH>H<MM>M.grib2
 
 and :mod:`scripts.icon_v1_backfill` builds the ICON v1 stores from it. This keeps that copy
 growing: every pass, for each model, every run the server lists has every step of every
@@ -17,6 +17,11 @@ mirrored makes no downloads.
 Sizes, measured 2026-10-22: ICON-ART-EU ~15,100 files and 12 GB a run, ICON-ART ~26,900
 files and 33 GB, four runs a day each. ICON-Global (~151,000 files, ~400 GB a run) works
 the same way; it is not in the default models, and runs as its own lane.
+
+The ensembles (``icon-eps``, 40 members; ``icon-art-eps`` and ``icon-art-eu-eps``, 10 each)
+add an ``e/<member>/`` level and are mirrored the same way, one lane per model. Estimated
+from DWD's listings on 2026-12-20: about 98,000, 166,000 and 137,000 files a run, roughly
+130, 260 and 165 GB, four runs a day each.
 
     python -m planetary_datasets.providers.icon_v1_mirror icon-art icon-art-eu [--once]
 """
@@ -72,11 +77,11 @@ class ArchiveMirror(Mirror):
 
     def key(self, field: Field, run: pd.Timestamp, step: str) -> str:
         """Archive key of one file."""
-        return f"{self.dest}/{field.path}/r/{run.strftime(_RUN_FORMAT)}/s/{step}"
+        return f"{self.dest}/{field.run_dir(run.strftime(_RUN_FORMAT))}/{step}"
 
     def present(self, field: Field, run: pd.Timestamp) -> set[str]:
         """Step files the archive already has for ``field`` in ``run``."""
-        prefix = f"{self.dest}/{field.path}/r/{run.strftime(_RUN_FORMAT)}/s"
+        prefix = f"{self.dest}/{field.run_dir(run.strftime(_RUN_FORMAT))}"
         try:
             return {key.rsplit("/", 1)[-1] for key in self.fs.ls(prefix, detail=False)}
         except FileNotFoundError:
