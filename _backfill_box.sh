@@ -55,7 +55,8 @@ GUARD_STALL_MINUTES=${GUARD_STALL_MINUTES:-180}
 #: At 12 hours guard restarted it at 00:00 and 15:10 on 2026-11-28 while its requests were
 #: still queued, each time sending them to the back of the queue: no ingest for 35 hours.
 declare -A SCRIPT_PAUSE=([kenda]=1800 [icon_v1_global]=43200 [icon_v1_global_art]=43200
-  [icon_v1_eu_art]=43200 [sondehub]=86400 [mars_pipeline]=129600)
+  [icon_v1_eu_art]=43200 [icon_v1_eps]=43200 [icon_v1_art_eps]=43200
+  [icon_v1_art_eu_eps]=43200 [sondehub]=86400 [mars_pipeline]=129600)
 #: Lanes whose memory creeps up over a day (the virtual-store writers grow by ~40 GB a
 #: day). guard restarts one once its process holds more than GUARD_LEAKY_GB, or the cap
 #: given as NAME:GB; a restart costs at most the run in progress, and frees the memory
@@ -370,6 +371,14 @@ declare -A SCRIPTS=(
   [icon_v1_global]="_backfill_icon_global.sh"
   [icon_v1_global_art]="_backfill_icon_global_art.sh"
   [icon_v1_eu_art]="_backfill_icon_eu_art.sh"
+  # The ICON ensembles (ICON-EPS, ICON-ART-EPS, ICON-ART-EU-EPS), read from the archive only
+  # (--archive-only), which the icon_v1_mirror_*eps lanes fill. Meant for the live box next
+  # to icon_v1_global, but not in LIVE_LANES yet. Until they are, a "bulk" host would start
+  # them: before deploying there, pause them with a logs/<lane>.paused file starting with
+  # "manual", and remove it once they are moved to LIVE_LANES.
+  [icon_v1_eps]="_backfill_icon_eps.sh"
+  [icon_v1_art_eps]="_backfill_icon_art_eps.sh"
+  [icon_v1_art_eu_eps]="_backfill_icon_art_eu_eps.sh"
 )
 
 # The short-retention stores. Their sources keep a few days at most, so they are caught up

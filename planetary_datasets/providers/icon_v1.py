@@ -1,4 +1,4 @@
-"""DWD ICON-Global, ICON-ART and ICON-ART-EU from the ``v1`` GRIB trees, into Icechunk.
+"""DWD ICON-Global, ICON-ART, ICON-ART-EU and their ensembles from the ``v1`` GRIB trees.
 
 DWD publishes each ICON run as one GRIB2 file per parameter, level and lead time: about
 151,000 files (~450 GB) for an ICON-Global 00Z run once its model levels are included.
@@ -100,6 +100,26 @@ differ, so the fingerprint sends them to different generations. Backfilled oldes
 the old-grid runs fill ``icon_global_art.icechunk`` / ``icon_eu_art.icechunk`` and the
 2026-10-06T00 run starts ``..._06102026.icechunk``.
 
+Ensembles
+---------
+
+The ``eps``, ``art_eps`` and ``art_eu_eps`` variants write ICON-EPS (40 members),
+ICON-ART-EPS and ICON-ART-EU-EPS (10 each) to ``icon_global_eps.icechunk``,
+``icon_global_art_eps.icechunk`` and ``icon_eu_art_eps.icechunk``. They are laid out like
+the deterministic stores (grid handling, precision, generations, chunking, naming) with a
+``member`` dimension right after ``init_time`` (int, 1..N, chunked 1), but each holds only
+the variables, levels and steps its own model publishes, from its own schema. A dask block
+is one member's chunk, so a block, and the memory a write needs, is the size of a
+deterministic run's on the same grid whatever the member count. A run is appended once
+(an empty template sized for every member) and then filled ``members_per_write`` members
+at a time by region writes into the same session, committed once.
+
+The schemas come from the runs since 2026-12-19 (:data:`~planetary_datasets.providers.
+icon_v1_catalog.ENSEMBLE_REFERENCE_STARTS`). An older archived run is written only if it
+matches its schema exactly — the same grid, every schema field directory present and no
+other — and is otherwise skipped and recorded (:meth:`ICONV1Provider.schema_mismatch`),
+never padded, reshaped or given a generation of its own.
+
 Incomplete runs
 ---------------
 
@@ -141,6 +161,7 @@ import icechunk
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr
 from icechunk.xarray import to_icechunk
 from loguru import logger
 
@@ -185,13 +206,13 @@ from planetary_datasets.providers._timestamps import to_naive_utc
 from planetary_datasets.providers.icon import IncompleteRun
 from planetary_datasets.providers.icon_v1_catalog import (
     ARCHIVE_ROOT,
-    ERAS,
+    ENSEMBLE_REFERENCE_STARTS,
     LIVE_RETENTION,
     LIVE_ROOT,
-    MODELS,
     FieldKey,
     ICONEra,
     ICONSchema,
+    ListingError,
     Source,
     VariableSpec,
     choose_source,
@@ -201,8 +222,13 @@ from planetary_datasets.providers.icon_v1_catalog import (
     field_path,
     field_uri,
     get_lister,
+    header_reader,
     load_era_schema,
+    model_eras,
+    model_spec,
+    parse_grib2_grid,
     storage_options,
+    unexpected_directories,
 )
 
 __all__ = [
@@ -225,11 +251,15 @@ __all__ = [
     "plan_variables",
 ]
 
-#: Provider variant -> ICON model directory in the catalog.
+#: Provider variant -> ICON model directory in the catalog. ``eps``, ``art_eps`` and
+#: ``art_eu_eps`` are the ensembles (ICON-EPS, ICON-ART-EPS, ICON-ART-EU-EPS).
 VARIANT_MODELS: dict[str, str] = {
     "global": "icon",
     "global_art": "icon-art",
     "eu_art": "icon-art-eu",
+    "eps": "icon-eps",
+    "art_eps": "icon-art-eps",
+    "art_eu_eps": "icon-art-eu-eps",
 }
 
 #: Provider variant -> base store prefix of its generations.
@@ -237,12 +267,19 @@ STORE_PREFIXES: dict[str, str] = {
     "global": "bkr/icon/icon_global.icechunk",
     "global_art": "bkr/icon/icon_global_art.icechunk",
     "eu_art": "bkr/icon/icon_eu_art.icechunk",
+    "eps": "bkr/icon/icon_global_eps.icechunk",
+    "art_eps": "bkr/icon/icon_global_art_eps.icechunk",
+    "art_eu_eps": "bkr/icon/icon_eu_art_eps.icechunk",
 }
 
 #: Provider variant -> first run in the Source Cooperative archive.
 ARCHIVE_STARTS: dict[str, pd.Timestamp] = {
-    variant: MODELS[model].archive_start for variant, model in VARIANT_MODELS.items()
+    variant: model_spec(model).archive_start for variant, model in VARIANT_MODELS.items()
 }
+
+#: Dimension of the ensemble members, right after ``init_time``; its coordinate is the
+#: member number, 1 to N. Chunked one member at a time.
+MEMBER_DIM = "member"
 
 #: Memory ceiling a write is held to unless the constructor says otherwise, in GB.
 DEFAULT_CEILING_GB = 4.0
@@ -357,6 +394,7 @@ class VariablePlan:
         invariant: Published at step 0 only, so stored without a ``step`` dimension.
         specs: The schema variables behind this one, one per wavelength.
         dtype: Storage dtype, ``float16`` or ``float32``, from the schema.
+        ensemble: The model is an ensemble, so the variable has a ``member`` dimension.
     """
 
     name: str
@@ -368,11 +406,14 @@ class VariablePlan:
     invariant: bool
     specs: tuple[VariableSpec, ...]
     dtype: str = "float32"
+    ensemble: bool = False
 
     @property
     def dims(self) -> tuple[str, ...]:
         """Dimensions, ending in ``values``."""
         dims = ["init_time"]
+        if self.ensemble:
+            dims.append(MEMBER_DIM)
         if not self.invariant:
             dims.append("step")
         if self.wavelengths:
@@ -531,6 +572,7 @@ def plan_variables(schema: ICONSchema) -> Layout:
                 invariant=param in invariant,
                 specs=tuple(specs),
                 dtype=dtypes.pop(),
+                ensemble=schema.members > 0,
             )
         )
     return Layout(tuple(plans), level_coords)
@@ -598,10 +640,14 @@ class RunCompleteness:
     Attributes:
         init_time: The run.
         source: Where it was listed.
-        expected: Data fields the schema expects of the run (of the selected parameters).
+        expected: Data fields the schema expects of the run (of the selected parameters);
+            for an ensemble, every member's.
         present: Of those, how many the source lists.
         missing_by_param: Expected but unlisted fields, per DWD parameter.
         seconds: How long the listing took.
+        mismatch: Why the run does not match the schema, for an ensemble run from before
+            its reference start that was skipped for it (:meth:`ICONV1Provider.schema_mismatch`);
+            None otherwise.
     """
 
     init_time: pd.Timestamp
@@ -610,6 +656,7 @@ class RunCompleteness:
     present: int
     missing_by_param: dict[str, int]
     seconds: float
+    mismatch: str | None = None
 
     @property
     def fraction(self) -> float:
@@ -660,7 +707,8 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
 
     Args:
         variant: ``"global"`` (ICON-Global), ``"global_art"`` (ICON-ART) or ``"eu_art"``
-            (ICON-ART-EU).
+            (ICON-ART-EU); or one of the ensembles, ``"eps"`` (ICON-EPS), ``"art_eps"``
+            (ICON-ART-EPS) or ``"art_eu_eps"`` (ICON-ART-EU-EPS).
         config: Process configuration; defaults to the process-wide one.
         params: Only these DWD parameters, e.g. ``["T_2M", "TOT_PREC"]``. A subset has a
             different schema from the full model, so it is written to its own generation;
@@ -682,6 +730,9 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             A run DWD still lists is written only when the archive has every file DWD
             lists for it, so a run the mirror is still copying is retried, not written
             with gaps (:meth:`_require_mirrored`).
+        members_per_write: For an ensemble, how many members each region write of a run
+            computes (:meth:`_write_members`). Memory does not depend on it: blocks are
+            one member each either way.
 
     Each run is laid out by the schema of its grid era
     (:func:`~planetary_datasets.providers.icon_v1_catalog.era_for`). Runs of different
@@ -707,6 +758,7 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         min_completeness: float = DEFAULT_MIN_COMPLETENESS,
         min_archive_completeness: float = DEFAULT_MIN_ARCHIVE_COMPLETENESS,
         prefer_archive: bool = False,
+        members_per_write: int = 1,
     ) -> None:
         """Build a provider for one variant; see the class docstring for the arguments."""
         super().__init__(config)
@@ -714,8 +766,10 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             raise ValueError(
                 f"unknown ICON v1 variant {variant!r}; expected one of {sorted(VARIANT_MODELS)}"
             )
-        if min(fetch_workers, live_fetch_workers, max_workers) < 1:
-            raise ValueError("fetch_workers, live_fetch_workers and max_workers must be >= 1")
+        if min(fetch_workers, live_fetch_workers, max_workers, members_per_write) < 1:
+            raise ValueError(
+                "fetch_workers, live_fetch_workers, max_workers and members_per_write must be >= 1"
+            )
         for label, value in (
             ("min_completeness", min_completeness),
             ("min_archive_completeness", min_archive_completeness),
@@ -726,7 +780,10 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         self.model = VARIANT_MODELS[variant]
         self.name = f"icon_v1_{variant}"
         self.base_store_prefix = STORE_PREFIXES[variant]
-        schemas = {era: load_era_schema(self.model, era) for era in ERAS[self.model]}
+        #: Ensemble members; 0 for a deterministic model.
+        self.members = model_spec(self.model).members
+        self.members_per_write = members_per_write
+        schemas = {era: load_era_schema(self.model, era) for era in model_eras(self.model)}
         self.params: tuple[str, ...] | None = None
         if params is not None:
             known = set()
@@ -793,6 +850,8 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
     def alignment_coords(self) -> tuple[str, ...]:  # type: ignore[override]
         """Coordinates an append must match exactly: the grid, steps and every level axis."""
         dims = sorted({d for plan in self._plans.values() for d in plan.layout.level_coords})
+        if self.members:
+            dims.insert(0, MEMBER_DIM)
         return ("latitude", "longitude", "step", *dims)
 
     @property
@@ -824,6 +883,11 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         archive run holding less than :attr:`min_archive_completeness` of its expected fields
         is skipped: an empty list, logged as a warning, and recorded in :attr:`completeness`.
 
+        An ensemble run from before the ensemble's reference start
+        (:data:`~planetary_datasets.providers.icon_v1_catalog.ENSEMBLE_REFERENCE_STARTS`)
+        is written only if it matches the schema (:meth:`schema_mismatch`); otherwise it is
+        skipped the same way, with :attr:`RunCompleteness.mismatch` saying why.
+
         Raises:
             IncompleteRun: With :attr:`prefer_archive`, the archive lacks files of a run
                 DWD's server still lists (:meth:`_require_mirrored`). Otherwise, the run is
@@ -839,12 +903,20 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         if source is None:
             logger.info(f"{self.name}: run {it} is in neither the archive nor the live server")
             return []
+        if self.predates_schema(it):
+            reason = self._grid_mismatch(it, source)
+            if reason is not None:
+                return self._skip_mismatch(it, source, reason, None)
         present, listed = self.list_run(it, source)
         if source == "live":
             self._require_published(it, present)
         elif self.prefer_archive:
             self._require_mirrored(it, present)
             self.completeness[it] = listed
+        if self.predates_schema(it):
+            reason = self._layout_mismatch(it, source, present)
+            if reason is not None:
+                return self._skip_mismatch(it, source, reason, listed)
         threshold = self.threshold_for(source)
         if listed.fraction < threshold:
             if source == "live":
@@ -864,13 +936,117 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         )
         return self._uris(present, it, source)
 
+    # -- ensembles: runs from before the schema ----------------------------------------
+
+    def predates_schema(self, it: pd.Timestamp) -> bool:
+        """Whether ``it`` is an ensemble run from before the runs its schema came from."""
+        start = ENSEMBLE_REFERENCE_STARTS.get(self.model)
+        return start is not None and to_naive_utc(it) < start
+
+    def schema_mismatch(
+        self, it: pd.Timestamp, source: Source, present: Sequence[FieldKey] | None = None
+    ) -> str | None:
+        """Why an ensemble run from before its schema's runs does not match it, or None.
+
+        The ensembles' schemas come from their runs since 2026-12-19, and the archive also
+        holds older runs, which may be on another grid or carry other variables or levels.
+        Such a run is written only if it matches the schema exactly: the same grid, a file
+        in every field directory of the schema (of the selected parameters), and no field
+        directory beyond them. It is never padded or reshaped to fit, and it never starts
+        a generation of its own. Always None for a run from the reference start on, and
+        for a deterministic model.
+
+        Args:
+            it: The run.
+            source: Where it is read from.
+            present: The run's fields as :meth:`list_run` found them; listed if None.
+
+        Raises:
+            ListingError: The source could not be listed or a header not read.
+        """
+        it = to_naive_utc(it)
+        if not self.predates_schema(it):
+            return None
+        reason = self._grid_mismatch(it, source)
+        if reason is not None:
+            return reason
+        if present is None:
+            present, _ = self.list_run(it, source)
+        return self._layout_mismatch(it, source, present)
+
+    def _grid_mismatch(self, it: pd.Timestamp, source: Source) -> str | None:
+        """Compare the grid of the run's CLAT (or CLON) header with the schema's."""
+        plan = self.plan_for(it)
+        read = header_reader(self.model, source)
+        for key in plan.schema.coordinate_fields():
+            try:
+                header = read(field_path(self.model, key, it))
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ListingError(f"could not read the {key.param} header of {it}: {exc}") from exc
+            points, grid = parse_grib2_grid(header)
+            if points != plan.n_cells or (grid is not None and grid != plan.era.grid_number):
+                return (
+                    f"grid {grid} with {points:,} cells, the schema's is grid "
+                    f"{plan.era.grid_number} with {plan.n_cells:,}"
+                )
+            return None
+        return "no CLAT/CLON to tell its grid from"
+
+    def _layout_mismatch(
+        self, it: pd.Timestamp, source: Source, present: Sequence[FieldKey]
+    ) -> str | None:
+        """Compare the field directories holding the run with the schema's."""
+        plan = self.plan_for(it)
+        wanted = {
+            (k.param, k.level_type, k.level, k.wavelength)
+            for k in self._selected(plan.schema.expected_fields(it))
+        }
+        found = {(k.param, k.level_type, k.level, k.wavelength) for k in present}
+        lacking = sorted(wanted - found, key=str)
+        if lacking:
+            names = [f"{p}" + (f"@{t}/{lv}" if t else "") for p, t, lv, _ in lacking[:5]]
+            return f"no files in {len(lacking)} of the schema's {len(wanted)} fields, e.g. {names}"
+        extra = unexpected_directories(
+            self.model,
+            source,
+            it,
+            plan.schema,
+            params=self.params,
+            lister=get_lister(self.model, source),
+        )
+        if extra:
+            return f"{len(extra)} fields the schema does not have, e.g. {extra[:5]}"
+        return None
+
+    def _skip_mismatch(
+        self,
+        it: pd.Timestamp,
+        source: Source,
+        reason: str,
+        listed: RunCompleteness | None,
+    ) -> list[str]:
+        """Record and log a run skipped for not matching the schema; nothing to write."""
+        if listed is None:
+            expected = len(self._selected(self.plan_for(it).schema.expected_fields(it)))
+            listed = RunCompleteness(it, source, expected, 0, {}, 0.0)
+        self.completeness[it] = dataclasses.replace(listed, mismatch=reason)
+        logger.warning(
+            f"{self.name}: skipping run {it}: it predates the schema's runs "
+            f"({ENSEMBLE_REFERENCE_STARTS[self.model]}) and does not match it: {reason}"
+        )
+        return []
+
+    # -- listing ------------------------------------------------------------------------
+
     def _uris(self, keys: Sequence[FieldKey], it: pd.Timestamp, source: Source) -> list[str]:
         """``field_uri`` of each key, building each directory's URI once."""
         directories: dict[tuple, str] = {}
         step_zero = _STEP_FILE.format(step=0)
         uris = []
         for key in keys:
-            where = (key.param, key.level_type, key.level, key.wavelength)
+            where = (key.param, key.level_type, key.level, key.wavelength, key.member)
             if where not in directories:
                 zero = dataclasses.replace(key, step=0)
                 directories[where] = field_uri(self.model, zero, it, source).removesuffix(step_zero)
@@ -883,7 +1059,7 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         step_zero = _STEP_FILE.format(step=0)
         paths = {}
         for key in keys:
-            where = (key.param, key.level_type, key.level, key.wavelength)
+            where = (key.param, key.level_type, key.level, key.wavelength, key.member)
             if where not in directories:
                 zero = dataclasses.replace(key, step=0)
                 directories[where] = field_path(self.model, zero, it).removesuffix(step_zero)
@@ -944,24 +1120,33 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         return present, completeness
 
     def _probe_fields(self, it: pd.Timestamp) -> list[FieldKey]:
-        """The last expected file of the first, middle and last selected variables."""
+        """The last expected file of the first, middle and last selected variables.
+
+        For an ensemble, that file of every member.
+        """
         hour = it.hour
         plan = self.plan_for(it)
         candidates = []
         for variable in plan.layout.variables:
             for spec in variable.specs:
+                level = spec.levels[-1] if spec.levels else None
                 steps = plan.schema.steps_for_cycle(
-                    spec.param, spec.level_type, hour, spec.wavelength
+                    spec.param, spec.level_type, hour, spec.wavelength, level
                 )
                 if steps:
-                    level = spec.levels[-1] if spec.levels else None
                     candidates.append(
                         FieldKey(spec.param, spec.level_type, level, max(steps), spec.wavelength)
                     )
-        if len(candidates) <= self.probe_count:
+        if len(candidates) > self.probe_count:
+            picks = np.linspace(0, len(candidates) - 1, self.probe_count).round().astype(int)
+            candidates = [candidates[i] for i in sorted(set(picks.tolist()))]
+        if not self.members:
             return candidates
-        picks = np.linspace(0, len(candidates) - 1, self.probe_count).round().astype(int)
-        return [candidates[i] for i in sorted(set(picks.tolist()))]
+        return [
+            dataclasses.replace(key, member=member)
+            for key in candidates
+            for member in plan.schema.member_axis
+        ]
 
     def _require_published(self, it: pd.Timestamp, present: Iterable[FieldKey]) -> None:
         """Raise :class:`IncompleteRun` if a live run's last files are not there yet.
@@ -1050,6 +1235,10 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
         for plan in era_plan.layout.variables:
             shape: list[int] = [1]
             chunks: list[int] = [1]
+            if plan.ensemble:
+                # One member per chunk, so a chunk is the size of a deterministic one.
+                shape.append(self.members)
+                chunks.append(1)
             if not plan.invariant:
                 shape.append(n_steps)
                 chunks.append(era_plan.step_chunk)
@@ -1082,6 +1271,12 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             "latitude": ("values", latitude, {"units": "degrees_north"}),
             "longitude": ("values", longitude, {"units": "degrees_east"}),
         }
+        if self.members:
+            coords[MEMBER_DIM] = (
+                MEMBER_DIM,
+                np.arange(1, self.members + 1, dtype="int64"),
+                {"long_name": "ensemble member", "standard_name": "realization"},
+            )
         for dim, values in era_plan.layout.level_coords.items():
             coords[dim] = (dim, values, _level_attrs(dim))
 
@@ -1125,24 +1320,38 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             )
             for spec in plan.specs
         }
+        # Levels with steps of their own (ICON-ART-EPS's upper pressure levels).
+        by_level = {
+            (spec.wavelength, level): frozenset(
+                schema.steps_for_cycle(spec.param, spec.level_type, hour, spec.wavelength, level)
+            )
+            for spec in plan.specs
+            if schema.has_level_steps(spec.param, spec.level_type, spec.wavelength)
+            for level in spec.levels
+        }
         model, param, level_type = self.model, plan.param, plan.level_type
         levels, wavelengths, invariant = plan.levels, plan.wavelengths, plan.invariant
+        ensemble = plan.ensemble
         # field_uri costs ~35 us, mostly re-validating the init time, and is called for
         # every field of a block. Only the step changes within a directory, so each
         # directory's URI is built once and the file name appended.
         step_zero = _STEP_FILE.format(step=0)
-        directories: dict[tuple[str | None, int | None], str] = {}
+        directories: dict[tuple[str | None, int | None, int | None], str] = {}
 
-        def directory(level: str | None, wavelength: int | None) -> str:
-            found = directories.get((level, wavelength))
+        def directory(level: str | None, wavelength: int | None, member: int | None) -> str:
+            found = directories.get((level, wavelength, member))
             if found is None:
-                key = FieldKey(param, level_type, level, 0, wavelength)
+                key = FieldKey(param, level_type, level, 0, wavelength, member)
                 found = field_uri(model, key, it, source).removesuffix(step_zero)
-                directories[(level, wavelength)] = found
+                directories[(level, wavelength, member)] = found
             return found
 
         def uri_for(index: tuple[int, ...]) -> str | None:
             position = 1
+            member = None
+            if ensemble:
+                member = index[position] + 1
+                position += 1
             step = 0
             if not invariant:
                 step = step_axis[index[position]]
@@ -1152,9 +1361,9 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
                 wavelength = wavelengths[index[position]]
                 position += 1
             level = levels[index[position]] if levels else None
-            if step not in by_wavelength[wavelength]:
+            if step not in by_level.get((wavelength, level), by_wavelength[wavelength]):
                 return None
-            uri = directory(level, wavelength) + _STEP_FILE.format(step=step)
+            uri = directory(level, wavelength, member) + _STEP_FILE.format(step=step)
             return uri if uri in available else None
 
         return uri_for
@@ -1512,7 +1721,10 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             if stored is None:
                 encoding = build_encoding(ds, append_dim=self.append_dim, clevel=CREATE_CLEVEL)
                 with quiet_timedelta_decoding():
-                    to_icechunk(ds, session, encoding=encoding)
+                    if self.members:
+                        self._write_members(ds, session, encoding=encoding)
+                    else:
+                        to_icechunk(ds, session, encoding=encoding)
             else:
                 present = stored[self.append_dim].values
                 if np.isin(np.datetime64(it, "ns"), present).any():
@@ -1525,7 +1737,10 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
                         "appending out of order (sort with the reorder_store asset)"
                     )
                 with quiet_timedelta_decoding():
-                    to_icechunk(ds, session, append_dim=self.append_dim, mode="a-")
+                    if self.members:
+                        self._write_members(ds, session)
+                    else:
+                        to_icechunk(ds, session, append_dim=self.append_dim, mode="a-")
                 commit_kwargs["rebase_with"] = icechunk.ConflictDetector()
 
             after = read_failures(ds)
@@ -1549,6 +1764,8 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
                 "fields_unreadable": total,
                 "fields_missing": absent + total,
             }
+            if self.members:
+                metadata["members"] = self.members
             try:
                 session.commit(message, metadata=metadata, **commit_kwargs)
             except RACE_ERRORS as exc:
@@ -1563,6 +1780,55 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             self._log_missing(it, missing, read, ds, listed)
             return True
         raise RuntimeError("unreachable")
+
+    def _write_members(self, ds: xr.Dataset, session, encoding: dict | None = None) -> None:
+        """Write an ensemble run: its metadata once, then its members slice by slice.
+
+        The run is added to the store - created with ``encoding``, or appended along
+        ``init_time`` - with ``compute=False``, which writes the coordinates and sizes the
+        arrays without reading a field. Each slice of :attr:`members_per_write` members is
+        then a region write of its own into that ``init_time``: a separate dask compute
+        under the same :func:`bounded_compute` pool and memory guard, so at most
+        ``workers`` blocks of one member each are in memory, as for a deterministic run,
+        and the graph of one compute is a slice's rather than the whole run's. Everything
+        goes into ``session``, committed once by the caller, so a run is stored whole or
+        not at all.
+
+        Args:
+            ds: The run, from :meth:`process`, aligned to the store if appending.
+            session: Writable session of the generation.
+            encoding: Encoding for a new store; None to append to an existing one.
+        """
+        if encoding is not None:
+            ds.to_zarr(
+                session.store, mode="w-", encoding=encoding, compute=False, consolidated=False
+            )
+        else:
+            ds.to_zarr(
+                session.store,
+                mode="a-",
+                append_dim=self.append_dim,
+                compute=False,
+                consolidated=False,
+            )
+        size = zarr.open_group(session.store, mode="r")[self.append_dim].shape[0]
+        region_dims = {self.append_dim, MEMBER_DIM}
+        sliced = ds.drop_vars([n for n, v in ds.variables.items() if not set(v.dims) & region_dims])
+        it = pd.Timestamp(np.atleast_1d(ds[self.append_dim].values)[0])
+        n_members = int(ds.sizes[MEMBER_DIM])
+        for start in range(0, n_members, self.members_per_write):
+            stop = min(start + self.members_per_write, n_members)
+            started = time.monotonic()
+            to_icechunk(
+                sliced.isel({MEMBER_DIM: slice(start, stop)}),
+                session,
+                region={self.append_dim: slice(size - 1, size), MEMBER_DIM: slice(start, stop)},
+            )
+            logger.info(
+                f"{self.name} {it:%Y-%m-%dT%H}: members {start + 1}-{stop} of {n_members} "
+                f"written in {time.monotonic() - started:.0f}s, "
+                f"{process_tree_rss_gb():.2f} GB resident"
+            )
 
     def _log_missing(
         self,

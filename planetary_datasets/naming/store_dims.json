@@ -1687,6 +1687,10 @@
   "isobaricInhPa": "pressure_level",
   "model_level_half": "model_half_level"
  },
+ "bkr/icon/icon_eu_art_eps.icechunk": {
+  "isobaricInhPa": "pressure_level",
+  "model_level_half": "model_half_level"
+ },
  "bkr/icon/icon_global.icechunk": {
   "isobaricInhPa": "pressure_level"
  },
@@ -1700,6 +1704,13 @@
  },
  "bkr/icon/icon_global_art_22102026.icechunk": {
   "isobaricInhPa": "pressure_level",
+  "model_level_half": "model_half_level"
+ },
+ "bkr/icon/icon_global_art_eps.icechunk": {
+  "isobaricInhPa": "pressure_level",
+  "model_level_half": "model_half_level"
+ },
+ "bkr/icon/icon_global_eps.icechunk": {
   "model_level_half": "model_half_level"
  },
  "bkr/icon/icon_global_model_level.icechunk": {
