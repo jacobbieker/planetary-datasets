@@ -48,7 +48,7 @@ def test_state_dataset_shape_and_nan_for_missing_types(tmp_path):
 
 
 def test_write_is_append_only_and_resumable(tmp_path, local_config):
-    repo = get_config().icechunk_repo("bkr/grid/eulp_test.icechunk")
+    repo = get_config().icechunk_repo("bkr/obs/grid/eulp_test.icechunk")
     for state, scale in (("WY", 1.0), ("CO", 2.0)):
         ds = eulp.state_dataset(REL, state, frames_for(tmp_path, state, scale))
         assert eulp.write_state(repo, REL, ds)

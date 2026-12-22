@@ -9,7 +9,7 @@ VirtualiZarr store; this is a *derived* store instead. It holds the baseline (``
 source; ResStock/ComStock timestamps are interval-ending), plus ``models_used`` and the
 represented floor area (ComStock, ft2) or dwelling count (ResStock).
 
-Store ``bkr/grid/eulp.icechunk``, one group per release (``comstock_amy2018_2025r2`` and
+Store ``bkr/obs/grid/eulp.icechunk``, one group per release (``comstock_amy2018_2025r2`` and
 ``resstock_amy2018_2025r1``). Not read by any default reader and has no default schedule: the
 licence is ambiguous (see ``LICENSE``) so it is a research opt-in. Appends one state at a time;
 states already stored are skipped, never rewritten.
@@ -27,7 +27,7 @@ BASE_URL = (
     "https://oedi-data-lake.s3.us-west-2.amazonaws.com/nrel-pds-building-stock/"
     "end-use-load-profiles-for-us-building-stock"
 )
-STORE_PREFIX = "bkr/grid/eulp.icechunk"
+STORE_PREFIX = "bkr/obs/grid/eulp.icechunk"
 LANDING_URL = "https://data.openei.org/submissions/4520"
 DOI = "https://doi.org/10.25984/1876417"
 
