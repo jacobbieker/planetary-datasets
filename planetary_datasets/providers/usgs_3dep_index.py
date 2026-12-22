@@ -9,7 +9,7 @@ themselves are not copied (tens of terabytes; read them in place with PDAL/untwi
 carries collection dates and quality levels and is not joined here. Not on Source
 Cooperative or dynamical.org (full catalogue checked 2026-12-22).
 
-Store ``bkr/terrain/usgs_3dep_lidar_index.icechunk``: one 1-D ``project`` dimension with
+Store ``bkr/obs/terrain/usgs_3dep_lidar_index.icechunk``: one 1-D ``project`` dimension with
 ``name``, ``state``, ``year`` (parsed from the project name; 0 if none), ``ept_url``,
 ``has_ept``, ``points``, ``west/south/east/north`` (EPSG:4326 box of ``boundsConforming``),
 ``zmin``/``zmax`` (m, in the project's vertical datum), ``srs_horizontal`` and
@@ -34,7 +34,7 @@ import xarray as xr
 from loguru import logger
 
 BUCKET = "usgs-lidar-public"
-STORE_PREFIX = "bkr/terrain/usgs_3dep_lidar_index.icechunk"
+STORE_PREFIX = "bkr/obs/terrain/usgs_3dep_lidar_index.icechunk"
 LICENSE = "US Government public domain (USGS 3DEP)"
 ATTRIBUTION = (
     "U.S. Geological Survey 3D Elevation Program; Entwine Point Tile conversion by Hobu, Inc."
