@@ -11,6 +11,7 @@ Source: https://cmr.earthdata.nasa.gov/search/site/docs/search/api.html
 
 from __future__ import annotations
 
+import netrc
 import threading
 import time
 from typing import Any, Iterator
@@ -31,10 +32,141 @@ S3_CREDENTIALS = {
     "ghrc": "https://data.ghrc.earthdata.nasa.gov/s3credentials",
     # LP DAAC (VNP64A1, ...): the ``lp-prod-protected`` bucket.
     "lpdaac": "https://data.lpdaac.earthdatacloud.nasa.gov/s3credentials",
+    # NSIDC (SMAP soil moisture, ...): the ``nsidc-cumulus-prod-protected`` bucket.
+    "nsidc": "https://data.nsidc.earthdatacloud.nasa.gov/s3credentials",
+    # PO.DAAC (SMAP and SWOT ocean products): the ``podaac-ops-cumulus-protected`` bucket.
+    "podaac": "https://archive.podaac.earthdata.nasa.gov/s3credentials",
 }
+URS_HOST = "urs.earthdata.nasa.gov"
 #: Refresh S3 credentials this long before they expire.
 REFRESH_MARGIN_S = 600
 PAGE_SIZE = 2000
+#: Reuse a signed download link this long (they last about an hour).
+SIGNED_LINK_S = 1200
+
+
+def earthdata_login(config: Config | None = None) -> tuple[str, str]:
+    """The Earthdata login: ``EARTHDATA_USERNAME``/``EARTHDATA_PASSWORD``, else ``~/.netrc``.
+
+    Raises:
+        MissingCredential: Neither holds a login.
+    """
+    cfg = config or get_config()
+    if cfg.credentials.earthdata_username and cfg.credentials.earthdata_password:
+        return cfg.credentials.earthdata_username, cfg.credentials.earthdata_password
+    try:
+        entry = netrc.netrc().authenticators(URS_HOST)
+    except (OSError, netrc.NetrcParseError):
+        entry = None
+    if entry is None or not entry[0] or not entry[2]:
+        raise MissingCredential(
+            f"No Earthdata login: set EARTHDATA_USERNAME and EARTHDATA_PASSWORD, or a {URS_HOST} "
+            "entry in ~/.netrc"
+        )
+    return entry[0], entry[2]
+
+
+class _UrsSession(requests.Session):
+    """A session that logs in to Earthdata Login (and only there) when redirected to it."""
+
+    def __init__(self, login: str, password: str):
+        super().__init__()
+        self._login = (login, password)
+        self.trust_env = False
+        self.headers["User-Agent"] = "planetary-datasets (earthdata)"
+
+    def rebuild_auth(self, prepared_request, response):
+        """Send the login to the Earthdata Login host and strip it everywhere else."""
+        super().rebuild_auth(prepared_request, response)
+        prepared_request.headers.pop("Authorization", None)
+        if requests.utils.urlparse(prepared_request.url).hostname == URS_HOST:
+            prepared_request.prepare_auth(self._login)
+
+
+class EarthdataHttpStore:
+    """Read-only object store over an Earthdata Cloud HTTPS host, for ranges outside us-west-2.
+
+    The temporary S3 credentials only work in us-west-2, so anywhere else a granule is read
+    by byte range over HTTPS: the host redirects to Earthdata Login (the login above) and
+    on to a signed link. Implements the ``obspec`` calls ``virtualizarr`` and its readers
+    use, and the async range read of its manifest store.
+    """
+
+    def __init__(self, url: str, config: Config | None = None, attempts: int = 5):
+        """Serve objects under ``url`` (an ``https://`` host and optional prefix)."""
+        self.url = url.rstrip("/")
+        self.config = config or get_config()
+        self.attempts = attempts
+        self._local = threading.local()
+        self._signed: dict[str, tuple[str, float]] = {}
+
+    def _session(self) -> requests.Session:
+        if getattr(self._local, "session", None) is None:
+            self._local.session = _UrsSession(*earthdata_login(self.config))
+        return self._local.session
+
+    def _request(self, path: str, headers: dict[str, str]) -> requests.Response:
+        """GET ``path``; the signed link its first read redirects to serves the next reads."""
+        url = f"{self.url}/{path.lstrip('/')}"
+        for attempt in range(1, self.attempts + 1):
+            signed = self._signed.get(path)
+            fresh = signed is not None and time.time() - signed[1] < SIGNED_LINK_S
+            target = signed[0] if fresh else url
+            try:
+                response = self._session().get(target, headers=headers, timeout=120)
+                if fresh and response.status_code in (400, 401, 403):
+                    self._signed.pop(path, None)
+                    continue
+                if response.status_code < 500:
+                    response.raise_for_status()
+                    if not fresh and response.history:
+                        self._signed[path] = (response.url, time.time())
+                    return response
+                error: Exception = requests.HTTPError(f"{response.status_code} for {path}")
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                error = exc
+            if attempt == self.attempts:
+                raise error
+            time.sleep(2**attempt)
+        raise AssertionError("unreachable")
+
+    def head(self, path: str) -> dict[str, Any]:
+        """``{"size": bytes}`` of the object, from a one-byte range read."""
+        response = self._request(path, {"Range": "bytes=0-0"})
+        total = response.headers.get("Content-Range", "").rpartition("/")[2]
+        size = int(total) if total.isdigit() else int(response.headers["Content-Length"])
+        return {"path": path, "size": size}
+
+    def get_range(self, path: str, *, start: int, end: int | None = None, length=None):
+        """Bytes ``[start, end)`` (or ``length`` from ``start``) of the object."""
+        stop = end if end is not None else start + length
+        if stop <= start:
+            return b""
+        return self._request(path, {"Range": f"bytes={start}-{stop - 1}"}).content
+
+    async def get_range_async(self, path: str, start: int, end: int | None = None, **kw):
+        """:meth:`get_range` off the event loop."""
+        import asyncio
+
+        return await asyncio.to_thread(self.get_range, path, start=start, end=end, **kw)
+
+    def get_ranges(self, path: str, *, starts, ends=None, lengths=None):
+        """Several ranges of one object."""
+        stops = ends if ends is not None else [s + n for s, n in zip(starts, lengths)]
+        return [self.get_range(path, start=s, end=e) for s, e in zip(starts, stops)]
+
+    def get(self, path: str):
+        """The whole object, as a one-chunk result."""
+        data = self._request(path, {}).content
+
+        class _Result:
+            def bytes(self_inner):
+                return data
+
+            def __iter__(self_inner):
+                yield data
+
+        return _Result()
 
 
 class EarthdataS3:
@@ -65,9 +197,7 @@ class EarthdataS3:
         )
 
     def _fetch(self) -> tuple[dict[str, str], float]:
-        login, password = self.config.credentials.require(
-            "earthdata_username", "earthdata_password"
-        )
+        login, password = earthdata_login(self.config)
         session = requests.Session()
         session.auth = (login, password)
         response = session.get(self.url, timeout=60)
@@ -139,4 +269,4 @@ def s3_url(entry: dict[str, Any]) -> str:
     raise ValueError(f"{entry.get('producer_granule_id')}: no s3:// data link")
 
 
-__all__ = ["EarthdataS3", "granules", "s3_url"]
+__all__ = ["EarthdataHttpStore", "EarthdataS3", "earthdata_login", "granules", "s3_url"]
