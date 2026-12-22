@@ -1,6 +1,6 @@
 """Dagster assets for the Santander measured overhead-line sets (Zenodo, CC BY 4.0).
 
-Each record is a static, closed deposit: one group of ``bkr/grid/dlr_santander.icechunk``,
+Each record is a static, closed deposit: one group of ``bkr/obs/grid/dlr_santander.icechunk``,
 written once in a single partition and kept off the schedules (run by hand). A group that
 already holds data is skipped.
 """

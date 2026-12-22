@@ -17,7 +17,7 @@ No LA-110 record exists on Zenodo under these authors (searched 2026-12-22).
 
 Layout of the store
 -------------------
-One store, ``bkr/grid/dlr_santander.icechunk``, with one zarr group per record, each with a
+One store, ``bkr/obs/grid/dlr_santander.icechunk``, with one zarr group per record, each with a
 ``time`` dimension. Each record is static, so a group is written once in a single
 partition (the nominal partition time is :data:`PARTITION`); a group that already holds data
 is never touched again. Source variable names are mapped to the ones above, units follow the
@@ -131,7 +131,7 @@ class _DlrSet(NaiveUTCPartitions, BaseProvider):
     """One Zenodo record, written as one group of the shared Santander store."""
 
     append_dim = "time"
-    store_prefix = "bkr/grid/dlr_santander.icechunk"
+    store_prefix = "bkr/obs/grid/dlr_santander.icechunk"
     names_in_writer = True
     guard_memory = True
 
