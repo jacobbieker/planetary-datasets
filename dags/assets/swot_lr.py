@@ -13,7 +13,7 @@ swot_lr_assets = [
     make_provider_asset(
         cls,
         freq="1D",
-        memory_gb=4,
+        memory_gb=12,
         partitions_def=dg.DailyPartitionsDefinition(start_date=cls.start),
         tags={SCHEDULE_TAG: "manual"},
         kinds={"icechunk", "s3"},
