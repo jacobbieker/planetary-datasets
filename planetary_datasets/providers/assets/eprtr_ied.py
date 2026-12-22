@@ -1,4 +1,4 @@
-"""E-PRTR and Industrial Emissions Directive facility releases, in ``bkr/emissions/eprtr_ied_releases.icechunk``.
+"""E-PRTR and Industrial Emissions Directive facility releases, in ``bkr/obs/emissions/eprtr_ied_releases.icechunk``.
 
 EEA "Industrial Reporting under the Industrial Emissions Directive 2010/75/EU and E-PRTR
 Regulation (EC) No 166/2006", version 16.0 (published 2026-02-20, reporting years 2007-2024). One
@@ -139,7 +139,7 @@ class EPRTRIEDProvider(RegisterProvider):
     """EEA Industrial Reporting releases; partition = the version's publication month."""
 
     name = "eprtr-ied"
-    store_prefix = "bkr/emissions/eprtr_ied_releases.icechunk"
+    store_prefix = "bkr/obs/emissions/eprtr_ied_releases.icechunk"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download and md5-check the DuckDB file of the version published in the month."""

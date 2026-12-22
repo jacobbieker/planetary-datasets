@@ -1,4 +1,4 @@
-"""Dagster asset for E-PRTR / IED facility releases (``bkr/emissions/eprtr_ied_releases.icechunk``).
+"""Dagster asset for E-PRTR / IED facility releases (``bkr/obs/emissions/eprtr_ied_releases.icechunk``).
 
 Tagged manual: the EEA publishes a new version once or twice a year. Add the version to
 ``RELEASES`` in the provider and run its month. Needs ``duckdb`` in the code location.
