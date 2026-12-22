@@ -233,7 +233,7 @@ class EIA930Provider(BaseProvider):
     """EIA-930 hourly balancing-authority data, one partition per calendar month."""
 
     name = "grid-eia930"
-    store_prefix = "bkr/grid/eia930.icechunk"
+    store_prefix = "bkr/obs/grid/eia930.icechunk"
     append_dim = "time"
     alignment_coords = ("respondent",)
     partition_freq = "MS"
