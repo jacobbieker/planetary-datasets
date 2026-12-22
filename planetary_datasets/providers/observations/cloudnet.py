@@ -13,8 +13,9 @@ returns one file; no key is needed. Only sites whose type includes ``cloudnet`` 
 (ARM, campaign and weather-radar sites are skipped), only files whose ``errorLevel`` is
 not ``error``, and only the latest version of each site-day (what the listing returns).
 
-Licence. Cloudnet data are CC BY 4.0 (https://cloudnet.fmi.fi/ data policy; the files
-carry a ``license`` attribute naming it). Cite the ACTRIS Cloud Remote Sensing Unit and the
+Licence. Cloudnet data are CC BY 4.0 (https://docs.cloudnet.fmi.fi/, "License": "Cloudnet data is
+licensed under a Creative Commons Attribution 4.0 international licence"; the files carry no
+``license`` attribute). Cite the ACTRIS Cloud Remote Sensing Unit and the
 file's PID.
 
 Layout. One flat ``time`` dimension (UTC hour start; sites share timestamps), with
@@ -248,6 +249,7 @@ class CloudnetProvider(PointObservationProvider):
     workers = 2
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
+        """The month's classification files, downloaded with their listing entries."""
         month = naive_utc(it).normalize().replace(day=1)
         temp_dir = pathlib.Path(temp_dir or self.config.data_dir / "cloudnet")
         temp_dir.mkdir(parents=True, exist_ok=True)
@@ -272,6 +274,7 @@ class CloudnetProvider(PointObservationProvider):
         temp_dir: pathlib.Path | None = None,
         **kwargs,
     ) -> xr.Dataset:
+        """The month reduced to hourly per-site profiles."""
         rows = []
         for path in input_files:
             p = pathlib.Path(path)
