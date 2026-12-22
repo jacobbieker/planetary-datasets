@@ -203,3 +203,8 @@ def test_provider_roundtrip(local_config, tmp_path, monkeypatch, cls, decode_nam
     ds = provider.process([str(path)], when)
     assert ds.sizes["time"] > 0 and ds.attrs["license"].startswith("Public domain")
     assert ds["time"].to_numpy().dtype.kind == "M"
+
+
+def test_dropsonde_garbled_header_is_skipped():
+    garbled = DROP.replace("99275 70897", "99/// 70897")
+    assert nr.decode_dropsondes(garbled, pd.Timestamp("2024-03-07 00:03"), SALT) == []

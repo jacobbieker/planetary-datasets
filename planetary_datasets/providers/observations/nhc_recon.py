@@ -579,6 +579,8 @@ def decode_dropsondes(text: str, stamp: pd.Timestamp, salt: bytes) -> list[dict]
         i = j
         if len(body) < 4 or not body[1].startswith("99"):
             continue
+        if not (body[0][:4].isdigit() and body[1][2:].isdigit() and body[2].isdigit()):
+            continue  # garbled date or position header
         yygg = body[0]
         day = int(yygg[:2]) % 50
         gg = int(yygg[2:4])
