@@ -164,7 +164,14 @@ def mirror(
     stats = {"copied": 0, "skipped": 0, "bytes": 0}
 
     def one(o):
-        res = _transfer(s3, cfg.bucket, f"{DEST_PREFIX}/{o['name']}", o)
+        for attempt in range(4):
+            try:
+                res = _transfer(s3, cfg.bucket, f"{DEST_PREFIX}/{o['name']}", o)
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                log.warning("retrying %s", o["name"], exc_info=True)
         log.info("%s %s", res, o["name"])
         return res, int(o["size"])
 
