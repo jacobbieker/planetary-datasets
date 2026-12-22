@@ -58,7 +58,14 @@ REFORECAST_YEAR = "2025"
 
 #: Chunking applied before writing. GloFAS grids are 3600x7200, so the spatial dims are cut
 #: into tiles small enough that a single chunk is a few megabytes.
-DEFAULT_CHUNKS: dict[str, int] = {"latitude": 600, "longitude": 600}
+DEFAULT_CHUNKS: dict[str, int] = {
+    "latitude": 600,
+    "longitude": 600,
+    # Control and perturbed members arrive in differently sized dask chunks; zarr needs
+    # uniform ones.
+    "number": 1,
+    "step": 1,
+}
 
 
 ATTRS = {
