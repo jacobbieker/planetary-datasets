@@ -5,7 +5,7 @@ LZW, ~0.0009 degree, classes 1-17 = LCZ 1-10 built, LCZ A-G natural; 0 = no data
 ``lcz_filter_v3.tif`` is the LCZ map after the majority filter. Not on Source Cooperative or
 dynamical.org (full catalogue checked 2026-12-22), and CC BY, so it is copied (one 1.8 GB file).
 
-Store ``bkr/landcover/lcz_global_v3.icechunk``: ``lcz(lat, lon)`` and ``lcz_filter(lat, lon)``
+Store ``bkr/obs/landcover/lcz_global_v3.icechunk``: ``lcz(lat, lon)`` and ``lcz_filter(lat, lon)``
 uint8 (0 = no data) on the source grid, chunks 2048 x 2048.
 
 Licence: CC BY 4.0 (Zenodo record 8419340, ``license.id = cc-by-4.0``).
@@ -25,7 +25,7 @@ import numpy as np
 import xarray as xr
 from loguru import logger
 
-STORE_PREFIX = "bkr/landcover/lcz_global_v3.icechunk"
+STORE_PREFIX = "bkr/obs/landcover/lcz_global_v3.icechunk"
 SOURCE_URL = "https://zenodo.org/records/8419340"
 LICENSE = "CC BY 4.0"
 CITATION = (
