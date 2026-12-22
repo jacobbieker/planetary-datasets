@@ -2,7 +2,7 @@
 
 Source: ``downloads.climatetrace.org/latest/sector_packages/co2e_100yr/<sector>.zip``. Each
 package holds, per subsector, a long ``*_emissions_sources_*.csv`` (one row per asset per
-month). One Icechunk repository is written per release, ``bkr/emissions/climate_trace_<ver>``,
+month). One Icechunk repository is written per release, ``bkr/obs/emissions/climate_trace_<ver>``,
 with one Zarr group per ``<sector>/<subsector>`` and dimensions ``(asset, time)``.
 
 Licence (https://climatetrace.org/terms): CC BY 4.0 "with the exception of external
@@ -59,8 +59,8 @@ _SERIES = ("emissions_quantity", "activity", "emissions_factor", "capacity", "ca
 
 
 def store_prefix(version: str) -> str:
-    """Store prefix for a release, e.g. ``5_10_0`` -> ``bkr/emissions/climate_trace_v5_10_0.icechunk``."""
-    return f"bkr/emissions/climate_trace_v{version}.icechunk"
+    """Store prefix for a release, e.g. ``5_10_0`` -> ``bkr/obs/emissions/climate_trace_v5_10_0.icechunk``."""
+    return f"bkr/obs/emissions/climate_trace_v{version}.icechunk"
 
 
 def subsector_tables(

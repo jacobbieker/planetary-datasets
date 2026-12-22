@@ -23,7 +23,7 @@ CLIMATE_TRACE_PARTITIONS = dg.StaticPartitionsDefinition(list(ct.SECTORS))
     name="climate_trace",
     description=(
         "Climate TRACE asset-level monthly emissions (CO2e, 100-year GWP) per sector package, "
-        "into bkr/emissions/climate_trace_v<release>.icechunk, one group per "
+        "into bkr/obs/emissions/climate_trace_v<release>.icechunk, one group per "
         "sector/subsector. CC BY 4.0 with exceptions: rows from EPA FLIGHT / Israel PRTR / "
         "E-PRTR are dropped; country-level and ownership files are not read."
     ),
