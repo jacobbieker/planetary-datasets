@@ -5,7 +5,7 @@ doi:10.24381/1d158bec), anthropogenic source, default version v6.2. Licence CC-B
 stated by the ADS catalogue entry (licence id ``cc-by``, spdx CC-BY-4.0). Needs ADS
 credentials (CDSAPI_KEY or ~/.cdsapirc), as for :mod:`planetary_datasets.providers.cams`.
 
-One partition is a year (timestamp = 1 January). The store ``bkr/emissions/cams_glob_ant_v6_2.icechunk``
+One partition is a year (timestamp = 1 January). The store ``bkr/obs/emissions/cams_glob_ant_v6_2.icechunk``
 holds one variable per species (``nox``, ``co``, ...) with dims ``(time, sector, lat, lon)``
 in kg m-2 s-1, ``time`` the month start. The per-file ``sum`` total is dropped (it is the
 sum over sectors). CO2 is not in the default species: its EDGAR v6 basis uses IEA energy
@@ -98,7 +98,7 @@ class CAMSGlobANTProvider(BaseProvider):
 
     name = "cams_glob_ant"
     append_dim = "time"
-    store_prefix = f"bkr/emissions/cams_glob_ant_{VERSION.replace('.', '_')}.icechunk"
+    store_prefix = f"bkr/obs/emissions/cams_glob_ant_{VERSION.replace('.', '_')}.icechunk"
     guard_memory = False  # lazy dask arrays, written chunk by chunk
     names_in_writer = True
 
