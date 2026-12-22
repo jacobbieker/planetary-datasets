@@ -87,6 +87,11 @@ def test_iv_values_are_utc_numeric_and_deduplicated():
     assert np.isnan(colorado["gage_height"].iloc[0])
 
 
+def test_guam_standard_time_is_utc_plus_10():
+    raw = iv_block("16848100", "1", "", ["USGS\t16848100\t2024-02-01 10:00\tGST\t5\tA"]).encode()
+    assert parse_values(raw, daily=False)["time"].iloc[0] == pd.Timestamp("2024-02-01 00:00")
+
+
 def test_dv_values_are_dates():
     rows = parse_values(DV.encode(), daily=True)
     assert rows["time"].tolist() == [pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-02")]

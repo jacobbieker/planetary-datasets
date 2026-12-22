@@ -79,7 +79,7 @@ OTHER_BIT = 64
 TZ_HOURS = {
     "UTC": 0, "GMT": 0, "EST": -5, "EDT": -4, "CST": -6, "CDT": -5, "MST": -7, "MDT": -6,
     "PST": -8, "PDT": -7, "AKST": -9, "AKDT": -8, "HST": -10, "HDT": -9, "AST": -4,
-    "ADT": -3, "SST": -11, "ChST": 10, "CHST": 10,
+    "ADT": -3, "SST": -11, "ChST": 10, "CHST": 10, "GST": 10,
 }  # fmt: skip
 
 SITE_COLUMNS = {
