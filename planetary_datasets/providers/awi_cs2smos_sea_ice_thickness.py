@@ -47,9 +47,9 @@ CITATION = (
     "Processing and Dissemination Service' (ESA), https://spaces.awi.de/confluence/x/DwVmEQ."
 )
 LICENSE = (
-    "No licence stated by AWI; openly downloadable. AWI requests acknowledgement of the ESA "
-    "CS2SMOS PDS project and citation of Ricker et al. (2017). Accepted by the dataset owner "
-    "for redistribution on 2026-12-22."
+    "No licence stated by AWI; openly downloadable from the AWI FTP; use approved by the bkr "
+    "maintainer on 2026-12-22. AWI requests acknowledgement of the ESA CS2SMOS PDS project "
+    "and citation of Ricker et al. (2017)."
 )
 
 
