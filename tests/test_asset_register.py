@@ -13,7 +13,7 @@ from planetary_datasets.providers.assets._register import (
 
 class _Toy(RegisterProvider):
     name = "toy-register"
-    store_prefix = "bkr/energy/toy.icechunk"
+    store_prefix = "bkr/obs/energy/toy.icechunk"
     frames: dict = {}
 
     def fetch(self, it, temp_dir=None, **kwargs):

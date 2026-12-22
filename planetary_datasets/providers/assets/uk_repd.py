@@ -1,4 +1,4 @@
-"""UK Renewable Energy Planning Database (REPD), dated snapshots in ``bkr/energy/uk_repd.icechunk``.
+"""UK Renewable Energy Planning Database (REPD), dated snapshots in ``bkr/obs/energy/uk_repd.icechunk``.
 
 DESNZ (compiled by Barbour ABI) tracks UK renewable electricity and storage projects over
 150 kW (1 MW before 2021) from planning to operation and decommissioning: technology, installed
@@ -151,7 +151,7 @@ class UKREPDProvider(RegisterProvider):
     """REPD release appended as a ``snapshot_date`` slice; partition = release month."""
 
     name = "uk-repd"
-    store_prefix = "bkr/energy/uk_repd.icechunk"
+    store_prefix = "bkr/obs/energy/uk_repd.icechunk"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the current CSV; ``[]`` when its release month is not the partition's."""

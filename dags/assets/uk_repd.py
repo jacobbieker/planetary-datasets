@@ -1,4 +1,4 @@
-"""Dagster asset for the UK Renewable Energy Planning Database (``bkr/energy/uk_repd.icechunk``).
+"""Dagster asset for the UK Renewable Energy Planning Database (``bkr/obs/energy/uk_repd.icechunk``).
 
 Monthly partitions from 2026-10; DESNZ publishes quarterly and only the current release is
 online, so a month other than the current release's is a no-op. Scheduled run picks up each
