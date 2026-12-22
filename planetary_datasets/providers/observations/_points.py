@@ -283,6 +283,7 @@ def append_point_observations(
     ds: xr.Dataset,
     append_dim: str = "time",
     message: str | None = None,
+    align_chunks: bool = False,
 ) -> bool:
     """Create or append to a point store. Returns True when something was committed.
 
@@ -290,6 +291,9 @@ def append_point_observations(
     already stored; duplicate timestamps are expected and meaningful here. Callers are
     responsible for not re-running a window that is already in the store, which
     :class:`PointObservationProvider` does via the window check.
+
+    ``align_chunks`` lets an append start part-way through a stored chunk, as it does when
+    partitions are not a whole number of chunks long (see :class:`GHCNDailyProvider`).
     """
     if append_dim not in ds.coords:
         raise ValueError(f"dataset has no {append_dim!r} coordinate to append along")
@@ -333,7 +337,7 @@ def append_point_observations(
         return False
 
     with quiet_timedelta_decoding():
-        to_icechunk(ds, session, append_dim=append_dim)
+        to_icechunk(ds, session, append_dim=append_dim, align_chunks=align_chunks)
     session.commit(
         message or f"Append {count} observations from {first}",
         rebase_with=icechunk.ConflictDetector(),
@@ -422,6 +426,9 @@ class PointObservationProvider(BaseProvider):
 
     #: Pandas offset alias for the span of a single partition.
     partition_freq: str = "h"
+    #: Realign an appended partition to the stored chunk boundaries; needed when partitions
+    #: are not a whole number of chunks long.
+    align_chunks: bool = False
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The half-open ``[start, end)`` window covered by partition ``it``."""
@@ -435,9 +442,7 @@ class PointObservationProvider(BaseProvider):
         """
         desired = list(desired)
         windows = [self.partition_bounds(it) for it in desired]
-        covered = stored_windows(
-            self.get_icechunk_repo(), windows, append_dim=self.append_dim
-        )
+        covered = stored_windows(self.get_icechunk_repo(), windows, append_dim=self.append_dim)
         return [it for it, done in zip(desired, covered) if not done]
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
@@ -449,6 +454,7 @@ class PointObservationProvider(BaseProvider):
             processed,
             append_dim=self.append_dim,
             message=f"{self.name}: {count} observations from {first}",
+            align_chunks=self.align_chunks,
         )
 
     def local_dir(self, *parts: str) -> pathlib.Path:

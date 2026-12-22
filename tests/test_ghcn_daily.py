@@ -97,3 +97,27 @@ def test_run_partition_round_trip(tmp_path, local_config, monkeypatch):
     assert ds.sizes["time"] == 2
     assert set(ds.station_id.values) == {"USW00023183", "GM000010147"}
     assert provider.store_prefix == "bkr/obs/ghcn_daily.icechunk"
+
+
+def test_months_that_are_not_whole_chunks_still_append(tmp_path, local_config, monkeypatch):
+    monkeypatch.setattr(gd, "CHUNK_ROWS", 2)
+    stations_path = tmp_path / "in" / "ghcnd-stations.txt"
+    stations_path.parent.mkdir()
+    stations_path.write_text(STATIONS)
+    months = {
+        "2020-02-01": [("USW00023183", f"202002{d:02d}", 10 * d, None, None) for d in (1, 2, 3)],
+        "2020-03-01": [
+            ("GM000010147", f"202003{d:02d}", 5 * d, None, None) for d in (1, 2, 3, 4, 5)
+        ],
+    }
+    provider = gd.GHCNDailyProvider()
+    for month, rows in months.items():
+        path = tmp_path / "in" / f"PRCP_{month}.parquet"
+        table(rows).to_parquet(path)
+        monkeypatch.setattr(
+            provider, "fetch", lambda it, temp_dir=None, p=path, **k: [str(stations_path), str(p)]
+        )
+        assert provider.run_partition(pd.Timestamp(month))
+    ds = stored(provider)
+    assert ds.sizes["time"] == 8
+    assert float(ds.prcp[7]) == pytest.approx(2.5)

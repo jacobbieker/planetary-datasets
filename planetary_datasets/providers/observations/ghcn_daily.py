@@ -35,6 +35,8 @@ from planetary_datasets.providers.observations._points import (
     widen_string_vars,
 )
 
+#: Rows per stored chunk.
+CHUNK_ROWS = 500_000
 BUCKET = "noaa-ghcn-pds"
 BY_YEAR = f"{BUCKET}/parquet/by_year/YEAR={{year}}/ELEMENT={{element}}/"
 STATIONS_URL = "https://noaa-ghcn-pds.s3.amazonaws.com/ghcnd-stations.txt"
@@ -138,6 +140,8 @@ class GHCNDailyProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/ghcn_daily.icechunk"
     partition_freq = "MS"
+    # A month is not a whole number of chunks, so appends start mid-chunk.
+    align_chunks = True
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Write the month's rows per element, and the station list, under ``temp_dir``."""
@@ -176,4 +180,4 @@ class GHCNDailyProvider(PointObservationProvider):
         tables = {pathlib.Path(p).name.split("_")[0]: pd.read_parquet(p) for p in input_files[1:]}
         start, end = self.partition_bounds(it)
         ds = clip_to_window(month_rows(tables, stations), start, end)
-        return ds.chunk({"time": min(500_000, max(1, ds.sizes["time"]))})
+        return ds.chunk({"time": min(CHUNK_ROWS, max(1, ds.sizes["time"]))})
