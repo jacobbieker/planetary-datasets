@@ -205,7 +205,7 @@ class NHCReconProvider(PointObservationProvider):
             "source_url": ARCHIVE_URL + "/",
             "license": LICENSE,
             "attribution": "NOAA/NWS National Hurricane Center",
-            "remarks": "Aircraft and mission identifiers are salted one-way hashes",
+            "remarks": "Aircraft and mission identifiers are keyed one-way hashes (HMAC-SHA256) under a dedicated recon salt",
         }
 
 
