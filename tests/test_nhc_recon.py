@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 from planetary_datasets.providers.observations import nhc_recon as nr
 
@@ -208,3 +209,47 @@ def test_provider_roundtrip(local_config, tmp_path, monkeypatch, cls, decode_nam
 def test_dropsonde_garbled_header_is_skipped():
     garbled = DROP.replace("99275 70897", "99/// 70897")
     assert nr.decode_dropsondes(garbled, pd.Timestamp("2024-03-07 00:03"), SALT) == []
+
+
+def test_hdob_lone_zero_latitude_is_blanked():
+    text = HDOB.replace("2809N 09150W", "0000N 09150W")
+    assert np.isnan(nr.decode_hdob(text, SALT)[2]["latitude"])
+    near = HDOB.replace("2810N 09147W", "0000N 09147W")  # keeps a neighbour-consistent fix
+    assert np.isnan(nr.decode_hdob(near, SALT)[1]["latitude"])
+
+
+def test_vdm_placeholder_message_is_skipped():
+    text = VDM.replace("21.89 deg N 095.84 deg W", "0.00 deg N 0.00 deg W")
+    assert nr.decode_vdm(text, pd.Timestamp("2024-06-20 05:44"), SALT) == []
+
+
+def test_process_clips_garbled_header_to_the_month(tmp_path, local_config, monkeypatch):
+    from planetary_datasets import config as config_module
+
+    monkeypatch.setenv("AIRCRAFT_ID_SALT", "unit-test")
+    config_module.reset_config_cache()
+    garbled = HDOB.replace("20240305", "18991230") + HDOB.replace("235930", "225930")
+    path = tmp_path / "X-KNHC.202403060003.txt"
+    path.write_text(garbled)
+    ds = nr.HDOBProvider().process([str(path)], pd.Timestamp("2024-03-01"))
+    times = pd.DatetimeIndex(ds["time"].values)
+    assert times.min() >= pd.Timestamp("2024-03-01") and times.max() < pd.Timestamp("2024-04-01")
+    assert ds.sizes["time"] == 3
+
+
+def test_reader_filters_bad_times_and_zero_positions():
+    times = pd.to_datetime(["1899-12-30", "2001-01-01", "2024-06-02", "2024-06-01", "2024-06-03"])
+    ds = xr.Dataset(
+        {
+            "latitude": ("time", [10.0, 10.0, 0.0, 20.0, 0.0]),
+            "longitude": ("time", [-50.0, -50.0, -60.0, -0.0, 0.0]),
+        },
+        coords={"time": times.values.astype("datetime64[ns]")},
+    )
+    out = nr.filter_nhc_recon(ds, "hdob")
+    assert list(out["time"].values.astype("datetime64[D]").astype(str)) == [
+        "2024-06-01",
+        "2024-06-02",
+    ]
+    assert out["longitude"].isnull().values.tolist() == [True, False]
+    assert out["latitude"].isnull().values.tolist() == [False, True]

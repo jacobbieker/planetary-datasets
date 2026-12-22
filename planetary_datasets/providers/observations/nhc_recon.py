@@ -26,6 +26,17 @@ Not decoded (deferred): RECCO observations (URNT10/11), supplementary VDMs, the 
 day, and the pre-2005 archive. The NOAA AOML Hurricane Research Division's own SFMR/TDR
 archives sit behind a CloudFront block (HTTP 403) and are not mirrored.
 
+Known defects in the first backfill (2015-2025; the stores were written before these fixes and
+are not rewritten): ``nhc_recon_hdob`` holds 180 of 2,102,403 rows whose time is wrong
+(years 1899 and 2001, from garbled message headers), which also gives 17 backward time steps,
+and 7 rows whose latitude is exactly 0 (a partial GPS dropout; the decoder now blanks it).
+``nhc_recon_vdm`` holds 21 placeholder messages with fix position 0N 0E, midnight time and no
+pressure or height (the decoder now skips them). ``nhc_recon_dropsonde`` has 628 level rows of
+12 sondes with latitude exactly 0 (not blanked by the decoder: it cannot tell a real
+equatorial release from a dropout) and 7 backward steps. Providers now clip every month to
+its own window. Read the stores through :func:`open_nhc_recon`, which drops rows outside the
+store's valid range and turns the zero placeholders into NaN.
+
 Aircraft identity: the aircraft and mission identifiers in the message headers are replaced by
 salted one-way hashes (:mod:`planetary_datasets.common.aircraft_ids`); the storm name or
 ATCF id is kept. Units are SI: Pa, K, m, m s-1, mm h-1 for rain rate.
@@ -52,7 +63,10 @@ from planetary_datasets.common.aircraft_ids import (
     aircraft_id_salt,
     hash_aircraft_id,
 )
-from planetary_datasets.providers.observations._points import PointObservationProvider
+from planetary_datasets.providers.observations._points import (
+    PointObservationProvider,
+    clip_to_window,
+)
 
 ARCHIVE_URL = "https://www.nhc.noaa.gov/archive/recon"
 USER_AGENT = "planetary-datasets (nhc recon)"
@@ -173,7 +187,10 @@ class NHCReconProvider(PointObservationProvider):
         if not frames:
             raise ValueError(f"{self.name}: no decodable records in {len(input_files)} files")
         df = pd.concat(frames, ignore_index=True).sort_values("time", kind="stable")
-        return self.to_dataset(df).chunk({"time": min(200_000, len(df))})
+        ds = clip_to_window(self.to_dataset(df), *self.partition_bounds(it))
+        if ds.sizes["time"] == 0:
+            raise ValueError(f"{self.name}: no records inside {it:%Y-%m}")
+        return ds.chunk({"time": min(200_000, ds.sizes["time"])})
 
     def decode(self, text: str, stamp: pd.Timestamp, salt: bytes) -> list[dict]:
         raise NotImplementedError
@@ -300,6 +317,18 @@ def decode_hdob(text: str, salt: bytes) -> list[dict]:
                 "message_number": ident[3],
             }
         )
+    return _blank_position_dropouts(rows)
+
+
+def _blank_position_dropouts(rows: list[dict], limit: float = 1.0) -> list[dict]:
+    """NaN a latitude or longitude of exactly 0 that jumps ``limit`` degrees from its neighbours."""
+    for name in ("latitude", "longitude"):
+        values = np.array([r[name] for r in rows], dtype=float)
+        for i in np.flatnonzero(values == 0):
+            near = values[max(i - 2, 0) : i + 3]
+            near = near[np.isfinite(near) & (near != 0)]
+            if near.size and np.abs(near - 0).min() > limit:
+                rows[i][name] = np.nan
     return rows
 
 
@@ -409,6 +438,8 @@ def decode_vdm(text: str, stamp: pd.Timestamp, salt: bytes) -> list[dict]:
     )
     lat = float(pos[0]) * (-1 if pos[1] == "S" else 1)
     lon = float(pos[2]) * (-1 if pos[3] == "W" else 1)
+    if lat == 0 and lon == 0:
+        return []  # a placeholder message: no position, no pressure, midnight time
     level = re.match(r"(\d+)\s*mb\s+(\d+)\s*m", items.get("C", ""))
     new = bool(_VDM_POS.search(items.get("O", "")))  # item O is a bearing/range from June 2018
     slp = re.search(r"(\d{3,4})\s*mb", items.get("D" if new else "H", ""))
@@ -690,3 +721,57 @@ class DropsondeProvider(NHCReconProvider):
 
     def decode(self, text: str, stamp: pd.Timestamp, salt: bytes) -> list[dict]:
         return decode_dropsondes(text, stamp, salt)
+
+
+# ------------------------------------------------------------------------------ reader
+
+PROVIDERS = {"hdob": HDOBProvider, "vdm": VDMProvider, "dropsonde": DropsondeProvider}
+#: First year each store holds data for; earlier timestamps are garbled headers.
+VALID_FIRST_YEAR = {"hdob": 2018, "vdm": 2015, "dropsonde": 2015}
+
+
+def filter_nhc_recon(
+    ds: xr.Dataset,
+    kind: str,
+    start: str | pd.Timestamp | None = None,
+    end: str | pd.Timestamp | None = None,
+) -> xr.Dataset:
+    """Clean a dataset read from an NHC recon store.
+
+    Args:
+        ds: dataset with a ``time`` dimension.
+        kind: ``"hdob"``, ``"vdm"`` or ``"dropsonde"``; sets the default start.
+        start, end: time bounds; default the store's first year to now.
+
+    Returns:
+        Rows time-sorted and inside the bounds (drops the 1899/2001 rows from garbled
+        headers); rows at 0N 0E dropped; a latitude or longitude of exactly 0 set to NaN.
+    """
+    lo = np.datetime64(pd.Timestamp(start or f"{VALID_FIRST_YEAR[kind]}-01-01"), "ns")
+    hi = np.datetime64(pd.Timestamp(end) if end else pd.Timestamp.now().tz_localize(None), "ns")
+    t = np.asarray(ds["time"].values, dtype="datetime64[ns]")
+    lat, lon = ds["latitude"].values, ds["longitude"].values
+    keep = (t >= lo) & (t < hi) & ~((lat == 0) & (lon == 0))
+    out = ds.isel(time=np.flatnonzero(keep))
+    out = out.isel(time=np.argsort(out["time"].values, kind="stable"))
+    for name in ("latitude", "longitude"):
+        out[name] = out[name].where(out[name] != 0)
+    return out
+
+
+def open_nhc_recon(
+    kind: str,
+    start: str | pd.Timestamp | None = None,
+    end: str | pd.Timestamp | None = None,
+    repo=None,
+) -> xr.Dataset:
+    """Open ``bkr/obs/nhc_recon_<kind>.icechunk`` lazily, cleaned by :func:`filter_nhc_recon`.
+
+    Args:
+        kind: ``"hdob"``, ``"vdm"`` or ``"dropsonde"``.
+        start, end: time bounds, see :func:`filter_nhc_recon`.
+        repo: an open icechunk repository; default the provider's configured store.
+    """
+    repo = repo or PROVIDERS[kind]().get_icechunk_repo()
+    ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    return filter_nhc_recon(ds, kind, start, end)
