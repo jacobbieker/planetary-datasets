@@ -215,9 +215,9 @@ class GICPublishedProvider(PointObservationProvider):
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         import requests
 
-        directory = (
-            pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir("gic_published")
-        )
+        # The sources are large and shared by every month, so they are cached under the
+        # data directory rather than the per-partition scratch directory.
+        directory = self.local_dir("gic_published")
         paths = []
         for source in self.sources_for(it):
             dest = directory / source.record / source.name
