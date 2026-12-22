@@ -98,6 +98,18 @@ ATTRS = {
 }
 
 
+def download_file(url: str, directory: pathlib.Path, config=None) -> pathlib.Path:
+    """Fetch one Earthdata Cloud file by byte range over HTTPS with the Earthdata login."""
+    bucket, key, _ = https_to_s3(url)
+    store = EarthdataHttpStore(f"{HTTPS_HOSTS[bucket]}/{bucket}", config)
+    dest = directory / key.rsplit("/", 1)[1]
+    size = store.head(key)["size"]
+    with open(dest, "wb") as out:
+        for start in range(0, size, RANGE):
+            out.write(store.get_range(key, start=start, end=min(size, start + RANGE)))
+    return dest
+
+
 def hdf4_reader(path: pathlib.Path):
     """The HDF4 file ``path`` opened with ``pyhdf`` (an optional dependency)."""
     try:
@@ -206,14 +218,7 @@ class CalipsoL2Provider(PointObservationProvider):
 
     def download(self, url: str, directory: pathlib.Path) -> pathlib.Path:
         """Fetch one file by byte range with the Earthdata login."""
-        bucket, key, _ = https_to_s3(url)
-        store = EarthdataHttpStore(f"{HTTPS_HOSTS[bucket]}/{bucket}", self.config)
-        dest = directory / key.rsplit("/", 1)[1]
-        size = store.head(key)["size"]
-        with open(dest, "wb") as out:
-            for start in range(0, size, RANGE):
-                out.write(store.get_range(key, start=start, end=min(size, start + RANGE)))
-        return dest
+        return download_file(url, directory, self.config)
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the half orbits touching the day; ``[]`` when none are listed."""
