@@ -61,20 +61,42 @@ def url_for(year: int) -> str:
     )
 
 
+class _Band:
+    """Lazy windowed reader so a year is never held in memory whole."""
+
+    def __init__(self, path: str, shape: tuple[int, int], nodata):
+        self.path, self.shape, self.nodata = path, shape, nodata
+        self.dtype, self.ndim = np.dtype("float32"), 2
+
+    def __getitem__(self, key):
+        import rasterio
+        from rasterio.windows import Window
+
+        rows, cols = key
+        r0, r1, _ = rows.indices(self.shape[0])
+        c0, c1, _ = cols.indices(self.shape[1])
+        with rasterio.open(self.path) as src:
+            data = src.read(1, window=Window(c0, r0, c1 - c0, r1 - r0)).astype(
+                "float32", copy=False
+            )
+        if self.nodata is not None:
+            data[data == self.nodata] = np.nan
+        data[data < 0] = np.nan
+        return data
+
+
 def read_year(path: str, year: int) -> xr.Dataset:
-    """One GeoTIFF -> ``(time, y, x)`` dataset (no-data as NaN)."""
+    """One GeoTIFF -> lazy ``(time, y, x)`` dataset (no-data as NaN)."""
+    import dask.array as da
     import rasterio
 
     with rasterio.open(path) as src:
         nodata = src.nodata
         west, north = src.transform.c, src.transform.f
-        data = src.read(1).astype("float32", copy=False)
-    if nodata is not None:
-        data[data == nodata] = np.nan
-    data[data < 0] = np.nan
-    ny, nx = data.shape
+        ny, nx = src.height, src.width
+    data = da.from_array(_Band(path, (ny, nx), nodata), chunks=(1024, 1024))[None]
     ds = xr.Dataset(
-        {"population": (("time", "y", "x"), data[None], {"units": "people per cell", "long_name": "population count (constrained, UN-adjusted)", "grid_mapping": "spatial_ref"})},
+        {"population": (("time", "y", "x"), data, {"units": "people per cell", "long_name": "population count (constrained, UN-adjusted)", "grid_mapping": "spatial_ref"})},
         coords={
             "time": [np.datetime64(f"{year}-01-01", "ns")],
             "y": north - STEP * (np.arange(ny) + 0.5),
