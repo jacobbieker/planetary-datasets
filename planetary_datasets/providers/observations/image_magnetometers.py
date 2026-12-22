@@ -138,7 +138,7 @@ class ImageMagnetometerProvider(StationObservationProvider):
             "units": "nT; x north, y east, z down",
         }
 
-    def request(self, start: pd.Timestamp, minutes: int) -> str:
+    def request(self, start: pd.Timestamp, minutes: int, attempts: int = 4) -> str:
         import requests
 
         params = {
@@ -149,7 +149,7 @@ class ImageMagnetometerProvider(StationObservationProvider):
             "stations": "_".join(s.id for s in self.station_list()),
         }
         last: Exception | None = None
-        for attempt in range(1, 5):
+        for attempt in range(1, attempts + 1):
             try:
                 response = requests.get(
                     DOWNLOAD_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=300
@@ -166,7 +166,7 @@ class ImageMagnetometerProvider(StationObservationProvider):
             except (requests.RequestException, ValueError) as exc:
                 last = exc
                 time.sleep(5 * attempt)
-        raise RuntimeError(f"IMAGE {start:%Y-%m-%d}: 4 attempts failed ({last})")
+        raise RuntimeError(f"IMAGE {start:%Y-%m-%d}: {attempts} attempts failed ({last})")
 
     def fetch_station(self, station, it, temp_dir):  # pragma: no cover - network level
         raise NotImplementedError("IMAGE is fetched for the whole network at once")
@@ -181,16 +181,34 @@ class ImageMagnetometerProvider(StationObservationProvider):
         end = start + pd.offsets.MonthBegin(1)
         chunks = list(pd.date_range(start, end, freq=f"{CHUNK_DAYS}D", inclusive="left"))
 
-        def one(chunk: pd.Timestamp) -> str:
+        def pieces(start_: pd.Timestamp, minutes: int) -> list[tuple[pd.Timestamp, str]]:
+            # A long window occasionally comes back empty however often it is asked for
+            # while its days are available one by one, so it is halved, down to a day.
+            try:
+                return [
+                    (start_, self.request(start_, minutes, attempts=2 if minutes > 1440 else 4))
+                ]
+            except RuntimeError:
+                if minutes <= 1440:
+                    raise
+                half = (minutes // 1440 + 1) // 2 * 1440
+                return pieces(start_, half) + pieces(
+                    start_ + pd.Timedelta(half, "min"), minutes - half
+                )
+
+        def one(chunk: pd.Timestamp) -> list[str]:
             minutes = int(min(pd.Timedelta(CHUNK_DAYS, "D"), end - chunk) / pd.Timedelta(1, "min"))
-            dest = directory / f"image_{chunk:%Y%m%d}.txt"
-            part = partial_path(dest)
-            part.write_text(self.request(chunk, max(minutes, 60)))
-            part.replace(dest)
-            return str(dest)
+            paths = []
+            for piece_start, body in pieces(chunk, max(minutes, 60)):
+                dest = directory / f"image_{piece_start:%Y%m%d}.txt"
+                part = partial_path(dest)
+                part.write_text(body)
+                part.replace(dest)
+                paths.append(str(dest))
+            return paths
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            return list(pool.map(one, chunks))
+            return [path for group in pool.map(one, chunks) for path in group]
 
     def process(self, input_files, it, temp_dir=None, **kwargs):
         stations = self.station_list()

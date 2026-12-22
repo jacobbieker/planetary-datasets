@@ -32,7 +32,7 @@ def test_roster_is_cc_by_only():
 
 
 def test_run_partition(local_config, monkeypatch):
-    def fake(self, start, minutes):
+    def fake(self, start, minutes, attempts=4):
         return text(start, minutes)
 
     monkeypatch.setattr(im.ImageMagnetometerProvider, "request", fake)
@@ -64,3 +64,16 @@ def test_request_retries_a_truncated_body(monkeypatch):
     monkeypatch.setattr(im.time, "sleep", lambda s: None)
     got = im.ImageMagnetometerProvider().request(pd.Timestamp("2023-01-01"), 60)
     assert got == full
+
+
+def test_a_window_that_keeps_failing_is_split_into_days(local_config, monkeypatch):
+    def fake(self, start, minutes, attempts=4):
+        if minutes > 1440:
+            raise RuntimeError("empty")
+        return text(start, minutes)
+
+    monkeypatch.setattr(im.ImageMagnetometerProvider, "request", fake)
+    provider = im.ImageMagnetometerProvider()
+    files = provider.fetch(pd.Timestamp("2023-02-01"), local_config.scratch_dir)
+    assert len(files) == 28
+    assert provider.run_partition(pd.Timestamp("2023-02-01"))
