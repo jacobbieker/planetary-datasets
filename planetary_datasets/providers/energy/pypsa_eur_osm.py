@@ -7,9 +7,9 @@ credit "(c) OpenStreetMap contributors". Nothing in this package reads them by d
 * PyPSA-Eur prebuilt network (Xiong, Fioriti, Neumann, Riepin, Brown), Zenodo concept
   10.5281/zenodo.12799201, licence ``odc-odbl`` on the record: ``buses``, ``lines``,
   ``links``, ``transformers``, ``converters`` CSVs of the 220-750 kV European grid,
-  stored as GeoParquet under ``bkr/energy/pypsa_eur_osm/zenodo=<record id>/``.
+  stored as GeoParquet under ``bkr/obs/energy/pypsa_eur_osm/zenodo=<record id>/``.
 * Open Energy Platform ``grid`` tables ``ego_dp_ehv_substation`` and ``ego_dp_hvmv_substation`` (Germany, OSM-derived), read through the public REST rows API
-  (no login), stored under ``bkr/energy/oep_substations/``.
+  (no login), stored under ``bkr/obs/energy/oep_substations/``.
 
 Append-only: an existing file raises ``AlreadyArchived``.
 """
@@ -25,8 +25,8 @@ import pyarrow as pa
 
 from planetary_datasets.common.vector_archive import write_archive
 
-PYPSA_PREFIX = "bkr/energy/pypsa_eur_osm"
-OEP_PREFIX = "bkr/energy/oep_substations"
+PYPSA_PREFIX = "bkr/obs/energy/pypsa_eur_osm"
+OEP_PREFIX = "bkr/obs/energy/oep_substations"
 ZENODO_API = "https://zenodo.org/api/records/"
 CONCEPT_ID = "12799201"
 OEP_API = "https://openenergyplatform.org/api/v0/schema/grid/tables/"
@@ -232,7 +232,7 @@ def _reproject(g, tr):
 def archive_oep(
     config=None, tables: Iterable[str] = OEP_TABLES, snapshot: str | None = None
 ) -> list[str]:
-    """Archive the OEP substation tables once under ``bkr/energy/oep_substations``.
+    """Archive the OEP substation tables once under ``bkr/obs/energy/oep_substations``.
 
     Args:
         config: Configuration override.
