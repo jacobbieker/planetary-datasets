@@ -179,7 +179,7 @@ SOURCES: tuple[Source, ...] = (
             "4444068",
             f"Node_{n}_anon_gic_qdc_median_wdy10_wmin1800_fm3_wgic.csv.gz",
             _node,
-            ("2018-08-01", "2019-09-22"),
+            ("2018-08-01", "2019-09-22") if n == 1 else ("2018-01-01", "2018-12-31"),
             "4444068",
             "Anonymised mid-latitude power-network node GIC, 1 s, with quiet-day curve",
             "UTC assumed; the record states no zone",
