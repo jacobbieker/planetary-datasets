@@ -181,7 +181,7 @@ def _tracking(axis: pd.Series) -> pd.Series:
 
 
 def normalise_uspvdb(raw: pd.DataFrame, dc: bool = False) -> pd.DataFrame:
-    """USPVDB facilities (``bkr/energy/uspvdb``): AC (``dc=True``: DC) capacity, tilt, azimuth, axis."""
+    """USPVDB facilities (``bkr/energy/uspvdb``): AC (``dc=True``: DC) capacity, tilt, azimuth."""
     plant = raw["eia_id"].map(lambda v: "" if pd.isna(v) or v < 0 else f"eia:{int(v)}")
     out = pd.DataFrame(
         {
