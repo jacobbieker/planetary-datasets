@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, List, Sequence
 
 import numpy as np
@@ -45,6 +46,8 @@ from planetary_datasets.providers.virtualized.earthdata_virtual import (
 
 #: A pass starts up to this long before the day whose lines it holds.
 PASS_LOOKBACK = pd.Timedelta(2, "h")
+#: Pass files fetched at once.
+DOWNLOADS = 8
 DROP = ("time_tai", "polarization_karin")
 ATTRS = {
     "source": "NASA/CNES SWOT L2_LR_SSH version D, PO.DAAC",
@@ -120,7 +123,9 @@ class SwotLrProvider(PointObservationProvider):
         day = naive_utc(it).normalize()
         directory = pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir(self.name)
         entries = self.list_passes(day)
-        return [str(self.download(data_link(e), directory)) for e in entries]
+        links = [data_link(e) for e in entries]
+        with ThreadPoolExecutor(max(1, min(DOWNLOADS, len(links)))) as pool:
+            return [str(p) for p in pool.map(lambda u: self.download(u, directory), links)]
 
     def process(self, input_files: List[str], it, temp_dir=None, **kwargs) -> xr.Dataset:
         """The day's lines, clipped to the day, from all its passes."""
