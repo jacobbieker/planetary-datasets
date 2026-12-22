@@ -1,6 +1,6 @@
 """Gridded GNSS total electron content (TEC) maps: NOAA SWPC GloTEC and IGS combined GIMs.
 
-* :class:`GloTECProvider` -- NOAA SWPC GloTEC assimilative global TEC (5-minute, 5 degree)
+* :class:`GloTECProvider` -- NOAA SWPC GloTEC assimilative global TEC (10-minute, 2.5 x 5 degree)
   from the daily NetCDF files at ``services.swpc.noaa.gov``. Only the last ~590 days stay
   online, so the daily asset must keep running. Licence: NWS/NOAA public domain
   (https://www.weather.gov/disclaimer).
@@ -86,7 +86,7 @@ class _DayProvider(BaseProvider):
 
 
 class GloTECProvider(_DayProvider):
-    """NOAA SWPC GloTEC, one UTC day of 5-minute global maps per partition."""
+    """NOAA SWPC GloTEC, one UTC day of 10-minute global maps per partition."""
 
     name = "swpc-glotec"
     store_prefix = "bkr/obs/swpc_glotec.icechunk"

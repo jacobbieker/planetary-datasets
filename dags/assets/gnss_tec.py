@@ -19,7 +19,7 @@ swpc_glotec = make_provider_asset(
     freq="1D",
     memory_gb=4,
     partitions_def=dg.DailyPartitionsDefinition(start_date="2025-05-12"),
-    description="NOAA SWPC GloTEC global TEC, 5-minute maps",
+    description="NOAA SWPC GloTEC global TEC, 10-minute maps",
     kinds={"icechunk", "s3"},
 )
 
