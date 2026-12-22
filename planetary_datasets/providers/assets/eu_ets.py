@@ -1,4 +1,4 @@
-"""EU Emissions Trading System installations and annual compliance, in ``bkr/emissions/eu_ets.icechunk``.
+"""EU Emissions Trading System installations and annual compliance, in ``bkr/obs/emissions/eu_ets.icechunk``.
 
 One row per installation and year (2005 onwards): verified emissions (t CO2e), free and total
 allocations, surrendered units, and the installation's name, country, activity, city, postcode,
@@ -185,7 +185,7 @@ class EUETSProvider(RegisterProvider):
     """EU ETS Data Package versions; partition = month of the package date."""
 
     name = "eu-ets"
-    store_prefix = "bkr/emissions/eu_ets.icechunk"
+    store_prefix = "bkr/obs/emissions/eu_ets.icechunk"
 
     def read(self, snapshot: str | pd.Timestamp | None = None) -> pd.DataFrame:
         """One snapshot, one row per (installation, year).

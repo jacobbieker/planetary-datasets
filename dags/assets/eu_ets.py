@@ -1,4 +1,4 @@
-"""Dagster asset for the EU ETS installation-year table (``bkr/emissions/eu_ets.icechunk``).
+"""Dagster asset for the EU ETS installation-year table (``bkr/obs/emissions/eu_ets.icechunk``).
 
 Monthly partitions from 2026-06 (first package version); a month without a package version is a
 no-op. Tagged manual: package versions are irregular (the Zenodo record is versioned), run a
