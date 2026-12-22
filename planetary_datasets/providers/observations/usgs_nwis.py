@@ -43,6 +43,7 @@ from typing import Dict, List, Tuple
 import icechunk
 import numpy as np
 import pandas as pd
+from pandas.api.types import union_categoricals
 import xarray as xr
 import zarr
 from loguru import logger
@@ -210,7 +211,7 @@ def parse_values(raw: bytes | None, daily: bool) -> pd.DataFrame:
         else:
             local = pd.to_datetime(table[stamp], format="%Y-%m-%d %H:%M", errors="coerce")
             times = local - pd.to_timedelta(_tz_hours(table["tz_cd"]), unit="h")
-        out = pd.DataFrame({"station_id": table["site_no"].astype(object), "time": times})
+        out = pd.DataFrame({"station_id": table["site_no"].astype("category"), "time": times})
         for code, name in PARAMETERS.items():
             suffix = f"_{code}_{MEAN_STAT}" if daily else f"_{code}"
             value_cols = [c for c in header if c.endswith(suffix) and c.split("_")[0].isdigit()]
@@ -224,12 +225,21 @@ def parse_values(raw: bytes | None, daily: bool) -> pd.DataFrame:
         frames.append(out)
     if not frames:
         return _empty_rows()
-    rows = pd.concat(frames, ignore_index=True)
+    rows = _concat(frames)
     values = rows[list(PARAMETERS.values())].to_numpy("float64")
     rows = rows[np.isfinite(values).any(axis=1) & rows["time"].notna().to_numpy()]
     return rows.drop_duplicates(["station_id", "time"], keep="first").reset_index(drop=True)[
         columns
     ]
+
+
+def _concat(frames: List[pd.DataFrame]) -> pd.DataFrame:
+    """Stack frames keeping ``station_id`` categorical, so its strings are stored once."""
+    ids = union_categoricals([f["station_id"].astype("category") for f in frames])
+    ids = ids.reorder_categories(sorted(ids.categories))
+    rows = pd.concat([f.drop(columns="station_id") for f in frames], ignore_index=True)
+    rows.insert(0, "station_id", pd.Series(ids))
+    return rows
 
 
 def _empty_rows() -> pd.DataFrame:
@@ -293,7 +303,7 @@ def site_url(state: str, daily: bool) -> str:
 def pack(rows: pd.DataFrame, sites: pd.DataFrame, partition: str) -> xr.Dataset:
     """Rows and the stations they need as one dataset (``row`` and ``site`` dimensions)."""
     data = {
-        "station_id": ("row", rows["station_id"].to_numpy(str)),
+        "station_id": ("row", rows["station_id"].to_numpy(object)),
         "time": ("row", rows["time"].to_numpy("datetime64[ns]")),
     }
     for name in PARAMETERS.values():
@@ -438,7 +448,7 @@ class _NWISProvider(BaseProvider):
             # 404 is the service's "no data for this state"; nothing at all is a refusal,
             # which must not be ledgered as an empty partition.
             raise RuntimeError(f"{self.name}: no state answered for {self.label(it)}")
-        rows = pd.concat([r for r, _ in results if not r.empty] or [_empty_rows()])
+        rows = _concat([r for r, _ in results if not r.empty] or [_empty_rows()])
         start, end = self.bounds(it)
         rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
         sites = pd.concat([s for _, s in results if not s.empty] or [parse_sites(None)])
