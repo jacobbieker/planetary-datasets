@@ -1,7 +1,7 @@
 """EPA CAMPD hourly continuous emissions monitoring (CEMS), per unit.
 
 One row per generating unit per operating hour along a ragged ``time`` dimension, in
-``bkr/emissions/campd_hourly.icechunk``: gross load, steam load, operating time, SO2, CO2
+``bkr/obs/emissions/campd_hourly.icechunk``: gross load, steam load, operating time, SO2, CO2
 and NOx mass (and rates) and heat input, with ``facility_id`` (the ORIS plant code, equal to
 the EIA plant id, so it joins to the ``eia860`` store for coordinates) and ``unit_id``.
 One partition is one month.
@@ -136,7 +136,7 @@ class CAMPDHourlyProvider(PointObservationProvider):
 
     name = "campd_hourly"
     append_dim = "time"
-    store_prefix = "bkr/emissions/campd_hourly.icechunk"
+    store_prefix = "bkr/obs/emissions/campd_hourly.icechunk"
     partition_freq = "MS"
 
     #: Replaced in tests; ``get(url, params=, headers=, timeout=)`` -> response.

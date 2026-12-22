@@ -1,4 +1,4 @@
-"""Dagster asset for EPA CAMPD hourly emissions (``bkr/emissions/campd_hourly.icechunk``).
+"""Dagster asset for EPA CAMPD hourly emissions (``bkr/obs/emissions/campd_hourly.icechunk``).
 
 Monthly partitions. Needs ``CAMPD_API_KEY`` in the run environment; no schedule.
 """
