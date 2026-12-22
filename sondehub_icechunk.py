@@ -45,10 +45,21 @@ from zarr.codecs import BloscCodec
 # Rectilinear chunk grids are still behind a flag in zarr 3.4.
 zarr.config.set({"array.rectilinear_chunks": True})
 
-DEFAULT_STORE = "s3://us-west-2.opendata.source.coop/bkr/obs/sondehub_flights.icechunk"
-LOCAL_STORE = "sondehub_flights.icechunk"
+DEFAULT_STORE = "s3://us-west-2.opendata.source.coop/bkr/obs/sondehub_flights_v2.icechunk"
+LOCAL_STORE = "sondehub_flights_v2.icechunk"
 S3_REGION = "us-west-2"
 DEFAULT_FLIGHTS = "sondehub_pressure_flights"
+
+STORE_ATTRS = {
+    "title": "SondeHub radiosonde flights (no amateur-radio callsigns)",
+    "source": "https://history.sondehub.org",
+    "source_url": "https://www.sondehub.org",
+    "license": "CC BY-SA 4.0",
+    "attribution": "Radiosonde telemetry from SondeHub (sondehub.org), contributed by volunteer "
+    "receiving stations, CC BY-SA 4.0; derived, share-alike.",
+    "privacy": "Uploader and payload amateur-radio callsigns are removed: no receiver names, "
+    "no callsign-like serials.",
+}
 
 # Samples per chunk, before flight-boundary rounding. 131072 float32 is a 512 KB chunk
 # holding ~15 median flights: small enough that pulling one serial is a single modest read,
@@ -93,7 +104,6 @@ FLIGHT_STRS = (
     "subtype",
     "dfmcode",
     "software",
-    "receivers",
     "launch_site",
     "launch_site_name",
     "ref_datetime",
@@ -302,6 +312,7 @@ def rebuild_index(group):
         )
         array[:] = values
     group.attrs["n_flights"] = int(len(serials))
+    group.attrs.update(STORE_ATTRS)
 
 
 class WriterError(RuntimeError):
