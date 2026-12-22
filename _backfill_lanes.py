@@ -235,6 +235,9 @@ EARTHCARE_LANES = {
         "ATL_FM__2A",
     ),
     "cpr_l2": ("CPR_CD__2A", "CPR_CLD_2A", "CPR_FMR_2A", "CPR_TC__2A", "AM__ACD_2B", "AM__CTH_2B"),
+    "bbr": ("BBR_NOM_1B", "BBR_SNG_1B"),
+    "flux": ("BMA_FLX_2B", "BM__RAD_2B"),
+    "jaxa_l2": ("CPR_APC_2A", "AC__CLP_2B", "ATL_CLA_2A"),
 }
 
 
@@ -243,7 +246,7 @@ EARTHCARE_LANES = {
 #: box's address: at 48 and 16 (272 streams over nine lanes) it answered more 429s than
 #: there were downloads (2026-11-19), and gave up on about half the frames after every
 #: retry, so the lanes stay under about the 136 streams it was actually serving.
-EARTHCARE_L1 = ("atl_nom", "msi_nom", "msi_rgr", "cpr_aux")
+EARTHCARE_L1 = ("atl_nom", "msi_nom", "msi_rgr", "cpr_aux", "bbr")
 EARTHCARE_L1_WORKERS = 24
 EARTHCARE_L2_WORKERS = 8
 

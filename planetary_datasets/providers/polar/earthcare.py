@@ -1,6 +1,6 @@
 """EarthCARE: every validated ESA L1 and L2 product, in one icechunk store.
 
-ESA distributes EarthCARE through MAAP (see :mod:`planetary_datasets.common.maap`), one
+ESA distributes EarthCARE (with JAXA's L2 products) through MAAP (see :mod:`planetary_datasets.common.maap`), one
 HDF5 file per product per *frame*: an eighth of an orbit, about 12 minutes, labelled by
 orbit number and frame letter (``13601E``). The validated collections start on
 2024-08-11 (L1) and 2025-03-11 (L2), and grow by roughly 120 frames a day per product.
@@ -79,6 +79,9 @@ from planetary_datasets.common.store import STORE_READ_ERRORS
 
 L1_COLLECTION = "EarthCAREL1Validated_MAAP"
 L2_COLLECTION = "EarthCAREL2Validated_MAAP"
+#: Holds the ESA and JAXA L2 products the validated collection lacks (``CPR_APC_2A``,
+#: ``AC__CLP_2B``), and every one of its own.
+L2_PRODUCTS_COLLECTION = "EarthCAREL2Products_MAAP"
 
 #: Further tries for a catalogued frame MAAP answers 404 for, and the first pause before
 #: them (doubling): see :meth:`EarthCAREProvider._download`.
@@ -101,7 +104,15 @@ class Product:
 
 
 #: L1 and L1-like auxiliary products in the validated collection.
-L1_CODES = ("ATL_NOM_1B", "CPR_NOM_1B", "MSI_NOM_1B", "MSI_RGR_1C", "AUX_JSG_1D")
+L1_CODES = (
+    "ATL_NOM_1B",
+    "CPR_NOM_1B",
+    "MSI_NOM_1B",
+    "MSI_RGR_1C",
+    "AUX_JSG_1D",
+    "BBR_NOM_1B",
+    "BBR_SNG_1B",
+)
 #: ESA L2 products in the validated collection.
 L2_CODES = (
     "ACM_CAP_2B",
@@ -126,11 +137,32 @@ L2_CODES = (
     "MSI_AOT_2A",
     "MSI_CM__2A",
     "MSI_COP_2A",
+    "BMA_FLX_2B",
+    "BM__RAD_2B",
+    "ATL_CLA_2A",
 )
+#: L2 products only the ``EarthCAREL2Products_MAAP`` collection holds: JAXA's CPR
+#: Doppler/aerosol-precipitation product and the JAXA ATLID-CPR-MSI cloud product.
+L2_PRODUCTS_CODES = ("CPR_APC_2A", "AC__CLP_2B")
+#: First day of the products added later, whose frames the catalogue holds from commissioning
+#: on (checked 2026-12-22 by sorting each product's items by time).
+EARLY_START = {
+    "BBR_NOM_1B": "2024-06-26",
+    "BBR_SNG_1B": "2024-06-26",
+    "BMA_FLX_2B": "2024-07-25",
+    "BM__RAD_2B": "2024-07-25",
+    "ATL_CLA_2A": "2024-08-10",
+    "AC__CLP_2B": "2024-08-10",
+    "CPR_APC_2A": "2024-06-12",
+}
 PRODUCTS = {
     **{code: Product(code, L1_COLLECTION, "2024-08-11") for code in L1_CODES},
     **{code: Product(code, L2_COLLECTION, "2025-03-11") for code in L2_CODES},
+    **{code: Product(code, L2_PRODUCTS_COLLECTION, "2024-06-12") for code in L2_PRODUCTS_CODES},
 }
+PRODUCTS.update(
+    {code: Product(code, PRODUCTS[code].collection, start) for code, start in EARLY_START.items()}
+)
 
 #: Days after a day ends before it is recorded complete and no longer listed.
 SETTLE_DAYS = 3
