@@ -2,10 +2,10 @@
 
 Two stores, both free of any key or registration:
 
-* ``bkr/grid/caiso_load.icechunk``: hourly actual load per transmission access charge (TAC)
+* ``bkr/obs/grid/caiso_load.icechunk``: hourly actual load per transmission access charge (TAC)
   area (``CA ISO-TAC`` is the whole ISO), from the OASIS ``SLD_FCST`` report with
   ``market_run_id=ACTUAL``. ``time`` is the UTC start of the hour. One partition per month.
-* ``bkr/grid/caiso_fuelmix.icechunk``: 5-minute generation by fuel from the "Today's
+* ``bkr/obs/grid/caiso_fuelmix.icechunk``: 5-minute generation by fuel from the "Today's
   Outlook" history files (``outlook/history/<YYYYMMDD>/fuelsource.csv``, from 2019-01-01).
   The files label rows with the Pacific wall clock on a fixed 288-row grid; labels that
   are nonexistent or repeated on the two clock-change days are dropped, not guessed.
@@ -160,7 +160,7 @@ class CaisoLoadProvider(BaseProvider):
     """CAISO hourly actual load by TAC area, one partition per month."""
 
     name = "grid-caiso-load"
-    store_prefix = "bkr/grid/caiso_load.icechunk"
+    store_prefix = "bkr/obs/grid/caiso_load.icechunk"
     append_dim = "time"
     alignment_coords = ("zone",)
 
@@ -216,7 +216,7 @@ class CaisoFuelMixProvider(BaseProvider):
     """CAISO 5-minute generation by fuel, one partition per day (UTC)."""
 
     name = "grid-caiso-fuelmix"
-    store_prefix = "bkr/grid/caiso_fuelmix.icechunk"
+    store_prefix = "bkr/obs/grid/caiso_fuelmix.icechunk"
     append_dim = "time"
     alignment_coords = ("fuel",)
 
