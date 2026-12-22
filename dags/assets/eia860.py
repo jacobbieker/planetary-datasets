@@ -1,4 +1,4 @@
-"""Dagster asset for the EIA-860/860M generator snapshots (``bkr/energy/eia860.icechunk``).
+"""Dagster asset for the EIA-860/860M generator snapshots (``bkr/obs/energy/eia860.icechunk``).
 
 Monthly partitions; a month with no change since the previous one writes nothing. No
 schedule: run after each EIA-860M release reaches PUDL.

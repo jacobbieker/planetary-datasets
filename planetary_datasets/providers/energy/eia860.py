@@ -1,7 +1,7 @@
 """EIA-860 / EIA-860M generator register as dated snapshots, via PUDL.
 
 One row per generator per snapshot along a ragged ``time`` dimension (the snapshot month,
-first of month), in ``bkr/energy/eia860.icechunk``. Location (plant latitude/longitude),
+first of month), in ``bkr/obs/energy/eia860.icechunk``. Location (plant latitude/longitude),
 technology, fuel, nameplate and summer/winter capacity, status, operating, retirement and
 planned dates. Capacity at any past date is the snapshot at or before it, or filter
 ``generator_operating_date`` / ``generator_retirement_date``.
@@ -143,7 +143,7 @@ class EIA860Provider(PointObservationProvider):
 
     name = "eia860"
     append_dim = "time"
-    store_prefix = "bkr/energy/eia860.icechunk"
+    store_prefix = "bkr/obs/energy/eia860.icechunk"
     partition_freq = "MS"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
