@@ -643,6 +643,11 @@ class JpssProductProvider(JpssGranuleProvider):
             "instrument": instrument,
             "platforms": ", ".join(PLATFORM_NAMES[sat] for sat in SATELLITES),
             "source": f"{buckets} ({self.source_product})",
+            "license": (
+                "Public domain: NOAA Open Data Dissemination (NODD) data are free to use, "
+                "modify and redistribute (https://www.noaa.gov/information-technology/open-data-dissemination)"
+            ),
+            "attribution": "NOAA NESDIS / NASA JPSS ATMS SDR, via the NOAA Open Data Dissemination program",
         }
 
     def restrict_to_window(self, ds: xr.Dataset, it: pd.Timestamp) -> xr.Dataset:

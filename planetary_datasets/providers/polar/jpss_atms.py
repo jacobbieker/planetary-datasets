@@ -17,7 +17,10 @@ written.
 
 from __future__ import annotations
 
+import functools
+import multiprocessing
 import pathlib
+from concurrent.futures import ProcessPoolExecutor
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -65,6 +68,22 @@ GEO_PREFIX = "ATMS-SDR-GEO"
 FULL_PRECISION = ("latitude", "longitude", "time", "start_time", "end_time", "platform_name")
 
 
+@functools.lru_cache(maxsize=1)
+def _worker_provider() -> "JpssAtmsProvider":
+    """The provider a pool worker reads granules with, built once per worker."""
+    return JpssAtmsProvider()
+
+
+def _process_pair(pair: Tuple[str, str], provider: "JpssAtmsProvider | None" = None):
+    """One granule, or None when it failed. Module level so a process pool can run it."""
+    provider = provider if provider is not None else _worker_provider()
+    try:
+        return provider.process_granule(*pair)
+    except Exception as exc:  # noqa: BLE001 - one bad granule must not lose the hour
+        logger.warning(f"{provider.name}: granule {pair[0]} failed: {exc}")
+        return None
+
+
 class JpssAtmsProvider(JpssProductProvider):
     """ATMS SDR brightness temperatures for the JPSS constellation."""
 
@@ -81,6 +100,7 @@ class JpssAtmsProvider(JpssProductProvider):
         satellites: tuple[str, ...] = ("n21", "n20", "snpp"),
         granule_limit: int | None = None,
         download_workers: int = 8,
+        process_workers: int = 1,
     ):
         """Build a provider for some or all of the JPSS constellation.
 
@@ -90,7 +110,10 @@ class JpssAtmsProvider(JpssProductProvider):
             granule_limit: Stop after this many granule pairs per partition. For smoke
                 tests against the live archive, not for production backfills.
             download_workers: Concurrent downloads.
+            process_workers: Processes reading granules with satpy. 1 reads them in this
+                process; backfills over many hours are CPU-bound and want more.
         """
+        self.process_workers = process_workers
         super().__init__(
             config=config,
             satellites=satellites,
@@ -217,17 +240,21 @@ class JpssAtmsProvider(JpssProductProvider):
             elif name.startswith("GATMO"):
                 geo[granule_key(name)] = path
 
-        datasets = []
+        keys = []
         for key in sorted(sdr, key=lambda k: granule_start(sdr[k])):
             if key not in geo:
                 logger.warning(f"{self.name}: geolocation missing for {sdr[key]}, skipping granule")
                 continue
-            try:
-                granule = self.process_granule(sdr[key], geo[key])
-            except Exception as exc:  # noqa: BLE001 - one bad granule must not lose the hour
-                logger.warning(f"{self.name}: granule {sdr[key]} failed: {exc}")
-                continue
-            if granule is not None:
-                datasets.append(granule)
+            keys.append(key)
+
+        if self.process_workers > 1 and len(keys) > 1:
+            # Spawned, not forked: the workers build their own provider, so no open
+            # repository or satpy state crosses the process boundary.
+            ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(self.process_workers, mp_context=ctx) as pool:
+                granules = list(pool.map(_process_pair, [(sdr[k], geo[k]) for k in keys]))
+        else:
+            granules = [_process_pair((sdr[k], geo[k]), self) for k in keys]
+        datasets = [granule for granule in granules if granule is not None]
 
         return self.restrict_to_window(self.concat_granules(datasets), it)
