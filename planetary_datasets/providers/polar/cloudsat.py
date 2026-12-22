@@ -141,6 +141,7 @@ class CloudSatGeoprofProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/polar/cloudsat_2b_geoprof.icechunk"
     partition_freq = "D"
+    clevel = 3
     short_name = "CLDSAT_2B_GEOPROF"
     version = "P_R06"
     start = "2006-06-02"
