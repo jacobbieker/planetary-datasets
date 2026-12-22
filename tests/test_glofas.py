@@ -441,3 +441,17 @@ def test_historical_request_uses_the_ewds_schema(local_config):
     )[0][1]
     assert request["system_version"] == ["version_4_0"]
     assert request["day"][-1] == "29" and request["timespan"] == ["time_mean"]
+
+
+def test_ensemble_chunks_are_uniform_so_zarr_can_write(local_config, tmp_path):
+    """Control (1 member) and perturbed (10-member chunks) must not reach zarr as-is."""
+    ctrl = make_scalar_step_nc(tmp_path / "c.nc", 24, variable="avg_dis")
+    pert = make_scalar_step_nc(tmp_path / "p.nc", 24, variable="avg_dis", members=range(1, 4))
+    provider = glofas.GloFASForecastProvider(config=local_config)
+    ds = provider.process(
+        [str(make_zip(tmp_path / "a.zip", ctrl)), str(make_zip(tmp_path / "b.zip", pert))],
+        pd.Timestamp("2026-12-01"),
+        temp_dir=tmp_path,
+    )
+    assert set(ds["avg_dis"].chunksizes["number"]) == {1}
+    assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
