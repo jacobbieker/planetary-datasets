@@ -7,7 +7,7 @@ Source: JRC Open Data (``jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL``), produ
 the original; ``nlebovits/ghsl`` and ``wfp/jrc-ghsl-pop`` on Source Cooperative mirror GHS-POP
 only, so BUILT is not available as a ready store (full catalogue checked 2026-12-22).
 
-Store ``bkr/urban/ghsl_built_s_<res>m.icechunk`` with ``built_s(epoch, y, x)`` uint16 on the
+Store ``bkr/obs/urban/ghsl_built_s_<res>m.icechunk`` with ``built_s(epoch, y, x)`` uint16 on the
 global Mollweide grid (origin (-18041000, 9000000) m), chunks 1 x 2000 x 2000 (100 m) or
 1 x 1000 x 1000 (1 km); a never-written chunk is 0 (no built-up surface), so the 100 m store
 grows region by region (CONUS, then UK/Europe, then the rest), by tile row/column.
@@ -45,7 +45,7 @@ USER_AGENT = "planetary-datasets (ghsl)"
 
 
 def store_prefix(res: int) -> str:
-    return f"bkr/urban/ghsl_built_s_{res}m.icechunk"
+    return f"bkr/obs/urban/ghsl_built_s_{res}m.icechunk"
 
 
 def zip_url(epoch: int, res: int, row: int | None = None, col: int | None = None) -> str:
