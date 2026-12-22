@@ -377,23 +377,41 @@ def decode_vdm(text: str, stamp: pd.Timestamp, salt: bytes) -> list[dict]:
         return []
     head = re.search(r"VORTEX DATA MESSAGE\s+([A-Z]{2}\d{6})?", text)
     items: dict[str, str] = {}
+    last = ""
     for line in text.splitlines():
         m = _VDM_ITEM.match(line.strip())
         if m and m.group(1) not in items:
-            items[m.group(1)] = m.group(2).strip()
+            last = m.group(1)
+            items[last] = m.group(2).strip()
+        elif last == "B" and line.strip() and not m:  # the position wraps onto a second line
+            items["B"] += " " + line.strip()
+            last = ""
     fix = re.match(r"(\d{2})/(\d{2}):(\d{2}):?(\d{2})?Z?", items.get("A", ""))
     pos = re.match(r"([\d.]+)\s*deg\s*([NS])\s+([\d.]+)\s*deg\s*([EW])", items.get("B", ""))
+    if not pos:
+        old = re.match(
+            r"(\d+)\s*deg\s*(\d+)\s*min\s*([NS])\s+(\d+)\s*deg\s*(\d+)\s*min\s*([EW])",
+            items.get("B", ""),
+        )
+        if old:
+            deg = (
+                int(old.group(1)) + int(old.group(2)) / 60,
+                int(old.group(4)) + int(old.group(5)) / 60,
+            )
+            pos = (repr(deg[0]), old.group(3), repr(deg[1]), old.group(6))
+    else:
+        pos = pos.groups()
     if not fix or not pos:
         return []
     day = int(fix.group(1))
     when = _date_near(day, stamp) + pd.Timedelta(
         hours=int(fix.group(2)), minutes=int(fix.group(3)), seconds=int(fix.group(4) or 0)
     )
-    lat = float(pos.group(1)) * (-1 if pos.group(2) == "S" else 1)
-    lon = float(pos.group(3)) * (-1 if pos.group(4) == "W" else 1)
+    lat = float(pos[0]) * (-1 if pos[1] == "S" else 1)
+    lon = float(pos[2]) * (-1 if pos[3] == "W" else 1)
     level = re.match(r"(\d+)\s*mb\s+(\d+)\s*m", items.get("C", ""))
-    slp = re.search(r"(\d{3,4})\s*mb", items.get("D", ""))
-    new = "O" in items and "L" in items  # items L-O exist from the June 2018 format
+    new = bool(_VDM_POS.search(items.get("O", "")))  # item O is a bearing/range from June 2018
+    slp = re.search(r"(\d{3,4})\s*mb", items.get("D" if new else "H", ""))
     row = {
         "time": when,
         "latitude": lat,
@@ -401,7 +419,7 @@ def decode_vdm(text: str, stamp: pd.Timestamp, salt: bytes) -> list[dict]:
         "standard_level": int(level.group(1)) * HPA if level else np.nan,
         "minimum_height": float(level.group(2)) if level else np.nan,
         "minimum_sea_level_pressure": int(slp.group(1)) * HPA if slp else np.nan,
-        "slp_extrapolated": "EXTRAP" in items.get("D", "").upper(),
+        "slp_extrapolated": "EXTRAP" in items.get("D" if new else "H", "").upper(),
         "storm_id": (head.group(1) if head and head.group(1) else ""),
         "format_2018": new,
         "aircraft_hash": "",
@@ -426,16 +444,23 @@ def decode_vdm(text: str, stamp: pd.Timestamp, salt: bytes) -> list[dict]:
                 row[f"{key}_bearing"], row[f"{key}_range"] = _vdm_bearing_range(
                     items.get(follow, "")
                 )
-    t_out, h_out = _vdm_temp_height(items.get("P", "")) if new else (np.nan, np.nan)
-    t_in, h_in = _vdm_temp_height(items.get("Q", "")) if new else (np.nan, np.nan)
+    outside, inside = ("P", "Q") if new else ("I", "J")
+    t_out, h_out = _vdm_temp_height(items.get(outside, ""))
+    t_in, h_in = _vdm_temp_height(items.get(inside, ""))
+    if not new:
+        sonde = re.search(r"DROPSONDE SFC WIND\s+(\d+)\s*/\s*(\d+)\s*KT", text)
+        if sonde:
+            row["dropsonde_surface_wind_direction"] = float(sonde.group(1))
+            row["dropsonde_surface_wind_speed"] = int(sonde.group(2)) * KNOT
     row.update(
         flight_level_temperature_outside_eye=t_out,
         flight_level_pressure_altitude_outside_eye=h_out,
         flight_level_temperature_inside_eye=t_in,
         flight_level_pressure_altitude_inside_eye=h_in,
     )
-    remark = re.match(r"([A-Z0-9]{3,6})\s", items.get("U", items.get("T", "")) + " ")
-    if remark and "U" in items:
+    key = "U" if new else "P"
+    remark = re.match(r"([A-Z0-9]{3,6})\s", items.get(key, "") + " ")
+    if remark and key in items:
         row["aircraft_hash"] = hash_aircraft_id(remark.group(1), salt)
     return [row]
 

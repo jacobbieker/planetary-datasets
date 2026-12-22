@@ -104,6 +104,46 @@ def test_vdm_decodes_current_layout():
     assert row["format_2018"] and "AF306" not in str(row.values())
 
 
+OLD_VDM = """
+000
+URNT12 KBIX 100047
+VORTEX DATA MESSAGE   AL012015
+A. 09/23:51:10Z
+B. 33 deg 01 min N
+  078 deg 13 min W
+C. 850 mb 1412 m
+D. 47 kt
+E. 218 deg 32 nm
+F. 314 deg 46 kt
+G. 219 deg 33 nm
+H. 1001 mb
+I. 12 C / 1524 m
+J. 16 C / 1525 m
+K. NA / NA
+L. NA
+M. NA
+N. 12345 / 8
+O. 0.02 / 5 nm
+P. AF308 0601A ANA                OB 04
+CNTR DROPSONDE SFC WIND 330 / 06 KT
+;
+"""
+
+
+def test_vdm_pre_2018_layout():
+    (row,) = nr.decode_vdm(OLD_VDM, pd.Timestamp("2015-05-10 00:47"), SALT)
+    assert row["time"] == pd.Timestamp("2015-05-09 23:51:10")
+    assert row["latitude"] == pytest.approx(33 + 1 / 60) and row["longitude"] == pytest.approx(
+        -(78 + 13 / 60)
+    )
+    assert row["minimum_sea_level_pressure"] == pytest.approx(100100.0)
+    assert not row["format_2018"] and row["dropsonde_surface_wind_speed"] == pytest.approx(
+        6 * nr.KNOT
+    )
+    assert row["flight_level_temperature_inside_eye"] == pytest.approx(273.15 + 16)
+    assert row["aircraft_hash"] and "AF308" not in str(row.values())
+
+
 def test_vdm_month_boundary():
     text = VDM.replace("20/04:56:10Z", "30/23:56:10Z")
     (row,) = nr.decode_vdm(text, pd.Timestamp("2024-07-01 00:04"), SALT)
