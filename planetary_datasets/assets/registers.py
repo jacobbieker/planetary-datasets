@@ -26,20 +26,20 @@ import pandas as pd
 from planetary_datasets.assets.gridding import standardise
 
 STORES = {
-    "eia860": "bkr/energy/eia860.icechunk",
-    "uswtdb": "bkr/energy/uswtdb.icechunk",
-    "uspvdb": "bkr/energy/uspvdb.icechunk",
-    "mastr_wind": "bkr/energy/mastr_wind.icechunk",
-    "mastr_solar": "bkr/energy/mastr_solar.icechunk",
-    "mastr_storage": "bkr/energy/mastr_storage.icechunk",
-    "uk_repd": "bkr/energy/uk_repd.icechunk",
-    "dk_ens_wind": "bkr/energy/dk_ens_wind.icechunk",
-    "uk_pv_geo": "bkr/energy/uk_pv_geo.icechunk",
+    "eia860": "bkr/obs/energy/eia860.icechunk",
+    "uswtdb": "bkr/obs/energy/uswtdb.icechunk",
+    "uspvdb": "bkr/obs/energy/uspvdb.icechunk",
+    "mastr_wind": "bkr/obs/energy/mastr_wind.icechunk",
+    "mastr_solar": "bkr/obs/energy/mastr_solar.icechunk",
+    "mastr_storage": "bkr/obs/energy/mastr_storage.icechunk",
+    "uk_repd": "bkr/obs/energy/uk_repd.icechunk",
+    "dk_ens_wind": "bkr/obs/energy/dk_ens_wind.icechunk",
+    "uk_pv_geo": "bkr/obs/energy/uk_pv_geo.icechunk",
 }
 ARCHIVES = {
-    "global_renewables_watch": "bkr/energy/global_renewables_watch",
-    "kruitwagen_pv": "bkr/energy/kruitwagen_pv",
-    "osm_power_features": "bkr/energy/osm_power_features",
+    "global_renewables_watch": "bkr/obs/energy/global_renewables_watch",
+    "kruitwagen_pv": "bkr/obs/energy/kruitwagen_pv",
+    "osm_power_features": "bkr/obs/energy/osm_power_features",
 }
 ODBL = ("uk_pv_geo", "osm_power_features")
 DEFAULT_SOURCES = (
@@ -103,7 +103,7 @@ def _str(col: pd.Series) -> pd.Series:
 
 
 def normalise_eia860(raw: pd.DataFrame, solar_dc: bool = False) -> pd.DataFrame:
-    """EIA-860/860M generators (``bkr/energy/eia860``), grouped by plant and technology.
+    """EIA-860/860M generators (``bkr/obs/energy/eia860``), grouped by plant and technology.
 
     Args:
         raw: Store table (``time``/``snapshot_date`` = snapshot month).
@@ -144,7 +144,7 @@ def normalise_eia860(raw: pd.DataFrame, solar_dc: bool = False) -> pd.DataFrame:
 
 
 def normalise_uswtdb(raw: pd.DataFrame) -> pd.DataFrame:
-    """USWTDB turbines (``bkr/energy/uswtdb``), grouped to projects (EIA plant id when known)."""
+    """USWTDB turbines (``bkr/obs/energy/uswtdb``), grouped to projects (EIA plant id when known)."""
     plant = raw["eia_id"].map(lambda v: "" if pd.isna(v) or v < 0 else f"eia:{int(v)}")
     proj = raw["usgs_pr_id"].map(lambda v: "" if pd.isna(v) else f"uswtdb:{int(v)}")
     out = pd.DataFrame(
@@ -181,7 +181,7 @@ def _tracking(axis: pd.Series) -> pd.Series:
 
 
 def normalise_uspvdb(raw: pd.DataFrame, dc: bool = False) -> pd.DataFrame:
-    """USPVDB facilities (``bkr/energy/uspvdb``): AC (``dc=True``: DC) capacity, tilt, azimuth."""
+    """USPVDB facilities (``bkr/obs/energy/uspvdb``): AC (``dc=True``: DC) capacity, tilt, azimuth."""
     plant = raw["eia_id"].map(lambda v: "" if pd.isna(v) or v < 0 else f"eia:{int(v)}")
     out = pd.DataFrame(
         {
@@ -255,7 +255,7 @@ def _mastr_common(raw: pd.DataFrame, source: str, tech: str) -> pd.DataFrame:
 
 
 def normalise_mastr_wind(raw: pd.DataFrame) -> pd.DataFrame:
-    """MaStR wind units (``bkr/energy/mastr_wind``)."""
+    """MaStR wind units (``bkr/obs/energy/mastr_wind``)."""
     out, dropped, mask = _mastr_common(raw, "mastr_wind", "wind")
     raw = raw[mask]
     out["subtype"] = np.where(
@@ -267,7 +267,7 @@ def normalise_mastr_wind(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def normalise_mastr_solar(raw: pd.DataFrame) -> pd.DataFrame:
-    """MaStR PV units (``bkr/energy/mastr_solar``); tilt/azimuth from the orientation classes."""
+    """MaStR PV units (``bkr/obs/energy/mastr_solar``); tilt/azimuth from the orientation classes."""
     out, dropped, mask = _mastr_common(raw, "mastr_solar", "solar")
     raw = raw[mask]
     orient = _str(raw["main_orientation"]).str.lower()
@@ -281,14 +281,14 @@ def normalise_mastr_solar(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def normalise_mastr_storage(raw: pd.DataFrame) -> pd.DataFrame:
-    """MaStR storage units (``bkr/energy/mastr_storage``); capacity is the power in MW."""
+    """MaStR storage units (``bkr/obs/energy/mastr_storage``); capacity is the power in MW."""
     out, dropped, mask = _mastr_common(raw, "mastr_storage", "storage")
     out["subtype"] = _str(raw[mask]["battery_technology"])
     return _finish(out, "mastr_storage", dropped)
 
 
 def normalise_uk_repd(raw: pd.DataFrame) -> pd.DataFrame:
-    """REPD projects (``bkr/energy/uk_repd``): operational ones, from the ``operational`` date."""
+    """REPD projects (``bkr/obs/energy/uk_repd``): operational ones, from the ``operational`` date."""
     status = _str(raw["status"]).str.lower()
     retired = status.str.contains("decommission|abandon")
     operating = status.str.contains("operational") & ~retired
@@ -313,7 +313,7 @@ def normalise_uk_repd(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def normalise_dk_ens_wind(raw: pd.DataFrame) -> pd.DataFrame:
-    """Danish Energy Agency turbines (``bkr/energy/dk_ens_wind``), connection to de-registration."""
+    """Danish Energy Agency turbines (``bkr/obs/energy/dk_ens_wind``), connection to de-registration."""
     out = pd.DataFrame(
         {
             "source_id": _str(raw["gsrn"]),
