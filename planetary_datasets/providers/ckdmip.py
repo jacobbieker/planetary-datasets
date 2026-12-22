@@ -95,7 +95,7 @@ class CkdmipProvider(BaseProvider):
 
     name = "ckdmip"
     append_dim = "column"
-    store_prefix = "bkr/radiation/ckdmip.icechunk"
+    store_prefix = "bkr/obs/radiation/ckdmip.icechunk"
     guard_memory = False
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
