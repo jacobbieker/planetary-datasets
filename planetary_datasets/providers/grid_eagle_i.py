@@ -161,7 +161,7 @@ class EagleIOutagesProvider(NaiveUTCPartitions, BaseProvider):
 
     name = "grid-eagle-i"
     append_dim = "time"
-    store_prefix = "bkr/grid/eagle_i.icechunk"
+    store_prefix = "bkr/obs/grid/eagle_i.icechunk"
     names_in_writer = True
     guard_memory = True
     alignment_coords = ("county",)
