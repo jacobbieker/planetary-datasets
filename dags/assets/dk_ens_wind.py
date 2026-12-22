@@ -1,4 +1,4 @@
-"""Dagster asset for the Danish Energy Agency wind turbine register (``bkr/energy/dk_ens_wind.icechunk``).
+"""Dagster asset for the Danish Energy Agency wind turbine register (``bkr/obs/energy/dk_ens_wind.icechunk``).
 
 Tagged ``manual`` (no schedule): the page states no licence, so this is a research opt-in.
 Monthly partitions from 2026-11 (the first stored release); a month that is not the current

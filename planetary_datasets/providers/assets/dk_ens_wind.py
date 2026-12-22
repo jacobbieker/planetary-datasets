@@ -1,6 +1,6 @@
 """Danish Energy Agency (Energistyrelsen) wind turbine master data register, dated snapshots.
 
-Store ``bkr/energy/dk_ens_wind.icechunk``: one row per grid-connected turbine in Denmark since
+Store ``bkr/obs/energy/dk_ens_wind.icechunk``: one row per grid-connected turbine in Denmark since
 1977 (GSRN id, park id, grid-connection and de-registration dates, capacity kW, rotor diameter,
 hub height, make/type, land or sea, municipality, UTM position). Each release is appended as one
 ``snapshot_date`` slice (the release's "ultimo" month end). ``register_part`` is ``current``
@@ -156,7 +156,7 @@ class DKENSWindProvider(RegisterProvider):
     """ENS wind register appended as a ``snapshot_date`` slice; partition = ultimo month."""
 
     name = "dk-ens-wind"
-    store_prefix = "bkr/energy/dk_ens_wind.icechunk"
+    store_prefix = "bkr/obs/energy/dk_ens_wind.icechunk"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the Vinddata and Historiske vinddata workbooks when the current release is
