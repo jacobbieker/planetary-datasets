@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 import zipfile
 
 import requests
@@ -24,8 +25,15 @@ class HttpRangeFile(io.RawIOBase):
             total=6, backoff_factor=2, status_forcelist=[500, 502, 503, 504], allowed_methods=None
         )
         self.session.mount("https://", HTTPAdapter(max_retries=retry))
-        head = self.session.head(url, allow_redirects=True, timeout=60)
-        head.raise_for_status()
+        for attempt in range(8):
+            try:
+                head = self.session.head(url, allow_redirects=True, timeout=60)
+                head.raise_for_status()
+                break
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 7:
+                    raise
+                time.sleep(2**attempt)
         self.size = int(head.headers["Content-Length"])
         self.pos = 0
 
@@ -47,12 +55,24 @@ class HttpRangeFile(io.RawIOBase):
             n = self.size - self.pos
         if n <= 0:
             return b""
-        r = self.session.get(
-            self.url, headers={"Range": f"bytes={self.pos}-{self.pos + n - 1}"}, timeout=300
-        )
-        r.raise_for_status()
+        r = self._get(self.pos, n)
         self.pos += len(r.content)
         return r.content
+
+    def _get(self, start: int, n: int) -> requests.Response:
+        """One range request, retried on dropped connections (the servers reset idle ones)."""
+        for attempt in range(8):
+            try:
+                r = self.session.get(
+                    self.url, headers={"Range": f"bytes={start}-{start + n - 1}"}, timeout=300
+                )
+                r.raise_for_status()
+                return r
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 7:
+                    raise
+                time.sleep(2**attempt)
+        raise RuntimeError("unreachable")
 
     def readinto(self, buffer) -> int:
         data = self.read(len(buffer))
