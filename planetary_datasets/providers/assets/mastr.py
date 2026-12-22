@@ -63,6 +63,8 @@ ATTRS = {
     "boolean_fields": "int64: 1 yes, 0 no, -1 unknown",
 }
 
+NS_MIN = pd.Timestamp("1700-01-01")
+NS_MAX = pd.Timestamp("2200-01-01")
 # column kinds: t text, c code (Katalogwerte), n number, d date, dt datetime, b boolean
 COMMON = {
     "EinheitMastrNummer": ("mastr_id", "t"),
@@ -195,7 +197,9 @@ def _convert(raw: pd.Series, kind: str, catalog: dict[str, str]) -> pd.Series:
         return pd.to_numeric(raw, errors="coerce").astype("float64")
     if kind in ("d", "dt"):
         width = 10 if kind == "d" else 19
-        return pd.to_datetime(raw.str.slice(0, width), errors="coerce", format="ISO8601")
+        parsed = pd.to_datetime(raw.str.slice(0, width), errors="coerce", format="ISO8601")
+        # Placeholder dates (e.g. year 9999) overflow datetime64[ns]: treat as missing.
+        return parsed.where(parsed.between(NS_MIN, NS_MAX)).astype("datetime64[ns]")
     if kind == "b":
         return raw.map({"1": 1, "0": 0, "true": 1, "false": 0}).fillna(-1).astype("int64")
     if kind == "c":

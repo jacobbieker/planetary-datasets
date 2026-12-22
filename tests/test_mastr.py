@@ -106,3 +106,11 @@ def test_storage_capacity_join(local_config, export, monkeypatch):
         out["usable_capacity_kwh"].iloc[1]
     )
     assert out["technology"].tolist() == ["Batterie", "Batterie"]
+
+
+def test_placeholder_dates_become_missing():
+    raw = pd.Series(["2017-09-01", "9999-12-31", None, "1900-01-01T00:00:00"], dtype=object)
+    out = mastr._convert(raw, "d", {})
+    assert out.dtype == "datetime64[ns]"
+    assert out.iloc[0] == pd.Timestamp("2017-09-01") and out.iloc[3] == pd.Timestamp("1900-01-01")
+    assert out.iloc[[1, 2]].isna().all()
