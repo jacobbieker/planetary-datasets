@@ -379,7 +379,18 @@ class CorraProvider(BaseProvider):
 
         dim = "along_track" if "along_track" in granules[0].dims else "time"
         ds = xr.concat(granules, dim=dim, coords="minimal", compat="override")
-        return swath_to_time_series(ds, day=it)
+        ds = swath_to_time_series(ds, day=it)
+        ds.attrs.update(
+            {
+                "title": self.__doc__.strip().splitlines()[0],
+                "source": f"NASA GES DISC {self.gesdisc_collection}",
+                "source_url": f"{gpm_hdf5.GESDISC_ROOT}/{self.gesdisc_collection}/",
+                "license": "NASA Earth science data: open access, no restrictions on use or redistribution",
+                "attribution": "NASA GES DISC / NASA PPS GPM and TRMM missions; cite the product DOI",
+                "variable_subset": ", ".join(self.hdf5_variables) or "all",
+            }
+        )
+        return ds
 
 
 def swath_to_time_series(ds: xr.Dataset, day: pd.Timestamp | None = None) -> xr.Dataset:
