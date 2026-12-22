@@ -33,3 +33,4 @@ loguru
 requests
 python-dotenv
 pymetdecoder>=0.2.2
+openpyxl

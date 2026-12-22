@@ -89,6 +89,7 @@ metview = ">=5.26.2,<6"
 
 pytest = ">=8.0,<9"
 python-dotenv = ">=1.0,<2"
+openpyxl = ">=3.1.5,<4"
 loguru = ">=0.7,<1"
 obstore = ">=0.11,<1"
 copernicusmarine = ">=2.4.1,<3"
