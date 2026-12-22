@@ -6,7 +6,7 @@
   Data API, one hour per partition. The API keeps 30 days, so the partitions start 30
   days before the asset was added and an hour not ingested within 30 days is lost.
 
-Flight ids and registrations are hashed at ingest under ``AIRCRAFT_ID_SALT``, which has to
+Flight ids and registrations are hashed at ingest under ``PIREP_ID_SALT``, which has to
 be set (to the same value) on every host that runs ``awc_aircraft_reports``. See
 :mod:`planetary_datasets.providers.observations.pireps`.
 """

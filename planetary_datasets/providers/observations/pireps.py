@@ -22,7 +22,7 @@ Two point stores, both one row per report along a ragged ``time`` dimension:
 Aircraft identity
     PIREPs name the aircraft type only. AIREPs name the flight (``XXX01A``) and usually
     the registration. Neither is stored: both are replaced by a salted one-way hash
-    (:mod:`planetary_datasets.common.aircraft_ids`, ``AIRCRAFT_ID_SALT``) in
+    (:mod:`planetary_datasets.common.aircraft_ids`, ``PIREP_ID_SALT``) in
     ``flight_id_hash`` and ``tail_hash``, and the AIREP text, which carries both, is not
     kept. PIREP text is kept without its free-text remarks (``/RM`` onwards), the one
     group a callsign could appear in; ``has_remarks`` records that there were some.
@@ -50,7 +50,7 @@ import requests
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.aircraft_ids import aircraft_id_salt, hash_aircraft_ids
+from planetary_datasets.common.aircraft_ids import hash_aircraft_ids, pirep_id_salt
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     clip_to_window,
@@ -469,7 +469,7 @@ class AWCAircraftReportProvider(PointObservationProvider):
         """Merge the window JSON files, deduplicate, hash identifiers, clip to the hour."""
         import json
 
-        salt = aircraft_id_salt(self.config)
+        salt = pirep_id_salt(self.config)
         found: dict[tuple, dict] = {}
         for path in input_files:
             for report in json.loads(pathlib.Path(path).read_text()) or []:

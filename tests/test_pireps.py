@@ -100,6 +100,23 @@ def test_salt_is_required(local_config):
         aircraft_ids.aircraft_id_salt()
 
 
+def test_awc_needs_its_own_salt(local_config, tmp_path, monkeypatch):
+    """AWC hashing reads PIREP_ID_SALT only; AIRCRAFT_ID_SALT alone is refused."""
+    from planetary_datasets import config as config_module
+
+    monkeypatch.setenv("AIRCRAFT_ID_SALT", "other-family-salt")
+    config_module.reset_config_cache()
+    path = tmp_path / "w.json"
+    path.write_text(json.dumps([AIREP]))
+    with pytest.raises(MissingCredential, match="PIREP_ID_SALT"):
+        pireps.AWCAircraftReportProvider().process([str(path)], pd.Timestamp("2026-12-20T12:00"))
+    monkeypatch.setenv("PIREP_ID_SALT", "pirep-salt")
+    config_module.reset_config_cache()
+    ds = pireps.AWCAircraftReportProvider().process([str(path)], pd.Timestamp("2026-12-20T12:00"))
+    assert ds["flight_id_hash"].values[0] == aircraft_ids.hash_aircraft_id("XXX01A", b"pirep-salt")
+    assert ds["flight_id_hash"].values[0] != aircraft_ids.hash_aircraft_id("XXX01A", b"other-family-salt")
+
+
 def test_iem_month_round_trip(local_config, tmp_path):
     path = tmp_path / "in.csv"
     path.write_text(IEM_CSV)
@@ -125,7 +142,7 @@ def test_iem_no_results_is_empty(tmp_path):
 
 
 def test_awc_hashes_identifiers_and_drops_airep_text(local_config, tmp_path, monkeypatch):
-    monkeypatch.setenv("AIRCRAFT_ID_SALT", "test-salt")
+    monkeypatch.setenv("PIREP_ID_SALT", "test-salt")
     from planetary_datasets import config as config_module
 
     config_module.reset_config_cache()
