@@ -41,6 +41,9 @@ from __future__ import annotations
 
 from typing import Dict, Tuple
 
+import pandas as pd
+import xarray as xr
+
 from planetary_datasets.providers.polar._jpss import (
     nde_granule_end,
     nde_granule_key,
@@ -91,6 +94,9 @@ class JpssViirsJrrProvider(JpssNdeL2Provider):
     keepbits_exact = ("latitude", "longitude")
     coarse_keepbits = 8
     coarse_fields = ("Prob", "Uncert", "Error", "Cost", "SC_Cld", "Conv_Cld")
+    #: Width of one fetch-process-write step within the hour. A granule is ~0.7 GB while it
+    #: is processed, and an hour of three spacecraft holds ~126 of them.
+    sub_window = pd.Timedelta(6, "min")
     #: Granules per chunk of the per-granule time, platform and statistic fields.
     index_chunk = 256
     #: Source variables left out: packed duplicates and the RTM cube and statistics.
@@ -114,6 +120,60 @@ class JpssViirsJrrProvider(JpssNdeL2Provider):
             if code in codes:
                 return satellite
         raise ValueError(f"unknown JPSS spacecraft code {code!r} in {filename}")
+
+    def run_partition(self, it: pd.Timestamp, check_present: bool = True) -> bool:
+        """Run the hour in :attr:`sub_window` steps, so only a few granules are in memory.
+
+        Each step is fetched, processed and committed on its own; a step whose granules
+        are already stored is skipped, so an interrupted hour resumes where it stopped.
+        Returns True if any step wrote.
+        """
+        if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
+            return False
+        hour = pd.Timestamp(it)
+        wrote = False
+        self.window = self.sub_window
+        try:
+            for k in range(int(pd.Timedelta(1, "h") / self.sub_window)):
+                wrote |= super().run_partition(hour + k * self.sub_window, check_present=True)
+        finally:
+            self.window = pd.Timedelta(1, "h")
+        return wrote
+
+    def read_granule(self, path: str) -> xr.Dataset:
+        """Load a granule with its integer fields left as integers.
+
+        Decoding a flag field with a fill value turns ``int8`` into ``float32``, four times
+        the memory, and the 3-D flag stacks (up to 14 layers) made an hour of three
+        spacecraft over 80 GB. The integers stay raw here, the fill value moves to the
+        variable's encoding so :func:`~planetary_datasets.providers.polar.jpss_atms_l2.source_packing`
+        still sees it, and floats are decoded as usual.
+        """
+        with xr.open_dataset(
+            path,
+            mask_and_scale=False,
+            decode_times=False,
+            decode_timedelta=False,
+            drop_variables=self.drop_variables,
+        ) as src:
+            ds = src.load()
+        variables = {}
+        for name, var in ds.variables.items():
+            fill = var.attrs.get("_FillValue")
+            if (
+                var.dtype.kind in "iu"
+                and fill is not None
+                and not {"scale_factor", "add_offset"} & set(var.attrs)
+            ):
+                attrs = {k: v for k, v in var.attrs.items() if k != "_FillValue"}
+                raw = xr.Variable(var.dims, var.values, attrs)
+                raw.encoding = {"dtype": var.dtype, "_FillValue": fill}
+                variables[str(name)] = raw
+            else:
+                variables[str(name)] = xr.conventions.decode_cf_variable(
+                    str(name), var, decode_times=False, decode_timedelta=False
+                )
+        return xr.Dataset(variables, attrs=ds.attrs)
 
     def keepbits_for(self, variable: str) -> int | None:
         """:attr:`keepbits`, or :attr:`coarse_keepbits` for probabilities and errors."""

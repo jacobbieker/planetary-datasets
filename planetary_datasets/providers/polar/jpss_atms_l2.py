@@ -218,6 +218,13 @@ class JpssNdeL2Provider(JpssProductProvider):
 
     # ------------------------------------------------------------------ process
 
+    def read_granule(self, path: str) -> xr.Dataset:
+        """One granule's file, loaded and decoded, without :attr:`drop_variables`."""
+        with xr.open_dataset(
+            path, decode_times=False, decode_timedelta=False, drop_variables=self.drop_variables
+        ) as src:
+            return src.load()
+
     def process_granule(self, path: str) -> xr.Dataset | None:
         """Read one granule into a one-granule dataset, or None if it is oversized.
 
@@ -225,10 +232,7 @@ class JpssNdeL2Provider(JpssProductProvider):
         granule's id, for :meth:`process` to check against the group's.
         """
         name = pathlib.Path(path).name
-        with xr.open_dataset(
-            path, decode_times=False, decode_timedelta=False, drop_variables=self.drop_variables
-        ) as src:
-            ds = src.load()
+        ds = self.read_granule(path)
 
         ds = ds.drop_vars([v for v in ds.data_vars if ds[v].ndim == 0])
         static = [v for v in STATIC_COORDS if v in ds.data_vars]
