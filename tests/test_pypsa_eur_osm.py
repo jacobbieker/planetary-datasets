@@ -69,3 +69,32 @@ def test_archive_pypsa_writes_licence(local_config, monkeypatch):
     assert "Open Database License" in (root / "LICENSE-ODbL.txt").read_text()
     with pytest.raises(FileExistsError):
         p.archive_pypsa(local_config)
+
+
+def test_oep_rows_pages_tied_ids_without_loss(monkeypatch):
+    rows = [{"version": f"v{v}", "subst_id": i} for v in range(3) for i in range(5)]
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+
+    def get(self, url, params, timeout):
+        order = params["orderby"]
+        assert order == ["version", "subst_id"]
+        ordered = sorted(rows, key=lambda r: tuple(r[k] for k in order))
+        return Resp(ordered[params["offset"] : params["offset"] + params["limit"]])
+
+    import requests
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    got = list(p.oep_rows("ego_dp_ehv_substation", page=4))
+    assert len(got) == len(rows)
+    assert {(r["version"], r["subst_id"]) for r in got} == {
+        (r["version"], r["subst_id"]) for r in rows
+    }

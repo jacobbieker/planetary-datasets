@@ -147,29 +147,29 @@ def archive_pypsa(config=None, record: str | None = None) -> list[str]:
 
 
 def oep_rows(table: str, page: int = 2000) -> Iterable[dict]:
-    """All rows of an OEP ``grid`` table, paged and de-duplicated (no stable server order)."""
+    """All rows of an OEP ``grid`` table, paged in a total order.
+
+    ``subst_id`` repeats across table versions, so ordering by it alone let tied rows swap
+    between offset pages (2 rows lost per table). Rows are ordered by ``(version, <id>)``,
+    which is unique, and every row is yielded as served.
+    """
     import requests
 
     order = "mvlv_subst_id" if table.endswith("mvlv_substation") else "subst_id"
     s = requests.Session()
     s.headers["User-Agent"] = UA
-    seen: set[str] = set()
     off = 0
     while True:
         r = s.get(
             f"{OEP_API}{table}/rows/",
-            params={"limit": page, "offset": off, "orderby": order},
+            params={"limit": page, "offset": off, "orderby": ["version", order]},
             timeout=120,
         )
         r.raise_for_status()
         rows = r.json()
         if not rows:
             return
-        for row in rows:
-            key = json.dumps(row, sort_keys=True)
-            if key not in seen:
-                seen.add(key)
-                yield row
+        yield from rows
         off += page
 
 
