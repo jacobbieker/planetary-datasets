@@ -204,6 +204,8 @@ class CalipsoL2Provider(PointObservationProvider):
     store_prefix = "bkr/polar/calipso_l2_vfm.icechunk"
     partition_freq = "D"
     clevel = 3
+    #: Profiles per chunk (5515 flags each, so a VFM chunk is 45 MB).
+    chunk_rows = 4096
     short_name = "CAL_LID_L2_VFM-Standard-V4-51"
     version = "V4-51"
     doi = "10.5067/CALIOP/CALIPSO/CAL_LID_L2_VFM-Standard-V4-51"
@@ -234,7 +236,7 @@ class CalipsoL2Provider(PointObservationProvider):
         parts = (in_window(self.reader(pathlib.Path(p)), start, end) for p in input_files)
         ds = combine(list(parts))
         ds.attrs.update(ATTRS, doi=self.doi, title=self.short_name)
-        return ds.chunk({"time": min(20_000, max(1, ds.sizes["time"]))})
+        return ds.chunk({"time": min(self.chunk_rows, max(1, ds.sizes["time"]))})
 
 
 class CalipsoClayProvider(CalipsoL2Provider):
@@ -245,6 +247,7 @@ class CalipsoClayProvider(CalipsoL2Provider):
     short_name = "CAL_LID_L2_05kmCLay-Standard-V4-51"
     doi = "10.5067/CALIOP/CALIPSO/CAL_LID_L2_05kmCLay-Standard-V4-51"
     reader = staticmethod(read_clay)
+    chunk_rows = 20_000
 
 
 def main(argv: Sequence[str] | None = None) -> None:
