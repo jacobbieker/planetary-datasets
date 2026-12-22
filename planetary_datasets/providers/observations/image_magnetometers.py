@@ -155,8 +155,12 @@ class ImageMagnetometerProvider(StationObservationProvider):
                     DOWNLOAD_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=300
                 )
                 response.raise_for_status()
+                # A busy server sometimes answers 200 with an empty or error body; a real
+                # answer always starts with the column header.
+                if not response.text.startswith("YYYY"):
+                    raise ValueError(f"unexpected response {response.text[:80]!r}")
                 return response.text
-            except requests.RequestException as exc:
+            except (requests.RequestException, ValueError) as exc:
                 last = exc
                 time.sleep(5 * attempt)
         raise RuntimeError(f"IMAGE {start:%Y-%m-%d}: 4 attempts failed ({last})")
