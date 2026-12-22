@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import pathlib
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import List
 
 import numpy as np
@@ -85,15 +86,18 @@ class SSMISCSUProvider(BaseProvider):
             return []
         if temp_dir is None:
             raise ValueError("fetch needs a temp_dir")
-        sess = requests.Session()
-        sess.headers["User-Agent"] = USER_AGENT
-        paths = []
-        for platform in PLATFORMS:
+
+        def get(platform: str) -> str | None:
+            sess = requests.Session()
+            sess.headers["User-Agent"] = USER_AGENT
             for url in file_urls(it, platform):
                 dest = pathlib.Path(temp_dir) / f"{platform}_{url.rsplit('/', 1)[-1]}"
                 if self._get(sess, url, dest):
-                    paths.append(str(dest))
-                    break
+                    return str(dest)
+            return None
+
+        with ThreadPoolExecutor(max_workers=len(PLATFORMS)) as pool:
+            paths = [p for p in pool.map(get, PLATFORMS) if p is not None]
         logger.info(f"{self.name}: {len(paths)} satellite file(s) for {it:%Y-%m-%d}")
         return paths
 
