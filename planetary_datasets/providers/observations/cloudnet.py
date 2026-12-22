@@ -231,6 +231,7 @@ def month_table(rows: List[dict]) -> xr.Dataset:
         source_url="https://cloudnet.fmi.fi",
         license=LICENSE,
         license_url=LICENSE_URL,
+        license_source="https://docs.cloudnet.fmi.fi/ (License section), accessed 2026-12-22",
         attribution=(
             "Cloudnet data from the ACTRIS Cloud Remote Sensing Unit (CLU), CC BY 4.0; "
             "cite the file PIDs in file_pid."
