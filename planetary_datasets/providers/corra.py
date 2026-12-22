@@ -169,9 +169,6 @@ class CorraProvider(BaseProvider):
     #: Variables (group-relative HDF5 paths) the direct reader stores. None reads nothing
     #: extra, so every subclass sets it.
     hdf5_variables: tuple[str, ...] = ()
-    #: Mantissa bits kept for floats; coordinates stay exact.
-    keepbits = 12
-    keepbits_exact = ("lat", "lon")
 
     append_dim = "time"
     partition_freq = "D"

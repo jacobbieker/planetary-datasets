@@ -33,7 +33,7 @@ def write_granule(path, group, start, n=40, nrange=6, with_fill=True):
         if with_fill:
             rate[0, 0] = -9999.9
         g.create_dataset("estimSurfPrecipTotRate", data=rate)
-        g.create_dataset("precipTotRate", data=np.ones((n, 49, nrange), dtype="float32"))
+        g.create_dataset("precipTotRate", data=np.full((n, 49, nrange), 1 / 3, dtype="float32"))
         g.create_dataset("Input/surfaceType", data=np.full((n, 49), 2, dtype="int32"))
     return str(path)
 
@@ -77,7 +77,9 @@ def test_direct_reader_appends_days_across_chunk_boundaries(local_config):
     stored = read_store(provider)
     assert stored.sizes["time"] == 3 * 77
     assert stored.precipTotRate.shape[1:] == (49, 6)
-    assert float(stored.precipTotRate.isel(time=-1).max()) == pytest.approx(1.0, rel=1e-2)
+    # floats are stored exactly: no bit-rounding
+    assert np.all(stored.precipTotRate.values == np.float32(1 / 3))
+    assert stored.lat.dtype == np.float32 and np.all(stored.lat.values == np.float32(10.0))
     assert provider.run_partition(pd.Timestamp("2026-01-01")) is False
 
 
