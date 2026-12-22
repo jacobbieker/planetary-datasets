@@ -91,16 +91,34 @@ def read_pass(path: pathlib.Path) -> xr.Dataset:
 def combine_passes(parts: Sequence[xr.Dataset]) -> xr.Dataset:
     """Passes in time order, a line two files both hold kept once.
 
-    Concatenated files that are already in strict time order are not copied again.
+    Built one variable at a time, each pass's array released as it is joined, so the peak is
+    about one day plus one variable rather than two copies of the day.
     """
-    ds = xr.concat(list(parts), dim="time")
-    times = ds["time"].values
+    parts = [p for p in parts if p.sizes.get("time", 0)]
+    times = np.concatenate([p["time"].values for p in parts])
     if times.size < 2 or (times[1:] > times[:-1]).all():
-        return ds.assign_attrs(ATTRS)
-    order = np.argsort(times, kind="stable")
-    sorted_times = times[order]
-    keep = np.r_[True, sorted_times[1:] != sorted_times[:-1]]
-    return ds.isel(time=order[keep]).assign_attrs(ATTRS)
+        index = None
+    else:
+        order = np.argsort(times, kind="stable")
+        sorted_times = times[order]
+        index = order[np.r_[True, sorted_times[1:] != sorted_times[:-1]]]
+        times = times[index]
+    out = {}
+    for name in [n for n in parts[0].variables if n != "time"]:
+        dims = parts[0][name].dims
+        attrs = parts[0][name].attrs
+        data = np.concatenate([p[name].values for p in parts], axis=0)
+        for p in parts:
+            del p[name]
+        if index is not None:
+            data = data[index]
+        out[name] = (dims, data, attrs)
+    coords = {"time": ("time", times, parts[0]["time"].attrs)}
+    ds = xr.Dataset(
+        {k: v for k, v in out.items() if k not in parts[0].coords},
+        coords={**coords, **{k: v for k, v in out.items() if k in parts[0].coords}},
+    )
+    return ds.assign_attrs(ATTRS)
 
 
 def in_window(ds: xr.Dataset, start, end) -> xr.Dataset:
