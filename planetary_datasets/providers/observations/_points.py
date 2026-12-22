@@ -283,8 +283,11 @@ def append_point_observations(
     ds: xr.Dataset,
     append_dim: str = "time",
     message: str | None = None,
+    clevel: int = 9,
 ) -> bool:
     """Create or append to a point store. Returns True when something was committed.
+
+    ``clevel`` is the zstd level the arrays are created with (kept by later appends).
 
     Unlike the gridded writer this does *not* drop incoming rows whose timestamp is
     already stored; duplicate timestamps are expected and meaningful here. Callers are
@@ -318,7 +321,7 @@ def append_point_observations(
 
     if first_write:
         with quiet_timedelta_decoding():
-            to_icechunk(ds, session, encoding=build_encoding(ds, append_dim=append_dim))
+            to_icechunk(ds, session, encoding=build_encoding(ds, append_dim=append_dim, clevel=clevel))
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
         return True
@@ -422,6 +425,8 @@ class PointObservationProvider(BaseProvider):
 
     #: Pandas offset alias for the span of a single partition.
     partition_freq: str = "h"
+    #: zstd level the store's arrays are created with; lower is much cheaper for dense floats.
+    clevel: int = 9
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The half-open ``[start, end)`` window covered by partition ``it``."""
@@ -449,6 +454,7 @@ class PointObservationProvider(BaseProvider):
             processed,
             append_dim=self.append_dim,
             message=f"{self.name}: {count} observations from {first}",
+            clevel=self.clevel,
         )
 
     def local_dir(self, *parts: str) -> pathlib.Path:
