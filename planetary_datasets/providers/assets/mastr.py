@@ -4,12 +4,12 @@ Three stores of Bundesnetzagentur's "Gesamtdatenexport", one row per unit (Einhe
 per export date along the ragged ``snapshot_date`` dimension (see
 :mod:`planetary_datasets.providers.assets._register`):
 
-* ``bkr/energy/mastr_wind.icechunk``: wind turbines (EinheitenWind): power, rotor diameter,
+* ``bkr/obs/energy/mastr_wind.icechunk``: wind turbines (EinheitenWind): power, rotor diameter,
   hub height, make/type, land or sea, wind park, position, commissioning and shutdown dates.
-* ``bkr/energy/mastr_solar.icechunk``: PV units (EinheitenSolar), rooftop included: power,
+* ``bkr/obs/energy/mastr_solar.icechunk``: PV units (EinheitenSolar), rooftop included: power,
   inverter power, modules, orientation and tilt classes, use area, commissioning dates, municipality
   and postcode, position where the register publishes one.
-* ``bkr/energy/mastr_storage.icechunk``: electricity storage units (EinheitenStromSpeicher),
+* ``bkr/obs/energy/mastr_storage.icechunk``: electricity storage units (EinheitenStromSpeicher),
   with the usable capacity (kWh) joined from AnlagenStromSpeicher.
 
 Snapshots are the quarterly "Stichtag" exports (2023-04-01 onwards, one per partition month) and
@@ -274,7 +274,7 @@ class MaStRWindProvider(MaStRProvider):
     """Wind turbines."""
 
     name = "mastr-wind"
-    store_prefix = "bkr/energy/mastr_wind.icechunk"
+    store_prefix = "bkr/obs/energy/mastr_wind.icechunk"
     unit_table = "EinheitenWind"
     record_tag = "EinheitWind"
     spec = WIND
@@ -285,7 +285,7 @@ class MaStRSolarProvider(MaStRProvider):
     """Photovoltaic units, rooftop included."""
 
     name = "mastr-solar"
-    store_prefix = "bkr/energy/mastr_solar.icechunk"
+    store_prefix = "bkr/obs/energy/mastr_solar.icechunk"
     unit_table = "EinheitenSolar"
     record_tag = "EinheitSolar"
     spec = SOLAR
@@ -296,7 +296,7 @@ class MaStRStorageProvider(MaStRProvider):
     """Electricity storage units with usable capacity joined from the storage systems table."""
 
     name = "mastr-storage"
-    store_prefix = "bkr/energy/mastr_storage.icechunk"
+    store_prefix = "bkr/obs/energy/mastr_storage.icechunk"
     unit_table = "EinheitenStromSpeicher"
     record_tag = "EinheitStromSpeicher"
     spec = STORAGE

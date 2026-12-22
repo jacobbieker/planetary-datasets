@@ -1,4 +1,4 @@
-"""Dagster assets for the Marktstammdatenregister unit registers (``bkr/energy/mastr_*``).
+"""Dagster assets for the Marktstammdatenregister unit registers (``bkr/obs/energy/mastr_*``).
 
 Monthly partitions from 2023-04 (first quarterly export). Each partition streams one export
 (the quarterly Stichtag export dated in that month, or the current daily export for the current
