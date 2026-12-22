@@ -117,6 +117,7 @@ class SwotLrProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/polar/swot_l2_lr_ssh_basic.icechunk"
     partition_freq = "D"
+    clevel = 3
     short_name = "SWOT_L2_LR_SSH_BASIC_D"
     version = "D"
     start = "2022-12-16"
