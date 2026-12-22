@@ -38,6 +38,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
@@ -184,6 +185,14 @@ class SmapL3CopyProvider(BaseProvider):
     version = "006"
     alignment_coords = ("latitude", "longitude")
     coord_atol = 1e-4
+    #: zstd level 9 costs ten times the CPU of level 3 on these fields for a few percent.
+    encoding_overrides = {
+        f"{half}_{variable}": {
+            "compressors": zarr.codecs.BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")
+        }
+        for half in HALVES
+        for variable in VARIABLES
+    }
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the day's granule over HTTPS; ``[]`` when NSIDC lists none."""
