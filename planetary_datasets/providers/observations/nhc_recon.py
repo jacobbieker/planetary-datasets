@@ -33,8 +33,9 @@ and 7 rows whose latitude is exactly 0 (a partial GPS dropout; the decoder now b
 ``nhc_recon_vdm`` holds 21 placeholder messages with fix position 0N 0E, midnight time and no
 pressure or height (the decoder now skips them). ``nhc_recon_dropsonde`` has 628 level rows of
 12 sondes with latitude exactly 0 (not blanked by the decoder: it cannot tell a real
-equatorial release from a dropout) and 7 backward steps. Providers now clip every month to
-its own window. Read the stores through :func:`open_nhc_recon`, which drops rows outside the
+equatorial release from a dropout) and 7 backward steps. Providers now keep every month's
+observations to its own window (reading messages issued up to an hour either side, so the
+observations around a month boundary are not lost). Read the stores through :func:`open_nhc_recon`, which drops rows outside the
 store's valid range and turns the zero placeholders into NaN.
 
 Aircraft identity: the aircraft and mission identifiers in the message headers are replaced by
@@ -122,14 +123,23 @@ def _get(url: str, retries: int = 4) -> requests.Response:
     raise RuntimeError(f"{url} failed after {retries} attempts: {reason}")
 
 
-def list_month(year: int, product: str, month: pd.Timestamp) -> list[str]:
-    """File names of ``product`` stamped in ``month``; ``[]`` when the directory is absent."""
-    response = _get(f"{ARCHIVE_URL}/{year}/{product}/")
-    if response.status_code == 404:
-        return []
-    response.raise_for_status()
-    stamp = f"{month:%Y%m}"
-    return sorted({n for n, s in _FILE.findall(response.text) if s.startswith(stamp)})
+def list_window(product: str, lo: pd.Timestamp, hi: pd.Timestamp) -> list[tuple[int, str]]:
+    """(year, file name) of ``product`` bulletins stamped in ``[lo, hi)``.
+
+    The archive is a directory per year, so a window that spans New Year reads two; a missing
+    directory gives no files.
+    """
+    found: set[tuple[int, str]] = set()
+    for year in range(lo.year, (hi - pd.Timedelta(seconds=1)).year + 1):
+        response = _get(f"{ARCHIVE_URL}/{year}/{product}/")
+        if response.status_code == 404:
+            continue
+        response.raise_for_status()
+        for name, stamp in _FILE.findall(response.text):
+            issued = pd.to_datetime(stamp, format="%Y%m%d%H%M")
+            if lo <= issued < hi:
+                found.add((year, name))
+    return sorted(found)
 
 
 def _download(args: tuple[str, pathlib.Path]) -> str | None:
@@ -153,16 +163,23 @@ class NHCReconProvider(PointObservationProvider):
     workers = 2
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        """Download the month's bulletins; ``[]`` when the archive holds none."""
-        start, _ = self.partition_bounds(it)
+        """Download the bulletins issued in the month plus one hour either side.
+
+        ``[]`` when the archive holds none. The extra hour gives the observations of a message
+        issued just after a month boundary to the month they were made in; :meth:`process`
+        then keeps only those inside the month.
+        """
+        start, end = self.partition_bounds(it)
         if start.year < FIRST_YEAR:
             return []
         dest_dir = pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir("nhc_recon")
         dest_dir.mkdir(parents=True, exist_ok=True)
         jobs = []
         for product in self.products:
-            for name in list_month(start.year, product, start):
-                jobs.append((f"{ARCHIVE_URL}/{start.year}/{product}/{name}", dest_dir / name))
+            for year, name in list_window(
+                product, start - pd.Timedelta(hours=1), end + pd.Timedelta(hours=1)
+            ):
+                jobs.append((f"{ARCHIVE_URL}/{year}/{product}/{name}", dest_dir / name))
         with ThreadPoolExecutor(self.workers) as pool:
             files = [f for f in pool.map(_download, jobs) if f]
         logger.info(f"{self.name} {start:%Y-%m}: {len(files)} bulletins")
@@ -186,7 +203,9 @@ class NHCReconProvider(PointObservationProvider):
                 frames.append(pd.DataFrame(rows))
         if not frames:
             raise ValueError(f"{self.name}: no decodable records in {len(input_files)} files")
-        df = pd.concat(frames, ignore_index=True).sort_values("time", kind="stable")
+        # A message sent by both the primary and the backup centre decodes to identical rows.
+        df = pd.concat(frames, ignore_index=True).drop_duplicates()
+        df = df.sort_values("time", kind="stable")
         ds = clip_to_window(self.to_dataset(df), *self.partition_bounds(it))
         if ds.sizes["time"] == 0:
             raise ValueError(f"{self.name}: no records inside {it:%Y-%m}")

@@ -253,3 +253,62 @@ def test_reader_filters_bad_times_and_zero_positions():
     ]
     assert out["longitude"].isnull().values.tolist() == [True, False]
     assert out["latitude"].isnull().values.tolist() == [False, True]
+
+
+def _process(tmp_path, monkeypatch, month, files):
+    from planetary_datasets import config as config_module
+
+    monkeypatch.setenv("AIRCRAFT_ID_SALT", "unit-test")
+    config_module.reset_config_cache()
+    paths = []
+    for stamp, body in files.items():
+        path = tmp_path / f"AHONT1-{'KNHC' if len(paths) == 0 else 'KBIX'}.{stamp}.txt"
+        path.write_text(body)
+        paths.append(str(path))
+    return nr.HDOBProvider().process(paths, pd.Timestamp(month))
+
+
+BOUNDARY = HDOB.replace("20240305", "20240331")
+
+
+def test_boundary_observation_lands_in_exactly_one_partition(tmp_path, local_config, monkeypatch):
+    files = {"202404010003": BOUNDARY}
+    march = _process(tmp_path, monkeypatch, "2024-03-01", files)
+    april = _process(tmp_path, monkeypatch, "2024-04-01", files)
+    assert pd.DatetimeIndex(march["time"].values).tolist() == [pd.Timestamp("2024-03-31 23:59:30")]
+    assert pd.DatetimeIndex(april["time"].values).tolist() == [
+        pd.Timestamp("2024-04-01 00:00:00"),
+        pd.Timestamp("2024-04-01 00:00:30"),
+    ]
+
+
+def test_duplicate_message_from_backup_centre_is_not_double_counted(
+    tmp_path, local_config, monkeypatch
+):
+    files = {"202404010003": BOUNDARY, "202404010004": BOUNDARY}
+    april = _process(tmp_path, monkeypatch, "2024-04-01", files)
+    assert april.sizes["time"] == 2
+
+
+def test_fetch_window_spans_month_and_year_edges(monkeypatch):
+    listing = {
+        2023: 'href="AHONT1-KNHC.202312312330.txt" href="AHONT1-KNHC.202312312230.txt"',
+        2024: 'href="AHONT1-KNHC.202401010030.txt" href="AHONT1-KNHC.202401310030.txt"'
+        ' href="AHONT1-KNHC.202402010030.txt" href="AHONT1-KNHC.202402010130.txt"',
+    }
+
+    class Response:
+        def __init__(self, text):
+            self.status_code, self.text = 200, text
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(nr, "_get", lambda url: Response(listing[int(url.split("/")[-3])]))
+    jan = nr.list_window(
+        "AHONT1", pd.Timestamp("2023-12-31 23:00"), pd.Timestamp("2024-02-01 01:00")
+    )
+    assert [n.split(".")[1] for _, n in jan] == [
+        "202312312330", "202401010030", "202401310030", "202402010030",
+    ]  # fmt: skip
+    assert jan[0][0] == 2023 and jan[1][0] == 2024
