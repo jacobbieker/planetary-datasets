@@ -194,7 +194,7 @@ class PVLiveProvider(BaseProvider):
     """PV_Live half-hourly PV outturn per region, one partition per calendar year (opt-in)."""
 
     name = "grid-pvlive"
-    store_prefix = "bkr/grid/pvlive.icechunk"
+    store_prefix = "bkr/obs/grid/pvlive.icechunk"
     append_dim = "time"
     alignment_coords = ("region",)
     partition_freq = "YS"
