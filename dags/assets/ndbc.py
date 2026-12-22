@@ -18,7 +18,13 @@ import datetime as dt
 import dagster as dg
 import pandas as pd
 
-from planetary_datasets.providers.observations.ndbc import FIRST_MONTH, KINDS, PROVIDERS
+from planetary_datasets.providers.observations.ndbc import (
+    FIRST_MONTH,
+    KINDS,
+    PROVIDERS,
+    SPECTRAL_CONTINUATION_START,
+    NDBCSpectral2021Provider,
+)
 
 #: Every NDBC asset shares www.ndbc.noaa.gov, so they take turns.
 NDBC_TAGS = {"dagster/concurrency_key": "ndbc-http"}
@@ -55,12 +61,16 @@ def _run(provider, context: dg.AssetExecutionContext) -> dg.Output[bool]:
     )
 
 
-def _asset(kind: str) -> dg.AssetsDefinition:
-    partitions = dg.MonthlyPartitionsDefinition(start_date=FIRST_MONTH[kind], end_offset=-2)
+def _asset(kind: str, provider=None, suffix: str = "", start: str | None = None):
+    """The asset of ``kind``; ``provider``, ``suffix`` and ``start`` name a continuation."""
+    provider = provider or PROVIDERS[kind]
+    partitions = dg.MonthlyPartitionsDefinition(
+        start_date=start or FIRST_MONTH[kind], end_offset=-2
+    )
     files = ", ".join(c.name for c in KINDS[kind])
 
     @dg.asset(
-        name=f"ndbc_{kind}",
+        name=f"ndbc_{kind}{suffix}",
         description=(
             f"NOAA NDBC {DESCRIPTIONS[kind]} for every station, one month per partition, "
             f"from the {files} archive, into one ragged store with observation, station "
@@ -79,7 +89,7 @@ def _asset(kind: str) -> dg.AssetsDefinition:
         automation_condition=dg.AutomationCondition.on_cron(partitions.get_cron_schedule()),
     )
     def _ndbc(context: dg.AssetExecutionContext) -> dg.Output[bool]:
-        return _run(PROVIDERS[kind](), context)
+        return _run(provider(), context)
 
     return _ndbc
 
@@ -92,3 +102,7 @@ ndbc_dart = _asset("dart")
 ndbc_supl = _asset("supl")
 ndbc_srad = _asset("srad")
 ndbc_spectral = _asset("spectral")
+#: 2021-01 onward in a new store; ``ndbc_spectral`` stops at 2020-12.
+ndbc_spectral_2021 = _asset(
+    "spectral", NDBCSpectral2021Provider, "_2021", SPECTRAL_CONTINUATION_START
+)
