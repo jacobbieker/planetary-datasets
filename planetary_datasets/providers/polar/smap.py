@@ -31,15 +31,22 @@ from __future__ import annotations
 
 import argparse
 import pathlib
-from typing import Any, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, List, Sequence
 
 import h5py
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr
 
+from planetary_datasets.base import BaseProvider
+from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
 from planetary_datasets.providers.virtualized.earthdata_virtual import (
+    HTTPS_HOSTS,
     EarthdataVirtualProvider,
+    data_link,
+    https_to_s3,
     virtual_dataset,
 )
 
@@ -138,13 +145,88 @@ def _names(path: pathlib.Path, group: str) -> list[str]:
         return list(f[group])
 
 
+#: Bytes per ranged request, and requests in flight, when copying a granule.
+RANGE = 64 << 20
+STREAMS = 6
+COPY_PREFIX = "bkr/polar/smap_l3_sm_p_e_copy.icechunk"
+
+
+def read_halves(path: pathlib.Path) -> xr.Dataset:
+    """Both halves of a granule as ``time``-leading arrays, floats with fills as NaN.
+
+    Floats fill at ``-9999`` become NaN; the unsigned flags keep their published ``65534``.
+    """
+    parts = {}
+    with h5py.File(path, "r") as f:
+        for half, group in HALVES.items():
+            g = f[group]
+            for variable in VARIABLES:
+                raw = g[file_name(variable, half)][...]
+                if raw.dtype.kind == "f":
+                    raw = np.where(raw == -9999.0, np.nan, raw)
+                parts[f"{half}_{variable}"] = (("y", "x"), raw)
+    lat, lon = grid_axes(path)
+    out = xr.Dataset(parts).expand_dims(time=[day_of(path)])
+    return out.assign_coords(latitude=("y", lat), longitude=("x", lon))
+
+
+class SmapL3CopyProvider(BaseProvider):
+    """SPL3SMP_E copied into the store: a day of both halves per partition.
+
+    Same layout as :class:`SmapL3Provider`, with the arrays stored, so a reader needs no
+    Earthdata login nor to be in us-west-2.
+    """
+
+    name = "smap_l3_sm_p_e_copy"
+    append_dim = "time"
+    store_prefix = COPY_PREFIX
+    start = "2015-03-31"
+    short_name = "SPL3SMP_E"
+    version = "006"
+    alignment_coords = ("latitude", "longitude")
+    coord_atol = 1e-4
+    #: zstd level 9 costs ten times the CPU of level 3 on these fields for a few percent.
+    encoding_overrides = {
+        f"{half}_{variable}": {
+            "compressors": zarr.codecs.BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")
+        }
+        for half in HALVES
+        for variable in VARIABLES
+    }
+
+    def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
+        """Download the day's granule over HTTPS; ``[]`` when NSIDC lists none."""
+        day = pd.Timestamp(it).normalize()
+        entries = list(granules(self.short_name, self.version, day, day + pd.Timedelta(1, "D")))
+        if not entries:
+            return []
+        bucket, key, _ = https_to_s3(data_link(entries[0]))
+        store = EarthdataHttpStore(f"{HTTPS_HOSTS[bucket]}/{bucket}", self.config)
+        dest = pathlib.Path(temp_dir) / key.rsplit("/", 1)[1]
+        size = store.head(key)["size"]
+        with ThreadPoolExecutor(STREAMS) as pool, open(dest, "wb") as out:
+            for block in pool.map(
+                lambda a: store.get_range(key, start=a, end=min(size, a + RANGE)),
+                range(0, size, RANGE),
+            ):
+                out.write(block)
+        return [str(dest)]
+
+    def process(self, input_files: List[str], it, temp_dir=None, **kwargs) -> xr.Dataset:
+        """The granule as one chunked ``time`` step."""
+        ds = read_halves(pathlib.Path(input_files[0])).assign_attrs(ATTRS)
+        ds.attrs["source"] = ATTRS["source"].replace("references; no data copied", "copied")
+        return ds.chunk({"time": 1, "y": 812, "x": 1928})
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Reference the days ``--start`` to ``--end`` (inclusive), oldest first."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
+    parser.add_argument("--copy", action="store_true", help="copy the arrays instead")
     args = parser.parse_args(argv)
-    provider = SmapL3Provider()
+    provider = SmapL3CopyProvider() if args.copy else SmapL3Provider()
     for day in pd.date_range(args.start, args.end, freq="D"):
         provider.run_partition(day)
 
