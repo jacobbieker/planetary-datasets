@@ -5,8 +5,8 @@ Zenodo 10.5281/zenodo.10684793, licence CC BY 4.0. The source is one zip per yea
 1 = PV, 255 = nodata). The zips are deflated archives, so they cannot be referenced in
 place; the tiles are re-encoded losslessly as Cloud Optimized GeoTIFFs and archived once::
 
-    bkr/energy/global_pv_20m/<year>/ty<id>_<year>.tif
-    bkr/energy/global_pv_20m/tile_index_<year>.parquet   (footprints, CRS, PV pixel counts)
+    bkr/obs/energy/global_pv_20m/<year>/ty<id>_<year>.tif
+    bkr/obs/energy/global_pv_20m/tile_index_<year>.parquet   (footprints, CRS, PV pixel counts)
 
 Existing tiles are never overwritten.
 """
@@ -24,7 +24,7 @@ import pyarrow as pa
 from planetary_datasets.common.vector_archive import _fs, _join, write_archive
 from planetary_datasets.config import get_config
 
-PREFIX = "bkr/energy/global_pv_20m"
+PREFIX = "bkr/obs/energy/global_pv_20m"
 RECORD = "https://zenodo.org/records/10684793"
 YEARS = (2019, 2020, 2021, 2022)
 ZIP_MD5 = {

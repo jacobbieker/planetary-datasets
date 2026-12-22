@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 
 from planetary_datasets.common.vector_archive import open_archive, write_archive
 
-PREFIX = "bkr/grid/hifld_transmission_lines"
+PREFIX = "bkr/obs/grid/hifld_transmission_lines"
 FILENAME = "transmission_lines.parquet"
 SOURCE_URL = (
     "s3://us-west-2.opendata.source.coop/seerai/hifld/transmission-lines/"
@@ -63,7 +63,7 @@ def with_crs(table: pa.Table) -> pa.Table:
 
 
 def archive(source: str = SOURCE_URL, config=None) -> str:
-    """Copy the SeerAI file to ``bkr/grid/hifld_transmission_lines`` (once).
+    """Copy the SeerAI file to ``bkr/obs/grid/hifld_transmission_lines`` (once).
 
     Args:
         source: Parquet path or ``s3://`` URI (anonymous read).
