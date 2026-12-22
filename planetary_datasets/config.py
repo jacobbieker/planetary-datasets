@@ -169,6 +169,7 @@ class Credentials:
     pvoutput_system_id: str | None = None
     knmi_api_key: str | None = None
     firms_map_key: str | None = None
+    aircraft_id_salt: str | None = None
 
     def require(self, *names: str) -> tuple[str, ...]:
         """Return the named credentials, raising if any are unset."""
@@ -403,6 +404,7 @@ def load_config(env_file: str | os.PathLike | None = None, override: bool = Fals
             pvoutput_system_id=_env("PVOUTPUT_SYSTEM_ID"),
             knmi_api_key=_env("KNMI_API_KEY"),
             firms_map_key=_env("FIRMS_MAP_KEY"),
+            aircraft_id_salt=_env("AIRCRAFT_ID_SALT"),
         ),
     )
 
