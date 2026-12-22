@@ -1,4 +1,4 @@
-"""Dagster asset for UKPVGeo (``bkr/energy/uk_pv_geo.icechunk``), ODbL research opt-in.
+"""Dagster asset for UKPVGeo (``bkr/obs/energy/uk_pv_geo.icechunk``), ODbL research opt-in.
 
 Tagged ``manual``: no schedule. One frozen release (2020-09); materialise the 2020-09 partition
 once. ODbL share-alike: keep out of default readers.

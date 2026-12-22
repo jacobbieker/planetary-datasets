@@ -1,4 +1,4 @@
-"""UKPVGeo, crowd-sourced geometries of UK solar PV (ODbL, opt-in), in ``bkr/energy/uk_pv_geo.icechunk``.
+"""UKPVGeo, crowd-sourced geometries of UK solar PV (ODbL, opt-in), in ``bkr/obs/energy/uk_pv_geo.icechunk``.
 
 Stowell et al. (2020): 265,406 OpenStreetMap-derived PV features (mostly rooftop nodes, plus
 farm polygons) with REPD matches, capacity where known (``capacity_repd_MWp``,
@@ -90,7 +90,7 @@ class UKPVGeoProvider(RegisterProvider):
     """The frozen UKPVGeo release; only the 2020-09 partition has data."""
 
     name = "uk-pv-geo"
-    store_prefix = "bkr/energy/uk_pv_geo.icechunk"
+    store_prefix = "bkr/obs/energy/uk_pv_geo.icechunk"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download and md5-check the GeoJSON; ``[]`` for any month but the release's."""
