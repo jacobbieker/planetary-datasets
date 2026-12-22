@@ -191,6 +191,7 @@ class CalipsoL2Provider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/polar/calipso_l2_vfm.icechunk"
     partition_freq = "D"
+    clevel = 3
     short_name = "CAL_LID_L2_VFM-Standard-V4-51"
     version = "V4-51"
     doi = "10.5067/CALIOP/CALIPSO/CAL_LID_L2_VFM-Standard-V4-51"
