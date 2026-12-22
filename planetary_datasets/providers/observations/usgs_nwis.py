@@ -202,7 +202,8 @@ def parse_values(raw: bytes | None, daily: bool) -> pd.DataFrame:
             usecols=range(len(header)),
         )
         stamp = "datetime"
-        if stamp not in table:
+        if stamp not in table or (not daily and "tz_cd" not in table):
+            logger.warning(f"usgs_nwis: skipping a block without {stamp}/tz_cd: {header[:5]}")
             continue
         if daily:
             times = pd.to_datetime(table[stamp], format="%Y-%m-%d", errors="coerce")
