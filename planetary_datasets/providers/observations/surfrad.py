@@ -84,6 +84,16 @@ VARIABLES = (
 )
 
 
+STORE_ATTRS = {
+    "title": "NOAA SURFRAD one-minute surface radiation budget",
+    "institution": "NOAA Global Monitoring Laboratory, Radiation group (G-RAD)",
+    "source": ARCHIVE_URL,
+    "license": "Public domain (NOAA). Acknowledge NOAA/GML/SURFRAD in any use.",
+    "attribution": "Augustine et al. (2000), Bull. Amer. Meteor. Soc., doi:10.1175/1520-0477(2000)081<2341:SANSRB>2.3.CO;2",
+    "time_convention": "end of the averaging interval, UTC",
+}
+
+
 def file_url(site: str, day: pd.Timestamp) -> str:
     """URL of one site-day file."""
     day = pd.Timestamp(day)
@@ -102,6 +112,9 @@ class SurfradProvider(StationObservationProvider):
     align_how = "exact"
     variables = VARIABLES
     max_workers = 4
+
+    def dataset_attrs(self) -> dict[str, str]:
+        return {**super().dataset_attrs(), **STORE_ATTRS}
 
     def all_stations(self) -> list[Station]:
         return [Station(id=site, name=SITE_NAMES.get(site)) for site in SITES]
