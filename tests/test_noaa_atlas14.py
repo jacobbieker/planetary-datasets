@@ -62,3 +62,35 @@ def test_rejects_file_without_pf_variables(tmp_path):
     xr.Dataset({"x": ("a", [1.0])}).to_netcdf(tmp_path / "b.nc")
     with pytest.raises(ValueError):
         a14.build_dataset(tmp_path / "b.nc")
+
+
+def test_virtual_store_references_the_source_file(tmp_path, local_config):
+    import icechunk
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+
+    src = tmp_path / "src"
+    src.mkdir()
+    fake_hdsc(src / "a.nc")
+    url = f"file://{src}/a.nc"
+    registry = ObjectStoreRegistry({f"file://{src}": LocalStore(str(src))})
+    ds = a14.build_virtual_dataset(url, registry=registry)
+    assert ds.precip_freq.dims == ("duration", "lat", "lon", "ari")
+    assert list(ds.duration.values) == [1, 24]
+    assert url in ds.attrs["virtual_source"]
+
+    config = a14.virtual_config(f"file://{src}/", icechunk.local_filesystem_store(str(src)))
+    from planetary_datasets.config import get_config
+
+    repo = get_config().icechunk_repo(a14.VIRTUAL_STORE_PREFIX, config=config)
+    assert a14.write_virtual_store(ds, repo)
+    reader = icechunk.Repository.open(
+        get_config().icechunk_storage(a14.VIRTUAL_STORE_PREFIX),
+        config=config,
+        authorize_virtual_chunk_access=icechunk.containers_credentials({f"file://{src}/": icechunk.credentials.LocalFileSystemAccess}),
+    )
+    out = stored(reader).precip_freq
+    expect = a14.build_dataset(src / "a.nc").precip_freq.transpose("duration", "lat", "lon", "ari")
+    np.testing.assert_allclose(out.values, expect.values, equal_nan=True)
+    with pytest.raises(RuntimeError):
+        a14.write_virtual_store(ds, repo)
