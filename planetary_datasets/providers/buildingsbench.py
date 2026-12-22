@@ -1,7 +1,7 @@
 """BuildingsBench real-building electricity sets: hourly load, ``time`` x ``building``.
 
 NREL's BuildingsBench release (OEDI, ``s3://oedi-data-lake/buildings-bench/v2.0.0/``)
-bundles the synthetic Buildings-900K (already covered by ``bkr/grid/eulp.icechunk``) with
+bundles the synthetic Buildings-900K (already covered by ``bkr/obs/grid/eulp.icechunk``) with
 cleaned hourly copies of six real-building datasets. Each real set keeps its own licence,
 so each is its own Zarr group of one repository, with the licence text read from the
 bucket's ``Licenses/`` folder and stored in the group's attributes.
@@ -168,7 +168,7 @@ class BuildingsBenchProvider(BaseProvider):
     """
 
     append_dim = "time"
-    store_prefix = "bkr/grid/buildingsbench.icechunk"
+    store_prefix = "bkr/obs/grid/buildingsbench.icechunk"
     alignment_coords = ("building",)
     guard_memory = False
 

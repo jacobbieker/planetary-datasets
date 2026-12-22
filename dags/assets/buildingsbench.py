@@ -1,7 +1,7 @@
 """Dagster asset for the BuildingsBench real-building sets (manual, research opt-in).
 
 One static partition per set, each written whole as a group of
-``bkr/grid/buildingsbench.icechunk``. The bundle mixes licences (MIT, CC BY 4.0, CC0,
+``bkr/obs/grid/buildingsbench.icechunk``. The bundle mixes licences (MIT, CC BY 4.0, CC0,
 DbCL), so there is no schedule: materialise by hand.
 """
 
