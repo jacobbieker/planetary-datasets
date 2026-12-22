@@ -1,7 +1,7 @@
 """DOE OE-417 electric emergency incident and disturbance reports, annual summaries.
 
 One row per reported event, along a ragged ``time`` dimension (event start), in
-``bkr/grid/oe417.icechunk``. 2002 onwards; 2000-2001 are PDF only and not ingested.
+``bkr/obs/grid/oe417.icechunk``. 2002 onwards; 2000-2001 are PDF only and not ingested.
 
 Source: the annual summary workbooks DOE CESER publishes, now served by the PNNL-run
 DOE-417 site: ``https://doe417.pnnl.gov/summaries/<year>_Annual_Summary.xls`` (``.xlsx``
@@ -194,7 +194,7 @@ class OE417Provider(PointObservationProvider):
 
     name = "oe417"
     append_dim = "time"
-    store_prefix = "bkr/grid/oe417.icechunk"
+    store_prefix = "bkr/obs/grid/oe417.icechunk"
     partition_freq = "YS"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:

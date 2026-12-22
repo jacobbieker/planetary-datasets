@@ -1,4 +1,4 @@
-"""Dagster asset for the DOE OE-417 annual summaries (``bkr/grid/oe417.icechunk``).
+"""Dagster asset for the DOE OE-417 annual summaries (``bkr/obs/grid/oe417.icechunk``).
 
 Yearly partitions; the in-progress year is excluded because its workbook keeps changing and
 a year is written once. No schedule: run after DOE publishes the prior year's summary.
