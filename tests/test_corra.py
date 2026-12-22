@@ -128,7 +128,7 @@ def test_a_failed_download_with_nothing_on_disk_raises(local_config, stub_gpm):
     """Otherwise a backfill reports success on every day while writing nothing."""
     stub_gpm["download_error"] = RuntimeError("PPS said no")
     with pytest.raises(RuntimeError, match="no granules are on disk"):
-        corra.GPMCorraProvider(config=local_config).fetch(pd.Timestamp("2020-01-01"))
+        corra.GPMCorraProvider(config=local_config, backend="gpm").fetch(pd.Timestamp("2020-01-01"))
 
 
 @pytest.mark.parametrize(
@@ -142,7 +142,7 @@ def test_a_failed_download_with_nothing_on_disk_raises(local_config, stub_gpm):
 )
 def test_fetch_returns_whatever_granules_are_on_disk(local_config, stub_gpm, download_error, found):
     stub_gpm.update(download_error=download_error, found=found)
-    assert corra.GPMCorraProvider(config=local_config).fetch(pd.Timestamp("2020-01-01")) == found
+    assert corra.GPMCorraProvider(config=local_config, backend="gpm").fetch(pd.Timestamp("2020-01-01")) == found
 
 
 # --- swath conversion -----------------------------------------------------------------
@@ -244,6 +244,8 @@ def test_run_partition_writes_then_appends_the_next_day(local_config, two_days_o
     assert times.is_monotonic_increasing
     assert pd.Timestamp("2020-01-01T01:00") in times
     assert pd.Timestamp("2020-01-02T01:00") in times
+    assert stored.attrs["license"].startswith("CC0-1.0. NASA EOSDIS")
+    assert stored.attrs["doi"] == f"https://doi.org/{provider.doi}"
 
 
 def test_a_stored_day_is_skipped_without_downloading_again(local_config, two_days_of_granules):
