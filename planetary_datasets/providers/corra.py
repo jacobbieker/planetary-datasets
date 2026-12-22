@@ -158,6 +158,8 @@ class CorraProvider(BaseProvider):
     scan_mode: str
     #: GES DISC collection used by the fallback download path.
     gesdisc_collection: str
+    #: DOI of the GES DISC collection, written to the store attributes.
+    doi: str
     #: First and last day the product covers.
     start_date: pd.Timestamp
     end_date: pd.Timestamp | None = None
@@ -388,8 +390,17 @@ class CorraProvider(BaseProvider):
                 "title": self.__doc__.strip().splitlines()[0],
                 "source": f"NASA GES DISC {self.gesdisc_collection}",
                 "source_url": f"{gpm_hdf5.GESDISC_ROOT}/{self.gesdisc_collection}/",
-                "license": "NASA Earth science data: open access, no restrictions on use or redistribution",
-                "attribution": "NASA GES DISC / NASA PPS GPM and TRMM missions; cite the product DOI",
+                "license": (
+                    "CC0-1.0. NASA EOSDIS data use policy: unless marked with a use restriction or "
+                    "license, data from a NASA-led mission are licensed as Creative Commons Zero (CC0); "
+                    "there are no restrictions on use, and users are very strongly urged to cite the data "
+                    "(https://www.earthdata.nasa.gov/engage/open-data-services-software-policies/data-use-guidance)"
+                ),
+                "doi": f"https://doi.org/{self.doi}",
+                "attribution": (
+                    f"NASA GES DISC, GPM/TRMM missions. Cite DOI {self.doi}; "
+                    "see https://disc.gsfc.nasa.gov/data-guidelines"
+                ),
                 "variable_subset": ", ".join(self.hdf5_variables) or "all",
             }
         )
@@ -475,6 +486,7 @@ class GPMCorraProvider(CorraProvider):
     product = "2B-GPM-CORRA"
     scan_mode = "KuGMI"
     gesdisc_collection = "GPM_L2/GPM_2BCMB.07"
+    doi = "10.5067/GPM/DPRGMI/CMB/2B/07"
     store_prefix = "bkr/gpm/corra_gpm.icechunk"
     start_date = pd.Timestamp("2014-03-09")
     hdf5_group = "KuGMI"
@@ -488,6 +500,7 @@ class TRMMCorraProvider(CorraProvider):
     product = "2B-TRMM-CORRA"
     scan_mode = "KuTMI"
     gesdisc_collection = "TRMM_L2/GPM_2BCMBTRMM.07"
+    doi = "10.5067/GPM/PRTMI/TRMM/2B/07"
     store_prefix = "bkr/gpm/corra_trmm.icechunk"
     start_date = pd.Timestamp("1997-12-08")
     end_date = pd.Timestamp("2015-04-01")
@@ -526,6 +539,7 @@ class DPRProvider(CorraProvider):
     product = "2A-DPR"
     scan_mode = "FS"
     gesdisc_collection = "GPM_L2/GPM_2ADPR.07"
+    doi = "10.5067/GPM/DPR/GPM/2A/07"
     store_prefix = "bkr/gpm/dpr_2a.icechunk"
     start_date = pd.Timestamp("2014-03-09")
     hdf5_group = "FS"

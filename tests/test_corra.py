@@ -244,6 +244,8 @@ def test_run_partition_writes_then_appends_the_next_day(local_config, two_days_o
     assert times.is_monotonic_increasing
     assert pd.Timestamp("2020-01-01T01:00") in times
     assert pd.Timestamp("2020-01-02T01:00") in times
+    assert stored.attrs["license"].startswith("CC0-1.0. NASA EOSDIS")
+    assert stored.attrs["doi"] == f"https://doi.org/{provider.doi}"
 
 
 def test_a_stored_day_is_skipped_without_downloading_again(local_config, two_days_of_granules):
