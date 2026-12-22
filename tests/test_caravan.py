@@ -1,0 +1,100 @@
+"""Offline tests for the Caravan store, on a small synthetic netCDF archive."""
+
+from __future__ import annotations
+
+import io
+import tarfile
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from planetary_datasets.common import multidim
+from planetary_datasets.providers.observations import caravan
+
+DATES = pd.date_range("1951-01-01", periods=40, freq="D")
+
+
+def nc_bytes(offset: float, dates=DATES) -> bytes:
+    ds = xr.Dataset(
+        {
+            "streamflow": ("date", np.arange(len(dates), dtype="float32") + offset),
+            "total_precipitation_sum": ("date", np.full(len(dates), offset, dtype="float32")),
+        },
+        coords={"date": dates},
+        attrs={"Source": "x"},
+    )
+    return ds.to_netcdf(format="NETCDF3_64BIT")
+
+
+def add(tar: tarfile.TarFile, name: str, payload: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size = len(payload)
+    tar.addfile(info, io.BytesIO(payload))
+
+
+@pytest.fixture
+def archive(tmp_path):
+    path = tmp_path / "Caravan-nc.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        for subset, ids in (
+            ("camels", ["camels_01", "camels_02", "camels_03"]),
+            ("lamah", ["lamah_1"]),
+        ):
+            base = f"Caravan-nc/attributes/{subset}"
+            add(
+                tar,
+                f"{base}/attributes_other_{subset}.csv",
+                (
+                    "gauge_id,gauge_name,gauge_lat\n"
+                    + "".join(f'{i},"Name, {i}",1.5\n' for i in ids)
+                ).encode(),
+            )
+            add(
+                tar,
+                f"{base}/attributes_caravan_{subset}.csv",
+                ("gauge_id,p_mean\n" + "".join(f"{i},2.5\n" for i in ids)).encode(),
+            )
+        add(tar, "Caravan-nc/licenses/README.md", b"x")
+        for k, gauge in enumerate(["camels_01", "camels_02", "camels_03"]):
+            add(tar, f"Caravan-nc/timeseries/netcdf/camels/{gauge}.nc", nc_bytes(k))
+        add(tar, "Caravan-nc/timeseries/netcdf/lamah/lamah_1.nc", nc_bytes(9, DATES[5:20]))
+    return path
+
+
+def test_attributes_are_prefixed_per_subset(archive):
+    attrs = caravan.read_attributes(archive)
+    assert set(attrs) == {"camels", "lamah"}
+    assert attrs["camels"].loc["camels_02", "other_gauge_name"] == "Name, camels_02"
+    assert attrs["camels"]["caravan_p_mean"].tolist() == [2.5] * 3
+
+
+def test_gauge_outside_the_axis_is_refused():
+    raw = nc_bytes(0, pd.date_range("1900-01-01", periods=3))
+    with pytest.raises(ValueError, match="outside"):
+        caravan.gauge_series(raw, caravan.time_axis())
+
+
+def test_ingest_writes_groups_in_batches_and_resumes(archive, local_config):
+    repo = local_config.icechunk_repo("bkr/obs/caravan_test.icechunk")
+    assert caravan.ingest_caravan(archive, repo, batch=2) == 3  # camels 2+1, lamah 1
+    assert multidim.ledger(repo, "camels") == {"camels:00000", "camels:00001"}
+    assert caravan.ingest_caravan(archive, repo, batch=2) == 0
+    session = repo.readonly_session("main")
+    camels = xr.open_zarr(session.store, group="camels", consolidated=False)
+    assert camels.sizes["gauge"] == 3
+    assert camels["streamflow"].sel(time="1951-01-02").values.tolist() == [1.0, 2.0, 3.0]
+    assert np.isnan(camels["streamflow"].sel(time="1990-01-01").values).all()
+    assert camels["other_gauge_name"].values.tolist() == [f"Name, camels_0{i}" for i in (1, 2, 3)]
+    assert camels.attrs["license"].startswith("CC-BY-4.0")
+    lamah = xr.open_zarr(session.store, group="lamah", consolidated=False)
+    assert "share-alike" in lamah.attrs["license"]
+    assert np.isnan(lamah["streamflow"].sel(time="1951-01-02").values).all()
+    assert lamah["streamflow"].sel(time="1951-01-07").values.tolist() == [10.0]
+
+
+def test_subset_filter(archive, local_config):
+    repo = local_config.icechunk_repo("bkr/obs/caravan_test2.icechunk")
+    assert caravan.ingest_caravan(archive, repo, subsets=["lamah"]) == 1
+    assert multidim.ledger(repo, "camels") == set()
