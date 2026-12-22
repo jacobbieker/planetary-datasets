@@ -161,3 +161,13 @@ def test_igs_rapid_fallback_only_for_old_days(tmp_path, monkeypatch):
     assert not any("OPSRAP" in u for u in seen)
     old = pd.Timestamp("2025-02-01")
     assert p.fetch(old, temp_dir=tmp_path)[0].endswith("IGS0OPSRAP_20250320000_01D_02H_GIM.INX.gz")
+
+
+def test_igs_schedule_asks_for_a_day_old_enough_to_fetch():
+    """The newest IGS partition is at least rapid_after_days old, so a scheduled run finds a file."""
+    from dags.assets.gnss_tec import igs_gim_tec
+    from planetary_datasets.providers.observations.gnss_tec import IGSGimProvider
+
+    newest = pd.Timestamp(igs_gim_tec.partitions_def.get_last_partition_key())
+    age = pd.Timestamp.utcnow().tz_localize(None).normalize() - newest
+    assert age >= pd.Timedelta(days=IGSGimProvider.rapid_after_days)
