@@ -2,8 +2,7 @@
 
 Daily 0.05 degree foundation SST at 12:00 UTC (``time``, ``lat``, ``lon``): ``analysed_sst``
 (K), ``analysis_error`` (K), ``sea_ice_fraction`` and the land/ice/lake ``mask``. Values are
-stored as published (scaled int16/int8 with CF ``scale_factor``/``add_offset`` attributes,
-which xarray decodes on open).
+stored packed as published (scaled int16/int8), which xarray decodes on open.
 
 Two stores under the ``bkr/obs`` product::
 
@@ -35,6 +34,28 @@ from planetary_datasets.providers.virtualized.earthdata_virtual import (
 )
 
 VARIABLES = ("analysed_sst", "analysis_error", "sea_ice_fraction", "mask")
+#: The published packing (int with scale/offset, fill at the type's minimum), kept in the store.
+PACKING = {
+    "analysed_sst": {
+        "dtype": "int16",
+        "scale_factor": 0.01,
+        "add_offset": 273.15,
+        "_FillValue": -32768,
+    },
+    "analysis_error": {
+        "dtype": "int16",
+        "scale_factor": 0.01,
+        "add_offset": 0.0,
+        "_FillValue": -32768,
+    },
+    "sea_ice_fraction": {
+        "dtype": "int8",
+        "scale_factor": 0.01,
+        "add_offset": 0.0,
+        "_FillValue": -128,
+    },
+    "mask": {"dtype": "int8", "_FillValue": -128},
+}
 CHUNKS = {"time": 1, "lat": 1200, "lon": 2400}
 ATTRS = {
     "source": "UK Met Office OSTIA L4 via NASA PO.DAAC (copied)",
@@ -64,8 +85,11 @@ class OstiaProvider(BaseProvider):
     alignment_coords = ("lat", "lon")
     coord_atol = 1e-4
     encoding_overrides = {
-        v: {"compressors": zarr.codecs.BloscCodec(cname="zstd", clevel=3, shuffle="shuffle")}
-        for v in VARIABLES
+        v: {
+            "compressors": zarr.codecs.BloscCodec(cname="zstd", clevel=3, shuffle="shuffle"),
+            **enc,
+        }
+        for v, enc in PACKING.items()
     }
 
     @staticmethod
@@ -86,13 +110,14 @@ class OstiaProvider(BaseProvider):
         return [str(download_granule(data_link(entries[0]), pathlib.Path(temp_dir), self.config))]
 
     def process(self, input_files: List[str], it, temp_dir=None, **kwargs) -> xr.Dataset:
-        """The file as one ``time`` step, values as published."""
-        with xr.open_dataset(input_files[0], engine="h5netcdf", mask_and_scale=False) as raw:
+        """The file as one ``time`` step, decoded (K, fraction); the store packs it as published."""
+        with xr.open_dataset(input_files[0], engine="h5netcdf", mask_and_scale=True) as raw:
             ds = raw[list(VARIABLES)].load()
             title = str(raw.attrs.get("title", ""))
         ds = ds.assign_coords(time=[np.datetime64(self.noon(it), "ns")])
         for v in VARIABLES:
             ds[v].attrs.pop("coordinates", None)
+            ds[v].encoding.clear()
         ds.attrs = {**ATTRS, "source_url": self.source_url, "title": title}
         return ds.chunk(CHUNKS)
 
