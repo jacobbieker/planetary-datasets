@@ -26,16 +26,16 @@ than a million loose files. Pass --netcdf to also drop a NetCDF per flight.
 
 Outputs:
 
-  sondehub_flights.icechunk                      ragged store, selectable by serial
-  sondehub_frame_stats.npy                       (serial, n_frames, start, end, max_alt)
-  sondehub_pressure_flights/flight_<serial>.nc   only with --netcdf
+  sondehub_flights_v2.icechunk                   ragged store, selectable by serial
+  sondehub_v2_frame_stats.npy                    (serial, n_frames, start, end, max_alt)
+  sondehub_v2_pressure_flights/flight_<serial>.nc   only with --netcdf
 
-Each flight carries its telemetry as variables and the sonde/launch-site/receiver metadata
+Each flight carries its telemetry as variables and the sonde/launch-site metadata (no callsigns)
 as attributes, including launch site name and position joined from the SondeHub sites
 catalogue.
 
-The run is resumable: ``sondehub_date_state.json`` records which days are complete and
-``sondehub_processed_serials.txt`` which serials were already pulled.
+The run is resumable: ``sondehub_v2_date_state.json`` records which days are complete and
+``sondehub_v2_processed_serials.txt`` which serials were already pulled.
 
 Examples
 --------
@@ -79,10 +79,10 @@ HISTORY_URL = "https://history.sondehub.org"
 SITES_URL = "https://api.v2.sondehub.org/sites"
 ARCHIVE_START = date(2018, 1, 1)
 
-DEFAULT_OUT_DIR = "sondehub_pressure_flights"
-DEFAULT_STATS = "sondehub_frame_stats.npy"
-DEFAULT_STATE = "sondehub_date_state.json"
-DEFAULT_SEEN = "sondehub_processed_serials.txt"
+DEFAULT_OUT_DIR = "sondehub_v2_pressure_flights"
+DEFAULT_STATS = "sondehub_v2_frame_stats.npy"
+DEFAULT_STATE = "sondehub_v2_date_state.json"
+DEFAULT_SEEN = "sondehub_v2_processed_serials.txt"
 
 # Per-frame telemetry: NetCDF variable name -> SondeHub field.
 VARIABLES = {
@@ -139,7 +139,21 @@ FLIGHT_ATTRS = (
 )
 
 # Bulky or redundant per-frame fields, never needed downstream.
-DROP_FIELDS = frozenset({"rs41_subframe", "position", "user-agent", "uploader_position"})
+DROP_FIELDS = frozenset(
+    {"rs41_subframe", "position", "user-agent", "uploader_position", "uploader_callsign"}
+)
+
+# Amateur-radio callsign shape (prefix, digit, suffix, optional SSID); a serial like this is a
+# payload callsign, not a sonde serial, so the flight is dropped.
+_CALLSIGN = re.compile(r"[A-Z0-9]{1,2}[0-9][A-Z]{1,4}(-\d{1,2})?", re.IGNORECASE)
+
+
+def callsign_like(serial, callsigns=()):
+    """True if ``serial`` has the shape of, or embeds, an amateur-radio callsign."""
+    text = str(serial).upper()
+    return bool(_CALLSIGN.fullmatch(text)) or any(
+        len(c) >= 4 and c.upper() in text for c in callsigns
+    )
 
 _SAFE_SERIAL = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -379,7 +393,6 @@ def build_attrs(serial, records, times, receivers, n_raw, sites, day=None):
             "n_frames": len(records),
             "n_raw_uploads": int(n_raw),
             "n_receivers": len(receivers),
-            "receivers": ",".join(name for name, _ in receivers.most_common(50)),
             "indexed_day": day.isoformat() if day is not None else None,
             "source": f"{HISTORY_URL}/serial/{serial}.json.gz",
             "index_source": f"{HISTORY_URL}/date/",
@@ -405,8 +418,13 @@ def build_attrs(serial, records, times, receivers, n_raw, sites, day=None):
 
 
 def to_dataset(serial, frames, sites, require_pressure, day=None, trim=False):
-    """Flight dataset with telemetry variables and metadata attrs, or None if unusable."""
+    """Flight dataset with telemetry variables and metadata attrs, or None if unusable.
+
+    None as well for a callsign-like serial; receiver callsigns are counted, never stored.
+    """
     records, times, counts, receivers = merge_frames(frames, day, trim)
+    if callsign_like(serial, receivers):
+        return None
     keep = [
         i
         for i, r in enumerate(records)
