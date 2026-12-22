@@ -1,7 +1,7 @@
 """USGS/LBNL United States Large-Scale Solar Photovoltaic Database (USPVDB), dated snapshots.
 
 One row per facility (>= 1 MW DC, centroid point) along a ragged ``time`` dimension whose
-value is the release date of the snapshot, in ``bkr/energy/uspvdb.icechunk``. All four
+value is the release date of the snapshot, in ``bkr/obs/energy/uspvdb.icechunk``. All four
 releases (v1.0 2023-11-08, v2.0 2024-08-07, v3.0 2025-04-30, v4.0 2026-04-14) are
 appended, so capacity at a past date follows from the snapshot and ``p_year``. Capacity
 AC/DC, mount type (``p_sys_type``), tracking (``p_axis``), azimuth and tilt are what a
@@ -153,7 +153,7 @@ class USPVDBProvider(PointObservationProvider):
 
     name = "uspvdb"
     append_dim = "time"
-    store_prefix = "bkr/energy/uspvdb.icechunk"
+    store_prefix = "bkr/obs/energy/uspvdb.icechunk"
     partition_freq = "D"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:

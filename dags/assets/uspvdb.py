@@ -1,4 +1,4 @@
-"""Dagster asset for the USPVDB solar PV snapshots (``bkr/energy/uspvdb.icechunk``).
+"""Dagster asset for the USPVDB solar PV snapshots (``bkr/obs/energy/uspvdb.icechunk``).
 
 Daily partitions keyed by release date; run the partition of a new USGS release (about
 yearly). No schedule.
