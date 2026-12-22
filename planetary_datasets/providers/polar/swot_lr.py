@@ -104,6 +104,7 @@ def combine_passes(parts: Sequence[xr.Dataset]) -> xr.Dataset:
         index = order[np.r_[True, sorted_times[1:] != sorted_times[:-1]]]
         times = times[index]
     out = {}
+    coord_names = set(parts[0].coords)
     for name in [n for n in parts[0].variables if n != "time"]:
         dims = parts[0][name].dims
         attrs = parts[0][name].attrs
@@ -115,8 +116,8 @@ def combine_passes(parts: Sequence[xr.Dataset]) -> xr.Dataset:
         out[name] = (dims, data, attrs)
     coords = {"time": ("time", times, parts[0]["time"].attrs)}
     ds = xr.Dataset(
-        {k: v for k, v in out.items() if k not in parts[0].coords},
-        coords={**coords, **{k: v for k, v in out.items() if k in parts[0].coords}},
+        {k: v for k, v in out.items() if k not in coord_names},
+        coords={**coords, **{k: v for k, v in out.items() if k in coord_names}},
     )
     return ds.assign_attrs(ATTRS)
 
