@@ -8,7 +8,7 @@ are not mirrored here (that server did not answer on 2026-12-22). A 0.5 degree O
 climatology of the 2010s exists on Zenodo (24987470); this store supersedes it at 1 km.
 Not on Source Cooperative or dynamical.org (full catalogue checked 2026-12-22).
 
-Store ``bkr/urban/ah4guc.icechunk``: ``ahe(period, month, lat, lon)`` int32 with CF
+Store ``bkr/obs/urban/ah4guc.icechunk``: ``ahe(period, month, lat, lon)`` int32 with CF
 ``scale_factor`` 1e-5, units W m-2; ``month`` 1..12 monthly means and 0 = annual mean;
 ``period`` is ``2010`` or ``2050``; chunks 1 x 1 x 2160 x 2160.
 
@@ -31,7 +31,7 @@ import numpy as np
 import xarray as xr
 from loguru import logger
 
-STORE_PREFIX = "bkr/urban/ah4guc.icechunk"
+STORE_PREFIX = "bkr/obs/urban/ah4guc.icechunk"
 SOURCE_URL = "https://doi.org/10.6084/m9.figshare.12612458.v6"
 FIGSHARE_API = "https://api.figshare.com/v2/articles/12612458/files?page_size=200"
 LICENSE = "CC BY 4.0 (figshare record has no licence field; article and OpenBench derivative state CC BY 4.0)"
