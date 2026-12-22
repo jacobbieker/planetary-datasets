@@ -5,7 +5,8 @@ CONUS NetCDF of the Precipitation Frequency Data Server grids (30 arc-second, 31
 the mean (point) estimate of the annual-maximum-series depth for 10 durations (1-168 h) and
 9 average recurrence intervals (2-1000 yr), in inches. The host supports HTTP range requests.
 
-Two stores. ``bkr/noaa/atlas14_conus_virtual.icechunk`` is a VirtualiZarr store whose chunks
+Two stores; the virtual one is canonical and :func:`open_atlas14` opens it by default.
+``bkr/noaa/atlas14_conus_virtual.icechunk`` is a VirtualiZarr store whose chunks
 reference that URL by byte range (no copy; the file is stable, last modified 2024-08). Each
 ARI slice is its own 49 x 111 x 1 HDF5 chunk (about 370 000 ranges), so reads are slow; the
 copy ``bkr/noaa/atlas14_conus.icechunk`` holds the same values rechunked and is the fast one.
@@ -148,6 +149,37 @@ def build_virtual_dataset(url: str = SOURCE_URL, registry=None) -> xr.Dataset:
     ds["precip_freq"].attrs.update(_VAR_ATTRS)
     ds["duration"].attrs = {"long_name": "duration", "units": "hours"}
     return ds
+
+
+def open_atlas14(prefix: str = VIRTUAL_STORE_PREFIX, anonymous: bool = True) -> xr.Dataset:
+    """Open the canonical (virtual) store as ``precip_freq(duration, ari, lat, lon)``, lazily.
+
+    Reads go to the HDSC host by byte range, authorised here with the no-auth ``HttpAccess``
+    sentinel. Pass ``prefix=STORE_PREFIX`` for the faster rechunked copy. ``anonymous`` reads
+    the public bucket without credentials.
+    """
+    import icechunk
+
+    if anonymous:
+        storage = icechunk.s3_storage(
+            bucket="us-west-2.opendata.source.coop",
+            prefix=prefix,
+            region="us-west-2",
+            anonymous=True,
+        )
+    else:
+        from planetary_datasets.config import get_config
+
+        storage = get_config().icechunk_storage(prefix)
+    repo = icechunk.Repository.open(
+        storage,
+        config=virtual_config(),
+        authorize_virtual_chunk_access=icechunk.containers_credentials(
+            {HOST: icechunk.credentials.HttpAccess}
+        ),
+    )
+    ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    return ds.transpose("duration", "ari", "lat", "lon")
 
 
 def write_virtual_store(ds: xr.Dataset, repo) -> bool:
