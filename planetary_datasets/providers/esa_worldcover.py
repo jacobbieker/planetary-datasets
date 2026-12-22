@@ -4,7 +4,7 @@ Source: ``s3://esa-worldcover`` (AWS Open Data, eu-central-1, anonymous), one 3 
 GeoTIFF per tile (36000 x 36000 px, EPSG:4326, uint8, 11 classes, 0 = no data). Not on
 Source Cooperative or dynamical.org at the time of writing (checked 2026-12-22).
 
-Store ``bkr/landcover/esa_worldcover.icechunk``, variable ``map(year, lat, lon)`` uint8 on the
+Store ``bkr/obs/landcover/esa_worldcover.icechunk``, variable ``map(year, lat, lon)`` uint8 on the
 full global 1/12000 degree grid, chunked 3000 x 3000. Only the tiles written so far hold
 data; a chunk never written reads as 0 (no data), so the store grows region by region
 (CONUS first, then UK/Europe, then the rest of the world) without a rewrite.
@@ -29,7 +29,7 @@ import numpy as np
 import xarray as xr
 from loguru import logger
 
-STORE_PREFIX = "bkr/landcover/esa_worldcover.icechunk"
+STORE_PREFIX = "bkr/obs/landcover/esa_worldcover.icechunk"
 BUCKET = "esa-worldcover"
 LICENSE = "CC BY 4.0"
 ATTRIBUTION = (
