@@ -188,7 +188,7 @@ class NesoDemandProvider(BaseProvider):
     """NESO half-hourly GB demand, one partition per calendar month."""
 
     name = "grid-neso-demand"
-    store_prefix = "bkr/grid/neso_demand.icechunk"
+    store_prefix = "bkr/obs/grid/neso_demand.icechunk"
     append_dim = "time"
     alignment_coords = ()
     partition_freq = "MS"
