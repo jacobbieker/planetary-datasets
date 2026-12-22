@@ -5,7 +5,8 @@ Each is replaced at ingest by a keyed hash (HMAC-SHA256 under a secret salt, tru
 64 bits): one aircraft still maps to one value, so reports can be linked to each other,
 but the value cannot be turned back into the identifier without the salt.
 
-The salt is ``AIRCRAFT_ID_SALT``, from the environment or ``.env``. It must be the same on
+The salt is ``AIRCRAFT_ID_SALT`` (``PIREP_ID_SALT`` for the PIREP/AIREP stores), from the
+environment or ``.env``. It must be the same on
 every host writing a store, or the same aircraft hashes differently from one partition to
 the next, and it must never be committed. There is no default: an ingest that needs it
 raises :class:`~planetary_datasets.config.MissingCredential` instead of hashing under a
@@ -29,6 +30,16 @@ HASH_LENGTH = 16
 def aircraft_id_salt(config: Config | None = None) -> bytes:
     """The configured salt, raising MissingCredential when it is unset."""
     (salt,) = (config or get_config()).credentials.require("aircraft_id_salt")
+    return salt.encode()
+
+
+def pirep_id_salt(config: Config | None = None) -> bytes:
+    """The PIREP/AIREP family's salt (``PIREP_ID_SALT``), raising MissingCredential when unset.
+
+    It is separate from ``AIRCRAFT_ID_SALT`` because the two families were first written
+    under different keys, and never falls back to it.
+    """
+    (salt,) = (config or get_config()).credentials.require("pirep_id_salt")
     return salt.encode()
 
 

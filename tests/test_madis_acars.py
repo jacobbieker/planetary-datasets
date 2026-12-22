@@ -69,7 +69,7 @@ def test_fill_values_become_nan():
 
 def test_run_partition_writes_and_skips(local_config, monkeypatch, tmp_path):
     """A day is written once and then counted as done."""
-    monkeypatch.setenv("AIRCRAFT_ID_SALT", "unit-test-salt")
+    monkeypatch.setenv("PIREP_ID_SALT", "unit-test-salt")
     from planetary_datasets import config as config_module
 
     config_module.reset_config_cache()
@@ -97,10 +97,11 @@ def test_run_partition_writes_and_skips(local_config, monkeypatch, tmp_path):
 
 
 def test_process_needs_salt(local_config, monkeypatch, tmp_path):
-    """Without a salt nothing is hashed under a default."""
+    """Without PIREP_ID_SALT nothing is hashed, even with the recon AIRCRAFT_ID_SALT set."""
     from planetary_datasets import config as config_module
 
-    monkeypatch.delenv("AIRCRAFT_ID_SALT", raising=False)
+    monkeypatch.delenv("PIREP_ID_SALT", raising=False)
+    monkeypatch.setenv("AIRCRAFT_ID_SALT", "other-family-salt")
     config_module.reset_config_cache()
-    with pytest.raises(MissingCredential):
+    with pytest.raises(MissingCredential, match="PIREP_ID_SALT"):
         madis_acars.MadisAcarsEdrProvider().process([], pd.Timestamp("2020-01-01"))

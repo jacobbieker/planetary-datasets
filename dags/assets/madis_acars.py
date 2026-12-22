@@ -3,7 +3,7 @@
 ``madis_acars_edr`` — aircraft eddy dissipation rate reports from the NOAA MADIS public
 archive, one UTC day per partition from 2001-07-01. The archive is closed, so the asset
 is tagged manual and backfilled by hand. Tail numbers are hashed at ingest under
-``AIRCRAFT_ID_SALT``, which must be set (to the same value) on every host writing the
+``PIREP_ID_SALT``, which must be set (to the same value) on every host writing the
 store. See :mod:`planetary_datasets.providers.observations.madis_acars`.
 """
 

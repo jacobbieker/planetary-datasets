@@ -10,7 +10,7 @@ YYYYMMDD_HH00.gz``) exist from July 2001; one partition is one UTC day (24 files
 Aircraft identity
     The files carry an FSL-encrypted tail number (``en_tailNumber``), and ``flight`` and
     ``tailNumber`` as dummies. None is stored: the tail number is replaced by a salted
-    one-way hash (:mod:`planetary_datasets.common.aircraft_ids`, ``AIRCRAFT_ID_SALT``) in
+    one-way hash (:mod:`planetary_datasets.common.aircraft_ids`, ``PIREP_ID_SALT``) in
     ``tail_hash``, so one aircraft's reports can be linked without naming it.
 
 Rows with no EDR are not stored: they are the bulk of the archive and carry only
@@ -35,7 +35,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.aircraft_ids import aircraft_id_salt, hash_aircraft_ids
+from planetary_datasets.common.aircraft_ids import hash_aircraft_ids, pirep_id_salt
 from planetary_datasets.common.download import download_one, url_status
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
@@ -229,7 +229,7 @@ class MadisAcarsEdrProvider(PointObservationProvider):
         **kwargs,
     ) -> xr.Dataset:
         """Read the hourly files, keep EDR rows, hash tail numbers, clip to the day."""
-        salt = aircraft_id_salt(self.config)
+        salt = pirep_id_salt(self.config)
         frames = []
         scratch = pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir("madis")
         for path in input_files:
