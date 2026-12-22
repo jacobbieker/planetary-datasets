@@ -8,7 +8,7 @@ requester-pays, and there is no Source Cooperative or dynamical.org copy (full c
 checked 2026-12-22), so each area is materialised once at 30 m: a scene archive cannot be
 referenced virtually because the SAS token expires.
 
-One store per area, ``bkr/urban/landsat_st/<area>.icechunk``, on the area's UTM grid at 30 m
+One store per area, ``bkr/obs/urban/landsat_st/<area>.icechunk``, on the area's UTM grid at 30 m
 (scenes in another zone are warped, nearest neighbour), appended along ``time``:
 
 - ``st(time, y, x)``: uint16 ST_B10 (``lwir11``; ``lwir`` for Landsat 4/5/7) with CF
@@ -47,7 +47,7 @@ CLOUD_BITS = (1, 3, 4)  # dilated cloud, cloud, cloud shadow
 
 
 def store_prefix(area: str) -> str:
-    return f"bkr/urban/landsat_st/{area}.icechunk"
+    return f"bkr/obs/urban/landsat_st/{area}.icechunk"
 
 
 @dataclasses.dataclass(frozen=True)
