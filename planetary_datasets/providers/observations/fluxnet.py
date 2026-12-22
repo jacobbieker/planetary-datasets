@@ -835,6 +835,13 @@ class FluxnetProvider(BaseProvider):
         return wrote
 
 
+#: Tier Two sites whose data are for science and education only (not CC-BY); left out of
+#: reads unless ``include_tier2=True``.
+TIER2_SITES = ("RU-Sam", "RU-SkP", "RU-Tks", "RU-Vrk", "SE-St1", "ZA-Kru")
+TIER1_LICENCE = "CC-BY-4.0"
+TIER2_LICENCE = "science and education use only (FLUXNET Tier Two)"
+
+
 def open_fluxnet(
     start,
     end,
@@ -843,6 +850,7 @@ def open_fluxnet(
     variables: Iterable[str] | None = None,
     sites: Iterable[str] | None = None,
     repo: icechunk.Repository | None = None,
+    include_tier2: bool = False,
 ) -> xr.Dataset:
     """FLUXNET rows between two times, with their sites' attributes, as one table.
 
@@ -857,11 +865,14 @@ def open_fluxnet(
             all of them by default.
         sites: Keep only these site ids.
         repo: The store; defaults to :data:`STORE_PREFIX` under the configured bucket.
+        include_tier2: Also return the :data:`TIER2_SITES`, which are science/education-only
+            data; dropped by default.
 
     Returns:
         A dataset on ``observation`` with ``time``, the columns, and the site's
         ``site_id``, ``latitude``, ``longitude``, ``elevation``, ``igbp``,
-        ``time_resolution`` and ``utc_offset_hours``, ordered by time, then site.
+        ``time_resolution`` and ``utc_offset_hours`` plus ``data_tier`` (1 or 2) and
+        ``data_licence``, ordered by time, then site.
     """
     if resolution not in GROUPS:
         raise ValueError(f"resolution must be one of {GROUPS}, not {resolution!r}")
@@ -914,11 +925,17 @@ def open_fluxnet(
         keep &= (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
     if sites is not None:
         keep &= np.isin(table["site_id"].values[index], list(sites))
+    if not include_tier2:
+        keep &= ~np.isin(table["site_id"].values[index], TIER2_SITES)
     rows = rows[keep]
     obs = store[["time", "site_index", *columns]]
     obs = obs.isel(observation=rows).load() if rows.size else obs.isel(observation=slice(0, 0))
     attrs = table.isel(site=obs["site_index"].values.astype("int64")).rename(site="observation")
-    return xr.merge([obs.drop_vars("site_index"), attrs], combine_attrs="override")
+    out = xr.merge([obs.drop_vars("site_index"), attrs], combine_attrs="override")
+    tier2 = np.isin(out["site_id"].values, TIER2_SITES)
+    out["data_tier"] = ("observation", np.where(tier2, 2, 1).astype("int8"))
+    out["data_licence"] = ("observation", np.where(tier2, TIER2_LICENCE, TIER1_LICENCE))
+    return out
 
 
 __all__ = [
@@ -927,6 +944,7 @@ __all__ = [
     "LAST_YEAR",
     "STORE_PREFIX",
     "SourceChangedError",
+    "TIER2_SITES",
     "build_cache",
     "find_zips",
     "float32_exact",
