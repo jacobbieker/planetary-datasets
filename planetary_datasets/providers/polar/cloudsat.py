@@ -37,7 +37,6 @@ import xarray as xr
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
-    clip_to_window,
     naive_utc,
 )
 
@@ -104,11 +103,26 @@ def read_orbit(path: pathlib.Path) -> xr.Dataset:
     return ds
 
 
-def combine_orbits(orbits: Sequence[xr.Dataset]) -> xr.Dataset:
-    """Orbits in time order, a profile two files both hold kept once."""
-    ds = xr.concat(list(orbits), dim="time").sortby("time")
-    _, first = np.unique(ds["time"].values, return_index=True)
-    return ds.isel(time=np.sort(first)).assign_attrs(ATTRS)
+def combine_orbits(parts: Sequence[xr.Dataset]) -> xr.Dataset:
+    """Orbits in time order, a profile two files both hold kept once.
+
+    Concatenated files that are already in strict time order are not copied again.
+    """
+    ds = xr.concat(list(parts), dim="time")
+    times = ds["time"].values
+    if times.size < 2 or (times[1:] > times[:-1]).all():
+        return ds.assign_attrs(ATTRS)
+    order = np.argsort(times, kind="stable")
+    sorted_times = times[order]
+    keep = np.r_[True, sorted_times[1:] != sorted_times[:-1]]
+    return ds.isel(time=order[keep]).assign_attrs(ATTRS)
+
+
+def in_window(ds: xr.Dataset, start, end) -> xr.Dataset:
+    """The profiles of ``ds`` in ``[start, end)`` (``ds`` itself when all are)."""
+    t = ds["time"].values
+    keep = (t >= np.datetime64(start, "ns")) & (t < np.datetime64(end, "ns"))
+    return ds if keep.all() else ds.isel(time=np.flatnonzero(keep))
 
 
 def data_link(entry: dict[str, Any]) -> str:
@@ -158,10 +172,10 @@ class CloudSatGeoprofProvider(PointObservationProvider):
 
     def process(self, input_files: List[str], it, temp_dir=None, **kwargs) -> xr.Dataset:
         """The day's profiles, clipped to the day."""
-        ds = combine_orbits([read_orbit(pathlib.Path(p)) for p in input_files])
         start, end = self.partition_bounds(it)
-        clipped = clip_to_window(ds, start, end)
-        return clipped.chunk({"time": min(20_000, max(1, clipped.sizes["time"]))})
+        orbits = (in_window(read_orbit(pathlib.Path(p)), start, end) for p in input_files)
+        ds = combine_orbits(list(orbits))
+        return ds.chunk({"time": min(20_000, max(1, ds.sizes["time"]))})
 
 
 def main(argv: Sequence[str] | None = None) -> None:
