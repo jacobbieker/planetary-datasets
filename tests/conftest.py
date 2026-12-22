@@ -32,6 +32,7 @@ ISOLATED_ENV_VARS = [
     "HF_REPO_ID",
     # Credentials.
     "AIRCRAFT_ID_SALT",
+    "SKYLINES_ID_SALT",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_PROFILE",
