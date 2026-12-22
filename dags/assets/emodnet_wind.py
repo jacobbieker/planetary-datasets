@@ -1,4 +1,4 @@
-"""Dagster asset for EMODnet offshore wind farms (``bkr/energy/emodnet_wind.icechunk``).
+"""Dagster asset for EMODnet offshore wind farms (``bkr/obs/energy/emodnet_wind.icechunk``).
 
 Annual partitions from 2026; the WFS is unversioned so only the current year can run. Scheduled
 like the other asset registers; CC BY 4.0.

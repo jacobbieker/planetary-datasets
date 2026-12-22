@@ -1,6 +1,6 @@
 """EMODnet Human Activities offshore wind farms (Europe), dated snapshots.
 
-Store ``bkr/energy/emodnet_wind.icechunk``: the EMODnet WFS layers ``emodnet:windfarms`` (points)
+Store ``bkr/obs/energy/emodnet_wind.icechunk``: the EMODnet WFS layers ``emodnet:windfarms`` (points)
 and ``emodnet:windfarmspoly`` (polygons) of offshore wind farms in 18 European countries (CETMAR,
 updated yearly): name, country, number of turbines, power (MW), status (Approved, Planned,
 Construction, Production, Dismantled, Test site), installation type, start year, update year,
@@ -103,7 +103,7 @@ class EMODnetWindProvider(RegisterProvider):
     """EMODnet offshore wind farms; partition = year, snapshot = fetch day (current year only)."""
 
     name = "emodnet-wind"
-    store_prefix = "bkr/energy/emodnet_wind.icechunk"
+    store_prefix = "bkr/obs/energy/emodnet_wind.icechunk"
     partition_freq = "YS"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
