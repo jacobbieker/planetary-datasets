@@ -189,6 +189,7 @@ class CorraProvider(BaseProvider):
         picks ``gpm`` only when PPS credentials are configured."""
         super().__init__(config=config)
         self.backend = backend
+        self._session = gpm_hdf5.session()
         self.variables = list(variables) if variables is not None else None
         self.n_threads = n_threads
         self.transfer_tool = transfer_tool
@@ -237,22 +238,24 @@ class CorraProvider(BaseProvider):
 
     def fetch_gesdisc(self, it: pd.Timestamp, temp_dir: pathlib.Path) -> List[str]:
         """Download one day's granules from GES DISC into ``temp_dir``."""
-        sess = gpm_hdf5.session()
+        # One session per provider: it keeps the Earthdata cookies, so only the first file
+        # pays for a URS login (URS resets connections that log in once per file).
+        sess = self._session
         names = gpm_hdf5.list_granules(sess, self.gesdisc_collection, it)
         # The listing is per day of the orbit's start; an orbit starting the previous day
         # straddles midnight, so the previous day's last granule is read too.
         prev = gpm_hdf5.list_granules(sess, self.gesdisc_collection, it - ONE_DAY)
         files = [(it, n) for n in names] + [(it - ONE_DAY, n) for n in prev[-1:]]
+
         def get(item):
             day, name = item
             return str(
-                gpm_hdf5.download(
-                    gpm_hdf5.session(), self.gesdisc_collection, day, name, temp_dir
-                )
+                gpm_hdf5.download(sess, self.gesdisc_collection, day, name, temp_dir)
             )
 
+        paths = [get(files[0])] if files else []
         with ThreadPoolExecutor(max_workers=self.download_workers) as pool:
-            paths = list(pool.map(get, files))
+            paths += list(pool.map(get, files[1:]))
         logger.info(f"{self.name}: {len(paths)} granule(s) for {it:%Y-%m-%d} from GES DISC")
         return paths
 
