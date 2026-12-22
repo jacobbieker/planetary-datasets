@@ -102,13 +102,20 @@ def pivot(long: pd.DataFrame, metrics: pd.DataFrame) -> xr.Dataset:
     return xr.Dataset(out, coords={"time": wide.index.to_numpy().astype("datetime64[ns]")})
 
 
-def read_system(sid: int, root: str = ROOT, fs=None) -> pd.DataFrame:
+def read_system(sid: int, root: str = ROOT, fs=None, workers: int = 32) -> pd.DataFrame:
+    """All ``(measured_on, metric_id, value)`` rows of a system; its many small files read concurrently."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pyarrow as pa
     import pyarrow.dataset as ds
 
     d = ds.dataset(
         f"{root}/pvdata/system_id={sid}/", filesystem=fs, format="parquet", partitioning="hive"
     )
-    return d.to_table(columns=["measured_on", "metric_id", "value"]).to_pandas()
+    cols = ["measured_on", "metric_id", "value"]
+    with ThreadPoolExecutor(workers) as ex:
+        parts = list(ex.map(lambda f: f.to_table(columns=cols), d.get_fragments()))
+    return pa.concat_tables(parts).to_pandas() if parts else pd.DataFrame(columns=cols)
 
 
 def system_attrs(sid: int, tables: dict[str, pd.DataFrame]) -> dict:
