@@ -1,4 +1,4 @@
-"""Dagster asset for the USWTDB wind turbine snapshots (``bkr/energy/uswtdb.icechunk``).
+"""Dagster asset for the USWTDB wind turbine snapshots (``bkr/obs/energy/uswtdb.icechunk``).
 
 Daily partitions keyed by release date; run the partition of a new USGS release (about
 quarterly). No schedule.

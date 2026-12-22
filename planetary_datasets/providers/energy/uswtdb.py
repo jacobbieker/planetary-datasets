@@ -1,7 +1,7 @@
 """USGS/LBNL/ACP United States Wind Turbine Database (USWTDB), dated snapshots.
 
 One row per turbine along a ragged ``time`` dimension whose value is the release date of
-the snapshot the row came from, in ``bkr/energy/uswtdb.icechunk``. Releases are appended,
+the snapshot the row came from, in ``bkr/obs/energy/uswtdb.icechunk``. Releases are appended,
 never rewritten, so installed capacity at any past date can be rebuilt by choosing the
 snapshot (or filtering ``p_year``). Hub height (``t_hh``), rotor diameter (``t_rd``) and
 rated capacity (``t_cap``) are what a power-curve model needs.
@@ -126,7 +126,7 @@ class USWTDBProvider(PointObservationProvider):
 
     name = "uswtdb"
     append_dim = "time"
-    store_prefix = "bkr/energy/uswtdb.icechunk"
+    store_prefix = "bkr/obs/energy/uswtdb.icechunk"
     partition_freq = "D"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
