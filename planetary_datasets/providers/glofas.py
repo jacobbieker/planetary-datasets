@@ -42,7 +42,7 @@ from planetary_datasets.config import Config, MissingCredential, get_config
 
 #: The two GloFAS surface variables the archive carries.
 DEFAULT_VARIABLES: tuple[str, ...] = (
-    "river_discharge_in_the_last_24_hours",
+    "average_river_discharge_in_the_last_24_hours",
     "runoff_water_equivalent",
 )
 
@@ -52,10 +52,30 @@ DEFAULT_LEADTIME_HOURS: tuple[int, ...] = (24, 48, 72, 96, 120, 144, 168)
 
 ALL_MONTHS: tuple[str, ...] = tuple(f"{m:02d}" for m in range(1, 13))
 ALL_DAYS: tuple[str, ...] = tuple(f"{d:02d}" for d in range(1, 32))
+#: Days of a month the reforecast is initialised on, and the forecast year it is filed under.
+REFORECAST_DAYS: tuple[str, ...] = ("01", "05", "09", "13", "17", "21", "25", "29")
+REFORECAST_YEAR = "2025"
 
 #: Chunking applied before writing. GloFAS grids are 3600x7200, so the spatial dims are cut
 #: into tiles small enough that a single chunk is a few megabytes.
-DEFAULT_CHUNKS: dict[str, int] = {"latitude": 600, "longitude": 600}
+DEFAULT_CHUNKS: dict[str, int] = {
+    "latitude": 600,
+    "longitude": 600,
+    # Control and perturbed members arrive in differently sized dask chunks; zarr needs
+    # uniform ones.
+    "number": 1,
+    "step": 1,
+}
+
+
+ATTRS = {
+    "license": "CEMS-FLOODS datasets licence (open, attribution required; "
+    "https://ewds.climate.copernicus.eu/datasets/cems-glofas-forecast?tab=download#manage-licences)",
+    "attribution": "Contains modified Copernicus Emergency Management Service information "
+    "(GloFAS, LISFLOOD); Harrigan, S. et al. (2023) GloFAS-ERA5 operational global river "
+    "discharge reanalysis 1979-present, Earth Syst. Sci. Data 12, 2043-2060; "
+    "doi:10.24381/cds.a4fdd6b9 (historical), doi:10.24381/cds.4a85dc3d (forecast)",
+}
 
 
 def cdsapirc_path() -> pathlib.Path:
@@ -63,11 +83,18 @@ def cdsapirc_path() -> pathlib.Path:
     return pathlib.Path(os.environ.get("CDSAPI_RC", "~/.cdsapirc")).expanduser()
 
 
-def cds_client(config: Config | None = None):
+#: GloFAS moved from the Climate Data Store to the Early Warning Data Store (EWDS) in 2024;
+#: the key of a Copernicus account is the same on both.
+EWDS_URL = "https://ewds.climate.copernicus.eu/api"
+
+
+def cds_client(config: Config | None = None, url: str | None = None):
     """Build a ``cdsapi.Client``.
 
     Prefers the configured ``CDSAPI_URL``/``CDSAPI_KEY`` and falls back to whatever the
     client picks up itself (``~/.cdsapirc`` or the ``CDSAPI_*`` environment variables).
+    ``url`` is the endpoint used when the configuration does not set one, so a GloFAS
+    provider reaches EWDS (:data:`EWDS_URL`) whatever endpoint the rc file names.
     Raises :class:`~planetary_datasets.config.MissingCredential` when neither is available,
     rather than letting cdsapi fail later with a less obvious message.
     """
@@ -80,8 +107,8 @@ def cds_client(config: Config | None = None):
         # The URL has a sensible default in cdsapi and is commonly left unset, so a key on
         # its own is enough.
         kwargs = {"key": creds.cdsapi_key}
-        if creds.cdsapi_url:
-            kwargs["url"] = creds.cdsapi_url
+        if creds.cdsapi_url or url:
+            kwargs["url"] = creds.cdsapi_url or url
         return cdsapi.Client(**kwargs)
 
     if not cdsapirc_path().is_file():
@@ -90,7 +117,7 @@ def cds_client(config: Config | None = None):
             f"(with CDSAPI_URL if your endpoint is not the default), or write a "
             f"{cdsapirc_path()} file."
         )
-    return cdsapi.Client()
+    return cdsapi.Client(url=url) if url else cdsapi.Client()
 
 
 def retrieve_to(
@@ -159,9 +186,16 @@ def extract_netcdfs(
 
 def normalise_glofas(ds: xr.Dataset) -> xr.Dataset:
     """Give a GloFAS NetCDF the coordinate names and ordering the stores expect."""
+    # EWDS NetCDFs name the forecast axes forecast_reference_time / forecast_period; the
+    # stores keep the earlier time / step, and the discharge variable is avg_dis.
     renames = {
         old: new
-        for old, new in (("lat", "latitude"), ("lon", "longitude"))
+        for old, new in (
+            ("lat", "latitude"),
+            ("lon", "longitude"),
+            ("forecast_reference_time", "time"),
+            ("forecast_period", "step"),
+        )
         if old in ds.dims or old in ds.coords
     }
     if renames:
@@ -174,6 +208,8 @@ def normalise_glofas(ds: xr.Dataset) -> xr.Dataset:
     # removed.
     if "valid_time" in ds.coords and "valid_time" not in ds.dims:
         ds = ds.drop_vars("valid_time")
+    if "surface" in ds.coords and ds["surface"].ndim == 0:
+        ds = ds.drop_vars("surface")
     return ds
 
 
@@ -263,7 +299,7 @@ class GloFASProvider(BaseProvider):
         raise NotImplementedError
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        client = cds_client(self.config)
+        client = cds_client(self.config, url=EWDS_URL)
         paths: List[str] = []
         for filename, request in self.requests_for(it):
             target = self.archive_dir / filename
@@ -287,6 +323,7 @@ class GloFASProvider(BaseProvider):
         logger.info(f"{self.name}: opening {len(members)} NetCDF file(s) for {it}")
         ds = open_members(sorted(members))
         ds = self.finalise(ds, it)
+        ds.attrs.update(ATTRS)
         return ds.chunk({dim: size for dim, size in self.chunks.items() if dim in ds.dims})
 
     def finalise(self, ds: xr.Dataset, it: pd.Timestamp) -> xr.Dataset:
@@ -326,13 +363,26 @@ class GloFASForecastProvider(GloFASProvider):
     #: First initialisation day available from the operational system.
     start_date = pd.Timestamp("2020-01-01")
 
+    #: GloFAS version of the forecasts: ``version_4_0`` (split by date on EWDS into
+    #: ``version_4_0`` and ``version_4_0_legacy``) or ``version_5_0``.
+    system_version = "version_4_0"
+    #: Last forecast day served as ``version_4_0``; later days are ``version_4_0_legacy``.
+    v4_last_day = pd.Timestamp("2026-12-08")
+
+    def forecast_version(self, it: pd.Timestamp) -> str:
+        """The EWDS ``system_version`` value serving the forecast of ``it``."""
+        if self.system_version == "version_4_0" and pd.Timestamp(it) > self.v4_last_day:
+            return "version_4_0_legacy"
+        return self.system_version
+
     def requests_for(self, it: pd.Timestamp) -> List[tuple[str, dict[str, Any]]]:
         it = pd.Timestamp(it)
         requests: List[tuple[str, dict[str, Any]]] = []
         for var in self.variables:
             request = {
-                "system_version": ["operational"],
-                "hydrological_model": ["lisflood"],
+                "system_version": [self.forecast_version(it)],
+                "forcing": ["ecmwf_ifs"],
+                "timespan": ["time_mean"],
                 "product_type": ["control_forecast", "ensemble_perturbed_forecasts"],
                 "variable": [var],
                 "year": [f"{it.year:04d}"],
@@ -367,7 +417,7 @@ class GloFASReforecastProvider(GloFASProvider):
     end_date = pd.Timestamp("2023-12-01")
 
     #: The reforecast only carries discharge; asking for runoff returns an empty request.
-    default_variables: tuple[str, ...] = ("river_discharge_in_the_last_24_hours",)
+    default_variables: tuple[str, ...] = ("average_river_discharge_in_the_last_24_hours",)
 
     def __init__(
         self,
@@ -407,12 +457,17 @@ class GloFASReforecastProvider(GloFASProvider):
         for lead_time in self.leadtime_hours:
             request = {
                 "system_version": ["version_4_0"],
-                "hydrological_model": ["lisflood"],
                 "product_type": ["control_reforecast", "ensemble_perturbed_reforecast"],
+                "timespan": ["time_mean"],
                 "variable": list(self.variables),
+                # year/month/day name the real-time forecast the reforecast belongs to
+                # (EWDS offers only 2024 on, the 1st, 5th, ... of each month).
+                "year": [REFORECAST_YEAR],
+                "month": [f"{it.month:02d}"],
+                "day": list(REFORECAST_DAYS),
                 "hyear": [f"{it.year:04d}"],
                 "hmonth": [f"{it.month:02d}"],
-                "hday": list(ALL_DAYS),
+                "hday": list(REFORECAST_DAYS),
                 "leadtime_hour": [str(lead_time)],
                 "data_format": "netcdf",
                 "download_format": "zip",
@@ -440,17 +495,20 @@ class GloFASHistoricalProvider(GloFASProvider):
     partition_freq = "MS"
 
     start_date = pd.Timestamp("1979-01-01")
+    #: ``version_4_0`` (legacy, kept on EWDS until ten months after v5.0) or ``version_5_0``.
+    system_version = "version_4_0"
 
     def requests_for(self, it: pd.Timestamp) -> List[tuple[str, dict[str, Any]]]:
         it = pd.Timestamp(it)
         request = {
-            "system_version": ["version_4_0"],
+            "system_version": [self.system_version],
             "hydrological_model": ["lisflood"],
             "product_type": ["consolidated"],
+            "timespan": ["time_mean"],
             "variable": list(self.variables),
-            "hyear": [f"{it.year:04d}"],
-            "hmonth": [f"{it.month:02d}"],
-            "hday": list(ALL_DAYS),
+            "year": [f"{it.year:04d}"],
+            "month": [f"{it.month:02d}"],
+            "day": [f"{d:02d}" for d in range(1, it.days_in_month + 1)],
             "data_format": "netcdf",
             "download_format": "zip",
         }
@@ -481,6 +539,7 @@ __all__ = [
     "GloFASProvider",
     "GloFASReforecastProvider",
     "PROVIDERS",
+    "EWDS_URL",
     "cds_client",
     "extract_netcdfs",
     "normalise_glofas",
