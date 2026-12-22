@@ -10,10 +10,12 @@ import dagster as dg
 import pandas as pd
 from dagster import AssetExecutionContext
 
+from dags.factory import SCHEDULE_TAG
 from planetary_datasets.providers.cmems import (
     ANALYSIS_FORECAST_DATASETS,
     WAVE_REGIONS,
     CMEMSGlobalOceanForecastProvider,
+    CMEMSGlobalWaveReanalysisContinuationProvider,
     CMEMSGlobalWaveReanalysisProvider,
     CMEMSWaveProvider,
     WaveRegion,
@@ -110,6 +112,38 @@ def cmems_global_wave_reanalysis(context: AssetExecutionContext) -> dg.Materiali
     return _run(context, CMEMSGlobalWaveReanalysisProvider())
 
 
+_reanalysis_1987_partitions = dg.DailyPartitionsDefinition(
+    start_date=CMEMSGlobalWaveReanalysisContinuationProvider.start_date
+)
+
+
+@dg.asset(
+    name=CMEMSGlobalWaveReanalysisContinuationProvider.name,
+    description=(
+        "Global wave reanalysis from 1987-01-01, continuing the 1980-1986 store "
+        "(GLOBAL_MULTIYEAR_WAV_001_032)."
+    ),
+    key_prefix=["ocean"],
+    partitions_def=_reanalysis_1987_partitions,
+    compute_kind="python",
+    metadata={
+        "source": dg.MetadataValue.text("copernicus-marine"),
+        "product_id": dg.MetadataValue.text("GLOBAL_MULTIYEAR_WAV_001_032"),
+        "dataset_id": dg.MetadataValue.text(
+            CMEMSGlobalWaveReanalysisContinuationProvider.dataset_id
+        ),
+        "store_prefix": dg.MetadataValue.text(
+            CMEMSGlobalWaveReanalysisContinuationProvider.store_prefix
+        ),
+        "format": dg.MetadataValue.text("icechunk"),
+    },
+    tags={**COMMON_TAGS, SCHEDULE_TAG: "manual"},
+)
+def cmems_global_wave_reanalysis_1987(context: AssetExecutionContext) -> dg.MaterializeResult:
+    """Append one day (1987 onwards) of the global wave reanalysis to its new store."""
+    return _run(context, CMEMSGlobalWaveReanalysisContinuationProvider())
+
+
 _forecast_partitions = dg.DailyPartitionsDefinition(start_date="2022-01-01")
 
 
@@ -185,6 +219,7 @@ def cmems_global_ocean_mirror(context: AssetExecutionContext) -> dg.MaterializeR
 all_assets: "list[dg.AssetsDefinition]" = [
     *cmems_wave_assets,
     cmems_global_wave_reanalysis,
+    cmems_global_wave_reanalysis_1987,
     cmems_global_ocean_mirror,
     cmems_global_ocean_forecast,
 ]
