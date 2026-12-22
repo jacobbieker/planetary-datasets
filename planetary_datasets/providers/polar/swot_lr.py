@@ -164,8 +164,7 @@ class SwotLrProvider(PointObservationProvider):
         """The day's lines, clipped to the day, from all its passes."""
         start, end = self.partition_bounds(it)
         passes = (in_window(read_pass(pathlib.Path(p)), start, end) for p in input_files)
-        ds = combine_passes(list(passes))
-        return ds.chunk({"time": min(20_000, max(1, ds.sizes["time"]))})
+        return combine_passes(list(passes))
 
 
 class SwotLrWindWaveProvider(SwotLrProvider):
