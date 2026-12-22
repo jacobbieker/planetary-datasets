@@ -45,3 +45,22 @@ def test_run_partition(local_config, monkeypatch):
     assert ds["x"].sel(station="OUJ").isnull().all()
     assert ds.attrs["license"].startswith("CC BY 4.0")
     assert np.isfinite(ds["latitude"].sel(station="NUR"))
+
+
+def test_request_retries_a_truncated_body(monkeypatch):
+    import requests
+
+    full = text("2023-01-01", 60)
+    bodies = iter([full.rsplit("\n", 5)[0], full])
+
+    class Response:
+        def __init__(self, body):
+            self.text = body
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(requests, "get", lambda *a, **k: Response(next(bodies)))
+    monkeypatch.setattr(im.time, "sleep", lambda s: None)
+    got = im.ImageMagnetometerProvider().request(pd.Timestamp("2023-01-01"), 60)
+    assert got == full

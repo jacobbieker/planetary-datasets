@@ -155,10 +155,13 @@ class ImageMagnetometerProvider(StationObservationProvider):
                     DOWNLOAD_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=300
                 )
                 response.raise_for_status()
-                # A busy server sometimes answers 200 with an empty or error body; a real
-                # answer always starts with the column header.
-                if not response.text.startswith("YYYY"):
-                    raise ValueError(f"unexpected response {response.text[:80]!r}")
+                # The service sometimes answers 200 with a truncated or empty body, and
+                # overlapping requests make it more likely: a complete answer is the header,
+                # a rule and exactly one row per requested minute.
+                if len(response.text.splitlines()) != minutes + 2:
+                    raise ValueError(
+                        f"incomplete response ({len(response.text.splitlines())} lines)"
+                    )
                 return response.text
             except (requests.RequestException, ValueError) as exc:
                 last = exc
@@ -186,7 +189,7 @@ class ImageMagnetometerProvider(StationObservationProvider):
             part.replace(dest)
             return str(dest)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             return list(pool.map(one, chunks))
 
     def process(self, input_files, it, temp_dir=None, **kwargs):
