@@ -100,7 +100,9 @@ def test_process_complete_month(tmp_path):
     demand, fuel = month()
     boav = [{"bmUnit": "W1", "startTime": "2024-02-01T00:00:00Z", "totalVolumeAccepted": -2.0}]
     path = tmp_path / "m.json"
-    path.write_text(json.dumps({"demand": demand, "fuelhh": fuel, "boav": boav, "boav_days": ["2024-02-01"]}))
+    path.write_text(
+        json.dumps({"demand": demand, "fuelhh": fuel, "boav": boav, "boav_days": ["2024-02-01"]})
+    )
     ds = ElexonProvider().process([str(path)], pd.Timestamp("2024-02-01"))
     curtail = ds["wind_curtailment_mwh"].values
     assert curtail[0] == 2.0 and curtail[1] == 0.0 and np.isnan(curtail[48])
@@ -108,3 +110,12 @@ def test_process_complete_month(tmp_path):
 
 def test_before_history_fetch_returns_nothing():
     assert ElexonProvider().fetch(pd.Timestamp("2010-05-01")) == []
+
+
+def test_small_source_gaps_tolerated(tmp_path):
+    demand, fuel = month()
+    fuel = [r for r in fuel if r["startTime"] != "2024-02-10T12:00:00Z"]
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps({"demand": demand, "fuelhh": fuel, "boav": []}))
+    ds = ElexonProvider().process([str(path)], pd.Timestamp("2024-02-01"))
+    assert ds["fuelhh"].sel(fuel="WIND").isnull().sum() == 1

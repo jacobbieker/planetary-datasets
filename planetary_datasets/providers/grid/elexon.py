@@ -54,6 +54,8 @@ USER_AGENT = "planetary-datasets (elexon-bmrs)"
 FIRST_MONTH = "2016-01-01"
 REQUEST_GAP = 0.4
 WINDOW_DAYS = 7
+#: Share of a month's half hours FUELHH must cover (and 90% of its last day) to be written.
+MIN_COVERAGE = 0.99
 
 #: Fixed fuel axis; one that appears later is dropped with a warning (widen and restart).
 FUELS = (
@@ -64,7 +66,7 @@ FUELS = (
 
 
 class IncompleteMonthError(RuntimeError):
-    """FUELHH does not yet hold every half hour of the month."""
+    """FUELHH covers too little of the month (still being published)."""
 
 
 def get_json(path: str, params: dict, retries: int = 4, timeout: float = 120.0):
@@ -262,7 +264,7 @@ class ElexonProvider(BaseProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir: pathlib.Path | None = None, **kwargs):
-        """Assemble the month; raise if FUELHH stops short of the month's end."""
+        """Assemble the month; raise if FUELHH covers under 99% of it or stops short of its end."""
         import json
 
         start, end = self.window(it)
@@ -277,8 +279,11 @@ class ElexonProvider(BaseProvider):
         curtail = ds["wind_curtailment_mwh"].values
         curtail[published & np.isnan(curtail)] = 0.0
         ds["wind_curtailment_mwh"].values[:] = curtail
-        have = int(np.isfinite(ds["fuelhh"].values).any(axis=1).sum())
-        if have < len(ds["time"]):
+        present = np.isfinite(ds["fuelhh"].values).any(axis=1)
+        have = int(present.sum())
+        # The API has a few missing half hours in many months; those stay NaN. A month still
+        # being published fails the coverage or tail check instead.
+        if have < MIN_COVERAGE * len(present) or present[-48:].mean() < 0.9:
             raise IncompleteMonthError(
                 f"{self.name}: FUELHH covers {have} of {len(ds['time'])} half hours of {start:%Y-%m}"
             )

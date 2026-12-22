@@ -1,7 +1,7 @@
 """Dagster asset for Elexon Insights (BMRS) GB demand outturn, generation by fuel, wind curtailment.
 
-One monthly partition from 2016-01. A month is retried on later ticks until FUELHH covers every
-half hour. Calls are spaced to stay polite to the public API; no credential is needed.
+One monthly partition from 2016-01. A month is retried on later ticks until FUELHH covers 99% of
+the month. Calls are spaced to stay polite to the public API; no credential is needed.
 """
 
 # No `from __future__ import annotations`: Dagster inspects the asset's `context` annotation.
