@@ -9,7 +9,7 @@ Pass 1 reads only nodes and ways carrying a ``power`` tag; pass 2 reads only the
 way features use. Closed ways become Polygons, open ways LineStrings, nodes Points; every
 row also carries the centroid ``lon``/``lat``. One Parquet per region and snapshot::
 
-    bkr/energy/osm_power_features/snapshot=2026-12-21/us.parquet
+    bkr/obs/energy/osm_power_features/snapshot=2026-12-21/us.parquet
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from planetary_datasets.providers.grid.osm_power_lines import (
     with_geo_metadata,
 )
 
-PREFIX = "bkr/energy/osm_power_features"
+PREFIX = "bkr/obs/energy/osm_power_features"
 POWER_VALUES = frozenset({"generator", "plant", "substation"})
 TAG_COLUMNS = (
     "name",
@@ -152,7 +152,7 @@ def _geo(table: pa.Table) -> pa.Table:
 
 
 def archive(pbf: str, region: str, config=None) -> str:
-    """Extract ``pbf`` and write it once under ``bkr/energy/osm_power_features``.
+    """Extract ``pbf`` and write it once under ``bkr/obs/energy/osm_power_features``.
 
     Args:
         pbf: Local Geofabrik ``.osm.pbf`` path.
