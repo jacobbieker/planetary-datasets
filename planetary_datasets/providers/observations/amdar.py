@@ -663,7 +663,7 @@ class AMDARProvider(StagedFilesMixin, PointObservationProvider):
 
     name = "amdar"
     append_dim = "time"
-    store_prefix = "bkr/observation/amdar.icechunk"
+    store_prefix = "bkr/obs/ncep_amdar.icechunk"
     partition_freq = "1D"
 
     #: Glob applied to :attr:`bufr_dir`, formatted with the partition timestamp.

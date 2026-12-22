@@ -128,7 +128,7 @@ class DestinEERA5LandProvider(NaiveUTCPartitions, BaseProvider):
         super().__init__(config=config)
         self.variables = tuple(variables) if variables is not None else None
         self.path = path
-        self.store_prefix = store_prefix or "bkr/destine/era5_land.icechunk"
+        self.store_prefix = store_prefix or "bkr/obs/destine/era5_land.icechunk"
         self._source: xr.Dataset | None = None
         self._times: pd.DatetimeIndex | None = None
 

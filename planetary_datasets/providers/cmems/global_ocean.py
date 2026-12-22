@@ -94,7 +94,7 @@ class CMEMSGlobalWaveReanalysisProvider(BaseProvider):
 
     name = "cmems_global_wave_reanalysis"
     append_dim = "time"
-    store_prefix = "bkr/cmems/global_wave_reanalysis.icechunk"
+    store_prefix = "bkr/marine/global_wave_reanalysis.icechunk"
     dataset_id = BULK_DATASETS["global_wave_reanalysis"]
     #: Wave fields carry no useful precision past float16 and dominate the store size.
     dtype = "float16"
@@ -186,7 +186,7 @@ class CMEMSGlobalOceanForecastProvider(BaseProvider):
 
     name = "cmems_global_ocean_forecast"
     append_dim = "time"
-    store_prefix = "bkr/cmems/global_ocean_forecast.icechunk"
+    store_prefix = "bkr/marine/global_ocean_forecast.icechunk"
 
     base_dataset_id = BULK_DATASETS["global_phy_hourly"]
     currents_dataset_id = BULK_DATASETS["global_phy_surface_currents"]

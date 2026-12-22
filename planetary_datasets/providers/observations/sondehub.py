@@ -727,7 +727,7 @@ class SondehubProvider(PointObservationProvider):
 
     name = "sondehub"
     append_dim = "time"
-    store_prefix = "bkr/observation/sondehub.icechunk"
+    store_prefix = "bkr/obs/observation/sondehub.icechunk"
     partition_freq = "1D"
 
     #: The per-flight ragged store, separate from the day-partitioned cube above.
