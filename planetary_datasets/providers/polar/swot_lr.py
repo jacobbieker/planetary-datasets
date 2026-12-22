@@ -36,7 +36,6 @@ import xarray as xr
 from planetary_datasets.common.earthdata import granules
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
-    clip_to_window,
     naive_utc,
 )
 from planetary_datasets.providers.virtualized.earthdata_virtual import (
@@ -89,12 +88,26 @@ def read_pass(path: pathlib.Path) -> xr.Dataset:
     return ds
 
 
-def combine_passes(passes: Sequence[xr.Dataset]) -> xr.Dataset:
-    """Passes in time order; a line two overlapping passes both hold is kept once."""
-    ds = xr.concat(list(passes), dim="time")
-    ds = ds.sortby("time")
-    _, first = np.unique(ds["time"].values, return_index=True)
-    return ds.isel(time=np.sort(first)).assign_attrs(ATTRS)
+def combine_passes(parts: Sequence[xr.Dataset]) -> xr.Dataset:
+    """Passes in time order, a line two files both hold kept once.
+
+    Concatenated files that are already in strict time order are not copied again.
+    """
+    ds = xr.concat(list(parts), dim="time")
+    times = ds["time"].values
+    if times.size < 2 or (times[1:] > times[:-1]).all():
+        return ds.assign_attrs(ATTRS)
+    order = np.argsort(times, kind="stable")
+    sorted_times = times[order]
+    keep = np.r_[True, sorted_times[1:] != sorted_times[:-1]]
+    return ds.isel(time=order[keep]).assign_attrs(ATTRS)
+
+
+def in_window(ds: xr.Dataset, start, end) -> xr.Dataset:
+    """The profiles of ``ds`` in ``[start, end)`` (``ds`` itself when all are)."""
+    t = ds["time"].values
+    keep = (t >= np.datetime64(start, "ns")) & (t < np.datetime64(end, "ns"))
+    return ds if keep.all() else ds.isel(time=np.flatnonzero(keep))
 
 
 class SwotLrProvider(PointObservationProvider):
@@ -129,10 +142,10 @@ class SwotLrProvider(PointObservationProvider):
 
     def process(self, input_files: List[str], it, temp_dir=None, **kwargs) -> xr.Dataset:
         """The day's lines, clipped to the day, from all its passes."""
-        ds = combine_passes([read_pass(pathlib.Path(p)) for p in input_files])
         start, end = self.partition_bounds(it)
-        clipped = clip_to_window(ds, start, end)
-        return clipped.chunk({"time": min(20_000, max(1, clipped.sizes["time"]))})
+        passes = (in_window(read_pass(pathlib.Path(p)), start, end) for p in input_files)
+        ds = combine_passes(list(passes))
+        return ds.chunk({"time": min(20_000, max(1, ds.sizes["time"]))})
 
 
 class SwotLrWindWaveProvider(SwotLrProvider):
