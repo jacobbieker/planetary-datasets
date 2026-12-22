@@ -9,7 +9,7 @@ Licence: Licence Ouverte v2.0 (Etalab), shown as the dataset's ``License`` on it
 licence text https://www.etalab.gouv.fr/wp-content/uploads/2017/04/ETALAB-Licence-Ouverte-v2.0.pdf).
 Reuse requires attributing the source: publisher RTE, via ODRE.
 
-Store ``bkr/grid/rte_eco2mix.icechunk``, one Zarr group per dataset (UTC, naive ``time``)::
+Store ``bkr/obs/grid/rte_eco2mix.icechunk``, one Zarr group per dataset (UTC, naive ``time``)::
 
     national     eco2mix-national-cons-def, 15 min, 2012-01-01 on, monthly partitions
     national_tr  eco2mix-national-tr, 15 min, rolling recent days, daily partitions
@@ -194,7 +194,7 @@ class RTEEco2mixProvider(BaseProvider):
 
     name = "rte_eco2mix"
     append_dim = "time"
-    store_prefix = "bkr/grid/rte_eco2mix.icechunk"
+    store_prefix = "bkr/obs/grid/rte_eco2mix.icechunk"
     alignment_coords = ("region",)
     guard_memory = False
 

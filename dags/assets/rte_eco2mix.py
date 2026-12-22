@@ -1,6 +1,6 @@
 """Dagster assets for RTE eCO2mix (French demand, generation by fuel, exchanges).
 
-Three assets write one group each of ``bkr/grid/rte_eco2mix.icechunk``. The consolidated
+Three assets write one group each of ``bkr/obs/grid/rte_eco2mix.icechunk``. The consolidated
 datasets lag by one to two months, so partitions are monthly and only written once the
 upstream month is complete. See :mod:`planetary_datasets.providers.rte_eco2mix`.
 """
