@@ -223,7 +223,7 @@ class ElexonProvider(BaseProvider):
     """Elexon BMRS half-hourly GB series, one partition per calendar month."""
 
     name = "grid-elexon"
-    store_prefix = "bkr/grid/elexon.icechunk"
+    store_prefix = "bkr/obs/grid/elexon.icechunk"
     append_dim = "time"
     alignment_coords = ("fuel",)
     partition_freq = "MS"
