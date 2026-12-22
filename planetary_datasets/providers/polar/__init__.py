@@ -10,6 +10,7 @@ NOAA-21, NOAA-20 and Suomi-NPP with the spacecraft recorded per granule:
 :class:`JpssMirsImgProvider`  MiRS ATMS surface/column retrievals (``mirs_img``, rolling)
 :class:`JpssMirsSndProvider`  MiRS ATMS profiles (group ``mirs_snd``, rolling)
 :class:`JpssViirsMbandProvider`  VIIRS M-band SDRs (group ``viirs_mband``, rolling)
+``JpssViirsJrr*Provider``     VIIRS JRR cloud L2 (groups ``viirs_jrr_cloud_*``, rolling)
 :class:`MetopAmsuaProvider`   AMSU-A microwave sounder, MetOp
 :class:`MetopAscatProvider`   ASCAT scatterometer, MetOp
 :class:`MetopAvhrrProvider`   AVHRR imager, MetOp
@@ -45,6 +46,15 @@ from planetary_datasets.providers.polar.jpss_atms_l2 import (
     JpssNdeL2Provider,
 )
 from planetary_datasets.providers.polar.jpss_viirs import JpssViirsMbandProvider
+from planetary_datasets.providers.polar.jpss_viirs_jrr import (
+    JpssViirsJrrCloudBaseProvider,
+    JpssViirsJrrCloudDcompProvider,
+    JpssViirsJrrCloudHeightProvider,
+    JpssViirsJrrCloudLayersProvider,
+    JpssViirsJrrCloudMaskProvider,
+    JpssViirsJrrCloudNcompProvider,
+    JpssViirsJrrCloudPhaseProvider,
+)
 from planetary_datasets.providers.polar.metop_amsua import MetopAmsuaProvider
 from planetary_datasets.providers.polar.metop_ascat import MetopAscatProvider
 from planetary_datasets.providers.polar.metop_avhrr import MetopAvhrrProvider
@@ -65,6 +75,13 @@ __all__ = [
     "JpssMirsImgProvider",
     "JpssMirsSndProvider",
     "JpssNdeL2Provider",
+    "JpssViirsJrrCloudBaseProvider",
+    "JpssViirsJrrCloudDcompProvider",
+    "JpssViirsJrrCloudHeightProvider",
+    "JpssViirsJrrCloudLayersProvider",
+    "JpssViirsJrrCloudMaskProvider",
+    "JpssViirsJrrCloudNcompProvider",
+    "JpssViirsJrrCloudPhaseProvider",
     "JpssViirsMbandProvider",
     "MetopAmsuaProvider",
     "MetopAscatProvider",
