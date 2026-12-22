@@ -477,4 +477,27 @@ def test_dagster_assets_load():
     keys = {key.to_user_string() for key in defs.resolve_asset_graph().get_all_asset_keys()}
     assert "ocean/cmems_wave_medsea" in keys
     assert "ocean/cmems_global_ocean_forecast" in keys
-    assert len(cmems_assets.all_assets) == len(cmems.WAVE_REGIONS) + 3
+    assert "ocean/cmems_global_wave_reanalysis_1987" in keys
+    assert len(cmems_assets.all_assets) == len(cmems.WAVE_REGIONS) + 4
+
+
+def test_continuation_provider_matches_original_store_schema(tmp_path, local_config, monkeypatch):
+    from planetary_datasets.common import naming
+
+    monkeypatch.delenv("PLANETARY_DATASETS_KEEP_SOURCE_NAMES", raising=False)
+    provider = cmems.CMEMSGlobalWaveReanalysisContinuationProvider(config=local_config)
+    assert provider.store_prefix == "bkr/marine/copernicus_wave_reanalysis_1987.icechunk"
+    assert provider.dataset_id == cmems.CMEMSGlobalWaveReanalysisProvider.dataset_id
+    assert provider.dtype == "float16"
+    assert naming.store_names(provider.store_prefix) == naming.store_names(
+        "bkr/marine/copernicus_wave_reanalysis.icechunk"
+    )
+
+    ds = _wave_day("1987-01-01", n_time=3, descending_lat=False)
+    ds["VHM0"].attrs["standard_name"] = "sea_surface_wave_significant_height"
+    path = tmp_path / "mfwamglocep_1987010100_R19870102.nc"
+    ds.to_netcdf(path)
+    out = provider.process([str(path)], pd.Timestamp("1987-01-01"))
+    assert out.attrs["attribution"].startswith("E.U. Copernicus Marine Service")
+    named = naming.prepare_for_store(out, provider.store_prefix)
+    assert "significant_height_of_combined_wind_waves_and_swell" in named.data_vars
