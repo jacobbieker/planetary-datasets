@@ -79,7 +79,7 @@ def test_forecast_requests_one_archive_per_variable(local_config):
     requests = provider.requests_for(pd.Timestamp("2026-03-04"))
 
     assert [name for name, _ in requests] == [
-        "glofas_forecast_river_discharge_in_the_last_24_hours_20260304.zip",
+        "glofas_forecast_average_river_discharge_in_the_last_24_hours_20260304.zip",
         "glofas_forecast_runoff_water_equivalent_20260304.zip",
     ]
     first = requests[0][1]
@@ -101,9 +101,9 @@ def test_reforecast_requests_one_archive_per_leadtime(local_config):
     request = requests[0][1]
     assert request["hyear"] == ["2010"]
     assert request["hmonth"] == ["07"]
-    assert request["hday"] == list(glofas.ALL_DAYS)
+    assert request["hday"] == list(glofas.REFORECAST_DAYS)
     assert request["leadtime_hour"] == ["24"]
-    assert request["variable"] == ["river_discharge_in_the_last_24_hours"]
+    assert request["variable"] == ["average_river_discharge_in_the_last_24_hours"]
 
 
 def test_historical_requests_one_archive_per_month(local_config):
@@ -115,7 +115,7 @@ def test_historical_requests_one_archive_per_month(local_config):
     token = glofas.variables_token(provider.variables)
     assert name == f"glofas_historical_199912_{token}.zip"
     assert request["product_type"] == ["consolidated"]
-    assert request["hyear"] == ["1999"]
+    assert request["year"] == ["1999"]
     assert "leadtime_hour" not in request
 
 
@@ -123,7 +123,7 @@ def test_changing_the_variables_changes_the_archive_name(local_config):
     """retrieve_to skips an existing target, so a stale archive must not be reused."""
     default = glofas.GloFASHistoricalProvider(config=local_config)
     narrowed = glofas.GloFASHistoricalProvider(
-        config=local_config, variables=("river_discharge_in_the_last_24_hours",)
+        config=local_config, variables=("average_river_discharge_in_the_last_24_hours",)
     )
     it = pd.Timestamp("2020-05-01")
 
@@ -136,9 +136,7 @@ def test_the_variables_token_ignores_ordering():
 
 
 def test_providers_write_to_separate_stores(local_config):
-    paths = {
-        cls(config=local_config).store_path for cls in glofas.PROVIDERS.values()
-    }
+    paths = {cls(config=local_config).store_path for cls in glofas.PROVIDERS.values()}
     assert len(paths) == len(glofas.PROVIDERS)
 
 
@@ -250,15 +248,14 @@ def test_extract_netcdfs_passes_plain_netcdf_through(tmp_path):
 
 def test_open_members_concatenates_files_with_a_scalar_step(tmp_path):
     """The reforecast asks one lead time per request, so step arrives as a scalar."""
-    paths = [
-        str(make_scalar_step_nc(tmp_path / f"s{h}.nc", h)) for h in (24, 48, 72)
-    ]
+    paths = [str(make_scalar_step_nc(tmp_path / f"s{h}.nc", h)) for h in (24, 48, 72)]
     ds = glofas.open_members(paths)
 
     assert ds.sizes["step"] == 3
-    assert pd.TimedeltaIndex(ds.step.values).tolist() == pd.to_timedelta(
-        [24, 48, 72], unit="h"
-    ).tolist()
+    assert (
+        pd.TimedeltaIndex(ds.step.values).tolist()
+        == pd.to_timedelta([24, 48, 72], unit="h").tolist()
+    )
     assert float(ds.dis24.sel(step=pd.Timedelta(48, "h")).max()) == 48.0
 
 
@@ -422,5 +419,25 @@ def test_reforecast_accepts_variables_positionally(local_config):
     provider = glofas.GloFASReforecastProvider(local_config, None, ["dis24"])
     assert provider.variables == ["dis24"]
     assert glofas.GloFASReforecastProvider(local_config).variables == [
-        "river_discharge_in_the_last_24_hours"
+        "average_river_discharge_in_the_last_24_hours"
     ]
+
+
+def test_forecast_version_follows_the_ewds_split(local_config):
+    provider = glofas.GloFASForecastProvider(config=local_config)
+    assert provider.forecast_version(pd.Timestamp("2026-12-08")) == "version_4_0"
+    assert provider.forecast_version(pd.Timestamp("2026-12-09")) == "version_4_0_legacy"
+    v5 = glofas.GloFASForecastProvider(config=local_config)
+    v5.system_version = "version_5_0"
+    assert v5.forecast_version(pd.Timestamp("2026-12-09")) == "version_5_0"
+    request = provider.requests_for(pd.Timestamp("2026-12-10"))[0][1]
+    assert request["system_version"] == ["version_4_0_legacy"]
+    assert request["timespan"] == ["time_mean"] and request["forcing"] == ["ecmwf_ifs"]
+
+
+def test_historical_request_uses_the_ewds_schema(local_config):
+    request = glofas.GloFASHistoricalProvider(config=local_config).requests_for(
+        pd.Timestamp("2024-02-01")
+    )[0][1]
+    assert request["system_version"] == ["version_4_0"]
+    assert request["day"][-1] == "29" and request["timespan"] == ["time_mean"]
