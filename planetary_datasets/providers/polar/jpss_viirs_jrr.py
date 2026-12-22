@@ -43,6 +43,7 @@ from typing import Dict, Tuple
 
 import pandas as pd
 import xarray as xr
+import zarr
 
 from planetary_datasets.providers.polar._jpss import (
     nde_granule_end,
@@ -99,6 +100,10 @@ class JpssViirsJrrProvider(JpssNdeL2Provider):
     sub_window = pd.Timedelta(6, "min")
     #: Granules per chunk of the per-granule time, platform and statistic fields.
     index_chunk = 256
+    #: zstd level of the stored chunks; the shared default (9) made compression the slowest
+    #: step of the backfill, and level 1 is several times faster for a few percent more bytes.
+    #: Fixed when a group is created; appends keep the stored codec.
+    clevel = 1
     #: Source variables left out: packed duplicates and the RTM cube and statistics.
     drop_variables = (*PACKED_DUPLICATES, *RTM_STATS)
 
@@ -190,7 +195,13 @@ class JpssViirsJrrProvider(JpssNdeL2Provider):
                 continue
             rest = tuple(var.sizes[d] for d in var.dims if d != self.append_dim)
             first = 1 if var.ndim > 1 else self.index_chunk
-            out[str(name)] = {**out.get(str(name), {}), "chunks": (first, *rest)}
+            out[str(name)] = {
+                **out.get(str(name), {}),
+                "chunks": (first, *rest),
+                "compressors": zarr.codecs.BloscCodec(
+                    cname="zstd", clevel=self.clevel, shuffle="bitshuffle"
+                ),
+            }
         return out
 
 

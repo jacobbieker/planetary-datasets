@@ -79,3 +79,10 @@ def test_swath_fields_are_one_granule_per_chunk(local_config, tmp_path, shaped):
     enc = provider.encoding_for(ds)
     assert enc["CloudMask"]["chunks"] == (1, ROWS, COLS)
     assert enc["time"]["chunks"] == (provider.index_chunk,)
+
+
+def test_chunks_are_compressed_with_zstd_level_one(local_config, tmp_path, shaped):
+    provider = JpssViirsJrrCloudMaskProvider(config=local_config)
+    ds = provider.process_granule(write_mask(tmp_path))
+    codec = provider.encoding_for(ds)["CloudMask"]["compressors"]
+    assert (codec.cname, codec.clevel) == ("zstd", 1)
