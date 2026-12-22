@@ -1,7 +1,7 @@
 """Kruitwagen et al. (2021) global inventory of solar PV generating units, end of 2018.
 
 Zenodo 10.5281/zenodo.5005868 (v1.0.0, 2021-10-27), licence CC BY 4.0. Two GeoParquet
-files are archived once under ``bkr/energy/kruitwagen_pv`` (the layer is frozen):
+files are archived once under ``bkr/obs/energy/kruitwagen_pv`` (the layer is frozen):
 
 * ``predicted_set.parquet``: 68,661 predicted utility-scale polygons with area, capacity
   (``capacity_mw``), install date, country, GTI/PVOUT, land cover and yield columns.
@@ -22,7 +22,7 @@ import pyarrow as pa
 
 from planetary_datasets.common.vector_archive import write_archive
 
-PREFIX = "bkr/energy/kruitwagen_pv"
+PREFIX = "bkr/obs/energy/kruitwagen_pv"
 RECORD = "https://zenodo.org/records/5005868"
 ZIP_URL = "https://zenodo.org/api/records/5005868/files/global_pv_inventory_all.zip/content"
 ZIP_MD5 = "418adba10ebd05d079ed5be9ab6788dd"
@@ -107,7 +107,7 @@ def build_tables(zip_path: str | pathlib.Path, expected: dict | None = None) -> 
 
 
 def archive(zip_path: str | pathlib.Path, config=None, expected: dict | None = None) -> list[str]:
-    """Write both tables once under ``bkr/energy/kruitwagen_pv``.
+    """Write both tables once under ``bkr/obs/energy/kruitwagen_pv``.
 
     Args:
         zip_path: Local Zenodo zip (md5 ``ZIP_MD5``).

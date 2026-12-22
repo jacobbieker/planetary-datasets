@@ -3,9 +3,9 @@
 Static layers have no time axis to append along, so each is one GeoParquet (or Parquet)
 file plus sidecar text files carrying the licence and provenance::
 
-    bkr/grid/hifld_transmission_lines/transmission_lines.parquet
-    bkr/grid/hifld_transmission_lines/README.md
-    bkr/grid/hifld_transmission_lines/LICENSE.txt
+    bkr/obs/grid/hifld_transmission_lines/transmission_lines.parquet
+    bkr/obs/grid/hifld_transmission_lines/README.md
+    bkr/obs/grid/hifld_transmission_lines/LICENSE.txt
 
 Location follows :class:`~planetary_datasets.config.Config` (a local directory when
 ``ICECHUNK_LOCAL_PATH`` is set, otherwise the bucket). Writes are append-only: an existing
@@ -54,7 +54,7 @@ def write_archive(
 
     Args:
         table: Table to write. A GeoParquet ``geo`` schema key is kept if present.
-        prefix: Directory relative to the bucket, e.g. ``bkr/grid/osm_power_lines``.
+        prefix: Directory relative to the bucket, e.g. ``bkr/obs/grid/osm_power_lines``.
         filename: Parquet file name inside the directory.
         attrs: Attributes (``license``, ``source``, ``source_url``, ``citation``, ...)
             stored in the Parquet schema metadata and echoed in ``README.md``.
