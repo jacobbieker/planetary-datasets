@@ -9,8 +9,10 @@ import pytest
 from planetary_datasets.providers.observations import isd_cloud as ic
 from planetary_datasets.providers.observations.base import Station
 
-
-_REAL = "0167725300948462023010300496+41960-087932FM-16+0205KORD V0300705N00415000615MN0028165N5+00405+00205999999"
+_REAL = (
+    "0167725300948462023010300496+41960-087932FM-16+0205KORD "
+    "V0300705N00415000615MN0028165N5+00405+00205999999"
+)
 
 
 def _line(day=3, hh=18, mm=51, ceiling="00061", cq="5", vis="002816", vq="5", cavok="N", add=""):

@@ -202,6 +202,7 @@ class ISDCloudProvider(ISDProvider):
         self.region = region
 
     def all_stations(self) -> list[Station]:
+        """Roster for the region, or the store's own axis once it exists."""
         roster = read_cloud_roster(self.region)
         axis = existing_station_axis(self.get_icechunk_repo())
         if axis:
@@ -211,6 +212,7 @@ class ISDCloudProvider(ISDProvider):
         return roster
 
     def dataset_attrs(self) -> dict[str, str]:
+        """Provenance, licence and code tables."""
         attrs = super().dataset_attrs()
         attrs.update(
             title="NOAA ISD hourly METAR cloud layers, ceiling and visibility",
@@ -231,6 +233,7 @@ class ISDCloudProvider(ISDProvider):
         return attrs
 
     def station_filename(self, station: Station, it: pd.Timestamp) -> str:
+        """Name of the parsed station-year cache file."""
         return f"{station.safe_id}-{pd.Timestamp(it).year}.cloud.parquet"
 
     def fetch_station(self, station, it, temp_dir) -> pathlib.Path | None:
@@ -253,6 +256,7 @@ class ISDCloudProvider(ISDProvider):
         return parsed
 
     def read_station(self, path, station, it) -> pd.DataFrame | None:
+        """Cut the cached year frame down to the partition month."""
         df = pd.read_parquet(path)
         if df.empty:
             return None
