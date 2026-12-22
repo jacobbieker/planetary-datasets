@@ -1,6 +1,6 @@
 """Dagster assets for Elia Open Data (Belgian load, wind and solar, measured vs forecast).
 
-One asset per dataset, each writing one group of ``bkr/grid/elia.icechunk``. Monthly
+One asset per dataset, each writing one group of ``bkr/obs/grid/elia.icechunk``. Monthly
 partitions, written once the upstream month is complete. See
 :mod:`planetary_datasets.providers.elia_open_data`.
 """

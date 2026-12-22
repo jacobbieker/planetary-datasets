@@ -9,7 +9,7 @@ Licence, as stated on https://opendata.elia.be/pages/licence/ ("Elia Open Data L
 Public License ("Public License" or "CC BY 4.0"). This Public License is governed by
 Belgian law." Attribution: Elia Transmission Belgium SA.
 
-Store ``bkr/grid/elia.icechunk``, one Zarr group per dataset (UTC, naive ``time``)::
+Store ``bkr/obs/grid/elia.icechunk``, one Zarr group per dataset (UTC, naive ``time``)::
 
     load        ods001, 2014-12-31T23:00 on                     (time)
     wind        ods031, 5 region/connection series        (time, series)
@@ -247,7 +247,7 @@ class EliaOpenDataProvider(BaseProvider):
 
     name = "elia_open_data"
     append_dim = "time"
-    store_prefix = "bkr/grid/elia.icechunk"
+    store_prefix = "bkr/obs/grid/elia.icechunk"
     alignment_coords = ("series",)
     guard_memory = False
 
