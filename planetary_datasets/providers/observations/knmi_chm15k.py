@@ -12,7 +12,7 @@ Two versions of the dataset exist on the open-data API
 
 * ``v1.0``: one daily file per site, ``ceilonet_chm15k_backsct_la1_t05_v1.0_<wmo>_A<YYYYMMDD>.nc``
   (about 2.3 MB, ~282 profiles), five sites (Cabauw, De Kooy, Eelde, Maastricht,
-  Vlissingen), from 2020-06-22.
+  Vlissingen), from 2020-06-22 and still published (listed to 2026-12-21).
 * ``v2.0``: one file per site and 5 minutes, ``L2_<wigos>_A<YYYYMMDDHHMM>.nc`` (about
   62 KB), 33 sites, from 2025-08-01.
 
@@ -21,8 +21,8 @@ file costs one request for its temporary URL (a listing is one request per site-
 v2). A v1 day of the five sites costs 5 requests, so its archive is ~10,000 requests; a v2
 day of five sites costs ~1,450 and of all 33 sites ~9,500, which one key cannot keep up with
 while also copying other KNMI data. A partition therefore reads the sites named in
-``sites`` (:data:`DEFAULT_SITES`, the five v1 sites) and v2 days before
-:data:`V2_FIRST_DAY` read v1 (see :func:`version_for`).
+``sites`` (:data:`DEFAULT_SITES`, the five v1 sites) of the ``version`` asked for (v1.0
+by default, which is still published daily).
 
 Layout. Like :mod:`~planetary_datasets.providers.observations.knmi` the store
 ``bkr/obs/knmi_chm15k.icechunk`` is a ragged store with growing dimensions:
@@ -73,8 +73,6 @@ DATASET = "ceilonet_chm15k_backsct_la1_t05"
 URL = f"{API}/datasets/{DATASET}/versions"
 STORE_PREFIX = "bkr/obs/knmi_chm15k.icechunk"
 FIRST_DAY = "2020-06-22"
-#: First day of version 2.0 (5-minute files, 33 sites); earlier days come from 1.0.
-V2_FIRST_DAY = pd.Timestamp("2025-08-01")
 #: The sites of version 1.0 (WMO numbers): Cabauw, De Kooy, Eelde, Maastricht, Vlissingen.
 DEFAULT_SITES = ("06348", "06235", "06280", "06380", "06310")
 #: Gates in a profile.
@@ -135,11 +133,6 @@ STORE_ATTRS = {
 
 _V1_RE = re.compile(rf"^{DATASET}_v1\.0_(\w+)_A(\d{{8}})\.nc$")
 _V2_RE = re.compile(r"^L2_([\d-]+)_A(\d{12})\.nc$")
-
-
-def version_for(day: pd.Timestamp) -> str:
-    """The dataset version a day is read from: ``v1.0`` before :data:`V2_FIRST_DAY`."""
-    return "v2.0" if naive_utc(day).normalize() >= V2_FIRST_DAY else "v1.0"
 
 
 def v1_name(wmo: str, day: pd.Timestamp) -> str:
@@ -340,8 +333,16 @@ class KNMIChm15kProvider(BaseProvider):
         config=None,
         client: KNMIClient | None = None,
         sites: Sequence[str] = DEFAULT_SITES,
+        version: str = "v1.0",
     ):
-        """A provider for the sites' WMO numbers, using ``client`` or one from the key."""
+        """A provider for the sites' WMO numbers, using ``client`` or one from the key.
+
+        ``version`` is the dataset version: ``v1.0`` (daily files, the five default sites,
+        still published) or ``v2.0`` (5-minute files, 33 sites, from 2025-08-01).
+        """
+        if version not in ("v1.0", "v2.0"):
+            raise ValueError(f"knmi_chm15k: unknown version {version!r}")
+        self.version = version
         super().__init__(config=config)
         self._client = client
         self.sites = tuple(sites)
@@ -365,7 +366,7 @@ class KNMIChm15kProvider(BaseProvider):
 
     def _entries(self, day: pd.Timestamp) -> List[str]:
         """File names to fetch for a day."""
-        if version_for(day) == "v1.0":
+        if self.version == "v1.0":
             return [v1_name(w, day) for w in self.sites]
         names = []
         for wmo in self.sites:
@@ -404,7 +405,7 @@ class KNMIChm15kProvider(BaseProvider):
         if not settled(day):
             logger.debug(f"{self.name}: {day:%Y-%m-%d} has not settled yet")
             return []
-        version = version_for(day)
+        version = self.version
         names = self._entries(day)
         folder = pathlib.Path(temp_dir or self.config.data_dir / self.name) / f"{day:%Y%m%d}"
         folder.mkdir(parents=True, exist_ok=True)
@@ -504,5 +505,4 @@ __all__ = [
     "read_file",
     "settled",
     "to_dataset",
-    "version_for",
 ]

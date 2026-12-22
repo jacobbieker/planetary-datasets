@@ -122,10 +122,10 @@ def source(tmp_path):
     return folder
 
 
-def test_versions_and_names():
-    """Days from 2025-08-01 read version 2.0; names carry site and date."""
-    assert chm.version_for(pd.Timestamp("2025-07-31")) == "v1.0"
-    assert chm.version_for(pd.Timestamp("2025-08-01T05:00", tz="UTC")) == "v2.0"
+def test_names_and_settling():
+    """Names carry site and date; a day settles three hours after it ends."""
+    with pytest.raises(ValueError):
+        chm.KNMIChm15kProvider(version="v3")
     assert chm.v1_name("06235", pd.Timestamp("2020-06-22")).endswith("_v1.0_06235_A20200622.nc")
     assert not chm.settled(pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02T02:59"))
     assert chm.settled(pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02T03:00"))
@@ -182,15 +182,16 @@ def test_v1_round_trip(local_config, source):
 def test_v2_files_and_moved_instrument(local_config, source):
     """A v2 day lists each site's 5-minute files; a changed altitude grid is a new row."""
     client = FakeClient(source)
-    provider = chm.KNMIChm15kProvider(client=client, sites=("06235",))
+    provider = chm.KNMIChm15kProvider(client=client, sites=("06235",), version="v2.0")
     for minute in (0, 5, 10):
         write_v2(source, "06235", f"2025-08-01T00:{minute:02d}")
     write_v2(source, "06235", "2025-08-02T00:00")  # next day: not read
-    write_v1(source, "06235", "2025-07-31", n=2)
     assert provider.run_partition(pd.Timestamp("2025-08-01"))
     assert client.url_requests == 3
-    # The earlier v1 day has a 10.99 m first gate against v2's 8.99: another station row.
-    assert provider.run_partition(pd.Timestamp("2025-07-31"))
+    # A v1 day has a 10.99 m first gate against v2's 8.99: another station row.
+    write_v1(source, "06235", "2025-07-31", n=2)
+    v1 = chm.KNMIChm15kProvider(client=client, sites=("06235",))
+    assert v1.run_partition(pd.Timestamp("2025-07-31"))
     store = xr.open_zarr(
         provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
     )
