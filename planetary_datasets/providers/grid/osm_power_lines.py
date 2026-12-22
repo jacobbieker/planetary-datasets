@@ -8,7 +8,7 @@ Two passes keep memory small without a node index: pass 1 reads only ways carryi
 ``power`` tag; pass 2 reads only the nodes those ways use (``IdFilter``). Needs the optional
 ``osmium`` (pyosmium) package. One Parquet per region and snapshot::
 
-    bkr/grid/osm_power_lines/snapshot=2026-12-20/us.parquet
+    bkr/obs/grid/osm_power_lines/snapshot=2026-12-20/us.parquet
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import pyarrow as pa
 
 from planetary_datasets.common.vector_archive import write_archive
 
-PREFIX = "bkr/grid/osm_power_lines"
+PREFIX = "bkr/obs/grid/osm_power_lines"
 POWER_VALUES = frozenset({"line", "minor_line", "cable"})
 GEOFABRIK = "https://download.geofabrik.de/"
 REGIONS = {
@@ -139,7 +139,7 @@ def pbf_timestamp(pbf: str) -> str:
 
 
 def archive(pbf: str, region: str, config=None) -> str:
-    """Extract ``pbf`` and write it once under ``bkr/grid/osm_power_lines``.
+    """Extract ``pbf`` and write it once under ``bkr/obs/grid/osm_power_lines``.
 
     Args:
         pbf: Local Geofabrik ``.osm.pbf`` path.
