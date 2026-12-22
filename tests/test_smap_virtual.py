@@ -157,3 +157,43 @@ def test_login_from_netrc(local_config, tmp_path, monkeypatch):
     rc.write_text("")
     with pytest.raises(earthdata.MissingCredential):
         earthdata.earthdata_login(cfg)
+
+
+def test_copy_provider_stores_the_arrays(local_config, tmp_path, monkeypatch):
+    """Copy mode stores decoded arrays, appends days and skips a stored day."""
+    src = tmp_path / "copy-src"
+    src.mkdir()
+    for i, day in enumerate(["2024-06-01", "2024-06-02"]):
+        write_granule(src / f"{day}.h5", day, offset=float(i))
+    p = smap.SmapL3CopyProvider(config=local_config)
+
+    def fetch(it, temp_dir=None, **kw):
+        path = src / f"{pd.Timestamp(it):%Y-%m-%d}.h5"
+        return [str(path)] if path.exists() else []
+
+    monkeypatch.setattr(p, "fetch", fetch)
+    monkeypatch.setattr(p, "process", lambda f, it, temp_dir=None: _unchunked(p, f))
+    assert p.run_partition(pd.Timestamp("2024-06-01"))
+    assert p.run_partition(pd.Timestamp("2024-06-02"))
+    assert not p.run_partition(pd.Timestamp("2024-06-02"))
+    ds = xr.open_zarr(p.get_icechunk_repo().readonly_session("main").store, consolidated=False)
+    assert ds.am_soil_moisture.shape == (2, ROWS, COLS)
+    assert ds.am_soil_moisture.dtype == np.float32
+    np.testing.assert_allclose(ds.pm_albedo.isel(time=1, y=1, x=2), 9)
+    assert ds.attrs["doi"] == "10.5067/M20OXIZHY3RJ" and "copied" in ds.attrs["source"]
+
+
+def _unchunked(provider, files):
+    ds = smap.read_halves(pathlib.Path(files[0])).assign_attrs(smap.ATTRS)
+    ds.attrs["source"] = smap.ATTRS["source"].replace("references; no data copied", "copied")
+    return ds
+
+
+def test_read_halves_masks_float_fills(tmp_path):
+    """-9999 float fills become NaN."""
+    path = tmp_path / "g.h5"
+    write_granule(path, "2024-06-01")
+    with h5py.File(path, "a") as f:
+        f["Soil_Moisture_Retrieval_Data_AM/soil_moisture"][0, 0] = -9999.0
+    ds = smap.read_halves(path)
+    assert np.isnan(ds.am_soil_moisture.values[0, 0, 0])
