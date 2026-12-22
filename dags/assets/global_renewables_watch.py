@@ -19,7 +19,7 @@ from planetary_datasets.providers.energy import global_renewables_watch as grw
     name="global_renewables_watch",
     description=(
         "Global Renewables Watch v1.0 (2024Q2) solar PV polygons and wind turbine points to "
-        "bkr/energy/global_renewables_watch/<layer>.parquet. Ambiguous licence: research "
+        "bkr/obs/energy/global_renewables_watch/<layer>.parquet. Ambiguous licence: research "
         "opt-in, see LICENSE.txt in the store."
     ),
     key_prefix=["energy"],

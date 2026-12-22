@@ -10,8 +10,8 @@ data are CDLA-Permissive-2.0, but no licence statement sits in the repository it
 
 Layout (static, one file per layer, never overwritten)::
 
-    bkr/energy/global_renewables_watch/{solar,wind}.parquet   GeoParquet, EPSG:4326
-    bkr/energy/global_renewables_watch/LICENSE.txt, README.md
+    bkr/obs/energy/global_renewables_watch/{solar,wind}.parquet   GeoParquet, EPSG:4326
+    bkr/obs/energy/global_renewables_watch/LICENSE.txt, README.md
 
 Caveats: ``construction_year`` 2017 includes everything built before the 2017Q4 baseline
 (about 39 % of wind turbines); ``area`` is in the source's EPSG:3857 m^2 (inflated away
@@ -29,7 +29,7 @@ import pyarrow.parquet as pq
 
 from planetary_datasets.config import Config, get_config
 
-PREFIX = "bkr/energy/global_renewables_watch"
+PREFIX = "bkr/obs/energy/global_renewables_watch"
 RELEASE_URL = "https://github.com/microsoft/global-renewables-watch/releases/download/v1.0/"
 LAYERS = {"solar": "solar_all_2024q2_v1.gpkg", "wind": "wind_all_2024q2_v1.gpkg"}
 META_KEY = b"planetary_datasets"
@@ -86,7 +86,7 @@ def _fs(config: Config):
 def archive(
     layer: str, gpkg_path: str, config: Config | None = None, attrs: Mapping[str, str] | None = None
 ) -> str:
-    """Write one layer to ``bkr/energy/global_renewables_watch/<layer>.parquet`` (once).
+    """Write one layer to ``bkr/obs/energy/global_renewables_watch/<layer>.parquet`` (once).
 
     Args:
         layer: ``solar`` or ``wind``.
