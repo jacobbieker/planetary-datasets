@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, List, Sequence
 
 import numpy as np
@@ -43,6 +44,8 @@ from planetary_datasets.providers.observations._points import (
 HOST = "https://data.gesdisc.earthdata.nasa.gov/data"
 #: An orbit file starts up to this long before the day whose profiles it holds.
 LOOKBACK = pd.Timedelta(2, "h")
+#: Orbit files fetched at once.
+DOWNLOADS = 8
 DATA = (
     "CPR_Cloud_mask",
     "Radar_Reflectivity",
@@ -149,7 +152,9 @@ class CloudSatGeoprofProvider(PointObservationProvider):
         """Download the orbit files touching the day; ``[]`` when none are listed."""
         day = naive_utc(it).normalize()
         directory = pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir(self.name)
-        return [str(self.download(data_link(e), directory)) for e in self.list_orbits(day)]
+        links = [data_link(e) for e in self.list_orbits(day)]
+        with ThreadPoolExecutor(max(1, min(DOWNLOADS, len(links)))) as pool:
+            return [str(p) for p in pool.map(lambda u: self.download(u, directory), links)]
 
     def process(self, input_files: List[str], it, temp_dir=None, **kwargs) -> xr.Dataset:
         """The day's profiles, clipped to the day."""
