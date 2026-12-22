@@ -1,7 +1,7 @@
 """CPUC Public Safety Power Shutoff (PSPS) events from the utilities' post-season data reports.
 
 One row per de-energization event, along a ragged ``time`` dimension (first de-energization,
-in UTC), in ``bkr/grid/cpuc_psps.icechunk``. Each California IOU (PG&E, SCE, SDG&E), Liberty
+in UTC), in ``bkr/obs/grid/cpuc_psps.icechunk``. Each California IOU (PG&E, SCE, SDG&E), Liberty
 and PacifiCorp files an annual Post-Season Data Report workbook with the CPUC; its
 ``Dashboard`` sheet holds one column per event and one numbered metric per row (the
 same 32 metrics since 2021). Those columns become rows here. Which workbooks exist per
@@ -203,7 +203,7 @@ class CPUCPSPSProvider(PointObservationProvider):
 
     name = "cpuc_psps"
     append_dim = "time"
-    store_prefix = "bkr/grid/cpuc_psps.icechunk"
+    store_prefix = "bkr/obs/grid/cpuc_psps.icechunk"
     partition_freq = "YS"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:

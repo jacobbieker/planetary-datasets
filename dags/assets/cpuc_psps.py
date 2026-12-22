@@ -1,4 +1,4 @@
-"""Dagster asset for CPUC PSPS events (``bkr/grid/cpuc_psps.icechunk``).
+"""Dagster asset for CPUC PSPS events (``bkr/obs/grid/cpuc_psps.icechunk``).
 
 One partition per season. Opt-in research data (no dataset-specific licence is stated), so
 no schedule: backfill by hand. The workbook list is hard-coded in the provider, so a new
