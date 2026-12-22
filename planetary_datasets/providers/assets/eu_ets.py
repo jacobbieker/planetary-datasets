@@ -9,6 +9,10 @@ zip with HTTP range requests (only the six small tables are transferred; the 400
 table is not). Each package version is appended as one ``snapshot_date`` slice (the package date),
 so later corrections of earlier years are kept, not overwritten.
 
+Installations with several geocoded location rows keep one (lowest latitude, longitude; see
+``LOCATION_RULE``), so the table has exactly one row per installation and year. Snapshots written
+before 2026-12-22 duplicated those installations' rows; ``read`` drops them.
+
 Caveats carried in the attributes: the package licence covers the compilation only; the underlying
 EUTL records stay subject to the European Commission's reuse terms (CC BY 4.0 for EU-owned content
 unless otherwise indicated, https://commission.europa.eu/legal-notice_en); positions are geocoded
@@ -45,6 +49,11 @@ LICENSE = (
     "by the EU on this website is licensed under the Creative Commons Attribution 4.0 "
     "International (CC BY 4.0) licence'. Positions geocoded by Geoapify (OpenStreetMap-based)."
 )
+#: Applied per installation before the merge, so compliance rows are never duplicated.
+LOCATION_RULE = (
+    "installations with several location rows keep one: the lowest (latitude, longitude), "
+    "rows without a position last"
+)
 ATTRS = {
     "title": "EU ETS installations and annual compliance (EUTL / Union Registry, EU ETS Data Package)",
     "source": "Abrell, J., EU ETS Data Package (Zenodo) from the European Commission EU Transaction Log",
@@ -56,6 +65,7 @@ ATTRS = {
     ),
     "attribution": "European Commission (EU Transaction Log) and J. Abrell, University of Basel; CC BY 4.0",
     "position_note": "latitude/longitude geocoded from addresses (Geoapify); NaN for aircraft/maritime operators",
+    "location_rule": LOCATION_RULE,
 }
 TABLES = (
     "installations.csv",
@@ -112,6 +122,13 @@ INSTALLATION = {
 }
 
 
+def one_location(loc: pd.DataFrame) -> pd.DataFrame:
+    """One position per installation (``LOCATION_RULE``), so the merge cannot duplicate rows."""
+    loc = loc[["installation_id", "latitude", "longitude"]]
+    loc = loc.sort_values(["installation_id", "latitude", "longitude"], na_position="last")
+    return loc.drop_duplicates("installation_id", keep="first")
+
+
 def build(tables: dict[str, pd.DataFrame]) -> pd.DataFrame:
     """Join the package tables into one installation-year table."""
     inst = tables["installations.csv"].rename(columns=INSTALLATION)
@@ -119,7 +136,7 @@ def build(tables: dict[str, pd.DataFrame]) -> pd.DataFrame:
     inst["permit_revoked"] = pd.to_datetime(inst["permit_revoked"], errors="coerce")
     for col in ("first_emissions_year", "last_emissions_year", "activity_id"):
         inst[col] = pd.to_numeric(inst[col], errors="coerce").astype("float64")
-    loc = tables["installation_locations.csv"][["installation_id", "latitude", "longitude"]]
+    loc = one_location(tables["installation_locations.csv"])
     ied = (
         tables["map_installation_to_eid_facility.csv"]
         .sort_values("match_probability", ascending=False)
@@ -169,6 +186,20 @@ class EUETSProvider(RegisterProvider):
 
     name = "eu-ets"
     store_prefix = "bkr/emissions/eu_ets.icechunk"
+
+    def read(self, snapshot: str | pd.Timestamp | None = None) -> pd.DataFrame:
+        """One snapshot, one row per (installation, year).
+
+        Snapshots written before the location fix repeat rows once per extra location of an
+        installation (rows identical but for the position); the row with the lowest
+        (latitude, longitude), positionless last, is kept, as ``LOCATION_RULE`` does at build.
+        """
+        out = super().read(snapshot)
+        out = out.sort_values(
+            ["installation_id", "year", "latitude", "longitude"], na_position="last", kind="stable"
+        )
+        out = out.drop_duplicates(["installation_id", "year"], keep="first")
+        return out.sort_values(["installation_id", "year"], kind="stable").reset_index(drop=True)
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """URL and date of the package version dated in the partition's month, else ``[]``."""

@@ -30,6 +30,12 @@ IED = (
 )
 
 
+def xr_rows(session):
+    import xarray as xr
+
+    return xr.open_zarr(session.store, consolidated=False)["installation_id"].values
+
+
 @pytest.fixture
 def package(tmp_path):
     path = tmp_path / "eutl_data_package_2026-11-06.zip"
@@ -78,3 +84,37 @@ def test_older_package_without_ied_map(local_config, tmp_path, monkeypatch):
     out = p.read()
     assert len(out) == 3 and (out["ied_facility_id"] == "").all()
     assert out["ied_match_probability"].isna().all()
+
+
+def test_multiple_locations_do_not_duplicate_rows(local_config, tmp_path, monkeypatch):
+    path = tmp_path / "eutl_data_package_2026-11-06.zip"
+    locations = LOCATIONS + "AT_1,48.0,14.0,geoapify,x\nAT_1,,,geoapify,x\n"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("installations.csv", INSTALLATIONS)
+        z.writestr("installation_locations.csv", locations)
+        z.writestr("compliance.csv", COMPLIANCE)
+    p = eu_ets.EUETSProvider()
+    monkeypatch.setattr(p, "fetch", lambda it, temp_dir=None, **kw: [str(path), "2026-11-06"])
+    assert p.run_partition(pd.Timestamp("2026-11-01"))
+    out = p.read()
+    assert len(out) == len(COMPLIANCE.strip().splitlines()) - 1
+    assert not out.duplicated(["installation_id", "year"]).any()
+    assert out.iloc[0]["latitude"] == 47.71 and out.iloc[0]["longitude"] == 13.62
+
+
+def test_read_drops_rows_duplicated_by_old_snapshots(local_config, tmp_path, monkeypatch):
+    path = tmp_path / "eutl_data_package_2026-11-06.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("installations.csv", INSTALLATIONS)
+        z.writestr("installation_locations.csv", LOCATIONS + "AT_1,48.0,14.0,geoapify,x\n")
+        z.writestr("compliance.csv", COMPLIANCE)
+    p = eu_ets.EUETSProvider()
+    monkeypatch.setattr(p, "fetch", lambda it, temp_dir=None, **kw: [str(path), "2026-11-06"])
+    # the old build kept every location row, repeating AT_1's compliance rows
+    monkeypatch.setattr(eu_ets, "one_location", lambda loc: loc)
+    assert p.run_partition(pd.Timestamp("2026-11-01"))
+    ds = p.get_icechunk_repo().readonly_session("main")
+    assert len(xr_rows(ds)) == 5
+    out = p.read()
+    assert len(out) == 3 and not out.duplicated(["installation_id", "year"]).any()
+    assert out.iloc[0]["latitude"] == 47.71
