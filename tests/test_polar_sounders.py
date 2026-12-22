@@ -967,3 +967,14 @@ def test_metop_sg_mws_granules_are_padded_and_written_to_both_stores(local_confi
         ).sizes["time"]
         == 2
     )
+
+
+def test_jpss_atms_pair_worker_returns_none_for_a_bad_granule(jpss, monkeypatch):
+    """A granule that fails to read must not take the pool, or the hour, down with it."""
+    from planetary_datasets.providers.polar.jpss_atms import _process_pair
+
+    def broken(sdr, geo):
+        raise OSError("truncated file")
+
+    monkeypatch.setattr(jpss, "process_granule", broken)
+    assert _process_pair(("a.h5", "b.h5"), jpss) is None
