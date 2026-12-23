@@ -241,3 +241,43 @@ def test_ancillary_provider_incomplete_month(tmp_path, local_config):
     )
     ds = m.NesoAncillaryProvider().process([str(late)], pd.Timestamp("2026-04-01"))
     assert ds.sizes["time"] == 1
+
+
+def test_half_hour_duration_survives_store_round_trip(local_config, tmp_path):
+    """The first chunk holding only hour-aligned ends must not pin an hourly encoding."""
+    first = write(
+        tmp_path / "a.csv",
+        EAC_SUM,
+        [["1", "DCH", "Response", "2026-04-02T02:00:00", "2026-04-02T06:00:00", "5", "1.5", ""]],
+    )
+    second = write(
+        tmp_path / "b.csv",
+        EAC_SUM,
+        [
+            [
+                "2",
+                "PQR",
+                "Quick Reserve",
+                "2026-05-02T06:00:00",
+                "2026-05-02T06:30:00",
+                "5",
+                "1.5",
+                "",
+            ]
+        ],
+    )
+    provider = m.NesoAncillaryProvider()
+    for path, month in ((first, "2026-04-01"), (second, "2026-05-01")):
+        rows = m.read_eac(path, "summary", "eac")
+        provider.write_to_icechunk(
+            provider.get_icechunk_repo(),
+            m.build_ancillary_dataset(
+                pd.Timestamp(month), pd.Timestamp(month) + pd.offsets.MonthBegin(1), rows
+            ),
+        )
+    import xarray as xr
+
+    ds = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+    assert list(ds["duration_min"].values.astype(float)) == [240, 30]

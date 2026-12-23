@@ -160,6 +160,7 @@ VAR_ATTRS = {
     "price": "clearing price GBP/MW/h (bid rows: availability fee)",
     "total_cost_gbp": "total cost of the bid, GBP (bid rows only)",
     "accepted": "1 accepted, 0 rejected, -1 not applicable",
+    "duration_min": "delivery period length in minutes (end minus start, UTC)",
     "efa_block": "EFA block 1-6 containing the delivery start (local start hours 23, 3, 7, 11, 15, 19)",
     "efa_date": "local date of the EFA day containing the delivery start",
 }
@@ -304,7 +305,13 @@ def build_ancillary_dataset(
                 raise ValueError(f"{name}: value of {longest} characters exceeds width {width}")
             arr = col.to_numpy().astype(f"<U{width}")
         elif name == "delivery_end":
-            arr = col.to_numpy(dtype="datetime64[ns]")
+            minutes = (col - rows["time"]) / pd.Timedelta(1, "min")
+            data["duration_min"] = (
+                ("time",),
+                minutes.to_numpy(dtype="int16"),
+                {"long_name": VAR_ATTRS["duration_min"]},
+            )
+            continue
         elif name == "auction_id":
             arr = col.to_numpy(dtype="int32")
         elif name == "accepted":
@@ -333,7 +340,7 @@ def build_ancillary_dataset(
             "license_url": LICENSE_URL,
             "attribution": ATTRIBUTION,
             "citation": ATTRIBUTION,
-            "time_convention": "time = delivery start, UTC; delivery_end likewise. The 2021-09..2023-11 source files carry local clock time and are converted",
+            "time_convention": "time = delivery start, UTC; duration_min gives the end. The 2021-09..2023-11 source files carry local clock time and are converted",
             "row_types": "summary = cleared volume/price per auction, product and period; unit = per unit and period; bid = 2020-21 DC low-frequency daily bids",
             "efa_note": "6 blocks per EFA day from 23:00 local; 3 h or 5 h blocks in UTC on clock-change days",
             "revisions": "append-only; values as first ingested",
