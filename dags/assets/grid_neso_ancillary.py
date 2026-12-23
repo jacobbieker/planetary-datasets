@@ -1,7 +1,7 @@
 """Dagster assets for NESO ancillary auction results and balancing (BSUoS) costs.
 
 Monthly partitions; a month is retried until its source holds the whole month. No credential
-is needed. Manual tag: backfills are run by hand and the schedule left to the operator.
+is needed. Not scheduled: backfills are run by hand.
 """
 
 # No `from __future__ import annotations`: Dagster inspects the asset's `context` annotation.

@@ -281,3 +281,53 @@ def test_half_hour_duration_survives_store_round_trip(local_config, tmp_path):
         provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
     )
     assert list(ds["duration_min"].values.astype(float)) == [240, 30]
+
+
+def test_same_key_from_two_eras_keeps_the_priority_source():
+    def rows(source, price):
+        df = m._frame(
+            1, row_type="summary", product="DCH", service="Response", source=source,
+            time=pd.Timestamp("2023-11-02 23:00"), delivery_end=pd.Timestamp("2023-11-03 03:00"),
+            price=price, volume_mw=5.0, auction_id=np.int32(1),
+        )  # fmt: skip
+        return df
+
+    both = pd.concat([rows("dc_2021_2023", 9.0), rows("eac", 1.5)], ignore_index=True)
+    ds = m.build_ancillary_dataset(pd.Timestamp("2023-11-01"), pd.Timestamp("2023-12-01"), both)
+    assert ds.sizes["time"] == 1 and ds["source"].item() == "eac" and ds["price"].item() == 1.5
+
+
+def test_cancelled_dc_unit_rows_are_dropped(tmp_path):
+    row = ["ACME", "U-1", "2021-12-10", "2021-12-09T23:00:00", "2021-12-10T03:00:00", "1", "DCL", "5", "17", "NA", "", ""]
+    cancelled = [*row[:-1], "TRUE"]
+    path = write(tmp_path / "u.csv", OLD_UNIT, [row, cancelled])
+    assert len(m.read_dc_results(path, "unit")) == 1
+
+
+def test_local_times_in_the_repeated_hour_are_dropped_not_fatal(tmp_path):
+    path = write(
+        tmp_path / "s.csv", OLD_SUM,
+        [["DCH", "2022-10-30", "2022-10-30T01:30:00", "2022-10-30T03:00:00", "1", "100", "17"],
+         ["DCH", "2022-10-30", "2022-10-30T03:00:00", "2022-10-30T07:00:00", "2", "100", "17"]],
+    )  # fmt: skip
+    df = m.read_dc_results(path, "summary")
+    assert list(df["time"]) == [pd.Timestamp("2022-10-30 03:00")]
+
+
+def test_missing_delivery_end_is_flagged_not_fatal():
+    df = m._frame(
+        1, row_type="bid", product="DCL", service="Response", source="dc_bids_2020",
+        time=pd.Timestamp("2020-10-01 22:00"), delivery_end=pd.NaT,
+    )  # fmt: skip
+    ds = m.build_ancillary_dataset(pd.Timestamp("2020-10-01"), pd.Timestamp("2020-11-01"), df)
+    assert ds["duration_min"].item() == -1
+
+
+def test_unexpected_bsuos_run_type_raises(tmp_path):
+    header = "Settlement Date,Settlement Period,BSUoS Tariff_GBP per MWh,Run Type"
+    odd = write(tmp_path / "o.csv", header, [["2026-04-01", 1, 13.74, "Interim"]])
+    with pytest.raises(ValueError, match="run type"):
+        m.read_bm_costs(odd, "bsuos")
+    none = write(tmp_path / "n.csv", header.replace(",Run Type", ""), [["2026-04-01", 1, 13.74]])
+    with pytest.raises(ValueError, match="Run Type"):
+        m.read_bm_costs(none, "bsuos")

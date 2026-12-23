@@ -122,7 +122,8 @@ def month_window(it) -> tuple[pd.Timestamp, pd.Timestamp]:
 def local_to_utc(values) -> pd.Series:
     """Naive Europe/London clock times as naive UTC (block starts never fall in the repeated hour)."""
     local = pd.to_datetime(pd.Series(values))
-    return local.dt.tz_localize(SETTLEMENT_TZ).dt.tz_convert("UTC").dt.tz_localize(None)
+    zoned = local.dt.tz_localize(SETTLEMENT_TZ, ambiguous="NaT", nonexistent="NaT")
+    return zoned.dt.tz_convert("UTC").dt.tz_localize(None)
 
 
 def sp_start_utc(dates, periods) -> pd.Series:
@@ -144,6 +145,10 @@ def efa_of(start_utc: pd.Series) -> tuple[pd.Series, pd.Series]:
 # ---------------------------------------------------------------------------------------------
 # ancillary results
 # ---------------------------------------------------------------------------------------------
+
+SOURCE_PRIORITY = ("eac", "eac_br", "dc_2021_2023", "dc_bids_2020")
+ROW_KEY = ["time", "row_type", "product", "unit", "auction_id", "unit_result_id"]
+CANCELLED_VALUES = {"1", "true", "yes", "y", "cancelled", "t"}
 
 STRING_WIDTHS = {
     "row_type": 8, "service": 24, "product": 12, "unit": 24, "participant": 80,
@@ -240,6 +245,11 @@ def read_eac(path, row_type: str, source: str) -> pd.DataFrame:
 def read_dc_results(path, row_type: str) -> pd.DataFrame:
     """2021-23 DC/DR/DM results CSV; delivery times are local clock time."""
     df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if "Cancelled" in df:
+        gone = _txt(df["Cancelled"]).str.lower().isin(CANCELLED_VALUES).to_numpy()
+        if gone.any():
+            logger.warning(f"{path}: dropping {int(gone.sum())} cancelled row(s)")
+            df = df[~gone].reset_index(drop=True)
     product = _txt(df["Service"])
     base = dict(
         row_type=row_type,
@@ -258,7 +268,12 @@ def read_dc_results(path, row_type: str) -> pd.DataFrame:
             technology=_txt(df["Technology Type"]),
             post_code=_txt(df["Location"]),
         )
-    return _frame(len(df), **base)
+    out = _frame(len(df), **base)
+    bad = out["time"].isna() | out["delivery_end"].isna()
+    if bad.any():  # clock times in the repeated or skipped hour
+        logger.warning(f"{path}: dropping {int(bad.sum())} row(s) with unusable local times")
+        out = out[~bad].reset_index(drop=True)
+    return out
 
 
 def read_dc_bids(path) -> pd.DataFrame:
@@ -290,9 +305,10 @@ def build_ancillary_dataset(
     start: pd.Timestamp, end: pd.Timestamp, rows: pd.DataFrame
 ) -> xr.Dataset:
     """The long table as a ``time`` dataset clipped to ``[start, end)``; no silent string truncation."""
-    rows = rows.drop_duplicates().sort_values(
-        ["time", "row_type", "product", "unit"], kind="stable"
-    )
+    rank = rows["source"].map({s: i for i, s in enumerate(SOURCE_PRIORITY)}).fillna(len(SOURCE_PRIORITY))
+    keep = rows.assign(_rank=rank).sort_values("_rank", kind="stable").drop(columns="_rank")
+    rows = keep.drop_duplicates(subset=ROW_KEY).sort_index()  # same key from two eras: best source
+    rows = rows.drop_duplicates().sort_values(["time", "row_type", "product", "unit"], kind="stable")
     efa_date, efa_block = efa_of(rows["time"])
     data = {}
     for name in COLUMNS[1:]:
@@ -305,7 +321,9 @@ def build_ancillary_dataset(
                 raise ValueError(f"{name}: value of {longest} characters exceeds width {width}")
             arr = col.to_numpy().astype(f"<U{width}")
         elif name == "delivery_end":
-            minutes = (col - rows["time"]) / pd.Timedelta(1, "min")
+            minutes = ((col - rows["time"]) / pd.Timedelta(1, "min")).fillna(-1)
+            if (minutes < 0).any():
+                logger.warning(f"{int((minutes < 0).sum())} row(s) without a usable delivery end")
             data["duration_min"] = (
                 ("time",),
                 minutes.to_numpy(dtype="int16"),
@@ -494,7 +512,13 @@ def read_bm_costs(path, kind: str) -> pd.DataFrame:
             if v is not None:
                 out[f"volume_{c}"] = v
     else:
-        run = _txt(df[cols["run type"]]).str.lower().iloc[0] if len(df) else kind
+        if "run type" not in cols:
+            raise ValueError(f"{path}: no Run Type column in a BSUoS file")
+        run = _txt(df[cols["run type"]]).str.lower().iloc[0] if len(df) else None
+        if run is not None and run not in RUNS:
+            raise ValueError(f"{path}: unexpected BSUoS run type {run!r} (known: {RUNS})")
+        if run is None:
+            return out
         fields = {
             "price": column("bsuos price", "bsuos tariff"),
             "charge": column("half hourly charge", "bsuos total recovery"),
