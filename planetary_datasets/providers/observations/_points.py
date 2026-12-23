@@ -283,8 +283,13 @@ def append_point_observations(
     ds: xr.Dataset,
     append_dim: str = "time",
     message: str | None = None,
+    chunk: int | None = None,
 ) -> bool:
     """Create or append to a point store. Returns True when something was committed.
+
+    ``chunk`` fixes the rows per zarr chunk along ``append_dim`` at the first write, where
+    otherwise the first partition's size becomes the chunk size for good, and aligns each
+    append to the stored chunk grid so no zarr chunk is written by two dask chunks.
 
     Unlike the gridded writer this does *not* drop incoming rows whose timestamp is
     already stored; duplicate timestamps are expected and meaningful here. Callers are
@@ -317,8 +322,14 @@ def append_point_observations(
     count = ds.sizes[append_dim]
 
     if first_write:
+        encoding = build_encoding(ds, append_dim=append_dim)
+        if chunk:
+            for name in [*ds.data_vars, append_dim]:
+                if ds[name].dims == (append_dim,):
+                    encoding.setdefault(name, {})["chunks"] = (chunk,)
+            ds = ds.chunk({append_dim: chunk})
         with quiet_timedelta_decoding():
-            to_icechunk(ds, session, encoding=build_encoding(ds, append_dim=append_dim))
+            to_icechunk(ds, session, encoding=encoding)
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
         return True
@@ -332,6 +343,13 @@ def append_point_observations(
         )
         return False
 
+    if chunk:
+        stored = existing.sizes[append_dim] % chunk
+        head = min(count, chunk - stored) if stored else min(count, chunk)
+        sizes = [head, *([chunk] * ((count - head) // chunk))]
+        if sum(sizes) < count:
+            sizes.append(count - sum(sizes))
+        ds = ds.chunk({append_dim: tuple(sizes)})
     with quiet_timedelta_decoding():
         to_icechunk(ds, session, append_dim=append_dim)
     session.commit(
@@ -422,6 +440,9 @@ class PointObservationProvider(BaseProvider):
 
     #: Pandas offset alias for the span of a single partition.
     partition_freq: str = "h"
+    #: Rows per zarr chunk along the append dimension, fixed at the first write. ``None``
+    #: keeps the first partition's size, which is a poor chunk when that partition is small.
+    time_chunk: int | None = None
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The half-open ``[start, end)`` window covered by partition ``it``."""
@@ -435,9 +456,7 @@ class PointObservationProvider(BaseProvider):
         """
         desired = list(desired)
         windows = [self.partition_bounds(it) for it in desired]
-        covered = stored_windows(
-            self.get_icechunk_repo(), windows, append_dim=self.append_dim
-        )
+        covered = stored_windows(self.get_icechunk_repo(), windows, append_dim=self.append_dim)
         return [it for it, done in zip(desired, covered) if not done]
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
@@ -449,6 +468,7 @@ class PointObservationProvider(BaseProvider):
             processed,
             append_dim=self.append_dim,
             message=f"{self.name}: {count} observations from {first}",
+            chunk=self.time_chunk,
         )
 
     def local_dir(self, *parts: str) -> pathlib.Path:
