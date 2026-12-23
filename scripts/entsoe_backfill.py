@@ -42,8 +42,9 @@ def main(argv=None) -> int:
     ap.add_argument(
         "--chunk-days",
         type=int,
-        default=31,
-        help="days fetched per request round (90 needs several GB)",
+        default=None,
+        help="days fetched per request round; default 365 (60 for generation_actual, "
+        "which is large)",
     )
     ap.add_argument("--workers", type=int, default=12, help="concurrent requests")
     ap.add_argument("--oldest-first", action="store_true", help="default is newest first")
@@ -75,7 +76,7 @@ def main(argv=None) -> int:
         provider = EntsoeProvider(
             name,
             allow_research=args.allow_research,
-            chunk_days=args.chunk_days,
+            chunk_days=args.chunk_days or (60 if name == "generation_actual" else 365),
             zones=zones,
             workers=args.workers,
         )
