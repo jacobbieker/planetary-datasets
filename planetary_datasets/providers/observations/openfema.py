@@ -3,7 +3,7 @@
 Two stores, one row per record along a ragged ``time`` dimension, fetched from the
 OpenFEMA API (``https://www.fema.gov/api/open``) one calendar year per partition:
 
-``bkr/obs/nfip_claims.icechunk`` (:class:`NfipClaimsProvider`)
+``bkr/obs/impacts/nfip_claims.icechunk`` (:class:`NfipClaimsProvider`)
     NFIP Redacted Claims v3 (``/v3/NfipClaims``), every National Flood Insurance Program
     claim since 1978, about 2.7 million rows, ``time`` the date of loss (claims without one are
     dropped; none had one in December 2026). Carries the paid and insured amounts, flood
@@ -290,7 +290,7 @@ class NfipClaimsProvider(_OpenFemaProvider):
     """NFIP redacted claims v3, one year of loss per partition."""
 
     name = "nfip_claims"
-    store_prefix = "bkr/obs/nfip_claims.icechunk"
+    store_prefix = "bkr/obs/impacts/nfip_claims.icechunk"
     endpoint = "v3"
     entity = "NfipClaims"
     filter_field = "dateOfLoss"
