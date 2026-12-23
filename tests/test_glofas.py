@@ -446,7 +446,7 @@ def test_historical_request_uses_the_ewds_schema(local_config):
 
 def test_historical_store_is_the_reanalysis_with_daily_chunks(local_config):
     provider = glofas.GloFASHistoricalProvider(config=local_config)
-    assert provider.store_prefix == "bkr/glofas/reanalysis.icechunk"
+    assert provider.store_prefix == "bkr/obs/hydrology/glofas_reanalysis.icechunk"
     assert provider.chunks["time"] == 1
 
 

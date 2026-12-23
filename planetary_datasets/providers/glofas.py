@@ -100,7 +100,7 @@ def cdsapirc_path() -> pathlib.Path:
 EWDS_URL = "https://ewds.climate.copernicus.eu/api"
 
 
-def cds_client(config: Config | None = None, url: str | None = None):
+def cds_client(config: Config | None = None, url: str | None = None, **client_kwargs):
     """Build a ``cdsapi.Client``.
 
     Prefers the configured ``CDSAPI_URL``/``CDSAPI_KEY`` and falls back to whatever the
@@ -108,7 +108,8 @@ def cds_client(config: Config | None = None, url: str | None = None):
     ``url`` is the endpoint used when the configuration does not set one, so a GloFAS
     provider reaches EWDS (:data:`EWDS_URL`) whatever endpoint the rc file names.
     Raises :class:`~planetary_datasets.config.MissingCredential` when neither is available,
-    rather than letting cdsapi fail later with a less obvious message.
+    rather than letting cdsapi fail later with a less obvious message. ``client_kwargs``
+    (for example ``timeout``, ``retry_max``, ``sleep_max``) go straight to ``cdsapi.Client``.
     """
     import cdsapi
 
@@ -118,7 +119,7 @@ def cds_client(config: Config | None = None, url: str | None = None):
     if creds.cdsapi_key:
         # The URL has a sensible default in cdsapi and is commonly left unset, so a key on
         # its own is enough.
-        kwargs = {"key": creds.cdsapi_key}
+        kwargs = {"key": creds.cdsapi_key, **client_kwargs}
         if creds.cdsapi_url or url:
             kwargs["url"] = creds.cdsapi_url or url
         return cdsapi.Client(**kwargs)
@@ -129,7 +130,7 @@ def cds_client(config: Config | None = None, url: str | None = None):
             f"(with CDSAPI_URL if your endpoint is not the default), or write a "
             f"{cdsapirc_path()} file."
         )
-    return cdsapi.Client(url=url) if url else cdsapi.Client()
+    return cdsapi.Client(url=url, **client_kwargs) if url else cdsapi.Client(**client_kwargs)
 
 
 def retrieve_to(
@@ -503,7 +504,7 @@ class GloFASHistoricalProvider(GloFASProvider):
     name = "glofas-historical"
     dataset = "cems-glofas-historical"
     append_dim = "time"
-    store_prefix = "bkr/glofas/reanalysis.icechunk"
+    store_prefix = "bkr/obs/hydrology/glofas_reanalysis.icechunk"
     partition_freq = "MS"
 
     #: ``version_5_0`` covers 1980 on; the legacy ``version_4_0`` (kept on EWDS until ten
@@ -593,7 +594,7 @@ class GloFASThresholdsProvider(BaseProvider):
 
     name = "glofas-thresholds"
     append_dim = "return_period"
-    store_prefix = "bkr/glofas/return_period_thresholds.icechunk"
+    store_prefix = "bkr/obs/hydrology/glofas_return_period_thresholds.icechunk"
     partition_freq = "YS"
 
     base_url = "https://confluence.ecmwf.int/download/attachments/242067380"
