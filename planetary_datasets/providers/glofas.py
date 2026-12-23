@@ -312,10 +312,12 @@ class GloFASProvider(BaseProvider):
         raise NotImplementedError
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        client = cds_client(self.config, url=EWDS_URL)
+        client = None
         paths: List[str] = []
         for filename, request in self.requests_for(it):
             target = self.archive_dir / filename
+            if client is None and not (target.is_file() and target.stat().st_size > 0):
+                client = cds_client(self.config, url=EWDS_URL)
             paths.append(str(retrieve_to(client, self.dataset, request, target)))
         return paths
 
