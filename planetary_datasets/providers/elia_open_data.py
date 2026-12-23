@@ -300,10 +300,10 @@ class EliaOpenDataProvider(BaseProvider):
         ds = ds.reindex(time=grid)
         if self.spec["series"] is not None:
             ds = ds.reindex(series=self.spec["series"])
-        # Complete when the measurements run to within a day of the window's end.
+        # Complete only once the final step is measured (upstream lags the month end by hours).
         measured = ds[self.spec["measured"]].notnull()
         measured = measured.any("series") if "series" in measured.dims else measured
-        if not bool(measured.values[-96:].any()):
+        if not bool(measured.values[-1]):
             logger.info(f"{self.name}: window {grid[0]} not complete upstream yet; skipping")
             return xr.Dataset()
         for name in self.spec["variables"]:

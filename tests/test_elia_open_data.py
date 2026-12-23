@@ -36,6 +36,8 @@ def test_load_waits_for_measurements(local_config, monkeypatch):
     p = m.EliaOpenDataProvider("load", config=local_config)
     monkeypatch.setattr(m, "export_csv", lambda *a, **k: _load_csv(grid, measured_until=grid[100]))
     assert p.run_partition(start) is False  # forecasts only past step 100
+    monkeypatch.setattr(m, "export_csv", lambda *a, **k: _load_csv(grid, measured_until=grid[-2]))
+    assert p.run_partition(start) is False  # final step still unmeasured
     monkeypatch.setattr(m, "export_csv", lambda *a, **k: _load_csv(grid))
     assert p.run_partition(start) is True
     assert p.run_partition(start) is False

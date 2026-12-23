@@ -34,6 +34,9 @@ def _build(dataset: str) -> dg.AssetsDefinition:
         )
         provider = EliaOpenDataProvider(dataset)
         written = provider.run_partition(start)
+        if not written and provider.missing_timesteps(pd.DatetimeIndex([start])):
+            # Not complete upstream yet: fail (so it is retried) rather than record a hole.
+            raise dg.Failure(description=f"{provider.name}: {start} not complete upstream yet")
         return dg.MaterializeResult(
             metadata={
                 "window_start": dg.MetadataValue.text(str(start)),
