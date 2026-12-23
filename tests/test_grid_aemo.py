@@ -228,6 +228,10 @@ def test_unit_registry_and_dataset():
     )
     reg = aemo.unit_registry(duid, alloc, gen, pd.Timestamp("2024-03-01"))
     assert reg.loc["A1", "region"] == "QLD1" and reg.loc["A1", "fuel"] == "Black coal"
+    no_alloc = aemo.unit_registry(
+        duid, alloc.iloc[:0], gen.assign(GENSETID="A1"), pd.Timestamp("2024-03-01")
+    )
+    assert no_alloc.loc["A1", "fuel"] == "Black coal"  # no DUALLOC: the unit is its own set
     assert reg.loc["B1", "fuel"] == "" and reg.loc["B1", "dispatch_type"] == "LOAD"
     load = pd.DataFrame(
         {

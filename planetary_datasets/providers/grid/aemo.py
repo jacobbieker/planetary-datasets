@@ -589,18 +589,24 @@ def unit_registry(duid: pd.DataFrame, alloc: pd.DataFrame, gen: pd.DataFrame, en
         d = d.set_index("DUID")
         out["region"] = d["REGIONID"]
         out["dispatch_type"] = d["DISPATCHTYPE"]
-    if len(alloc) and len(gen):
-        a = alloc.assign(
-            _e=pd.to_datetime(alloc["EFFECTIVEDATE"], format="%Y/%m/%d %H:%M:%S", errors="coerce"),
-            _v=pd.to_numeric(alloc["VERSIONNO"], errors="coerce"),
-        )
-        a = (
-            a[a["_e"] <= end]
-            .sort_values(["_e", "_v"], kind="stable")
-            .drop_duplicates("DUID", keep="last")
-        )
+    if len(gen):
+        # DUALLOC (unit -> generating set) is only in archives from about 2021; a unit it
+        # does not list, or any unit before that, is taken to be its own generating set.
+        genset = pd.Series(out.index, index=out.index)
+        if len(alloc):
+            a = alloc.assign(
+                _e=pd.to_datetime(
+                    alloc["EFFECTIVEDATE"], format="%Y/%m/%d %H:%M:%S", errors="coerce"
+                ),
+                _v=pd.to_numeric(alloc["VERSIONNO"], errors="coerce"),
+            )
+            a = (
+                a[a["_e"] <= end]
+                .sort_values(["_e", "_v"], kind="stable")
+                .drop_duplicates("DUID", keep="last")
+            )
+            genset = a.set_index("DUID")["GENSETID"].reindex(out.index).fillna(genset.astype(str))
         g = gen.drop_duplicates("GENSETID", keep="last").set_index("GENSETID")
-        genset = a.set_index("DUID")["GENSETID"]
         out["fuel"] = genset.map(g["CO2E_ENERGY_SOURCE"])
         out["genset_type"] = genset.map(g["GENSETTYPE"])
     for c in ("region", "dispatch_type", "fuel", "genset_type"):
@@ -633,6 +639,10 @@ def units_dataset(load: pd.DataFrame, registry: pd.DataFrame) -> xr.Dataset:
     }
     ds.attrs = attrs("AEMO NEM per-unit (DUID) dispatch: target, initial output, availability")
     ds.attrs["time_convention"] += "; time is the END of the 5-minute dispatch interval"
+    ds.attrs["fuel_link"] = (
+        "unit -> generating set from DUALLOC where the archive has it (about 2021 on), else the "
+        "unit's own id"
+    )
     ds.attrs["layout"] = "flat table: one row per unit per interval, rows ordered by time"
     return ds
 
@@ -649,7 +659,7 @@ class AemoUnitsProvider(_AemoMonthly, PointObservationProvider):
         "alloc": ("DUALLOC",),
         "gen": ("GENUNITS",),
     }
-    required = ("load", "duid", "alloc", "gen")
+    required = ("load", "duid", "gen")
 
     def partition_bounds(self, it):
         """The month's interval-end times in UTC, ``[start + 5 min, end + 5 min)``."""
