@@ -56,6 +56,8 @@ from planetary_datasets.providers.observations._points import (
 )
 
 API = "https://www.fema.gov/api/open"
+#: Rows per zarr chunk along ``time`` (2 MB of float64), fixed when the store is created.
+TIME_CHUNK = 262_144
 USER_AGENT = "planetary-datasets (openfema)"
 TERMS_URL = "https://www.fema.gov/about/openfema/terms-conditions"
 DISCLAIMER = (
@@ -212,6 +214,7 @@ class _OpenFemaProvider(PointObservationProvider):
 
     append_dim = "time"
     partition_freq = "YS"
+    time_chunk = TIME_CHUNK
     #: ``/<version>/<entity>`` under :data:`API`.
     endpoint: str
     entity: str

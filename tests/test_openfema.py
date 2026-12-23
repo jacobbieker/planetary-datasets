@@ -145,3 +145,27 @@ def test_fetch_refuses_short_count(local_config, tmp_path, monkeypatch):
     )
     with pytest.raises(RuntimeError, match="counted 7"):
         openfema.NfipClaimsProvider().fetch(pd.Timestamp("2017-01-01"), tmp_path)
+
+
+def test_time_chunk_is_fixed_and_appends_are_aligned(local_config, tmp_path, monkeypatch):
+    """The first small partition does not set the chunk size, and a large append is aligned."""
+    import zarr
+
+    monkeypatch.setattr(openfema.NfipClaimsProvider, "time_chunk", 4)
+    provider = openfema.NfipClaimsProvider()
+
+    def rows(year, n):
+        return [
+            {"id": i, "dateOfLoss": f"{year}-03-{1 + i % 28:02d}T00:00:00.000Z", "state": "TX"}
+            for i in range(n)
+        ]
+
+    for year, n in ((2017, 3), (2018, 11)):
+        ds = provider.process(
+            write_pages(provider, tmp_path, rows(year, n)), pd.Timestamp(f"{year}-01-01")
+        )
+        assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+    group = zarr.open_group(provider.get_icechunk_repo().readonly_session("main").store, mode="r")
+    assert group["state"].shape == (14,) and group["state"].chunks == (4,)
+    assert group["time"].chunks == (4,)
+    assert dict(read_store(provider).sizes) == {"time": 14}
