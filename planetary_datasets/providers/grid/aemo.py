@@ -45,7 +45,7 @@ from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import download_one
-from planetary_datasets.common.store import existing_times
+from planetary_datasets.common.store import existing_times, has_committed_data
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     clip_to_window,
@@ -630,6 +630,25 @@ class AemoUnitsProvider(_AemoMonthly, PointObservationProvider):
         """The month's interval-end times in UTC, ``[start + 5 min, end + 5 min)``."""
         start, end = month_window(it)
         return start - MARKET_OFFSET + INTERVAL, end - MARKET_OFFSET + INTERVAL
+
+    def write_to_icechunk(self, repo, processed):
+        """Create the store, or append with the new rows' chunks aligned to the stored ones.
+
+        A month's row count is not a multiple of the chunk length, so the append starts
+        mid-chunk; ``align_chunks`` lets xarray split the new rows at the stored boundaries.
+        """
+        if not has_committed_data(repo):
+            return super().write_to_icechunk(repo, processed)
+        from icechunk import ConflictDetector
+        from icechunk.xarray import to_icechunk
+
+        session = repo.writable_session("main")
+        to_icechunk(processed, session, append_dim="time", align_chunks=True)
+        session.commit(
+            f"{self.name}: {processed.sizes['time']} rows from {processed['time'].values[0]}",
+            rebase_with=ConflictDetector(),
+        )
+        return True
 
     def process(self, input_files, it, temp_dir=None, **kwargs):
         """The month's unit rows; raise if no row falls in it."""

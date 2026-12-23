@@ -261,3 +261,37 @@ def test_missing_timesteps_against_local_store(local_config, tmp_path):
     assert p.missing_timesteps([START]) == [START]
     assert p.write_to_icechunk(p.get_icechunk_repo(), ds)
     assert p.missing_timesteps([START, END]) == [END]
+
+
+def test_units_append_unaligned_months(local_config):
+    """Two months whose row counts are not multiples of the chunk length append cleanly."""
+    reg = pd.DataFrame(
+        {
+            "region": ["NSW1"],
+            "dispatch_type": ["GENERATOR"],
+            "fuel": ["Wind"],
+            "genset_type": ["WIND"],
+        },
+        index=pd.Index(["A1"], name="DUID"),
+    )
+
+    def month_rows(first, n):
+        stamps = pd.date_range(first, periods=n, freq="5min")
+        return pd.DataFrame(
+            {
+                "SETTLEMENTDATE": [fmt(t) for t in stamps],
+                "DUID": "A1",
+                "INTERVENTION": "0",
+                "TOTALCLEARED": "1",
+                "INITIALMW": "1",
+                "AVAILABILITY": "2",
+            }
+        )
+
+    p = AemoUnitsProvider(local_config)
+    for first, n in (("2024-02-01 00:05", 70), ("2024-03-01 00:05", 55)):
+        ds = aemo.units_dataset(month_rows(first, n), reg)
+        ds = aemo.widen_string_vars(ds, aemo.STRING_WIDTH).chunk({"time": 32})
+        assert p.write_to_icechunk(p.get_icechunk_repo(), ds)
+    stored = pd.DatetimeIndex(aemo.existing_times(p.get_icechunk_repo(), "time"))
+    assert len(stored) == 125 and stored.is_monotonic_increasing
