@@ -54,6 +54,8 @@ from planetary_datasets.providers.observations._points import (
 
 SPC_BASE = "https://www.spc.noaa.gov/wcm/data"
 IEM_LSR = "https://mesonet.agron.iastate.edu/cgi-bin/request/gis/lsr.py"
+#: Rows per zarr chunk along ``time`` (2 MB of float64), fixed when the store is created.
+TIME_CHUNK = 262_144
 USER_AGENT = "planetary-datasets (storm reports)"
 SPC_DOC = f"{SPC_BASE}/SPC_severe_database_description.pdf"
 IEM_TERMS = "https://mesonet.agron.iastate.edu/disclaimer.php"
@@ -249,6 +251,7 @@ class SPCReportsProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/spc_reports.icechunk"
     partition_freq = "YS"
+    time_chunk = TIME_CHUNK
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The window of a year's reports, shifted six hours later.
@@ -344,6 +347,7 @@ class IEMLocalStormReportProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/nws_lsr_iem.icechunk"
     partition_freq = "MS"
+    time_chunk = TIME_CHUNK
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the month; ``[]`` when the archive holds nothing for it."""

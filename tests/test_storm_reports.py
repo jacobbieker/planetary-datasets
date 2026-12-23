@@ -196,3 +196,25 @@ def test_lsr_fetch_in_weekly_disjoint_windows(local_config, tmp_path, monkeypatc
     assert calls[-1]["ets"] == "2024-06-30T23:59Z"
     text = open(files[0]).read()
     assert text.count("VALID,") == 1 and len(text.splitlines()) == 6
+
+
+def test_time_chunk_is_fixed_and_appends_are_aligned(local_config, tmp_path, monkeypatch):
+    """The first small partition does not set the chunk size, and a large append is aligned."""
+    import zarr
+
+    monkeypatch.setattr(sr.IEMLocalStormReportProvider, "time_chunk", 4)
+    provider = sr.IEMLocalStormReportProvider()
+    head = "VALID,VALID2,LAT,LON,MAG,WFO,TYPECODE,TYPETEXT,CITY,COUNTY,STATE,SOURCE,REMARK,UGC,UGCNAME,QUALIFIER\n"
+
+    def month(ym, n):
+        body = "".join(
+            f"{ym}{1 + i % 27:02d}1200,x,1,2,None,A,H,HAIL,c,d,NE,s,r,u,v,\n" for i in range(n)
+        )
+        return write(tmp_path, f"l{ym}.csv", head + body)
+
+    for ts, n in (("2024-06-01", 3), ("2024-07-01", 11)):
+        ds = provider.process([month(ts[:7].replace("-", ""), n)], pd.Timestamp(ts))
+        assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+    group = zarr.open_group(provider.get_icechunk_repo().readonly_session("main").store, mode="r")
+    assert group["state"].shape == (14,) and group["state"].chunks == (4,)
+    assert dict(read_store(provider).sizes) == {"time": 14}
