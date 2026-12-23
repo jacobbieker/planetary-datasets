@@ -33,6 +33,7 @@ from typing import Any, Iterable, List, Sequence
 
 import pandas as pd
 import xarray as xr
+import zarr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
@@ -69,11 +70,17 @@ DEFAULT_CHUNKS: dict[str, int] = {
 
 
 ATTRS = {
-    "license": "CEMS-FLOODS datasets licence (open, attribution required; "
-    "https://ewds.climate.copernicus.eu/datasets/cems-glofas-forecast?tab=download#manage-licences)",
-    "attribution": "Contains modified Copernicus Emergency Management Service information "
-    "(GloFAS, LISFLOOD); Harrigan, S. et al. (2023) GloFAS-ERA5 operational global river "
-    "discharge reanalysis 1979-present, Earth Syst. Sci. Data 12, 2043-2060; "
+    "license": "CEMS-FLOODS datasets licence: free, full and open access incl. reproduction, "
+    "distribution and adaptation; users shall inform recipients of the source with the notice "
+    "'Contains modified Copernicus Emergency Management Service information [Year]'",
+    "license_url": "https://object-store.os-api.cci2.ecmwf.int/cci2-prod-catalogue/licences/"
+    "cems-floods/cems-floods_428a6e1019ec50b3dad9c37a90d630fab139059933a939dd5df620bfcb420cc3.pdf",
+    "source": "Copernicus Emergency Management Service (CEMS) GloFAS, ECMWF Early Warning Data Store",
+    "source_url": "https://ewds.climate.copernicus.eu/datasets/cems-glofas-historical",
+    "attribution": "Contains modified Copernicus Emergency Management Service information 2026 "
+    "(GloFAS, LISFLOOD)",
+    "citation": "Harrigan, S. et al. (2020) GloFAS-ERA5 operational global river discharge "
+    "reanalysis 1979-present, Earth Syst. Sci. Data 12, 2043-2060; "
     "doi:10.24381/cds.a4fdd6b9 (historical), doi:10.24381/cds.4a85dc3d (forecast)",
 }
 
@@ -491,12 +498,42 @@ class GloFASHistoricalProvider(GloFASProvider):
     name = "glofas-historical"
     dataset = "cems-glofas-historical"
     append_dim = "time"
-    store_prefix = "bkr/glofas/historical.icechunk"
+    store_prefix = "bkr/glofas/reanalysis.icechunk"
     partition_freq = "MS"
 
-    start_date = pd.Timestamp("1979-01-01")
-    #: ``version_4_0`` (legacy, kept on EWDS until ten months after v5.0) or ``version_5_0``.
-    system_version = "version_4_0"
+    #: ``version_5_0`` covers 1980 on; the legacy ``version_4_0`` (kept on EWDS until ten
+    #: months after v5.0 went operational, 2026-12-10) starts in 1979.
+    system_version = "version_5_0"
+    start_date = pd.Timestamp("1980-01-01")
+    #: Discharge only: the runoff field doubles the store and the thresholds are discharge.
+    default_variables: tuple[str, ...] = ("average_river_discharge_in_the_last_24_hours",)
+    #: One day per chunk so months append in any order; tiles of 750x900 cells.
+    default_chunks: dict[str, int] = {"time": 1, "latitude": 750, "longitude": 900}
+    #: zstd level 3 writes about 3x faster than the store default of 9 for a similar size.
+    encoding_overrides = {
+        "avg_dis": {
+            "compressors": zarr.codecs.BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")
+        }
+    }
+
+    def __init__(
+        self,
+        config: Config | None = None,
+        archive_dir: str | os.PathLike | None = None,
+        variables: Sequence[str] | None = None,
+        system_version: str | None = None,
+        chunks: dict[str, int] | None = None,
+    ):
+        super().__init__(
+            config=config,
+            archive_dir=archive_dir,
+            variables=self.default_variables if variables is None else variables,
+            chunks=self.default_chunks if chunks is None else chunks,
+        )
+        if system_version is not None:
+            self.system_version = system_version
+            if system_version == "version_4_0":
+                self.start_date = pd.Timestamp("1979-01-01")
 
     def requests_for(self, it: pd.Timestamp) -> List[tuple[str, dict[str, Any]]]:
         it = pd.Timestamp(it)
@@ -512,20 +549,115 @@ class GloFASHistoricalProvider(GloFASProvider):
             "data_format": "netcdf",
             "download_format": "zip",
         }
-        token = variables_token(self.variables)
+        token = variables_token([*self.variables, self.system_version])
         return [(f"glofas_historical_{it:%Y%m}_{token}.zip", request)]
 
     def finalise(self, ds: xr.Dataset, it: pd.Timestamp) -> xr.Dataset:
         # Newer CDS NetCDFs call the time axis valid_time. The store appends along time.
         if "time" not in ds.dims and "valid_time" in ds.dims:
             ds = ds.rename({"valid_time": "time"})
-        return ds.sortby("time") if "time" in ds.dims else ds
+        ds = ds.sortby("time") if "time" in ds.dims else ds
+        ds.attrs.update(
+            system_version=self.system_version,
+            hydrological_model="LISFLOOD",
+            time_convention="time is the end of the 24-hour averaging window (EWDS valid_time); "
+            "a request for day D returns the value stamped D+1 00:00",
+        )
+        return ds
+
+
+class GloFASThresholdsProvider(BaseProvider):
+    """GloFAS v5 flood return-period thresholds, a static single-snapshot store.
+
+    Discharge thresholds for return periods of 1.5 to 500 years, fitted with a Gumbel
+    distribution (L-moments) to annual maxima of the 1980-2025 LISFLOOD reanalysis, plus the
+    two Gumbel parameters. The files are open downloads on the CEMS auxiliary-data page and
+    need no login.
+    """
+
+    name = "glofas-thresholds"
+    append_dim = "return_period"
+    store_prefix = "bkr/glofas/return_period_thresholds.icechunk"
+    partition_freq = "YS"
+
+    base_url = "https://confluence.ecmwf.int/download/attachments/242067380"
+    version = "v5"
+    return_periods: tuple[float, ...] = (
+        1.5, 2.0, 5.0, 10.0, 20.0, 30.0, 50.0, 75.0, 100.0, 150.0, 200.0, 300.0, 500.0
+    )  # fmt: skip
+    chunks: dict[str, int] = {"return_period": 1, "latitude": 750, "longitude": 900}
+
+    def missing_timesteps(self, desired: pd.DatetimeIndex) -> List[pd.Timestamp]:
+        """Everything is missing until the one snapshot has been written."""
+        from planetary_datasets.common.store import has_committed_data
+
+        return [] if has_committed_data(self.get_icechunk_repo()) else list(desired)
+
+    def file_url(self, stem: str) -> str:
+        return f"{self.base_url}/flood_threshold_glofas_{self.version}_{stem}.nc"
+
+    def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
+        import requests
+
+        dest = pathlib.Path(temp_dir) if temp_dir is not None else self.config.scratch_dir
+        dest.mkdir(parents=True, exist_ok=True)
+        paths: List[str] = []
+        for stem in [f"rl_{rp}" for rp in self.return_periods] + ["mu", "sigma"]:
+            target = dest / f"{stem}.nc"
+            with requests.get(
+                self.file_url(stem),
+                headers={"User-Agent": "planetary-datasets (glofas-thresholds)"},
+                stream=True,
+                timeout=300,
+            ) as resp:
+                resp.raise_for_status()
+                with open(target, "wb") as fh:
+                    for block in resp.iter_content(1 << 20):
+                        fh.write(block)
+            paths.append(str(target))
+        return paths
+
+    def process(
+        self,
+        input_files: List[str],
+        it: pd.Timestamp,
+        temp_dir: pathlib.Path | None = None,
+        **kwargs,
+    ) -> xr.Dataset:
+        by_stem = {pathlib.Path(f).stem: f for f in input_files}
+        levels = []
+        for rp in self.return_periods:
+            ds = xr.open_dataset(by_stem[f"rl_{rp}"])
+            levels.append(ds[f"rl_{rp}"].rename("discharge_threshold").load())
+        threshold = xr.concat(levels, dim=pd.Index(self.return_periods, name="return_period"))
+        out = xr.Dataset({"discharge_threshold": threshold.astype("float32")})
+        for stem, name in (("mu", "gumbel_mu"), ("sigma", "gumbel_sigma")):
+            ds = xr.open_dataset(by_stem[stem])
+            out[name] = ds[stem].astype("float32").load()
+        out = make_lat_lon_coords_consistent(out.rename({"lat": "latitude", "lon": "longitude"}))
+        out["return_period"].attrs.update(units="years")
+        out["discharge_threshold"].attrs.update(
+            units="m3 s-1", long_name="river discharge threshold"
+        )
+        out.attrs.update(ATTRS)
+        out.attrs.update(
+            system_version="version_5_0",
+            source_url="https://confluence.ecmwf.int/display/CEMS/Auxiliary+Data",
+            method="Gumbel distribution fitted by L-moments to annual maxima of the 1980-2025 "
+            "GloFAS v5 LISFLOOD reanalysis (ERA5 forced)",
+        )
+        return out.chunk({d: c for d, c in self.chunks.items() if d in out.dims})
 
 
 #: Every GloFAS provider, keyed by name, for the Dagster assets and the CLI.
 PROVIDERS: dict[str, type[GloFASProvider]] = {
     cls.name: cls
-    for cls in (GloFASForecastProvider, GloFASReforecastProvider, GloFASHistoricalProvider)
+    for cls in (
+        GloFASForecastProvider,
+        GloFASReforecastProvider,
+        GloFASHistoricalProvider,
+        GloFASThresholdsProvider,
+    )
 }
 
 
@@ -538,6 +670,7 @@ __all__ = [
     "GloFASHistoricalProvider",
     "GloFASProvider",
     "GloFASReforecastProvider",
+    "GloFASThresholdsProvider",
     "PROVIDERS",
     "EWDS_URL",
     "cds_client",

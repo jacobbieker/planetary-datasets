@@ -112,7 +112,7 @@ def test_historical_requests_one_archive_per_month(local_config):
 
     assert len(requests) == 1
     name, request = requests[0]
-    token = glofas.variables_token(provider.variables)
+    token = glofas.variables_token([*provider.variables, provider.system_version])
     assert name == f"glofas_historical_199912_{token}.zip"
     assert request["product_type"] == ["consolidated"]
     assert request["year"] == ["1999"]
@@ -123,7 +123,7 @@ def test_changing_the_variables_changes_the_archive_name(local_config):
     """retrieve_to skips an existing target, so a stale archive must not be reused."""
     default = glofas.GloFASHistoricalProvider(config=local_config)
     narrowed = glofas.GloFASHistoricalProvider(
-        config=local_config, variables=("average_river_discharge_in_the_last_24_hours",)
+        config=local_config, variables=glofas.DEFAULT_VARIABLES
     )
     it = pd.Timestamp("2020-05-01")
 
@@ -439,8 +439,56 @@ def test_historical_request_uses_the_ewds_schema(local_config):
     request = glofas.GloFASHistoricalProvider(config=local_config).requests_for(
         pd.Timestamp("2024-02-01")
     )[0][1]
-    assert request["system_version"] == ["version_4_0"]
+    assert request["system_version"] == ["version_5_0"]
     assert request["day"][-1] == "29" and request["timespan"] == ["time_mean"]
+    assert request["variable"] == ["average_river_discharge_in_the_last_24_hours"]
+
+
+def test_historical_store_is_the_reanalysis_with_daily_chunks(local_config):
+    provider = glofas.GloFASHistoricalProvider(config=local_config)
+    assert provider.store_prefix == "bkr/glofas/reanalysis.icechunk"
+    assert provider.chunks["time"] == 1
+
+
+def test_historical_archive_name_depends_on_system_version(local_config):
+    it = pd.Timestamp("2020-05-01")
+    v5 = glofas.GloFASHistoricalProvider(config=local_config)
+    v4 = glofas.GloFASHistoricalProvider(config=local_config, system_version="version_4_0")
+    assert v5.requests_for(it)[0][0] != v4.requests_for(it)[0][0]
+    assert v4.requests_for(it)[0][1]["system_version"] == ["version_4_0"]
+    assert v4.start_date == pd.Timestamp("1979-01-01")
+
+
+def _threshold_files(tmp_path, provider):
+    files = []
+    lat, lon = np.array([10.0, 0.0]), np.array([0.0, 90.0, 180.0])
+    for i, rp in enumerate(provider.return_periods):
+        xr.Dataset(
+            {f"rl_{rp}": (("lat", "lon"), np.full((2, 3), 100.0 + i, "float32"))},
+            coords={"lat": lat, "lon": lon},
+        ).to_netcdf(tmp_path / f"rl_{rp}.nc", engine="h5netcdf")
+        files.append(str(tmp_path / f"rl_{rp}.nc"))
+    for stem in ("mu", "sigma"):
+        xr.Dataset(
+            {stem: (("lat", "lon"), np.ones((2, 3), "float32"))}, coords={"lat": lat, "lon": lon}
+        ).to_netcdf(tmp_path / f"{stem}.nc", engine="h5netcdf")
+        files.append(str(tmp_path / f"{stem}.nc"))
+    return files
+
+
+def test_thresholds_stack_return_periods_and_write_once(local_config, tmp_path):
+    provider = glofas.GloFASThresholdsProvider(config=local_config)
+    ds = provider.process(_threshold_files(tmp_path, provider), pd.Timestamp("2026-01-01"))
+
+    assert ds["discharge_threshold"].dims == ("return_period", "latitude", "longitude")
+    assert list(ds.return_period.values) == list(provider.return_periods)
+    assert float(ds["discharge_threshold"].sel(return_period=500.0).max()) == 112.0
+    assert set(ds.data_vars) == {"discharge_threshold", "gumbel_mu", "gumbel_sigma"}
+    assert "license" in ds.attrs and ds.attrs["system_version"] == "version_5_0"
+
+    repo = provider.get_icechunk_repo()
+    assert provider.write_to_icechunk(repo, ds)
+    assert provider.missing_timesteps(pd.DatetimeIndex(["2026-01-01"])) == []
 
 
 def test_ensemble_chunks_are_uniform_so_zarr_can_write(local_config, tmp_path):
