@@ -50,7 +50,9 @@ import os
 import pathlib
 import re
 import stat
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
@@ -219,6 +221,7 @@ PSR_TYPES: Dict[str, str] = {
     "B18": "Wind Offshore",
     "B19": "Wind Onshore",
     "B20": "Other",
+    "B25": "Energy storage",
 }
 GEN_PSR = list(PSR_TYPES)
 FORECAST_PSR = ["B16", "B18", "B19"]
@@ -594,6 +597,7 @@ class EntsoeClient:
         self._session = session or requests.Session()
         self._sleep = sleep
         self._last = 0.0
+        self._lock = threading.Lock()
 
     def __repr__(self) -> str:
         return "EntsoeClient(key=<redacted>)"
@@ -609,10 +613,11 @@ class EntsoeClient:
         """
         query = {**params, "securityToken": self._key}
         for attempt in range(_ATTEMPTS):
-            wait = _MIN_INTERVAL_S - (time.monotonic() - self._last)
-            if wait > 0:
-                self._sleep(wait)
-            self._last = time.monotonic()
+            with self._lock:  # one pacing clock for all threads: <= 300 requests a minute
+                wait = _MIN_INTERVAL_S - (time.monotonic() - self._last)
+                if wait > 0:
+                    self._sleep(wait)
+                self._last = time.monotonic()
             try:
                 resp = self._session.get(
                     API_URL, params=query, headers={"User-Agent": USER_AGENT}, timeout=300
@@ -669,6 +674,7 @@ class EntsoeProvider(BaseProvider):
         chunk_days: Days fetched per request round (at most 365). Daily partitions in the
             same chunk share one fetch; Dagster uses 1, a backfill a month.
         zones: Zone codes to request; default all (bidding zones only for prices).
+        workers: Concurrent requests (the client paces them all to the platform's limit).
     """
 
     name = "entsoe"
@@ -685,6 +691,7 @@ class EntsoeProvider(BaseProvider):
         allow_research: bool = False,
         chunk_days: int = 1,
         zones: List[str] | None = None,
+        workers: int = 1,
     ):
         if dataset not in DATASETS:
             raise ValueError(f"unknown dataset {dataset!r}; one of {sorted(DATASETS)}")
@@ -707,6 +714,7 @@ class EntsoeProvider(BaseProvider):
         self.name = f"entsoe_{dataset}"
         self._client = client
         self.chunk_days = chunk_days
+        self.workers = max(1, workers)
         self.zones = [z for z in (zones or ZONE_CODES) if not spec.bz_only or ZONES[z][1]]
         self._cache: Tuple[pd.Timestamp, pd.DataFrame] | None = None
         #: Current naive UTC time; replaceable in tests.
@@ -782,16 +790,21 @@ class EntsoeProvider(BaseProvider):
         for lo, hi in split_windows(start, end):
             reqs = self._requests(lo, hi)
             refused = 0
-            for params in reqs:
+
+            def one(params):
                 try:
-                    rows = self.client.fetch_rows(params)
+                    return self.client.fetch_rows(params)
                 except EntsoeAck as exc:
                     # A pair or zone the document type does not serve; not a failed window.
-                    refused += 1
                     logger.warning(f"{self.name}: request refused ({exc.code}); skipping it")
-                    continue
-                if len(rows):
-                    frames.append(rows)
+                    return None
+
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                for rows in pool.map(one, reqs):
+                    if rows is None:
+                        refused += 1
+                    elif len(rows):
+                        frames.append(rows)
             if reqs and refused == len(reqs):
                 raise EntsoeError(f"{self.name}: every request in {lo}..{hi} was refused")
         if not frames:
@@ -803,7 +816,11 @@ class EntsoeProvider(BaseProvider):
 
     def _rows_for(self, it) -> pd.DataFrame:
         lo, hi = self.window(it)
-        if self.spec.yearly or self.chunk_days == 1:
+        if self.spec.yearly:
+            # The API returns the period that covers the window's start, so start a day early.
+            start = lo - pd.Timedelta(days=1)
+            return self._fetch_chunk(start, start + pd.Timedelta(days=365))
+        if self.chunk_days == 1:
             return self._fetch_chunk(lo, hi)
         chunk = pd.Timedelta(days=self.chunk_days)
         origin = pd.Timestamp(self.spec.first).normalize()
@@ -864,7 +881,8 @@ class EntsoeProvider(BaseProvider):
         grid = self._grid(it)
         lo, hi = self.window(it)
         if spec.yearly:
-            rows = rows.assign(time=pd.to_datetime(rows["time"]) + pd.Timedelta(hours=12))
+            # A period starts the evening (or, for some TSOs, two evenings) before the year.
+            rows = rows.assign(time=pd.to_datetime(rows["time"]) + pd.Timedelta(hours=36))
             rows["time"] = pd.to_datetime(
                 [pd.Timestamp(year=t.year, month=1, day=1) for t in rows["time"]]
             )  # a zone's capacity year starts in the previous UTC year

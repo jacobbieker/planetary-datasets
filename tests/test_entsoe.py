@@ -635,3 +635,34 @@ def test_backfill_zones_need_partial_ok():
     spec.loader.exec_module(script)
     with pytest.raises(SystemExit):
         script.main(["--start", "2023-06-01", "--end", "2023-06-03", "--zones", "FR"])
+
+
+def test_capacity_year_label_and_storage_type(local_config):
+    # Live shape: two yearly periods, the second starting two evenings before its year.
+    cap = _ts(
+        "inBiddingZone_Domain",
+        DE,
+        [
+            ("2023-12-31T23:00Z", "2024-12-30T23:00Z", "P1Y", [(1, 100)]),
+            ("2024-12-30T23:00Z", "2025-12-30T23:00Z", "P1Y", [(1, 200)]),
+        ],
+        psr="B25",
+    )
+    p = _provider(
+        "installed_capacity", _Client({("A68", DE, None): _doc(cap)}), local_config, zones=["DE_LU"]
+    )
+    p.clock = lambda: pd.Timestamp("2026-06-01")
+    assert "B25" in m.GEN_PSR
+    assert p.run_partition(pd.Timestamp("2025-01-01"))
+    ds = _open(p)
+    assert pd.Timestamp(ds["time"].values[0]) == pd.Timestamp("2025-01-01")
+    assert float(ds["installed_capacity"].sel(zone="DE_LU", psr_type="B25").isel(time=0)) == 200
+
+
+def test_parallel_fetch_matches_serial(local_config):
+    class C(_Client):
+        def fetch_rows(self, params):
+            return pd.DataFrame()
+
+    p = _provider("load_forecast_da", C({}), local_config, zones=["DE_LU", "FR", "BE"], workers=4)
+    assert p._fetch_chunk(DAY, DAY + pd.Timedelta(days=1)).empty
