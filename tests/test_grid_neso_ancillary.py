@@ -331,3 +331,23 @@ def test_unexpected_bsuos_run_type_raises(tmp_path):
     none = write(tmp_path / "n.csv", header.replace(",Run Type", ""), [["2026-04-01", 1, 13.74]])
     with pytest.raises(ValueError, match="Run Type"):
         m.read_bm_costs(none, "bsuos")
+
+
+def test_distinct_rows_of_one_source_with_the_same_key_are_kept():
+    def row(volume):
+        return m._frame(
+            1, row_type="unit", product="DCL", service="Response", source="dc_2021_2023",
+            unit="U-1", time=pd.Timestamp("2021-12-09 23:00"),
+            delivery_end=pd.Timestamp("2021-12-10 03:00"), volume_mw=volume, auction_id=np.int32(-1),
+        )  # fmt: skip
+
+    both = pd.concat([row(5.0), row(7.0)], ignore_index=True)
+    ds = m.build_ancillary_dataset(pd.Timestamp("2021-12-01"), pd.Timestamp("2022-01-01"), both)
+    assert ds.sizes["time"] == 2
+
+
+def test_mixed_bsuos_run_types_in_one_file_raise(tmp_path):
+    header = "Settlement Date,Settlement Period,BSUoS Tariff_GBP per MWh,Run Type"
+    mixed = write(tmp_path / "m.csv", header, [["2026-04-01", 1, 1.0, "II"], ["2026-04-01", 2, 1.0, "SF"]])
+    with pytest.raises(ValueError, match="several"):
+        m.read_bm_costs(mixed, "bsuos")

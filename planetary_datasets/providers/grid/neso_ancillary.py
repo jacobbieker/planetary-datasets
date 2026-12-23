@@ -305,9 +305,11 @@ def build_ancillary_dataset(
     start: pd.Timestamp, end: pd.Timestamp, rows: pd.DataFrame
 ) -> xr.Dataset:
     """The long table as a ``time`` dataset clipped to ``[start, end)``; no silent string truncation."""
-    rank = rows["source"].map({s: i for i, s in enumerate(SOURCE_PRIORITY)}).fillna(len(SOURCE_PRIORITY))
-    keep = rows.assign(_rank=rank).sort_values("_rank", kind="stable").drop(columns="_rank")
-    rows = keep.drop_duplicates(subset=ROW_KEY).sort_index()  # same key from two eras: best source
+    rank = rows["source"].map({s: i for i, s in enumerate(SOURCE_PRIORITY)})
+    rank = rank.fillna(len(SOURCE_PRIORITY))
+    shared = rows.groupby(ROW_KEY, sort=False)["source"].transform("nunique") > 1
+    worse = rank > rank.groupby([rows[c] for c in ROW_KEY], sort=False).transform("min")
+    rows = rows[~(shared & worse)]  # same key from two eras: keep the best source only
     rows = rows.drop_duplicates().sort_values(["time", "row_type", "product", "unit"], kind="stable")
     efa_date, efa_block = efa_of(rows["time"])
     data = {}
@@ -514,11 +516,14 @@ def read_bm_costs(path, kind: str) -> pd.DataFrame:
     else:
         if "run type" not in cols:
             raise ValueError(f"{path}: no Run Type column in a BSUoS file")
-        run = _txt(df[cols["run type"]]).str.lower().iloc[0] if len(df) else None
-        if run is not None and run not in RUNS:
-            raise ValueError(f"{path}: unexpected BSUoS run type {run!r} (known: {RUNS})")
-        if run is None:
+        seen = set(_txt(df[cols["run type"]]).str.lower())
+        if not seen <= set(RUNS):
+            raise ValueError(f"{path}: unexpected BSUoS run type(s) {sorted(seen - set(RUNS))}")
+        if not seen:
             return out
+        if len(seen) > 1:
+            raise ValueError(f"{path}: several BSUoS run types in one file: {sorted(seen)}")
+        run = seen.pop()
         fields = {
             "price": column("bsuos price", "bsuos tariff"),
             "charge": column("half hourly charge", "bsuos total recovery"),
