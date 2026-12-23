@@ -84,10 +84,13 @@ def test_oep_rows_pages_tied_ids_without_loss(monkeypatch):
         def json(self):
             return self.data
 
+    import random
+
     def get(self, url, params, timeout):
+        # like the server: rows tied on the order key come back in an arbitrary order
         order = params["orderby"]
-        assert order == ["version", "subst_id"]
-        ordered = sorted(rows, key=lambda r: tuple(r[k] for k in order))
+        shuffled = random.sample(rows, len(rows))
+        ordered = sorted(shuffled, key=lambda r: tuple(r[k] for k in order))
         return Resp(ordered[params["offset"] : params["offset"] + params["limit"]])
 
     import requests
