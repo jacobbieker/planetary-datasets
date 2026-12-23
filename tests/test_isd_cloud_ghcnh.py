@@ -197,3 +197,13 @@ def test_append_to_isd_store(monkeypatch, local_config):
     assert int(out["source"].sel(station="725300-94846", time="2023-01-03T05:00")) == 0
     assert int(out["source"].sel(station="000000-1", time="2023-02-03T04:00")) == 0
     assert "ghcnh_range" in out.attrs
+
+
+def test_empty_station_year_is_skipped_not_fatal(local_config):
+    df = parse([])
+    assert df.empty and isinstance(df.index, pd.DatetimeIndex)
+    prov = gh.ISDCloudGHCNhProvider(config=local_config, stations=[Station(id="1-1")])
+    path = local_config.data_dir / "empty.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path)
+    assert prov.read_station(path, Station(id="1-1"), pd.Timestamp("2026-01-01")) is None

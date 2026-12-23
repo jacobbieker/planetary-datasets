@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import io
 import pathlib
+import threading
 import time
 
 import numpy as np
@@ -123,7 +124,9 @@ def parse_ghcnh_parquet(body: bytes) -> pd.DataFrame:
 def parse_ghcnh(raw: pd.DataFrame) -> pd.DataFrame:
     """GHCNh columns (strings) to the hourly ``isd_cloud`` frame plus ``source``."""
     if raw.empty:
-        return pd.DataFrame(columns=[*VARIABLES, SOURCE], dtype="float64")
+        return pd.DataFrame(
+            columns=[*VARIABLES, SOURCE], dtype="float64", index=pd.DatetimeIndex([], name="time")
+        )
     for col in _COLUMNS:
         if col not in raw:
             raw[col] = np.nan
@@ -243,6 +246,8 @@ class ISDCloudGHCNhProvider(ISDCloudProvider):
         self.end = pd.Timestamp(end) if end is not None else None
         self.retries = retries
         self._ghcn_ids: dict[str, str] | None = None
+        self._failed: list[str] = []
+        self._lock = threading.Lock()
 
     @property
     def cache_dir(self) -> pathlib.Path:
@@ -261,6 +266,10 @@ class ISDCloudGHCNhProvider(ISDCloudProvider):
 
     def ghcn_ids(self) -> dict[str, str]:
         """Store station id -> GHCNh id, built once."""
+        with self._lock:
+            return self._build_ghcn_ids()
+
+    def _build_ghcn_ids(self) -> dict[str, str]:
         if self._ghcn_ids is None:
             import fsspec
 
@@ -311,6 +320,23 @@ class ISDCloudGHCNhProvider(ISDCloudProvider):
         gid = self.ghcn_ids().get(station.id)
         if gid is None:
             return None
+        try:
+            return self._fetch_year(station, gid, it)
+        except Exception:
+            self._failed.append(station.id)
+            raise
+
+    def fetch(self, it, temp_dir=None, **kwargs):
+        """Fetch the partition; any station failure fails it, so no month is written with holes."""
+        self.ghcn_ids()
+        self._failed = []
+        paths = super().fetch(it, temp_dir=temp_dir, **kwargs)
+        if self._failed:
+            raise RuntimeError(f"{self.name}: {len(self._failed)} station(s) failed for {it}")
+        return paths
+
+    def _fetch_year(self, station, gid, it) -> pathlib.Path | None:
+        """Download and cache one station-year (``None`` when GHCNh has no such file)."""
         year = pd.Timestamp(it).year
         parsed = self.cache_dir / str(year) / self.station_filename(station, it)
         if parsed.is_file() and parsed.stat().st_size > 0:
@@ -330,6 +356,8 @@ class ISDCloudGHCNhProvider(ISDCloudProvider):
         """Cut the cached year frame down to the partition's hours."""
         df = pd.read_parquet(path)
         times = self.partition_times(it)
+        if df.empty or len(times) == 0:
+            return None
         window = df.loc[(df.index >= times[0]) & (df.index <= times[-1])]
         return window if not window.empty else None
 
