@@ -181,7 +181,11 @@ def test_append_to_isd_store(monkeypatch, local_config):
             )
         ]
     )
-    monkeypatch.setattr(prov, "_get", lambda url: text.encode())
+    import io
+
+    buf = io.BytesIO()
+    pd.read_csv(io.StringIO(text), sep="|", dtype=str).to_parquet(buf)
+    monkeypatch.setattr(prov, "_get", lambda url: buf.getvalue())
     assert prov.run_partition(pd.Timestamp("2023-02-01"))
     prov.annotate("2023-02-01T00", "2023-02-10T23")
 
