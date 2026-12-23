@@ -170,9 +170,9 @@ def _haversine_km(lat1, lon1, lat2, lon2) -> float:
 def map_stations(history: pd.DataFrame, ghcnh: pd.DataFrame, ids: list[str]) -> dict[str, str]:
     """Store station id -> GHCNh station id, by ICAO within ``MAX_KM`` (see module docstring).
 
+    Args:
         history: ``isd-history.csv`` frame (USAF, WBAN, ICAO, LAT, LON, END).
         ghcnh: ``ghcnh-station-list.csv`` frame (GHCN_ID, LATITUDE, LONGITUDE, ICAO).
-        ghcnh: ``ghcnh-station-list.csv`` frame (``GHCN_ID``, ``LATITUDE``, ``LONGITUDE``, ``ICAO``).
         ids: The store's station axis (``USAF-WBAN``).
 
     Returns:
