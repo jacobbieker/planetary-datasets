@@ -52,6 +52,8 @@ LICENSE = (
     "and citation of Ricker et al. (2017)."
 )
 
+TIME_ORDER = "time is not stored in order (windows are backfilled out of order); use ds.sortby('time')"
+
 
 class AwiCs2SmosProvider(BaseProvider):
     """Daily-sliding weekly CS2SMOS v3.0 sea-ice thickness, one hemisphere."""
@@ -171,6 +173,7 @@ class AwiCs2SmosProvider(BaseProvider):
             "crs": crs.get("proj4_str", ""),
             "crs_name": crs.get("projected_crs_name", ""),
             "product_version": "300",
+            "time_order": TIME_ORDER,
         }
         return ds
 
