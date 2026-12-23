@@ -33,7 +33,7 @@ CLAIMS = [
     },
     # Outside the partition year: clipped.
     {"id": 2, "dateOfLoss": "2018-01-02T00:00:00.000Z", "yearOfLoss": 2018, "state": "FL"},
-    # No date of loss: placed at 1 January of the year of loss.
+    # No date of loss: dropped.
     {"id": 4, "dateOfLoss": None, "yearOfLoss": 2017, "state": "MS"},
 ]
 DECLARATIONS = [
@@ -72,19 +72,19 @@ def test_claims_round_trip(local_config, tmp_path):
     provider = openfema.NfipClaimsProvider()
     year = pd.Timestamp("2017-01-01")
     ds = provider.process(write_pages(provider, tmp_path, CLAIMS), year)
-    assert ds.sizes["time"] == 3  # the 2018 row is outside the partition
-    assert ds["id"].values.tolist() == [4, 1, 3]  # sorted by time; undated row on 1 Jan
-    assert ds["state"].values.tolist() == ["MS", "LA", "TX"]
-    assert ds["primary_residence_indicator"].values.tolist() == [-1, 0, 1]
-    assert ds["amount_paid_on_building_claim"].values[2] == 25000.5
-    assert pd.isna(ds["amount_paid_on_building_claim"].values[1])
+    assert ds.sizes["time"] == 2  # the 2018 row is outside the partition, the undated one dropped
+    assert ds["id"].values.tolist() == [1, 3]  # sorted by time
+    assert ds["state"].values.tolist() == ["LA", "TX"]
+    assert ds["primary_residence_indicator"].values.tolist() == [0, 1]
+    assert ds["amount_paid_on_building_claim"].values[1] == 25000.5
+    assert pd.isna(ds["amount_paid_on_building_claim"].values[0])
     assert pd.isna(ds["most_recent_payment_date"].values[0])
     assert ds["latitude"].attrs["units"] == "degrees_north"
     assert "not endorsed by FEMA" in ds.attrs["attribution"]
     assert "statistical research" in ds.attrs["license"]
     provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
     stored = read_store(provider)
-    assert dict(stored.sizes) == {"time": 3}
+    assert dict(stored.sizes) == {"time": 2}
     assert provider.missing_timesteps([year, pd.Timestamp("2018-01-01")]) == [
         pd.Timestamp("2018-01-01")
     ]
@@ -114,11 +114,13 @@ def test_declarations_round_trip(local_config, tmp_path):
 
 def test_fetch_pages_and_filters(local_config, tmp_path, monkeypatch):
     calls = []
+    count_error = 5
     page = [{"id": i, "dateOfLoss": "2017-01-05T00:00:00.000Z"} for i in range(openfema.PAGE)]
 
     def fake_get(url, params, **kwargs):
         calls.append((url, params))
-        return {"NfipClaims": page if params["$skip"] == 0 else page[:5]}
+        body = {"NfipClaims": page if params["$skip"] == 0 else page[:5]}
+        return {"metadata": {"count": openfema.PAGE + count_error}, **body}
 
     monkeypatch.setattr(openfema, "_get", fake_get)
     provider = openfema.NfipClaimsProvider()
@@ -133,3 +135,13 @@ def test_fetch_pages_and_filters(local_config, tmp_path, monkeypatch):
 def test_fetch_empty_year(local_config, tmp_path, monkeypatch):
     monkeypatch.setattr(openfema, "_get", lambda *a, **k: {"NfipClaims": []})
     assert openfema.NfipClaimsProvider().fetch(pd.Timestamp("1950-01-01"), tmp_path) == []
+
+
+def test_fetch_refuses_short_count(local_config, tmp_path, monkeypatch):
+    """A response shorter than the API's own count is an error, not a finished year."""
+    page = [{"id": i, "dateOfLoss": "2017-01-05T00:00:00.000Z"} for i in range(3)]
+    monkeypatch.setattr(
+        openfema, "_get", lambda *a, **k: {"metadata": {"count": 7}, "NfipClaims": page}
+    )
+    with pytest.raises(RuntimeError, match="counted 7"):
+        openfema.NfipClaimsProvider().fetch(pd.Timestamp("2017-01-01"), tmp_path)

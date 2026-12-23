@@ -5,8 +5,8 @@ OpenFEMA API (``https://www.fema.gov/api/open``) one calendar year per partition
 
 ``bkr/obs/nfip_claims.icechunk`` (:class:`NfipClaimsProvider`)
     NFIP Redacted Claims v3 (``/v3/NfipClaims``), every National Flood Insurance Program
-    claim since 1978, about 2.7 million rows, ``time`` the date of loss (the first of the
-    year of loss when the date is missing). Carries the paid and insured amounts, flood
+    claim since 1978, about 2.7 million rows, ``time`` the date of loss (claims without one are
+    dropped; none had one in December 2026). Carries the paid and insured amounts, flood
     zone, water depth, cause of damage, building characteristics, community, state,
     county, census block group and a latitude/longitude FEMA rounds to 0.1 degrees. The
     v2 endpoint retires in 2026, so v3 is used. FEMA revises claims in later monthly
@@ -183,24 +183,17 @@ def records_to_dataset(
     dates: List[str],
     numbers: List[str],
     attrs: dict,
-    fallback_year_field: str | None = None,
 ) -> xr.Dataset:
     """Shape API records into the store's layout, sorted by time.
 
     Every column is always present, whatever the records hold, so appends match the store.
-    A missing ``time_field`` falls back to 1 January of ``fallback_year_field``.
+    Records without a ``time_field`` are dropped.
     """
     frame = records if isinstance(records, pd.DataFrame) else pd.DataFrame.from_records(records)
     for name in (*text, *flags, *dates, *numbers):
         if name not in frame:
             frame[name] = None
     stamps = _dates(frame[time_field])
-    if fallback_year_field:
-        year = _numbers(frame[fallback_year_field])
-        fallback = pd.to_datetime(
-            pd.Series(np.nan_to_num(year, nan=1970).astype(int).astype(str) + "-01-01")
-        ).to_numpy("datetime64[ns]")
-        stamps = np.where(np.isnat(stamps) & ~np.isnan(year), fallback, stamps)
     keep = ~np.isnat(stamps)
     order = np.flatnonzero(keep)[np.argsort(stamps[keep], kind="stable")]
     data = {}
@@ -235,7 +228,7 @@ class _OpenFemaProvider(PointObservationProvider):
             f"{self.filter_field} ge '{start:%Y-%m-%dT%H:%M:%S}.000Z' and "
             f"{self.filter_field} lt '{end:%Y-%m-%dT%H:%M:%S}.000Z'"
         )
-        total = 0
+        total, expected = 0, None
         with dest.open("w") as out:
             while True:
                 body = _get(
@@ -249,12 +242,18 @@ class _OpenFemaProvider(PointObservationProvider):
                     },
                 )
                 rows = body[self.entity]
+                if total == 0:
+                    expected = body.get("metadata", {}).get("count")
                 for row in rows:
                     out.write(json.dumps(row) + "\n")
                 total += len(rows)
                 logger.debug(f"{self.entity} {start:%Y}: {total} records so far")
                 if len(rows) < PAGE:
                     break
+        if expected is not None and total != expected:
+            raise RuntimeError(
+                f"{self.entity} {start:%Y}: fetched {total} records, the API counted {expected}"
+            )
         if total == 0:
             logger.info(f"{self.entity} holds no records for {start:%Y}")
             return []
@@ -312,7 +311,6 @@ class NfipClaimsProvider(_OpenFemaProvider):
             NFIP_CLAIMS_DATE,
             ["id", *NFIP_CLAIMS_NUMBER],
             self.attrs(),
-            fallback_year_field="yearOfLoss",
         )
         start, end = self.partition_bounds(it)
         ds = clip_to_window(ds, start, end)
