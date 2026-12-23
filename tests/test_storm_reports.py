@@ -168,3 +168,31 @@ def test_spc_tornado_file_is_found(monkeypatch):
     monkeypatch.setattr(sr.requests, "head", head)
     assert sr.spc_tornado_file(pd.Timestamp("2027-02-01", tz="UTC")) == "1950-2026_torn.csv"
     assert seen == ["1950-2027_torn.csv", "1950-2026_torn.csv"]
+
+
+def test_lsr_fetch_in_weekly_disjoint_windows(local_config, tmp_path, monkeypatch):
+    calls = []
+    head = "VALID,VALID2,LAT,LON,MAG,WFO,TYPECODE,TYPETEXT,CITY,COUNTY,STATE,SOURCE,REMARK,UGC,UGCNAME,QUALIFIER"
+
+    class Page:
+        status_code = 200
+
+        def __init__(self, n):
+            self.text = (
+                head
+                + "\n"
+                + "\n".join(f"20240601000{n},x,1,2,None,A,H,HAIL,c,d,NE,s,r,u,v," for _ in range(1))
+            )
+
+    def fake_get(url, params, **kwargs):
+        calls.append(params)
+        return Page(len(calls))
+
+    monkeypatch.setattr(sr, "_get", fake_get)
+    files = sr.IEMLocalStormReportProvider().fetch(pd.Timestamp("2024-06-01"), tmp_path)
+    assert len(calls) == 5  # 30 days in 7-day windows
+    assert calls[0]["sts"] == "2024-06-01T00:00Z" and calls[0]["ets"] == "2024-06-07T23:59Z"
+    assert calls[1]["sts"] == "2024-06-08T00:00Z"
+    assert calls[-1]["ets"] == "2024-06-30T23:59Z"
+    text = open(files[0]).read()
+    assert text.count("VALID,") == 1 and len(text.splitlines()) == 6

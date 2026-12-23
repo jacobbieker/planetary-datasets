@@ -350,13 +350,21 @@ class IEMLocalStormReportProvider(PointObservationProvider):
         start, end = self.partition_bounds(it)
         dest_dir = pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir("lsr")
         dest = dest_dir / f"nws_lsr_iem_{start:%Y%m}.csv"
-        params = {"sts": f"{start:%Y-%m-%dT%H:%MZ}", "ets": f"{end:%Y-%m-%dT%H:%MZ}", "fmt": "csv"}
-        response = _get(IEM_LSR, params)
-        if response.status_code != 200 or response.text.startswith("ERROR"):
-            raise RuntimeError(f"IEM refused {start:%Y-%m}: {response.text[:200]}")
+        lines: list[str] = []
+        # One request per week: IEM drops long month-sized queries on its older years.
+        for lo in pd.date_range(start, end, freq="7D", inclusive="left"):
+            # IEM's ets is inclusive, so stop a minute short and keep the windows disjoint.
+            hi = min(lo + pd.Timedelta(days=7), end) - pd.Timedelta(minutes=1)
+            params = {"sts": f"{lo:%Y-%m-%dT%H:%MZ}", "ets": f"{hi:%Y-%m-%dT%H:%MZ}", "fmt": "csv"}
+            response = _get(IEM_LSR, params)
+            if response.status_code != 200 or response.text.startswith("ERROR"):
+                raise RuntimeError(f"IEM refused {lo:%Y-%m-%d}: {response.text[:200]}")
+            rows = response.text.splitlines()
+            lines.extend(rows if not lines else rows[1:])
+        text = "\n".join(lines) + "\n"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(response.content)
-        if len(response.text.strip().splitlines()) < 2:
+        dest.write_text(text)
+        if len(lines) < 2:
             logger.info(f"IEM holds no Local Storm Reports for {start:%Y-%m}")
             return []
         return [str(dest)]
