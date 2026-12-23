@@ -39,7 +39,12 @@ def main(argv=None) -> int:
     ap.add_argument("--end", required=True, help="end, exclusive (UTC), YYYY-MM-DD")
     ap.add_argument("--zones", default="all", help="comma-separated zone codes, or 'all'")
     ap.add_argument("--datasets", default="all", help=f"comma-separated of {sorted(DATASETS)}")
-    ap.add_argument("--chunk-days", type=int, default=90, help="days fetched per request round")
+    ap.add_argument(
+        "--chunk-days",
+        type=int,
+        default=31,
+        help="days fetched per request round (90 needs several GB)",
+    )
     ap.add_argument("--workers", type=int, default=12, help="concurrent requests")
     ap.add_argument("--oldest-first", action="store_true", help="default is newest first")
     ap.add_argument(

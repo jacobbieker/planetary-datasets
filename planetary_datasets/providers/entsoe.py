@@ -594,7 +594,12 @@ class EntsoeClient:
 
     def __init__(self, key: str | None = None, session=None, sleep: Callable = time.sleep):
         self._key = key if key is not None else read_api_key()
-        self._session = session or requests.Session()
+        if session is None:
+            session = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_maxsize=64)
+            session.mount("https://", adapter)
+        self._session = session
+        self._not_before = 0.0
         self._sleep = sleep
         self._last = 0.0
         self._lock = threading.Lock()
@@ -614,7 +619,10 @@ class EntsoeClient:
         query = {**params, "securityToken": self._key}
         for attempt in range(_ATTEMPTS):
             with self._lock:  # one pacing clock for all threads: <= 300 requests a minute
-                wait = _MIN_INTERVAL_S - (time.monotonic() - self._last)
+                wait = max(
+                    _MIN_INTERVAL_S - (time.monotonic() - self._last),
+                    self._not_before - time.monotonic(),
+                )
                 if wait > 0:
                     self._sleep(wait)
                 self._last = time.monotonic()
@@ -637,6 +645,7 @@ class EntsoeClient:
                 logger.warning(f"entsoe: HTTP {resp.status_code}, retrying in {delay:.0f}s")
                 if attempt == _ATTEMPTS - 1:
                     raise EntsoeError(f"HTTP {resp.status_code} after {_ATTEMPTS} attempts")
+                self._not_before = max(self._not_before, time.monotonic() + delay)
                 self._sleep(delay)
                 continue
             if resp.status_code == 401:
@@ -791,20 +800,27 @@ class EntsoeProvider(BaseProvider):
             reqs = self._requests(lo, hi)
             refused = 0
 
+            client = self.client  # built once, here, not racily from the pool threads
+
             def one(params):
                 try:
-                    return self.client.fetch_rows(params)
+                    return client.fetch_rows(params)
                 except EntsoeAck as exc:
                     # A pair or zone the document type does not serve; not a failed window.
                     logger.warning(f"{self.name}: request refused ({exc.code}); skipping it")
                     return None
 
-            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            pool = ThreadPoolExecutor(max_workers=self.workers)
+            try:
                 for rows in pool.map(one, reqs):
                     if rows is None:
                         refused += 1
                     elif len(rows):
                         frames.append(rows)
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)  # a failing token is not retried x N
+                raise
+            pool.shutdown()
             if reqs and refused == len(reqs):
                 raise EntsoeError(f"{self.name}: every request in {lo}..{hi} was refused")
         if not frames:

@@ -659,10 +659,35 @@ def test_capacity_year_label_and_storage_type(local_config):
     assert float(ds["installed_capacity"].sel(zone="DE_LU", psr_type="B25").isel(time=0)) == 200
 
 
-def test_parallel_fetch_matches_serial(local_config):
+def test_parallel_fetch_matches_serial_and_builds_one_client(local_config, monkeypatch):
     class C(_Client):
         def fetch_rows(self, params):
-            return pd.DataFrame()
+            z = params["outBiddingZone_Domain"]
+            return pd.DataFrame(
+                {
+                    "time": [DAY],
+                    "minutes": [15],
+                    "value": [float(ord(z[4]))],
+                    "in_domain": [None],
+                    "out_domain": [z],
+                    "psr": [None],
+                    "consumption": [False],
+                    "currency": [None],
+                    "series": [0],
+                }
+            )
 
-    p = _provider("load_forecast_da", C({}), local_config, zones=["DE_LU", "FR", "BE"], workers=4)
-    assert p._fetch_chunk(DAY, DAY + pd.Timedelta(days=1)).empty
+    zs = ["DE_LU", "FR", "BE", "NL"]
+    one = _provider("load_forecast_da", C({}), local_config, zones=zs, workers=1)._fetch_chunk(
+        DAY, DAY + pd.Timedelta(days=1)
+    )
+    four = _provider("load_forecast_da", C({}), local_config, zones=zs, workers=4)._fetch_chunk(
+        DAY, DAY + pd.Timedelta(days=1)
+    )
+    assert one["out_domain"].tolist() == four["out_domain"].tolist() and len(one) == 4
+
+    built = []
+    monkeypatch.setattr(m, "EntsoeClient", lambda: built.append(1) or C({}))
+    p = m.EntsoeProvider("load_forecast_da", config=local_config, zones=zs, workers=4)
+    p._fetch_chunk(DAY, DAY + pd.Timedelta(days=1))
+    assert len(built) == 1
