@@ -21,6 +21,7 @@ from zipfile import ZipFile
 
 import pandas as pd
 import xarray as xr
+from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.providers.cams import cds_client
@@ -117,7 +118,7 @@ class CAMSGlobANTProvider(BaseProvider):
         Returns:
             Paths of the NetCDF files, ``[]`` if the year is not published.
         """
-        client = cds_client(self.config, quiet=True)
+        client = cds_client(self.config, quiet=True, timeout=120, retry_max=20, sleep_max=120)
         out = []
         for ads_name in self.species:
             zip_path = pathlib.Path(temp_dir) / f"{ads_name}_{it.year}.zip"
@@ -139,6 +140,7 @@ class CAMSGlobANTProvider(BaseProvider):
                 for member in zf.namelist():
                     out.append(zf.extract(member, pathlib.Path(temp_dir) / ads_name))
             zip_path.unlink()
+            logger.info(f"{self.name}: {it.year} {ads_name} fetched ({len(out)} file(s) so far)")
         return out
 
     def process(
