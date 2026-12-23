@@ -67,3 +67,14 @@ def test_run_partition_times_at_centre_day(local_config, tmp_path, monkeypatch):
     assert ds["sea_ice_thickness"].dtype == np.float32
     assert "density_of_ocean" not in ds
     assert "snapshot_date" in ds.attrs and "Ricker" in ds.attrs["attribution"]
+
+
+def test_find_looks_in_the_centre_month_directory():
+    """A window starting in one month but centred in the next is filed under the next."""
+
+    class P(mod.AwiCs2SmosProvider):
+        def _month_files(self, year, month):
+            return {"20241029": NAME} if (year, month) == (2024, 11) else {}
+
+    found = P()._find(pd.Timestamp("2024-11-01"))
+    assert found is not None and found[0].endswith(f"/2024/11/{NAME}")

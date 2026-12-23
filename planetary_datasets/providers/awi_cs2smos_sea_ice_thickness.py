@@ -99,11 +99,14 @@ class AwiCs2SmosProvider(BaseProvider):
         return self._months[key]
 
     def _find(self, it: pd.Timestamp) -> tuple[str, str] | None:
-        start = pd.Timestamp(it) - HALF_WINDOW
-        name = self._month_files(start.year, start.month).get(f"{start:%Y%m%d}")
-        if name is None:
-            return None
-        return f"{ROOT}/{self.hemisphere}/{start.year}/{start.month:02d}/{name}", name
+        """The file of the window centred on ``it``; the directory is the centre's month."""
+        it = pd.Timestamp(it)
+        start = it - HALF_WINDOW
+        for month in (it, start):
+            name = self._month_files(month.year, month.month).get(f"{start:%Y%m%d}")
+            if name is not None:
+                return f"{ROOT}/{self.hemisphere}/{month.year}/{month.month:02d}/{name}", name
+        return None
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the window centred on ``it``; empty when the archive has none."""
