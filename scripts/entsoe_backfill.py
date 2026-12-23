@@ -82,14 +82,21 @@ def main(argv=None) -> int:
         due = provider.partitions(args.start, args.end)
         todo = provider.missing_timesteps(due)
         logger.info(f"{provider.name}: {len(todo)} of {len(due)} windows to write")
-        for it in todo if args.oldest_first else reversed(todo):
-            try:
-                if not provider.run_partition(it, check_present=False):
-                    skipped += 1
-                    logger.warning(f"{provider.name}: {it} not written (empty or incomplete)")
-            except Exception as exc:  # noqa: BLE001 - one bad window must not stop the backfill
-                failed += 1
-                logger.error(f"{provider.name}: {it} failed: {type(exc).__name__}: {exc}")
+        order = list(todo) if args.oldest_first else list(reversed(todo))
+        for attempt in range(3):  # a failed window (an outage, say) gets two more passes
+            retry = []
+            for it in order:
+                try:
+                    if not provider.run_partition(it, check_present=False):
+                        skipped += 1
+                        logger.warning(f"{provider.name}: {it} not written (empty or incomplete)")
+                except Exception as exc:  # noqa: BLE001 - one bad window must not stop the backfill
+                    retry.append(it)
+                    logger.error(f"{provider.name}: {it} failed: {type(exc).__name__}: {exc}")
+            order = retry
+            if not order:
+                break
+        failed += len(order)
     if skipped:
         logger.warning(f"{skipped} windows were not written; rerun later to retry them")
     return 1 if failed else 0

@@ -93,7 +93,7 @@ RESEARCH_LICENSE = (
 STEP = pd.Timedelta("15min")
 MAX_WINDOW = pd.Timedelta(days=365)  # the API refuses longer requests
 _MIN_INTERVAL_S = 0.2  # the platform allows 400 requests a minute per token
-_ATTEMPTS = 6
+_ATTEMPTS = 8
 
 # --- zones ------------------------------------------------------------------------------
 
@@ -637,15 +637,16 @@ class EntsoeClient:
                     err = EntsoeError(f"request failed: {kind}")
                     err.__suppress_context__ = True
                     raise err from None
-                self._sleep(5 * 2**attempt)
+                self._sleep(min(5 * 2**attempt, 120))
                 continue
             if resp.status_code == 429 or resp.status_code >= 500:
                 retry = resp.headers.get("Retry-After", "")
-                delay = float(retry) if retry.isdigit() else 10 * 2**attempt
+                delay = float(retry) if retry.isdigit() else min(10 * 2**attempt, 120)
                 logger.warning(f"entsoe: HTTP {resp.status_code}, retrying in {delay:.0f}s")
                 if attempt == _ATTEMPTS - 1:
                     raise EntsoeError(f"HTTP {resp.status_code} after {_ATTEMPTS} attempts")
-                self._not_before = max(self._not_before, time.monotonic() + delay)
+                if resp.status_code == 429:  # only an explicit rate limit pauses every thread
+                    self._not_before = max(self._not_before, time.monotonic() + delay)
                 self._sleep(delay)
                 continue
             if resp.status_code == 401:
