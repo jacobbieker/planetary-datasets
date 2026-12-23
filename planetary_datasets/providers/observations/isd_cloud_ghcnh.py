@@ -108,6 +108,20 @@ def parse_ghcnh_text(text: str) -> pd.DataFrame:
     raw = pd.read_csv(
         io.StringIO(text), sep="|", dtype=str, usecols=lambda c: c in _COLUMNS, low_memory=False
     )
+    return parse_ghcnh(raw)
+
+
+def parse_ghcnh_parquet(body: bytes) -> pd.DataFrame:
+    """Parse a GHCNh station-year Parquet file (same columns as the ``.psv``)."""
+    import pyarrow.parquet as pq
+
+    names = pq.ParquetFile(io.BytesIO(body)).schema_arrow.names
+    raw = pq.read_table(io.BytesIO(body), columns=[c for c in _COLUMNS if c in names]).to_pandas()
+    return parse_ghcnh(raw.astype(object).where(raw.notna(), None))
+
+
+def parse_ghcnh(raw: pd.DataFrame) -> pd.DataFrame:
+    """GHCNh columns (strings) to the hourly ``isd_cloud`` frame plus ``source``."""
     if raw.empty:
         return pd.DataFrame(columns=[*VARIABLES, SOURCE], dtype="float64")
     for col in _COLUMNS:
@@ -212,6 +226,7 @@ class ISDCloudGHCNhProvider(ISDCloudProvider):
     """
 
     name = "isd_cloud_ghcnh"
+    max_workers = 16
 
     def __init__(self, config=None, stations=None, begin=None, end=None, retries: int = 4):
         """Build the provider.
@@ -301,10 +316,10 @@ class ISDCloudGHCNhProvider(ISDCloudProvider):
         if parsed.is_file() and parsed.stat().st_size > 0:
             return parsed
         try:
-            body = self._get(f"{GHCNH}/access/by-year/{year}/psv/GHCNh_{gid}_{year}.psv")
+            body = self._get(f"{GHCNH}/access/by-year/{year}/parquet/GHCNh_{gid}_{year}.parquet")
         except FileNotFoundError:
             return None
-        df = parse_ghcnh_text(body.decode("utf-8", errors="replace"))
+        df = parse_ghcnh_parquet(body)
         parsed.parent.mkdir(parents=True, exist_ok=True)
         part = partial_path(parsed)
         df.to_parquet(part)
