@@ -228,3 +228,38 @@ def test_prices_provider_rejects_a_partial_month(monkeypatch, tmp_path):
 def test_before_history_nothing_to_fetch(tmp_path):
     for cls in (m.ElexonPricesProvider, m.ElexonForecastsProvider, m.ElexonRemitProvider):
         assert cls.__new__(cls).fetch(pd.Timestamp("2015-06-01"), tmp_path) == []
+
+
+def test_bod_non_monotone_levels_add_no_volume():
+    def row(pair, level, offer):
+        return {"bmUnit": "A", "pairId": pair, "levelFrom": level, "levelTo": level, "timeFrom": "2024-01-01T00:00:00Z", "offer": offer, "bid": 0.0}  # fmt: skip
+
+    out = m.bod_summary([row(1, 9, 10.0), row(2, 40, 20.0), row(3, 34, 30.0), row(4, 50, 40.0)])
+    assert out["bod_offer_mw"].iloc[0] == 50.0
+    assert out["bod_offer_price_max"].iloc[0] == 40.0
+
+
+def test_boalf_counts_acceptances_not_level_rows():
+    row = {"acceptanceNumber": 1, "bmUnit": "A", "timeFrom": "2024-01-01T00:00:00Z", "soFlag": True}
+    out = m.boalf_summary(
+        [{**row, "levelFrom": 0, "levelTo": 5}, {**row, "levelFrom": 5, "levelTo": 9}]
+    )
+    assert out["boalf_acceptances"].iloc[0] == 1 and out["boalf_so_flagged"].iloc[0] == 1
+
+
+def test_early_month_without_bod_still_has_the_full_schema():
+    start, end = pd.Timestamp("2016-01-05"), pd.Timestamp("2016-01-06")
+    ds = m.build_prices_dataset(
+        start, end, {"disebsp": m.system_price_frame(periods("2016-01-05", 48))}
+    )
+    assert set(m.PRICE_COLUMNS) <= set(ds.data_vars)
+    assert np.isnan(ds["bod_offer_mw"].values).all()
+
+
+def test_tail_gap_rejects_the_month(tmp_path):
+    frame = m.system_price_frame(periods("2024-03-30", 48)).iloc[:-30]
+    path = tmp_path / "x.pkl"
+    pd.to_pickle({"disebsp": frame}, path)
+    provider = m.ElexonPricesProvider.__new__(m.ElexonPricesProvider)
+    with pytest.raises(m.IncompleteMonthError):
+        provider.process([str(path)], pd.Timestamp("2024-03-30"))

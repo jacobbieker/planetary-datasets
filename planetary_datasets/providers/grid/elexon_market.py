@@ -11,7 +11,8 @@ sibling stores under ``bkr/obs/grid/``, all from the public Insights API (no key
   boundary), NDFD, TSDFD, WINDFOR, DGWS, LOLPDRM, OCNMFD (surplus), OCNMFD2 (margin).
 * ``elexon_remit``: REMIT messages (all revisions) keyed by ``publish_time``.
 
-Partition: one calendar month. A month is retried until its source stops being a partial month.
+Partition: one calendar month. The prices month is retried until its coverage is complete;
+the forecast and REMIT months are fetched only once the month has ended.
 Single price era (SIP = SSP = SBP) holds from 2015-11; the store keeps both prices.
 
 Licence: Elexon BMRS open data licence; attribution "Contains BMRS data (c) Elexon Limited
@@ -48,6 +49,7 @@ from planetary_datasets.providers.observations._points import (
 )
 
 HALF_HOUR = pd.Timedelta(30, "min")
+SECOND = pd.Timedelta(1, "s")
 #: Share of a month's settlement periods the system prices must cover for the month to be written.
 MIN_COVERAGE = 0.99
 BOD_WORKERS = 3
@@ -135,6 +137,19 @@ BOALF_VARS = (
 )
 
 
+def _price_columns() -> list[str]:
+    """Every variable of the prices store, so a month missing a source still writes the full schema."""
+    cols = [v[0] for v in SYSTEM_PRICE_FIELDS.values()]
+    cols += ["settlement_period", "bsad_defaulted", "price_derivation_code"]
+    cols += [v[0] for v in NETBSAD_FIELDS.values()]
+    cols += [f"mid_{p}_{k}" for p in MID_PROVIDERS.values() for k in ("price", "volume")]
+    cols += [f"bod_{s}_{k}" for s in BOD_SIDES for k, *_ in BOD_STATS]
+    return cols + [k for k, *_ in BOALF_VARS]
+
+
+PRICE_COLUMNS = _price_columns()
+
+
 def system_price_frame(rows: list[dict]) -> pd.DataFrame:
     """DISEBSP rows indexed by UTC period start; the last row of a repeated period wins."""
     if not rows:
@@ -211,21 +226,23 @@ def stack_stats(price: np.ndarray, volume: np.ndarray, ascending: bool) -> dict[
 def bod_summary(rows: list[dict]) -> pd.DataFrame:
     """Per-period offer and bid stack summaries from BOD rows.
 
-    Pair levels are cumulative MW from the unit's FPN, so a pair's volume is the step from the
-    previous pair's level (from 0); positive pair ids carry the offer price, negative ones the
+    Pair levels are cumulative MW from the unit's FPN, so a pair's volume is the step up in the
+    running maximum of ``|level|`` over the unit's pairs (non-monotone levels add nothing); positive pair ids carry the offer price, negative ones the
     bid price. Rows are deduplicated on (unit, pair, from-time) and the level is read at
     ``timeFrom``.
     """
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows).drop_duplicates(["bmUnit", "pairId", "timeFrom"])
-    df["time"] = _stamp(df["timeFrom"]).to_numpy()
-    df["level"] = df["levelFrom"].astype(float)
+    df["time"] = _stamp(df["timeFrom"]).dt.floor("30min").to_numpy()
+    df["level"] = df["levelFrom"].astype(float).abs()
     df = df.sort_values(
         ["time", "bmUnit", "pairId"], key=lambda c: c.abs() if c.name == "pairId" else c
     )
-    prev = df.groupby(["time", "bmUnit", df["pairId"] > 0])["level"].shift(1).fillna(0.0)
-    df["volume"] = (df["level"] - prev).abs()
+    df["side"] = df["pairId"] > 0
+    keys = ["time", "bmUnit", "side"]
+    reach = df.groupby(keys)["level"].cummax()
+    df["volume"] = reach - reach.groupby([df[k] for k in keys]).shift(1).fillna(0.0)
     out: dict[pd.Timestamp, dict[str, float]] = {}
     for time, grp in df.groupby("time"):
         rec: dict[str, float] = {}
@@ -252,12 +269,17 @@ def boalf_summary(rows: list[dict]) -> pd.DataFrame:
     df = pd.DataFrame(rows).drop_duplicates(["acceptanceNumber", "bmUnit", "timeFrom", "levelFrom"])
     df["time"] = _stamp(df["timeFrom"]).dt.floor("30min").to_numpy()
     df["delta"] = (df["levelTo"] - df["levelFrom"]).abs().astype(float)
+    df["key"] = df["acceptanceNumber"].astype(str) + "|" + df["bmUnit"].astype(str)
     grp = df.groupby("time")
     return pd.DataFrame(
         {
-            "boalf_acceptances": grp.size().astype(float),
+            "boalf_acceptances": grp["key"].nunique().astype(float),
             "boalf_units": grp["bmUnit"].nunique().astype(float),
-            "boalf_so_flagged": grp["soFlag"].sum().astype(float),
+            "boalf_so_flagged": df[df["soFlag"].astype(bool)]
+            .groupby("time")["key"]
+            .nunique()
+            .reindex(grp.size().index, fill_value=0)
+            .astype(float),
             "boalf_abs_delta_mw": grp["delta"].sum(),
         }
     )
@@ -282,7 +304,9 @@ def build_prices_dataset(
         if any(len(f) for f in frames.values())
         else pd.DataFrame()
     )
-    joined = joined[~joined.index.duplicated(keep="last")].reindex(times)
+    joined = joined[~joined.index.duplicated(keep="last")].reindex(
+        index=times, columns=PRICE_COLUMNS
+    )
     meta = {v[0]: (v[1], v[2]) for v in SYSTEM_PRICE_FIELDS.values()}
     meta.update({v[0]: (v[1], k) for k, v in NETBSAD_FIELDS.items()})
     meta.update(
@@ -372,8 +396,9 @@ class ElexonPricesProvider(BaseProvider):
         start, end = month_window(it)
         frames = pd.read_pickle(input_files[0])
         ds = build_prices_dataset(start, end, frames)
-        have = int(np.isfinite(ds["ssp"].values).sum()) if "ssp" in ds else 0
-        if have < MIN_COVERAGE * ds.sizes["time"]:
+        finite = np.isfinite(ds["ssp"].values)
+        have = int(finite.sum())
+        if have < MIN_COVERAGE * ds.sizes["time"] or finite[-48:].mean() < 0.9:
             raise IncompleteMonthError(
                 f"{self.name}: system prices cover {have} of {ds.sizes['time']} periods of {start:%Y-%m}"
             )
@@ -390,15 +415,15 @@ class IncompleteMonthError(RuntimeError):
 
 #: dataset -> (path, request window, extra params)
 FORECAST_SOURCES = {
-    "NDF": ("/datasets/NDF", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {}),
-    "TSDF": ("/datasets/TSDF", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {"boundary": "N"}),
-    "NDFD": ("/datasets/NDFD", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {}),
-    "TSDFD": ("/datasets/TSDFD", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {}),
-    "WINDFOR": ("/datasets/WINDFOR", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {}),
-    "DGWS": ("/datasets/DGWS", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {}),
-    "OCNMFD": ("/datasets/OCNMFD", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {}),
-    "OCNMFD2": ("/datasets/OCNMFD2", pd.Timedelta(1, "D") - pd.Timedelta(1, "min"), {}),
-    "LOLPDRM": ("/datasets/LOLPDRM", pd.Timedelta(LOLP_WINDOW_HOURS, "h") - pd.Timedelta(1, "min"), {}),
+    "NDF": ("/datasets/NDF", pd.Timedelta(1, "D") - SECOND, {}),
+    "TSDF": ("/datasets/TSDF", pd.Timedelta(1, "D") - SECOND, {"boundary": "N"}),
+    "NDFD": ("/datasets/NDFD", pd.Timedelta(1, "D") - SECOND, {}),
+    "TSDFD": ("/datasets/TSDFD", pd.Timedelta(1, "D") - SECOND, {}),
+    "WINDFOR": ("/datasets/WINDFOR", pd.Timedelta(1, "D") - SECOND, {}),
+    "DGWS": ("/datasets/DGWS", pd.Timedelta(1, "D") - SECOND, {}),
+    "OCNMFD": ("/datasets/OCNMFD", pd.Timedelta(1, "D") - SECOND, {}),
+    "OCNMFD2": ("/datasets/OCNMFD2", pd.Timedelta(1, "D") - SECOND, {}),
+    "LOLPDRM": ("/datasets/LOLPDRM", pd.Timedelta(LOLP_WINDOW_HOURS, "h") - SECOND, {}),
 }  # fmt: skip
 FORECAST_UNITS = {
     "ndf_demand": "MW", "tsdf_demand": "MW", "ndfd_demand": "MW", "tsdfd_demand": "MW",
@@ -526,23 +551,23 @@ class ElexonForecastsProvider(PointObservationProvider):
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """Download every forecast dataset's vintages published in the month."""
         start, end = self.partition_bounds(it)
-        if end <= pd.Timestamp(FIRST_MONTH):
+        if end <= pd.Timestamp(FIRST_MONTH) or end > pd.Timestamp.now("UTC").tz_localize(None):
             return []
         frames = []
         for dataset, (path, span, extra) in FORECAST_SOURCES.items():
             lo = start
             while lo < end:
-                hi = min(lo + span, end - pd.Timedelta(1, "min"))
+                hi = min(lo + span, end - SECOND)
                 payload = get_json(
                     path,
                     {
-                        "publishDateTimeFrom": f"{lo:%Y-%m-%dT%H:%MZ}",
-                        "publishDateTimeTo": f"{hi:%Y-%m-%dT%H:%MZ}",
+                        "publishDateTimeFrom": f"{lo:%Y-%m-%dT%H:%M:%SZ}",
+                        "publishDateTimeTo": f"{hi:%Y-%m-%dT%H:%M:%SZ}",
                         **extra,
                     },
                 )
                 frames.append(forecast_rows(dataset, _data(payload)))
-                lo = hi + pd.Timedelta(1, "min")
+                lo = hi + SECOND
         table = pd.concat(frames, ignore_index=True)
         if table.empty:
             return []
@@ -641,7 +666,7 @@ class ElexonRemitProvider(PointObservationProvider):
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """Download the month's REMIT messages one day at a time."""
         start, end = self.partition_bounds(it)
-        if end <= pd.Timestamp(FIRST_MONTH):
+        if end <= pd.Timestamp(FIRST_MONTH) or end > pd.Timestamp.now("UTC").tz_localize(None):
             return []
         rows: list[dict] = []
         for day in pd.date_range(start, end - pd.Timedelta(1, "D")):
@@ -649,8 +674,8 @@ class ElexonRemitProvider(PointObservationProvider):
                 get_json(
                     "/datasets/REMIT",
                     {
-                        "publishDateTimeFrom": f"{day:%Y-%m-%dT00:00Z}",
-                        "publishDateTimeTo": f"{day:%Y-%m-%dT23:59Z}",
+                        "publishDateTimeFrom": f"{day:%Y-%m-%dT00:00:00Z}",
+                        "publishDateTimeTo": f"{day:%Y-%m-%dT23:59:59Z}",
                     },
                 )
             )
