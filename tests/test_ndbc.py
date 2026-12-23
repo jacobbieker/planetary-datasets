@@ -501,3 +501,28 @@ def test_every_kind_has_a_provider_and_first_month():
     assert set(ndbc.PROVIDERS) == set(ndbc.KINDS) == set(ndbc.FIRST_MONTH)
     for kind, cls in ndbc.PROVIDERS.items():
         assert cls.kind == kind and cls.store_prefix == f"bkr/obs/ndbc_{kind}.icechunk"
+
+
+def test_spectral_continuation_has_its_own_store():
+    cls = ndbc.NDBCSpectral2021Provider
+    assert cls.kind == "spectral" and cls.name == "ndbc_spectral_2021"
+    assert cls.store_prefix == "bkr/obs/ndbc_spectral_2021.icechunk"
+    assert cls.store_prefix != ndbc.NDBCSpectralProvider.store_prefix
+    assert ndbc.NDBCSpectralProvider.name == "ndbc_spectral"
+    assert ndbc.SPECTRAL_CONTINUATION_START == "2021-01-01"
+
+
+def test_spectral_continuation_writes_its_own_store(local_config, monkeypatch):
+    base = ndbc.BASE_URL
+    files = {ndbc.METADATA_URL: METADATA, ndbc.STATION_TABLE_URL: STATION_TABLE}
+    for name, component in SPECTRAL_PARTS.items():
+        letter = component.letter
+        files[f"{base}/historical/{name}/"] = listing([f"41002{letter}2024.txt.gz"])
+        text = {"swden": SWDEN, "swdir": SWDIR}.get(name, SWDIR.replace("343", " 55"))
+        files[f"{base}/historical/{name}/41002{letter}2024.txt.gz"] = gzip.compress(text.encode())
+    monkeypatch.setattr(ndbc, "_get", files.get)
+    monkeypatch.setattr(ndbc, "_CACHE", {})
+    provider = ndbc.NDBCSpectral2021Provider()
+    assert provider.run_partition(pd.Timestamp("2024-01-01"))
+    out = open_ndbc("spectral", "2024-01-01", "2024-02-01", repo=provider.get_icechunk_repo())
+    assert out.sizes["observation"] == 5
