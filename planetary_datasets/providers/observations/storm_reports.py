@@ -60,6 +60,8 @@ LSR_START = pd.Timestamp("2004-01-01")
 
 #: The SPC file with every tornado report of 1950 to the last closed year.
 SPC_TORNADO_FILE = "1950-2025_torn.csv"
+#: How far SPC's CST times lie behind UTC.
+SPC_SHIFT = pd.Timedelta(hours=6)
 SPC_KINDS = ("torn", "hail", "wind")
 #: Column order of the SPC files; older files lack the header and trailing columns.
 _SPC_HEAD = (
@@ -173,7 +175,7 @@ def spc_to_dataset(frames: dict[str, pd.DataFrame], year: int) -> xr.Dataset:
             df[name] = ""
     local = pd.to_datetime(df["date"] + " " + df["time"], errors="coerce")
     tz = pd.to_numeric(df["tz"], errors="coerce")
-    utc = local + pd.to_timedelta(np.where(tz == 9, 0, 6), unit="h")
+    utc = local + pd.to_timedelta(np.where(tz == 9, 0, SPC_SHIFT / pd.Timedelta(hours=1)), unit="h")
     ok = utc.notna()
     df, utc = df[ok], utc[ok]
     order = np.argsort(utc.to_numpy("datetime64[ns]"), kind="stable")
@@ -213,6 +215,16 @@ class SPCReportsProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/spc_reports.icechunk"
     partition_freq = "YS"
+
+    def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
+        """The window of a year's reports, shifted six hours later.
+
+        SPC dates reports in CST, so a report of 31 December evening is stamped (UTC) in
+        January of the next year; an unshifted window would find those and treat the next
+        year as already ingested.
+        """
+        start, end = super().partition_bounds(it)
+        return start + SPC_SHIFT, end + SPC_SHIFT
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the three files holding the year's reports; ``[]`` before the archive."""

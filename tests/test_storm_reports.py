@@ -129,3 +129,14 @@ def test_lsr_empty_month(local_config, tmp_path, monkeypatch):
     monkeypatch.setattr(sr, "_get", lambda *a, **k: Page())
     provider = sr.IEMLocalStormReportProvider()
     assert provider.fetch(pd.Timestamp("2003-03-01"), tmp_path) == []
+
+
+def test_spc_year_end_spillover_does_not_mark_next_year_done(local_config, tmp_path):
+    """A 31 December CST report is stamped in January UTC, which must not satisfy next year."""
+    provider = sr.SPCReportsProvider()
+    ds = provider.process([write(tmp_path, "torn__a.csv", TORN)], pd.Timestamp("1950-01-01"))
+    assert ds["time"].values[-1] == pd.Timestamp("1951-01-01 04:30").to_datetime64()
+    provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+    assert provider.missing_timesteps([pd.Timestamp("1950-01-01"), pd.Timestamp("1951-01-01")]) == [
+        pd.Timestamp("1951-01-01")
+    ]
