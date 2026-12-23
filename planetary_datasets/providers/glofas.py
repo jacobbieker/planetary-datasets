@@ -77,12 +77,17 @@ ATTRS = {
     "cems-floods/cems-floods_428a6e1019ec50b3dad9c37a90d630fab139059933a939dd5df620bfcb420cc3.pdf",
     "source": "Copernicus Emergency Management Service (CEMS) GloFAS, ECMWF Early Warning Data Store",
     "source_url": "https://ewds.climate.copernicus.eu/datasets/cems-glofas-historical",
-    "attribution": "Contains modified Copernicus Emergency Management Service information 2026 "
+    "attribution": "Contains modified Copernicus Emergency Management Service information {year} "
     "(GloFAS, LISFLOOD)",
     "citation": "Harrigan, S. et al. (2020) GloFAS-ERA5 operational global river discharge "
     "reanalysis 1979-present, Earth Syst. Sci. Data 12, 2043-2060; "
     "doi:10.24381/cds.a4fdd6b9 (historical), doi:10.24381/cds.4a85dc3d (forecast)",
 }
+
+
+def stamped_attrs() -> dict[str, str]:
+    """:data:`ATTRS` with the notice year set to the year the data is written."""
+    return {**ATTRS, "attribution": ATTRS["attribution"].format(year=pd.Timestamp.now().year)}
 
 
 def cdsapirc_path() -> pathlib.Path:
@@ -330,7 +335,7 @@ class GloFASProvider(BaseProvider):
         logger.info(f"{self.name}: opening {len(members)} NetCDF file(s) for {it}")
         ds = open_members(sorted(members))
         ds = self.finalise(ds, it)
-        ds.attrs.update(ATTRS)
+        ds.attrs.update(stamped_attrs())
         return ds.chunk({dim: size for dim, size in self.chunks.items() if dim in ds.dims})
 
     def finalise(self, ds: xr.Dataset, it: pd.Timestamp) -> xr.Dataset:
@@ -535,6 +540,17 @@ class GloFASHistoricalProvider(GloFASProvider):
             if system_version == "version_4_0":
                 self.start_date = pd.Timestamp("1979-01-01")
 
+    def missing_timesteps(self, desired: pd.DatetimeIndex) -> List[pd.Timestamp]:
+        """Months not yet stored, tested on the month's own first stamp.
+
+        A request for day D comes back stamped D+1, so 1st-of-month M is the last stamp of
+        month M-1's archive. Testing it would call M stored once M-1 is written; the first
+        stamp M's own archive carries is the 2nd.
+        """
+        shift = pd.Timedelta(days=1)
+        missing = super().missing_timesteps(pd.DatetimeIndex(desired) + shift)
+        return [pd.Timestamp(t) - shift for t in missing]
+
     def requests_for(self, it: pd.Timestamp) -> List[tuple[str, dict[str, Any]]]:
         it = pd.Timestamp(it)
         request = {
@@ -597,24 +613,16 @@ class GloFASThresholdsProvider(BaseProvider):
         return f"{self.base_url}/flood_threshold_glofas_{self.version}_{stem}.nc"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        import requests
+        from planetary_datasets.common.download import download_one
 
         dest = pathlib.Path(temp_dir) if temp_dir is not None else self.config.scratch_dir
         dest.mkdir(parents=True, exist_ok=True)
         paths: List[str] = []
         for stem in [f"rl_{rp}" for rp in self.return_periods] + ["mu", "sigma"]:
-            target = dest / f"{stem}.nc"
-            with requests.get(
-                self.file_url(stem),
-                headers={"User-Agent": "planetary-datasets (glofas-thresholds)"},
-                stream=True,
-                timeout=300,
-            ) as resp:
-                resp.raise_for_status()
-                with open(target, "wb") as fh:
-                    for block in resp.iter_content(1 << 20):
-                        fh.write(block)
-            paths.append(str(target))
+            got = download_one(self.file_url(stem), dest / f"{stem}.nc", retries=4, backoff=5.0)
+            if got is None:
+                raise RuntimeError(f"{self.name}: could not download {self.file_url(stem)}")
+            paths.append(str(got))
         return paths
 
     def process(
@@ -627,19 +635,19 @@ class GloFASThresholdsProvider(BaseProvider):
         by_stem = {pathlib.Path(f).stem: f for f in input_files}
         levels = []
         for rp in self.return_periods:
-            ds = xr.open_dataset(by_stem[f"rl_{rp}"])
-            levels.append(ds[f"rl_{rp}"].rename("discharge_threshold").load())
+            with xr.open_dataset(by_stem[f"rl_{rp}"]) as ds:
+                levels.append(ds[f"rl_{rp}"].rename("discharge_threshold").load())
         threshold = xr.concat(levels, dim=pd.Index(self.return_periods, name="return_period"))
         out = xr.Dataset({"discharge_threshold": threshold.astype("float32")})
         for stem, name in (("mu", "gumbel_mu"), ("sigma", "gumbel_sigma")):
-            ds = xr.open_dataset(by_stem[stem])
-            out[name] = ds[stem].astype("float32").load()
+            with xr.open_dataset(by_stem[stem]) as ds:
+                out[name] = ds[stem].astype("float32").load()
         out = make_lat_lon_coords_consistent(out.rename({"lat": "latitude", "lon": "longitude"}))
         out["return_period"].attrs.update(units="years")
         out["discharge_threshold"].attrs.update(
             units="m3 s-1", long_name="river discharge threshold"
         )
-        out.attrs.update(ATTRS)
+        out.attrs.update(stamped_attrs())
         out.attrs.update(
             system_version="version_5_0",
             source_url="https://confluence.ecmwf.int/display/CEMS/Auxiliary+Data",

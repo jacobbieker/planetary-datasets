@@ -464,7 +464,12 @@ def _threshold_files(tmp_path, provider):
     lat, lon = np.array([10.0, 0.0]), np.array([0.0, 90.0, 180.0])
     for i, rp in enumerate(provider.return_periods):
         xr.Dataset(
-            {f"rl_{rp}": (("lat", "lon"), np.full((2, 3), 100.0 + i, "float32"))},
+            {
+                f"rl_{rp}": (
+                    ("lat", "lon"),
+                    (100.0 * i + np.arange(6).reshape(2, 3)).astype("float32"),
+                )
+            },
             coords={"lat": lat, "lon": lon},
         ).to_netcdf(tmp_path / f"rl_{rp}.nc", engine="h5netcdf")
         files.append(str(tmp_path / f"rl_{rp}.nc"))
@@ -482,7 +487,16 @@ def test_thresholds_stack_return_periods_and_write_once(local_config, tmp_path):
 
     assert ds["discharge_threshold"].dims == ("return_period", "latitude", "longitude")
     assert list(ds.return_period.values) == list(provider.return_periods)
-    assert float(ds["discharge_threshold"].sel(return_period=500.0).max()) == 112.0
+    dt = ds["discharge_threshold"].sel(return_period=500.0)
+    assert float(dt.max()) == 1205.0
+    assert (np.diff(ds.latitude.values) > 0).all()
+    assert ds.longitude.min() >= -180 and ds.longitude.max() <= 180
+    # source row 0 is lat 10 (values 0..2), row 1 is lat 0 (3..5): the values follow the cells
+    assert float(dt.sel(latitude=10.0, longitude=90.0)) == 1201.0
+    assert float(dt.sel(latitude=0.0, longitude=0.0)) == 1203.0
+    assert ds.attrs["attribution"].startswith(
+        "Contains modified Copernicus Emergency Management Service information"
+    )
     assert set(ds.data_vars) == {"discharge_threshold", "gumbel_mu", "gumbel_sigma"}
     assert "license" in ds.attrs and ds.attrs["system_version"] == "version_5_0"
 
@@ -503,3 +517,40 @@ def test_ensemble_chunks_are_uniform_so_zarr_can_write(local_config, tmp_path):
     )
     assert set(ds["avg_dis"].chunksizes["number"]) == {1}
     assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+
+
+def test_historical_month_is_missing_until_its_own_archive_is_written(local_config):
+    """Day D comes back stamped D+1, so writing month M-1 must not make month M look stored."""
+    provider = glofas.GloFASHistoricalProvider(config=local_config)
+
+    def month(first):
+        stamps = pd.date_range(first, periods=pd.Timestamp(first).days_in_month) + pd.Timedelta(
+            days=1
+        )
+        return xr.Dataset(
+            {
+                "avg_dis": (
+                    ("time", "latitude", "longitude"),
+                    np.ones((len(stamps), 2, 2), "float32"),
+                )
+            },
+            coords={"time": stamps, "latitude": [0.0, 1.0], "longitude": [0.0, 1.0]},
+        )
+
+    repo = provider.get_icechunk_repo()
+    assert provider.write_to_icechunk(repo, month("1990-04-01"))
+    mar, apr, may = (pd.Timestamp(f"1990-0{m}-01") for m in (3, 4, 5))
+    assert provider.missing_timesteps(pd.DatetimeIndex([mar, apr, may])) == [mar, may]
+    # out of order: May before March still leaves each month decided on its own stamps
+    assert provider.write_to_icechunk(provider.get_icechunk_repo(), month("1990-05-01"))
+    assert provider.missing_timesteps(pd.DatetimeIndex([mar, apr, may])) == [mar]
+
+
+def test_attribution_year_is_the_current_year_and_historical_attrs_are_set(local_config):
+    provider = glofas.GloFASHistoricalProvider(config=local_config)
+    ds = xr.Dataset(
+        {"avg_dis": ("time", np.zeros(1, "float32"))}, coords={"time": [pd.Timestamp("2000-01-02")]}
+    )
+    out = provider.finalise(ds, pd.Timestamp("2000-01-01"))
+    assert out.attrs["system_version"] == "version_5_0" and "time_convention" in out.attrs
+    assert str(pd.Timestamp.now().year) in glofas.stamped_attrs()["attribution"]
