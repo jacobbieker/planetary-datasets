@@ -51,12 +51,12 @@ def test_find_zips_both_layouts_and_not_prefix_matches():
         "PUBLIC_DVD_DISPATCHPRICE_202402010000.zip",
         "PUBLIC_ARCHIVE#DISPATCHPRICE#FILE01#202402010000.zip",
         "PUBLIC_ARCHIVE#DISPATCHPRICE#FILE02#202402010000.zip",
-        "PUBLIC_DVD_PREDISPATCHPRICE_D_202402010000.zip",
+        "PUBLIC_ARCHIVE#PREDISPATCHPRICE#ALL#FILE01#202402010000.zip",
         "PUBLIC_ARCHIVE#GENUNITS_UNIT#FILE01#202402010000.zip",
         "PUBLIC_DVD_DISPATCHPRICE_202401010000.zip",
     ]
     assert len(aemo.find_zips(names, "DISPATCHPRICE", START)) == 3
-    assert aemo.find_zips(names, "PREDISPATCHPRICE_D", START) == [names[3]]
+    assert aemo.find_zips(names, "PREDISPATCHPRICE", START) == [names[3]]
     assert aemo.find_zips(names, "GENUNITS", START) == []
 
 
@@ -295,3 +295,96 @@ def test_units_append_unaligned_months(local_config):
         assert p.write_to_icechunk(p.get_icechunk_repo(), ds)
     stored = pd.DatetimeIndex(aemo.existing_times(p.get_icechunk_repo(), "time"))
     assert len(stored) == 125 and stored.is_monotonic_increasing
+
+
+def pd_rows(run_aest, periods=3, region="VIC1"):
+    """Pre-dispatch price rows of the run at ``run_aest`` (market time)."""
+    return [
+        {
+            "PREDISPATCHSEQNO": f"{run_aest:%Y%m%d}01",
+            "RUNNO": "1",
+            "REGIONID": region,
+            "PERIODID": f"{p:02d}",
+            "INTERVENTION": "0",
+            "RRP": "5",
+            "DATETIME": fmt(run_aest + p * aemo.HALF_HOUR),
+        }
+        for p in range(1, periods + 1)
+    ]
+
+
+def test_predispatch_month_follows_the_trading_day():
+    empty = pd.DataFrame(columns=["PERIODID", "DATETIME"])
+    rows = (
+        pd_rows(pd.Timestamp("2024-02-01 03:30"))  # last runs of the January file
+        + pd_rows(pd.Timestamp("2024-02-01 04:00"))
+        + pd_rows(pd.Timestamp("2024-03-01 03:30"))
+    )
+    ds = aemo.predispatch_dataset(START, END, pd.DataFrame(rows), empty, empty)
+    assert [str(t)[:16] for t in ds["run"].values] == ["2024-01-31T18:00", "2024-02-29T17:30"]
+
+
+def test_predispatch_process_needs_several_steps(tmp_path):
+    runs = pd.date_range("2024-02-01 04:00", "2024-03-01 03:30", freq="30min")
+    one_step = pd.DataFrame([r for t in runs for r in pd_rows(t, periods=1)])
+    empty = pd.DataFrame(columns=one_step.columns)
+    files = write_index(
+        tmp_path,
+        {"price": ("PRICE", one_step), "regionsum": ("X", empty), "interconnector": ("Y", empty)},
+    )
+    with pytest.raises(IncompleteMonthError):
+        AemoPredispatchProvider().process(files, START)
+    many = pd.DataFrame([r for t in runs for r in pd_rows(t, periods=4)])
+    files = write_index(
+        tmp_path,
+        {"price": ("PRICE", many), "regionsum": ("X", empty), "interconnector": ("Y", empty)},
+    )
+    ds = AemoPredispatchProvider().process(files, START)
+    assert (
+        ds.sizes["run"] == len(runs)
+        and np.isfinite(ds["rrp"].sel(region="VIC1").values[:, :4]).all()
+    )
+
+
+def test_fetch_downloads_listed_tables(tmp_path, monkeypatch):
+    names = [
+        "PUBLIC_ARCHIVE#DISPATCHPRICE#FILE01#202402010000.zip",
+        "PUBLIC_DVD_DISPATCHREGIONSUM_202402010000.zip",
+        "PUBLIC_DVD_DISPATCHINTERCONNECTORRES_202402010000.zip",
+    ]
+    seen = []
+    monkeypatch.setattr(aemo, "list_month", lambda start, folder="DATA": names)
+
+    def fake_download(url, dest, **kw):
+        seen.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("x")
+        return dest
+
+    monkeypatch.setattr(aemo, "download_one", fake_download)
+    files = AemoDispatchProvider().fetch(START, temp_dir=tmp_path)
+    found = json.loads(open(files[0]).read())
+    assert set(found) == {"price", "regionsum", "interconnector"} and len(seen) == 3
+    assert any("%23DISPATCHPRICE%23FILE01%23" in u for u in seen)
+    monkeypatch.setattr(aemo, "list_month", lambda start, folder="DATA": names[:1])
+    with pytest.raises(RuntimeError):
+        AemoDispatchProvider().fetch(START, temp_dir=tmp_path)
+
+
+def test_unpublished_month_fetches_nothing(monkeypatch):
+    def gone(start, folder="DATA"):
+        raise aemo.MonthNotPublished("404")
+
+    monkeypatch.setattr(aemo, "list_month", gone)
+    assert AemoUnitsProvider().fetch(START) == []
+
+
+def test_predispatch_missing_timesteps_against_local_store(local_config):
+    runs = pd.date_range("2024-02-01 04:00", periods=3, freq="30min")
+    rows = [r for t in runs for r in pd_rows(t)]
+    empty = pd.DataFrame(columns=["PERIODID", "DATETIME"])
+    ds = aemo.predispatch_dataset(START, END, pd.DataFrame(rows), empty, empty)
+    p = AemoPredispatchProvider(local_config)
+    assert p.missing_timesteps([START]) == [START]
+    assert p.write_to_icechunk(p.get_icechunk_repo(), ds)
+    assert p.missing_timesteps([START, END]) == [END]

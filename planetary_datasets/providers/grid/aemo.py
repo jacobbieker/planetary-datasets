@@ -32,6 +32,7 @@ Environment: none.
 from __future__ import annotations
 
 import io
+import json
 import pathlib
 import re
 import zipfile
@@ -69,6 +70,10 @@ FIRST_MONTH = "2015-01-01"
 MARKET_OFFSET = pd.Timedelta(10, "h")
 INTERVAL = pd.Timedelta(5, "min")
 HALF_HOUR = pd.Timedelta(30, "min")
+#: The market (trading) day, and so each month's pre-dispatch file, starts at 04:00 market time.
+TRADING_DAY_START = pd.Timedelta(4, "h")
+#: Share of a month's pre-dispatch runs (48 a day) and unit intervals that must be present.
+MIN_RUN_COVERAGE = 0.95
 #: A month's price table must cover this share of its 5-minute intervals.
 MIN_COVERAGE = 0.99
 STEPS = 96
@@ -147,33 +152,41 @@ def interval_axis(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
     return pd.date_range(start + INTERVAL, end, freq="5min") - MARKET_OFFSET
 
 
-def month_url(start: pd.Timestamp) -> str:
-    """The month's DATA directory on NEMWEB."""
+def month_url(start: pd.Timestamp, folder: str = "DATA") -> str:
+    """A folder of the month's SQLLoader archive on NEMWEB (``DATA``, ``PREDISP_ALL_DATA``)."""
     y, ym = f"{start:%Y}", f"{start:%Y_%m}"
-    return f"{BASE_URL}/{y}/MMSDM_{ym}/MMSDM_Historical_Data_SQLLoader/DATA/"
+    return f"{BASE_URL}/{y}/MMSDM_{ym}/MMSDM_Historical_Data_SQLLoader/{folder}/"
 
 
-def list_month(start: pd.Timestamp) -> list[str]:
-    """File names in the month's DATA directory; raises :class:`MonthNotPublished` on 404."""
+def list_month(start: pd.Timestamp, folder: str = "DATA") -> list[str]:
+    """File names in a folder of the month's archive; raises :class:`MonthNotPublished` on 404."""
     import requests
 
-    response = requests.get(month_url(start), headers={"User-Agent": USER_AGENT}, timeout=120)
+    response = requests.get(
+        month_url(start, folder), headers={"User-Agent": USER_AGENT}, timeout=120
+    )
     if response.status_code == 404:
-        raise MonthNotPublished(f"{month_url(start)} not published")
+        raise MonthNotPublished(f"{month_url(start, folder)} not published")
     response.raise_for_status()
-    return sorted({unquote(m) for m in re.findall(r'HREF="[^"]*/([^"/]+\.zip)"', response.text)})
+    return sorted(
+        {unquote(m) for m in re.findall(r'HREF="[^"]*/([^"/]+\.zip)"', response.text, re.I)}
+    )
 
 
 def find_zips(names: Iterable[str], table: str, start: pd.Timestamp) -> list[str]:
     """Names of the month's archive file(s) of ``table``, in either NEMWEB naming."""
     pattern = re.compile(
-        rf"^PUBLIC_(?:DVD_|ARCHIVE#){re.escape(table)}(?:_|#FILE\d+#){start:%Y%m}\d+\.zip$"
+        rf"^PUBLIC_(?:DVD_|ARCHIVE#){re.escape(table)}(?:_|(?:#ALL)?#FILE\d+#){start:%Y%m}\d+\.zip$"
     )
     return sorted(n for n in names if pattern.match(n))
 
 
 def download_table(
-    names: list[str], tables: Iterable[str], start: pd.Timestamp, dest: pathlib.Path
+    names: list[str],
+    tables: Iterable[str],
+    start: pd.Timestamp,
+    dest: pathlib.Path,
+    folder: str = "DATA",
 ) -> list[str]:
     """Download the first of ``tables`` the month has; [] if none is listed."""
     for table in tables:
@@ -181,7 +194,7 @@ def download_table(
         if found:
             paths = []
             for name in found:
-                url = month_url(start) + quote(name)
+                url = month_url(start, folder) + quote(name)
                 path = download_one(url, dest / name.replace("#", "_"), timeout=600)
                 if path is None:
                     raise RuntimeError(f"download failed: {url}")
@@ -354,7 +367,12 @@ def predispatch_dataset(
     frames = [frame(price), frame(regionsum), frame(interconnector)]
     runs = pd.DatetimeIndex(
         sorted(
-            {r for f in frames for r in f["_run"].dropna() if start <= r < end},
+            {
+                r
+                for f in frames
+                for r in f["_run"].dropna()
+                if start + TRADING_DAY_START <= r < end + TRADING_DAY_START
+            },
         )
     )
     n = len(runs)
@@ -398,6 +416,10 @@ class _AemoMonthly:
     partition_freq = "MS"
     #: Tables to download: ``{key: (candidate table names, ...)}``.
     tables: dict[str, tuple[str, ...]]
+    #: Folder of the month's SQLLoader archive the tables are in.
+    folder = "DATA"
+    #: Keys of :attr:`tables` the month must have.
+    required: tuple[str, ...] = ()
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """Download the month's tables; [] before the archive or until published."""
@@ -405,35 +427,31 @@ class _AemoMonthly:
         if start < pd.Timestamp(FIRST_MONTH):
             return []
         try:
-            names = list_month(start)
+            names = list_month(start, self.folder)
         except MonthNotPublished:
             logger.info(f"{self.name}: {start:%Y-%m} not published yet")
             return []
         dest = pathlib.Path(temp_dir)
         found: dict[str, list[str]] = {}
         for key, candidates in self.tables.items():
-            found[key] = download_table(names, candidates, start, dest)
-            if not found[key] and key in self.required:
-                raise RuntimeError(f"{self.name}: no {candidates} file in {month_url(start)}")
+            found[key] = download_table(names, candidates, start, dest, self.folder)
+            if not found[key]:
+                if key in self.required:
+                    raise RuntimeError(
+                        f"{self.name}: no {candidates} file in {month_url(start, self.folder)}"
+                    )
+                logger.warning(
+                    f"{self.name}: {start:%Y-%m} has no {candidates}; columns stay empty"
+                )
         index = dest / "files.json"
-        import json
-
         index.write_text(json.dumps(found))
         return [str(index)]
-
-    required: tuple[str, ...] = ()
 
     @staticmethod
     def load(input_files, key, columns) -> pd.DataFrame:
         """The ``key`` table's rows from the index written by :meth:`fetch`."""
-        import json
-
         found = json.loads(pathlib.Path(input_files[0]).read_text())
         return read_table(found.get(key, []), columns)
-
-
-def _stored_first(provider, first: np.datetime64, dim: str) -> bool:
-    return bool(np.isin(first, existing_times(provider.get_icechunk_repo(), dim)).any())
 
 
 class AemoDispatchProvider(_AemoMonthly, BaseProvider):
@@ -512,10 +530,12 @@ class AemoPredispatchProvider(_AemoMonthly, BaseProvider):
     append_dim = "run"
     alignment_coords = ("step", "region", "interconnector")
     tables = {
-        "price": ("PREDISPATCHPRICE_D", "PREDISPATCHPRICE"),
-        "regionsum": ("PREDISPATCHREGIONSUM_D", "PREDISPATCHREGIONSUM"),
-        "interconnector": ("PREDISPATCHINTERCONNECTORRES_D", "PREDISPATCHINTERCONNECTORRES"),
+        "price": ("PREDISPATCHPRICE",),
+        "regionsum": ("PREDISPATCHREGIONSUM",),
+        "interconnector": ("PREDISPATCHINTERCONNECTORRES",),
     }
+    #: The full horizon is only in this folder; the ``_D`` tables in ``DATA`` hold period 1 only.
+    folder = "PREDISP_ALL_DATA"
     required = ("price", "regionsum", "interconnector")
 
     def missing_timesteps(self, desired):
@@ -525,8 +545,8 @@ class AemoPredispatchProvider(_AemoMonthly, BaseProvider):
         for it in desired:
             start, end = month_window(it)
             lo, hi = (
-                np.datetime64(start - MARKET_OFFSET, "ns"),
-                np.datetime64(end - MARKET_OFFSET, "ns"),
+                np.datetime64(start + TRADING_DAY_START - MARKET_OFFSET, "ns"),
+                np.datetime64(end + TRADING_DAY_START - MARKET_OFFSET, "ns"),
             )
             if not ((have >= lo) & (have < hi)).any():
                 out.append(it)
@@ -548,8 +568,13 @@ class AemoPredispatchProvider(_AemoMonthly, BaseProvider):
             [*base, "INTERCONNECTORID", *[c for c, *_ in PD_IC.values()]],
         )
         ds = predispatch_dataset(start, end, price, regionsum, ic)
-        if ds.sizes["run"] == 0:
-            raise IncompleteMonthError(f"{self.name}: no pre-dispatch run in {start:%Y-%m}")
+        expected = 48 * (end - start).days
+        steps = int(np.isfinite(ds["rrp"].values).any(axis=(0, 2)).sum())
+        if ds.sizes["run"] < MIN_RUN_COVERAGE * expected or steps < 2:
+            raise IncompleteMonthError(
+                f"{self.name}: {ds.sizes['run']} runs of ~{expected} and {steps} steps "
+                f"in {start:%Y-%m}"
+            )
         return ds
 
 
@@ -624,7 +649,7 @@ class AemoUnitsProvider(_AemoMonthly, PointObservationProvider):
         "alloc": ("DUALLOC",),
         "gen": ("GENUNITS",),
     }
-    required = ("load", "duid")
+    required = ("load", "duid", "alloc", "gen")
 
     def partition_bounds(self, it):
         """The month's interval-end times in UTC, ``[start + 5 min, end + 5 min)``."""
@@ -633,6 +658,8 @@ class AemoUnitsProvider(_AemoMonthly, PointObservationProvider):
 
     def write_to_icechunk(self, repo, processed):
         """Create the store, or append with the new rows' chunks aligned to the stored ones.
+
+        Bypasses ``append_point_observations`` (and its variable-set check): the layout is fixed.
 
         A month's row count is not a multiple of the chunk length, so the append starts
         mid-chunk; ``align_chunks`` lets xarray split the new rows at the stored boundaries.
@@ -667,8 +694,12 @@ class AemoUnitsProvider(_AemoMonthly, PointObservationProvider):
         ds = units_dataset(load, registry)
         lo, hi = self.partition_bounds(it)
         clipped = clip_to_window(ds, lo, hi)
-        if clipped.sizes["time"] == 0:
-            raise IncompleteMonthError(f"{self.name}: no unit rows in {start:%Y-%m}")
+        intervals = len(np.unique(clipped["time"].values))
+        expected = len(interval_axis(start, end))
+        if intervals < MIN_COVERAGE * expected:
+            raise IncompleteMonthError(
+                f"{self.name}: unit rows cover {intervals} of {expected} intervals of {start:%Y-%m}"
+            )
         rows = clipped.sizes["time"]
         return widen_string_vars(clipped, STRING_WIDTH).chunk({"time": min(1_000_000, rows)})
 
