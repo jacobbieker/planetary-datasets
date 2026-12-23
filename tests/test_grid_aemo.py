@@ -392,3 +392,8 @@ def test_predispatch_missing_timesteps_against_local_store(local_config):
     assert p.missing_timesteps([START]) == [START]
     assert p.write_to_icechunk(p.get_icechunk_repo(), ds)
     assert p.missing_timesteps([START, END]) == [END]
+
+
+def test_empty_month_folder_is_not_published(monkeypatch):
+    monkeypatch.setattr(aemo, "list_month", lambda start, folder="DATA": [])
+    assert AemoPredispatchProvider().fetch(START) == []

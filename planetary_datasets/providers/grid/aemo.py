@@ -431,6 +431,11 @@ class _AemoMonthly:
         except MonthNotPublished:
             logger.info(f"{self.name}: {start:%Y-%m} not published yet")
             return []
+        if not names:
+            logger.info(
+                f"{self.name}: {start:%Y-%m} folder {self.folder} is empty, not published yet"
+            )
+            return []
         dest = pathlib.Path(temp_dir)
         found: dict[str, list[str]] = {}
         for key, candidates in self.tables.items():
@@ -590,7 +595,7 @@ def unit_registry(duid: pd.DataFrame, alloc: pd.DataFrame, gen: pd.DataFrame, en
         out["region"] = d["REGIONID"]
         out["dispatch_type"] = d["DISPATCHTYPE"]
     if len(gen):
-        # DUALLOC (unit -> generating set) is only in archives from about 2021; a unit it
+        # DUALLOC (unit -> generating set) is only in archives from about 2020; a unit it
         # does not list, or any unit before that, is taken to be its own generating set.
         genset = pd.Series(out.index, index=out.index)
         if len(alloc):
@@ -640,7 +645,7 @@ def units_dataset(load: pd.DataFrame, registry: pd.DataFrame) -> xr.Dataset:
     ds.attrs = attrs("AEMO NEM per-unit (DUID) dispatch: target, initial output, availability")
     ds.attrs["time_convention"] += "; time is the END of the 5-minute dispatch interval"
     ds.attrs["fuel_link"] = (
-        "unit -> generating set from DUALLOC where the archive has it (about 2021 on), else the "
+        "unit -> generating set from DUALLOC where the archive has it (about 2020 on), else the "
         "unit's own id"
     )
     ds.attrs["layout"] = "flat table: one row per unit per interval, rows ordered by time"
