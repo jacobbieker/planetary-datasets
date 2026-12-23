@@ -9,6 +9,7 @@ Two point stores, one row per report along a ragged ``time`` dimension (UTC):
     tornado file and, for hail and wind, the per-year or per-period files. Rows keep the
     source's fields (``om`` ... ``fc``): start and end points, length (mi), width (yd),
     magnitude, injuries, fatalities, property and crop loss, county FIPS, segment flags.
+    ``om``: SPC's text ids of 2020 on (``2401081152-01``) become 2401081152.01.
     ``report_type`` is 0 tornado, 1 hail, 2 wind; ``magnitude`` is the (E)F scale (-9
     unknown), hail size in inches or wind speed in knots by type; ``property_loss`` is a
     1 to 9 dollar band before 1996 and millions of dollars from 1996 on (0 is not zero
@@ -16,7 +17,10 @@ Two point stores, one row per report along a ragged ``time`` dimension (UTC):
     UTC, ``tz`` 3 shifted by six hours. A tornado crossing states is several rows with the
     same ``om`` (see ``ns``, ``sn``, ``sg``; count tornadoes with ``sg`` 1 or -9 not
     counted). Field definitions: https://www.spc.noaa.gov/wcm/data/SPC_severe_database_description.pdf
-    The current year's preliminary daily files are not ingested.
+    The current year's preliminary daily files are not ingested, and partitions of years
+    SPC has not closed (no file yet) fail, so run only closed years. Missing end points are 0;
+    ``tz`` other than 9 (GMT) is treated as CST, including the few 0 (unknown) and 6.
+    GMT reports of 1 January 00:00 to 06:00 UTC fall in the previous year's window.
 
 ``bkr/obs/nws_lsr_iem.icechunk`` (:class:`IEMLocalStormReportProvider`)
     NWS Local Storm Reports (flood, hail, wind, tornado, snow, rain, lightning, ...) from
@@ -58,8 +62,6 @@ IEM_TERMS = "https://mesonet.agron.iastate.edu/disclaimer.php"
 SPC_START = pd.Timestamp("1950-01-01")
 LSR_START = pd.Timestamp("2004-01-01")
 
-#: The SPC file with every tornado report of 1950 to the last closed year.
-SPC_TORNADO_FILE = "1950-2025_torn.csv"
 #: How far SPC's CST times lie behind UTC.
 SPC_SHIFT = pd.Timedelta(hours=6)
 SPC_KINDS = ("torn", "hail", "wind")
@@ -127,10 +129,41 @@ def _floats(values) -> np.ndarray:
     return pd.to_numeric(pd.Series(values), errors="coerce").to_numpy("float64")
 
 
+def spc_tornado_file(today: pd.Timestamp | None = None) -> str:
+    """Name of SPC's all-years tornado file, ``1950-<last closed year>_torn.csv``.
+
+    The last year is found by asking for the file of each recent year, newest first.
+    """
+    last = (today or pd.Timestamp.now("UTC")).year
+    for year in range(last, 2023, -1):
+        name = f"1950-{year}_torn.csv"
+        response = requests.head(
+            f"{SPC_BASE}/{name}", headers={"User-Agent": USER_AGENT}, timeout=60
+        )
+        if response.status_code == 200 and "html" not in response.headers.get("content-type", ""):
+            return name
+    raise RuntimeError("no SPC all-years tornado file found")
+
+
+def _event_numbers(values: pd.Series) -> pd.Series:
+    """The ``om`` event number as a number.
+
+    From about 2020 SPC's ids are text such as ``2401081152-01`` (``yymmddhhmm`` of the
+    report and a two-digit sequence). They become ``2401081152.01``: ten digits, then the
+    sequence as hundredths (at most 60 so far), exactly recoverable as
+    ``f"{int(om)}-{round(om % 1 * 100):02d}"``.
+    """
+    parts = values.astype(str).str.extract(r"^\s*(\d+)-(\d+)\s*$")
+    coded = (
+        pd.to_numeric(parts[0], errors="coerce") + pd.to_numeric(parts[1], errors="coerce") / 100
+    )
+    return coded.where(coded.notna(), pd.to_numeric(values, errors="coerce"))
+
+
 def spc_file(kind: str, year: int) -> str:
     """The SPC file name holding ``kind`` reports of ``year`` (tornadoes: one file)."""
     if kind == "torn":
-        return SPC_TORNADO_FILE
+        return spc_tornado_file()
     if year >= 2008:
         return f"{year}_{kind}.csv"
     if year >= 2005:
@@ -146,7 +179,7 @@ def spc_file(kind: str, year: int) -> str:
 def read_spc_csv(path: str | pathlib.Path, kind: str) -> pd.DataFrame:
     """Read an SPC file, with or without its header line, as strings."""
     columns = SPC_COLUMNS[kind]
-    frame = pd.read_csv(path, header=None, dtype=str, keep_default_na=False, skiprows=0)
+    frame = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
     if len(frame) and frame.iloc[0, 0].strip() == "om":
         frame = frame.iloc[1:]
     frame = frame.iloc[:, : len(columns)]
@@ -180,6 +213,7 @@ def spc_to_dataset(frames: dict[str, pd.DataFrame], year: int) -> xr.Dataset:
     df, utc = df[ok], utc[ok]
     order = np.argsort(utc.to_numpy("datetime64[ns]"), kind="stable")
     data = {"report_type": ("time", df["report_type"].to_numpy("int8")[order])}
+    df["om"] = _event_numbers(df["om"])
     for name in SPC_NUMBERS:
         data[SPC_NAMES.get(name, name)] = ("time", _floats(df[name])[order])
     for name in SPC_TEXT:

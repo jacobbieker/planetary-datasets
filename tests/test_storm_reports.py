@@ -34,8 +34,9 @@ def write(tmp_path, name, text):
     return str(path)
 
 
-def test_spc_file_names():
-    assert sr.spc_file("torn", 1962) == sr.SPC_TORNADO_FILE
+def test_spc_file_names(monkeypatch):
+    monkeypatch.setattr(sr, "spc_tornado_file", lambda: "1950-2025_torn.csv")
+    assert sr.spc_file("torn", 1962) == "1950-2025_torn.csv"
     assert sr.spc_file("hail", 2024) == "2024_hail.csv"
     assert sr.spc_file("hail", 2007) == "2005-2007_hail.csv"
     assert sr.spc_file("wind", 2003) == "2000-2004_wind.csv"
@@ -140,3 +141,30 @@ def test_spc_year_end_spillover_does_not_mark_next_year_done(local_config, tmp_p
     assert provider.missing_timesteps([pd.Timestamp("1950-01-01"), pd.Timestamp("1951-01-01")]) == [
         pd.Timestamp("1951-01-01")
     ]
+
+
+def test_spc_text_event_ids(local_config, tmp_path):
+    text = WIND.replace("\n5,2024", "\n2401081152-01,2024").replace(
+        "2401081152-01,2024,1,6", "2401061425-12,2024,1,6"
+    )
+    ds = sr.spc_to_dataset({"wind": sr.read_spc_csv(write(tmp_path, "w.csv", text), "wind")}, 2024)
+    assert ds["om"].values[0] == pytest.approx(2401061425.12)
+    om = ds["om"].values[0]
+    assert f"{int(om)}-{round(om % 1 * 100):02d}" == "2401061425-12"
+
+
+def test_spc_tornado_file_is_found(monkeypatch):
+    class Head:
+        def __init__(self, status):
+            self.status_code = status
+            self.headers = {"content-type": "text/csv"}
+
+    seen = []
+
+    def head(url, **kwargs):
+        seen.append(url.rsplit("/", 1)[1])
+        return Head(200 if "2026" in url else 404)
+
+    monkeypatch.setattr(sr.requests, "head", head)
+    assert sr.spc_tornado_file(pd.Timestamp("2027-02-01", tz="UTC")) == "1950-2026_torn.csv"
+    assert seen == ["1950-2027_torn.csv", "1950-2026_torn.csv"]
