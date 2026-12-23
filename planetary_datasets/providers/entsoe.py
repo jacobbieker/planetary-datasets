@@ -15,7 +15,8 @@ modified 18 October 2023) states the listed data is published "under a Creative 
 Attribution 4.0 International License (CC-BY 4.0). Data Users may freely copy,
 redistribute, and adapt the listed data for any purpose, by giving appropriate credit
 (attribution) to its source and indicating if they have made any changes", excluding data
-from Moldova and Turkey, Ukraine and BritNed items 24, 26, 29, 30, 32, 33, 34 and 35, and
+from Moldova and Turkey, Ukraine and BritNed items 24, 26, 29, 30, 32, 33, 34 and 35 (balancing
+items, not 6.1.B or 12.1.G), and
 data provided by the interconnectors IFA and Nemo Link.
 
 Of the datasets here only the day-ahead load forecast (6.1.B) and the physical flows
@@ -170,6 +171,7 @@ ZONES: Dict[str, Tuple[str, bool]] = {
     "UA": ("10Y1001C--00003F", True),
     "XK": ("10Y1001C--00100H", True),
 }
+#: The zone axis of every group. Fixed once a group exists: a new zone needs a new group.
 ZONE_CODES: List[str] = sorted(ZONES)
 EIC_TO_ZONE: Dict[str, str] = {eic: code for code, (eic, _) in ZONES.items()}
 
@@ -420,6 +422,14 @@ def resolution_minutes(code: str) -> int:
     return minutes
 
 
+class EntsoeAck(EntsoeError):
+    """An acknowledgement document refusing the request; ``code`` is its reason code."""
+
+    def __init__(self, message: str, code: str | None):
+        super().__init__(message)
+        self.code = code
+
+
 class NoData(Exception):
     """The platform answered "no matching data"."""
 
@@ -455,7 +465,7 @@ def parse_document(xml: bytes | str) -> pd.DataFrame:
         text = (_text(reason, "text") if reason is not None else None) or ""
         if code == "999" and "no matching data" in text.lower():
             raise NoData(text)
-        raise EntsoeError(f"ENTSO-E acknowledgement {code}: {text}")
+        raise EntsoeAck(f"ENTSO-E acknowledgement {code}: {text}", code)
     rows = []
     for si, ts in enumerate(c for c in root if _local(c.tag) == "TimeSeries"):
         in_bz, out_bz = (
@@ -540,7 +550,7 @@ def to_slots(rows: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.D
     """
     if rows.empty:
         return rows.assign(time=pd.to_datetime(rows["time"]))
-    rows = rows[rows["minutes"] < 525600]
+    rows = rows[(rows["minutes"] < 525600) & rows["value"].notnull()]
     reps = (rows["minutes"] // 15).to_numpy()
     out = rows.loc[rows.index.repeat(reps)].copy()
     offs = np.concatenate([np.arange(r) for r in reps]) if len(reps) else np.array([], int)
@@ -608,8 +618,12 @@ class EntsoeClient:
                     API_URL, params=query, headers={"User-Agent": USER_AGENT}, timeout=300
                 )
             except requests.RequestException as exc:
+                kind = type(exc).__name__  # the exception text embeds the URL, and the token
+                exc.__context__ = exc.__cause__ = None
                 if attempt == _ATTEMPTS - 1:
-                    raise EntsoeError(f"request failed: {type(exc).__name__}") from None
+                    err = EntsoeError(f"request failed: {kind}")
+                    err.__suppress_context__ = True
+                    raise err from None
                 self._sleep(5 * 2**attempt)
                 continue
             if resp.status_code == 429 or resp.status_code >= 500:
@@ -676,7 +690,8 @@ class EntsoeProvider(BaseProvider):
             raise ValueError(f"unknown dataset {dataset!r}; one of {sorted(DATASETS)}")
         spec = DATASETS[dataset]
         if not spec.open_reuse and not (
-            allow_research or os.environ.get(ALLOW_RESEARCH_ENV, "") in {"1", "true", "yes"}
+            allow_research
+            or os.environ.get(ALLOW_RESEARCH_ENV, "").strip().lower() in {"1", "true", "yes"}
         ):
             raise ResearchOptInRequired(
                 f"{dataset} ({spec.article}) is not on the ENTSO-E free re-use list; pass "
@@ -708,7 +723,8 @@ class EntsoeProvider(BaseProvider):
 
     def window(self, it) -> Tuple[pd.Timestamp, pd.Timestamp]:
         """``[start, end)`` of the partition holding ``it``: a UTC day, or a UTC year."""
-        t = pd.Timestamp(it).tz_localize(None) if pd.Timestamp(it).tzinfo else pd.Timestamp(it)
+        t = pd.Timestamp(it)
+        t = t.tz_convert("UTC").tz_localize(None) if t.tzinfo else t
         if self.spec.yearly:
             lo = pd.Timestamp(year=t.year, month=1, day=1)
             return lo, pd.Timestamp(year=t.year + 1, month=1, day=1)
@@ -721,7 +737,8 @@ class EntsoeProvider(BaseProvider):
         lo = pd.Timestamp(start or self.spec.first)
         freq = "YS" if self.spec.yearly else "D"
         starts = pd.date_range(self.window(lo)[0], end, freq=freq)
-        return starts[[self.window(s)[1] + self.spec.lag <= end for s in starts]]
+        # The lag is enforced against the clock in is_complete, not against the caller's end.
+        return starts[[self.window(s)[1] <= end for s in starts]]
 
     def _grid(self, it) -> pd.DatetimeIndex:
         lo, hi = self.window(it)
@@ -763,10 +780,20 @@ class EntsoeProvider(BaseProvider):
         """Rows for every request over ``[start, end)``, split to the 1-year limit."""
         frames = []
         for lo, hi in split_windows(start, end):
-            for params in self._requests(lo, hi):
-                rows = self.client.fetch_rows(params)
+            reqs = self._requests(lo, hi)
+            refused = 0
+            for params in reqs:
+                try:
+                    rows = self.client.fetch_rows(params)
+                except EntsoeAck as exc:
+                    # A pair or zone the document type does not serve; not a failed window.
+                    refused += 1
+                    logger.warning(f"{self.name}: request refused ({exc.code}); skipping it")
+                    continue
                 if len(rows):
                     frames.append(rows)
+            if reqs and refused == len(reqs):
+                raise EntsoeError(f"{self.name}: every request in {lo}..{hi} was refused")
         if not frames:
             return pd.DataFrame()
         rows = pd.concat(frames, ignore_index=True)
@@ -860,6 +887,13 @@ class EntsoeProvider(BaseProvider):
                 f"{self.name}: dropping {int((~keep).sum())} rows outside the zone/type axes"
             )
         rows = rows[keep]
+        if spec.scope == "price":
+            eur = rows["currency"].fillna("EUR") == "EUR"
+            if not eur.all():
+                logger.warning(
+                    f"{self.name}: dropping non-EUR prices of {sorted(set(rows['zone'][~eur]))}"
+                )
+            rows = rows[eur]
         if rows.empty:
             return xr.Dataset()
         dims = ["time", "zone"]
@@ -919,8 +953,7 @@ class EntsoeProvider(BaseProvider):
         if spec.scope == "border":
             attrs["flow_direction"] = "zone -> to_zone"
         if spec.scope == "price":
-            cur = sorted(set(rows["currency"].dropna()))
-            attrs["currency"] = ",".join(cur)
+            attrs["currency"] = "EUR"  # zones that price in another currency are not stored
         return attrs
 
     def run_partition(self, it, check_present: bool = True) -> bool:

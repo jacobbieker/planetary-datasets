@@ -2,10 +2,12 @@
 
 One asset per dataset, each writing one group of ``bkr/obs/grid/entsoe.icechunk``. Daily
 partitions, yearly for installed capacity; a window is written once it is complete upstream.
-Datasets that are not on ENTSO-E's free re-use list need ``ENTSOE_ALLOW_RESEARCH=1`` in the
-run environment. The token is read from ``~/.config/pd-ingest/entsoe_api_key`` or
+Datasets that are not on ENTSO-E's free re-use list are only defined, and only run, with
+``ENTSOE_ALLOW_RESEARCH=1`` in the code location's environment. The token is read from ``~/.config/pd-ingest/entsoe_api_key`` or
 ``ENTSOE_API_KEY``. See :mod:`planetary_datasets.providers.entsoe`.
 """
+
+import os
 
 import dagster as dg
 import pandas as pd
@@ -56,10 +58,13 @@ def _build(dataset: str) -> dg.AssetsDefinition:
     return _asset
 
 
-entsoe_load_actual = _build("load_actual")
 entsoe_load_forecast_da = _build("load_forecast_da")
-entsoe_generation_actual = _build("generation_actual")
-entsoe_generation_forecast_da = _build("generation_forecast_da")
-entsoe_installed_capacity = _build("installed_capacity")
 entsoe_flows = _build("flows")
-entsoe_prices_da = _build("prices_da")
+
+# Research opt-in datasets are only defined when the code location opts in.
+if os.environ.get("ENTSOE_ALLOW_RESEARCH", "").strip().lower() in {"1", "true", "yes"}:
+    entsoe_load_actual = _build("load_actual")
+    entsoe_generation_actual = _build("generation_actual")
+    entsoe_generation_forecast_da = _build("generation_forecast_da")
+    entsoe_installed_capacity = _build("installed_capacity")
+    entsoe_prices_da = _build("prices_da")

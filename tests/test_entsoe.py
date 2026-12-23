@@ -406,8 +406,20 @@ def test_incomplete_window_is_not_written(local_config):
 
 def test_actual_data_waits_for_its_lag(local_config):
     p = _provider("load_actual", _Client({}), local_config)
+    p.clock = lambda: pd.Timestamp("2023-06-02T12:00")
+    ds = xr.Dataset(
+        {"load": (("time", "zone"), np.ones((2, 1)))}, coords={"time": [0, 1], "zone": ["a"]}
+    )
+    ds.attrs["window_end"] = "2023-06-02"
+    assert not p.is_complete(ds)  # window ended 12h ago, lag is 24h
+    p.clock = lambda: pd.Timestamp("2023-06-03T01:00")
+    assert p.is_complete(ds)
+
     due = p.partitions("2023-06-01", "2023-06-03T12:00")
-    assert list(due) == [pd.Timestamp("2023-06-01")]  # day 2 ended 12h ago, lag is 24h
+    assert list(p.partitions("2023-06-01", "2023-06-03")) == list(
+        pd.date_range("2023-06-01", periods=2)
+    )
+    assert list(due) == list(pd.date_range("2023-06-01", periods=2))  # lag is the clock's job
 
 
 def test_generation_psr_and_consumption(local_config):
@@ -561,6 +573,7 @@ def test_backfill_script_refuses_without_key_and_is_resumable(tmp_path, monkeypa
                 "flows",
                 "--zones",
                 "DE_LU,FR",
+                "--partial-ok",
             ]
         )
         == 0
@@ -568,3 +581,57 @@ def test_backfill_script_refuses_without_key_and_is_resumable(tmp_path, monkeypa
     assert seen and all(r["documentType"] == "A11" for r in seen)
     with pytest.raises(SystemExit):
         script.main(["--start", "2023-06-01", "--end", "2023-06-03", "--datasets", "nope"])
+
+
+def test_refused_request_is_skipped_but_all_refused_fails(local_config):
+    class C(_Client):
+        def fetch_rows(self, params):
+            if params["in_Domain"] == FR:
+                raise m.EntsoeAck("ack 999: not a border", "999")
+            return pd.DataFrame()
+
+    p = _provider("flows", C({}), local_config, zones=["DE_LU", "FR"])
+    p._fetch_chunk(DAY, DAY + pd.Timedelta(days=1))  # FR-bound request refused, DE_LU-bound is not
+
+    class All(_Client):
+        def fetch_rows(self, params):
+            raise m.EntsoeAck("ack 999", "999")
+
+    with pytest.raises(m.EntsoeError, match="refused"):
+        _provider("flows", All({}), local_config, zones=["DE_LU", "FR"])._fetch_chunk(
+            DAY, DAY + pd.Timedelta(days=1)
+        )
+
+
+def test_non_eur_prices_are_dropped(local_config):
+    pl = m.ZONES["PL"][0]
+    mk = lambda z, cur: _ts(
+        "in_Domain",
+        z,
+        [("2023-06-01T00:00Z", "2023-06-02T00:00Z", "PT60M", [(i + 1, 5) for i in range(24)])],
+        extra=f"<out_Domain.mRID>{z}</out_Domain.mRID><currency_Unit.name>{cur}</currency_Unit.name>",
+    )
+    p = _provider(
+        "prices_da",
+        _Client({("A44", DE, DE): _doc(mk(DE, "EUR")), ("A44", pl, pl): _doc(mk(pl, "PLN"))}),
+        local_config,
+    )
+    p.zones = ["DE_LU", "PL"]
+    assert p.run_partition(DAY)
+    ds = _open(p)
+    assert bool(ds["price"].sel(zone="PL").isnull().all()) and not bool(
+        ds["price"].sel(zone="DE_LU").isnull().all()
+    )
+
+
+def test_backfill_zones_need_partial_ok():
+    import importlib.util
+    import pathlib
+
+    spec = importlib.util.spec_from_file_location(
+        "eb", pathlib.Path(__file__).parent.parent / "scripts" / "entsoe_backfill.py"
+    )
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    with pytest.raises(SystemExit):
+        script.main(["--start", "2023-06-01", "--end", "2023-06-03", "--zones", "FR"])
