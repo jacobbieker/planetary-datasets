@@ -113,3 +113,33 @@ def test_run_partition_single_day(local_config, monkeypatch, tmp_path):
     assert p.run_partition(pd.Timestamp("2024-03-31")) is True
     assert p.run_partition(pd.Timestamp("2024-03-31")) is False
     assert p.run_available() == 4
+
+
+def _bulk(path, rows):
+    import json
+
+    other = json.dumps({"series_id": "NG.OTHER.D", "data": [["20240101", 9.0]]})
+    hh = json.dumps({"series_id": m.EIA_SERIES, "units": "Dollars per Million Btu", "data": rows})
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("NG.txt", other + "\n" + hh + "\n")
+
+
+def test_henry_hub_roundtrip(local_config, monkeypatch, tmp_path):
+    bulk = tmp_path / "NG.zip"
+    _bulk(bulk, [["20240312", 1.5], ["20240311", None], ["20240308", 1.25]])
+    df = m.read_henry_hub(bulk)
+    assert list(df.index) == [pd.Timestamp(x) for x in ("2024-03-08", "2024-03-11", "2024-03-12")]
+    assert np.isnan(df.loc["2024-03-11", "henry_hub"])
+    monkeypatch.setattr(
+        m.HenryHubProvider, "fetch", lambda self, it, temp_dir=None, **k: [str(bulk)]
+    )
+    p = m.HenryHubProvider(config=local_config)
+    assert p.run_available() == 3
+    assert p.run_available() == 0
+    assert p.run_partition(pd.Timestamp("2024-03-12")) is False
+    ds = xr.open_zarr(
+        p.get_icechunk_repo().readonly_session("main").store, group="henry_hub", consolidated=False
+    )
+    assert float(ds["henry_hub"].sel(time="2024-03-12")) == 1.5
+    assert ds.attrs["license_class"] == "research-only"
+    assert "Thomson-Reuters" in ds.attrs["copyright_marker"]

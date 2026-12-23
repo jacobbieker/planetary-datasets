@@ -9,9 +9,11 @@ Stored in group ``gb_sap`` of ``bkr/obs/energy/fuel_prices.icechunk``, one row p
 Licence (ONS page footer, quoted 2026-12-23): "All content is available under the Open
 Government Licence v3.0, except where otherwise stated". The dataset page names no exception.
 
-Not stored: the ONS monthly series (a mean of the daily one). Not ingested: Henry Hub spot (EIA
-marks the series "copyright: Thomson-Reuters"), carbon prices (EEX and ICE licences bar onward
-dissemination, no Ember carbon price file exists); see the PR.
+Group ``henry_hub`` holds the EIA Henry Hub daily spot price, research-only opt-in (EIA marks the
+series "copyright: Thomson-Reuters"); see :class:`HenryHubProvider`.
+
+Not stored: the ONS monthly series (a mean of the daily one). Not ingested: carbon prices (EEX and
+ICE licences bar onward dissemination, no Ember carbon price file exists); see the PR.
 
 Partition: one gas day. :meth:`FuelPricesProvider.run_available` writes every new day at once.
 """
@@ -164,6 +166,9 @@ class FuelPricesProvider(BaseProvider):
     group = "gb_sap"
     guard_memory = False
 
+    read_frame = staticmethod(read_daily_sheet)
+    build = staticmethod(build_dataset)
+
     def missing_timesteps(self, desired):
         """Days in ``desired`` not yet in the group."""
         desired = list(desired)
@@ -183,10 +188,10 @@ class FuelPricesProvider(BaseProvider):
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
         """The partition's day; empty when the source has not published it yet."""
         day = pd.Timestamp(it).normalize()
-        df = read_daily_sheet(input_files[0])
+        df = self.read_frame(input_files[0])
         if day not in df.index:
             return xr.Dataset()
-        return build_dataset(df.loc[[day]])
+        return self.build(df.loc[[day]])
 
     def _write(self, ds: xr.Dataset) -> bool:
         repo = self.get_icechunk_repo()
@@ -208,10 +213,113 @@ class FuelPricesProvider(BaseProvider):
         """Append every published day not yet stored in one commit; returns the days written."""
         with self.local_tempdir() as temp_dir:
             files = self.fetch(None, temp_dir=temp_dir)
-            df = read_daily_sheet(files[0])
+            df = self.read_frame(files[0])
             have = existing_times(self.get_icechunk_repo(), append_dim="time", group=self.group)
             df = df[~df.index.isin(pd.DatetimeIndex(have))]
             if df.empty:
                 return 0
-            self._write(build_dataset(df))
+            self._write(self.build(df))
             return len(df)
+
+
+# ---------------------------------------------------------------------------------------------
+# Henry Hub (EIA), research-only opt-in
+# ---------------------------------------------------------------------------------------------
+
+EIA_BULK_URL = "https://www.eia.gov/opendata/bulk/NG.zip"
+EIA_SERIES = "NG.RNGWHHD.D"
+EIA_FIRST_DAY = "1997-01-07"
+#: www.eia.gov refuses a custom User-Agent (403); the plain curl one is served.
+EIA_USER_AGENT = "curl/8.7.1"
+EIA_REUSE_URL = "https://www.eia.gov/about/copyrights_reuse.php"
+EIA_LICENSE_TEXT = (
+    "U.S. government publications are in the public domain and are not subject to copyright "
+    "protection. You may use and/or distribute any of our data, files, databases, reports, graphs, "
+    "charts, and other information products that are on our website or that you receive through our "
+    "email distribution service. However, if you use or reproduce any of our information products, "
+    "you should use an acknowledgment, which includes the publication date, such as: "
+    '"Source: U.S. Energy Information Administration (Oct 2008)." '
+    "You may see on our website documents, illustrations, photographs, or other information "
+    "resources contributed or licensed by private individuals, companies, or organizations that may "
+    "be protected by U.S. and foreign copyright laws. Transmission or reproduction of protected "
+    "items beyond that allowed by fair use as defined in the copyright laws requires the written "
+    "permission of the copyright owners."
+)
+EIA_COPYRIGHT_MARKER = 'EIA bulk metadata of series NG.RNGWHHD.D: "copyright":"Thomson-Reuters","source":"Thomson-Reuters"'
+
+
+def read_henry_hub(path) -> pd.DataFrame:
+    """Henry Hub daily spot price ($/MMBtu) from the EIA ``NG.zip`` bulk file at ``path``."""
+    import json
+
+    with zipfile.ZipFile(path) as z:
+        name = next(n for n in z.namelist() if n.lower().endswith(".txt"))
+        with z.open(name) as f:
+            for line in f:
+                if EIA_SERIES.encode() in line[:60]:
+                    d = json.loads(line)
+                    if d.get("series_id") == EIA_SERIES:
+                        break
+            else:
+                raise RuntimeError(f"{EIA_SERIES} not in the EIA bulk file")
+    idx = pd.to_datetime([r[0] for r in d["data"]], format="%Y%m%d")
+    vals = [np.nan if r[1] is None else float(r[1]) for r in d["data"]]
+    df = pd.DataFrame({"henry_hub": vals}, index=idx)
+    df.index.name = "time"
+    return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def build_henry_hub(df: pd.DataFrame) -> xr.Dataset:
+    """Dataset of the Henry Hub rows in ``df`` with the licence attributes."""
+    ds = xr.Dataset(
+        {"henry_hub": ("time", df["henry_hub"].to_numpy("float64"))},
+        coords={"time": df.index.to_numpy("datetime64[ns]")},
+    )
+    ds["henry_hub"].attrs.update(
+        units="USD/MMBtu", long_name="Henry Hub natural gas spot price, daily"
+    )
+    ds.attrs.update(
+        title="Henry Hub natural gas spot price, daily (EIA)",
+        source="U.S. Energy Information Administration, Henry Hub Natural Gas Spot Price, Daily "
+        "(series NG.RNGWHHD.D; source Thomson-Reuters)",
+        source_url="https://www.eia.gov/dnav/ng/hist/rngwhhdD.htm",
+        license="research-only opt-in: EIA reuse terms with a third-party copyright marker",
+        license_class="research-only",
+        license_url=EIA_REUSE_URL,
+        license_text=EIA_LICENSE_TEXT,
+        copyright_marker=EIA_COPYRIGHT_MARKER,
+        license_checked="2026-12-23, EIA reuse page and bulk file metadata",
+        attribution="Source: U.S. Energy Information Administration (Dec 2026); series source "
+        "Thomson-Reuters.",
+        time_convention="trading day calendar date at 00:00",
+    )
+    return ds
+
+
+class HenryHubProvider(FuelPricesProvider):
+    """Henry Hub daily spot price, one day per partition (group ``henry_hub``). Research-only."""
+
+    name = "fuel_prices_henry_hub"
+    group = "henry_hub"
+    read_frame = staticmethod(read_henry_hub)
+    build = staticmethod(build_henry_hub)
+
+    def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
+        """Download the EIA natural gas bulk file into ``temp_dir``."""
+        last: Exception | None = None
+        for attempt in range(4):
+            try:
+                resp = requests.get(
+                    EIA_BULK_URL, headers={"User-Agent": EIA_USER_AGENT}, timeout=300
+                )
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    time.sleep(10 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                path = pathlib.Path(temp_dir) / "NG.zip"
+                path.write_bytes(resp.content)
+                return [str(path)]
+            except requests.RequestException as exc:
+                last = exc
+                time.sleep(5 * (attempt + 1))
+        raise RuntimeError(f"EIA bulk download failed: {last}")
