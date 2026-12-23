@@ -322,7 +322,7 @@ def build_prices_dataset(
         elif column in ("settlement_period", "bsad_defaulted"):
             dtype = "int16" if column == "settlement_period" else "int8"
             values = series.fillna(-1).to_numpy().astype(dtype)
-            attrs = {"long_name": column.replace("_", " "), "missing_value": -1}
+            attrs = {"long_name": column.replace("_", " ") + " (-1: missing)"}
         else:
             values = series.to_numpy(dtype="float32")
             unit, long_name = meta.get(column, ("", column))
