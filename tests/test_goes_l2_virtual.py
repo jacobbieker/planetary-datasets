@@ -536,6 +536,19 @@ def test_a_file_without_a_scalar_time_is_left_out_not_the_whole_day(archive, loc
     assert g.known_unreadable(product) == set(), "an intact file is not ledgered"
 
 
+def test_cloud_optical_depth_and_particle_size_get_their_own_stores():
+    listing = ["ABI-L2-CODF", "ABI-L2-CODC", "ABI-L2-CPSF", "ABI-L2-CPSC", "ABI-L2-CPSM"]
+    products = g.products_from_listing(18, listing)
+    assert {p.store_prefix for p in products} == {
+        f"bkr/geo/virtualized/goes18_l2/{code}_{sector}.icechunk"
+        for code in ("cod", "cps")
+        for sector in ("f", "c")
+    }
+    cps = g.Product(18, "CPS", "C")
+    assert cps.source_prefix == "ABI-L2-CPSC" and cps.files_per_day == 288
+    assert cps.wants("ABI-L2-CPSC/2026/300/12/OR_ABI-L2-CPSC-M6_G18_s20263001201172_e.nc")
+
+
 def test_mesoscale_sectors_are_split_by_sector_and_year():
     listing = ["ABI-L2-ACMF", "ABI-L2-ACMM", "ABI-L2-CMIPM", "ABI-L2-DMWM"]
     products = g.products_from_listing(19, listing, sectors=g.MESO_SECTORS)

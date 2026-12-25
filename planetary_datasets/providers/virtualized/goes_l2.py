@@ -11,6 +11,8 @@ One store per satellite, product and scan sector::
     bkr/geo/virtualized/goes19_l2/acm_f.icechunk           ABI-L2-ACMF, full disk
     bkr/geo/virtualized/goes19_l2/cmip_c_c13.icechunk      ABI-L2-CMIPC, channel 13
     bkr/geo/virtualized/goes19_l2/mcmip_f.icechunk         all 16 channels, as published
+    bkr/geo/virtualized/goes19_l2/cod_c.icechunk           cloud optical depth, CONUS
+    bkr/geo/virtualized/goes19_l2/cps_f.icechunk           cloud particle size, full disk
 
 CMIP is split by channel like the L1b radiance stores; MCMIP keeps its 16 channels in
 one file and so in one store. A product whose layout changes (variables, grid, chunking
