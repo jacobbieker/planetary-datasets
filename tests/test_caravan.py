@@ -160,3 +160,16 @@ def test_a_failed_verification_sets_the_archive_aside(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="md5"):
         caravan._verify_or_set_aside(path)
     assert not path.exists() and (tmp_path / "Caravan-nc.tar.gz.corrupt").exists()
+
+
+def test_a_failed_record_lookup_leaves_the_archive_alone(tmp_path, monkeypatch):
+    path = tmp_path / "Caravan-nc.tar.gz"
+    path.write_bytes(b"abc")
+
+    def lookup():
+        raise RuntimeError("zenodo unreachable")
+
+    monkeypatch.setattr(caravan, "expected_archive", lookup)
+    with pytest.raises(RuntimeError, match="unreachable"):
+        caravan._verify_or_set_aside(path)
+    assert path.exists() and not (tmp_path / "Caravan-nc.tar.gz.corrupt").exists()

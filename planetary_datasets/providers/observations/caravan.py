@@ -328,8 +328,9 @@ def verify_archive(path: str | pathlib.Path, size: int, md5: str) -> None:
 
 def _verify_or_set_aside(dest: pathlib.Path) -> None:
     """Verify ``dest``; on a mismatch rename it ``.corrupt`` so a rerun downloads afresh."""
+    expected = expected_archive()  # a failed lookup must not touch the archive
     try:
-        verify_archive(dest, *expected_archive())
+        verify_archive(dest, *expected)
     except RuntimeError:
         dest.rename(dest.with_name(dest.name + ".corrupt"))
         raise
