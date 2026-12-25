@@ -48,6 +48,7 @@ from planetary_datasets.providers.virtualized.virtual_repo import committed_time
 HTTPS_HOSTS = {
     "nsidc-cumulus-prod-protected": "https://data.nsidc.earthdatacloud.nasa.gov",
     "podaac-ops-cumulus-protected": "https://archive.podaac.earthdata.nasa.gov",
+    "podaac-swot-ops-cumulus-protected": "https://archive.swot.podaac.earthdata.nasa.gov",
     "asdc-prod-protected": "https://data.asdc.earthdata.nasa.gov",
     "gesdisc-cumulus-prod-protected": "https://data.gesdisc.earthdata.nasa.gov",
 }
@@ -78,6 +79,20 @@ def data_link(entry: dict[str, Any]) -> str:
         ):
             return href
     raise ValueError(f"{entry.get('title')}: no protected-bucket data link")
+
+
+def download_granule(
+    url: str, directory: pathlib.Path, config=None, step: int = 64 << 20
+) -> pathlib.Path:
+    """Fetch a DAAC data link into ``directory`` by byte range, with the Earthdata login."""
+    bucket, key, _ = https_to_s3(url)
+    store = EarthdataHttpStore(f"{HTTPS_HOSTS[bucket]}/{bucket}", config)
+    dest = directory / key.rsplit("/", 1)[1]
+    size = store.head(key)["size"]
+    with open(dest, "wb") as out:
+        for start in range(0, size, step):
+            out.write(store.get_range(key, start=start, end=min(size, start + step)))
+    return dest
 
 
 def to_s3_paths(vds: xr.Dataset, local_path: pathlib.Path, s3_url: str) -> xr.Dataset:
@@ -170,15 +185,7 @@ class EarthdataVirtualProvider(BaseProvider):
     # ------------------------------------------------------------------ run
 
     def _download(self, url: str, directory: pathlib.Path) -> pathlib.Path:
-        bucket, key, _ = https_to_s3(url)
-        store = EarthdataHttpStore(f"{HTTPS_HOSTS[bucket]}/{bucket}", self.config)
-        dest = directory / key.rsplit("/", 1)[1]
-        size = store.head(key)["size"]
-        step = 64 << 20
-        with open(dest, "wb") as out:
-            for start in range(0, size, step):
-                out.write(store.get_range(key, start=start, end=min(size, start + step)))
-        return dest
+        return download_granule(url, directory, self.config)
 
     def list_granules(self, day: pd.Timestamp) -> list[dict[str, Any]]:
         """CMR entries of the day's granules, oldest first."""
@@ -252,6 +259,7 @@ class EarthdataVirtualProvider(BaseProvider):
 __all__ = [
     "EarthdataVirtualProvider",
     "data_link",
+    "download_granule",
     "https_to_s3",
     "to_s3_paths",
     "virtual_dataset",
