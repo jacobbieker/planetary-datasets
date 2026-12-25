@@ -1,0 +1,68 @@
+"""NOAA HMS fire points and smoke polygons into the shared fire layout."""
+
+from __future__ import annotations
+
+import datetime as dt
+import pathlib
+import zipfile
+
+import geopandas as gpd
+import numpy as np
+from shapely.geometry import box
+
+from planetary_datasets.fire import schema, store
+from planetary_datasets.providers.fire import hms
+
+DAY = dt.date(2024, 1, 1)
+FIRE = b"""        Lon,        Lat, YearDay, Time,       Satellite,           Method, Ecosystem,        FRP
+ -76.739235,  37.548000, 2024001, 0641,         NOAA 20,            VIIRS,        24,      1.548
+ -89.794058,  35.818020, 2024001, 0646,       GOES-EAST,         ANALYSIS,        57,   -999.000
+ -90.439829,  30.955602, 2024001, 1646,       SUOMI NPP,            VIIRS,        27,     12.000
+"""
+
+
+def smoke_zip(tmp_path: pathlib.Path) -> bytes:
+    gdf = gpd.GeoDataFrame(
+        {
+            "Satellite": ["GOES-EAST", "GOES-WEST"],
+            "Start": ["2024001 1200", "2024001 1300"],
+            "End": ["2024001 1400", "2024001 1500"],
+            "Density": ["Light", "Heavy"],
+        },
+        geometry=[box(-100, 30, -99, 31), box(-120, 40, -119, 41)],
+        crs=4326,
+    )
+    folder = tmp_path / "s"
+    folder.mkdir()
+    gdf.to_file(folder / "hms_smoke20240101.shp")
+    path = tmp_path / "s.zip"
+    with zipfile.ZipFile(path, "w") as zf:
+        for member in folder.iterdir():
+            zf.write(member, member.name)
+    return path.read_bytes()
+
+
+def test_fire_points_read_platform_frp_and_time():
+    rows = hms.parse_fire(FIRE)
+    assert rows["time"][0] == np.datetime64("2024-01-01T06:41")
+    assert list(rows["platform"]) == [schema.PLATFORMS["noaa_20"], 0, schema.PLATFORMS["suomi_npp"]]
+    assert np.isnan(rows["frp"][1]) and rows["frp"][2] == 12
+    assert list(rows["src_method"]) == ["VIIRS", "ANALYSIS", "VIIRS"]
+
+
+def test_fire_day_is_written_once(local_config):
+    repo = store.repo("detections", hms.FIRE_SOURCE, local_config)
+    assert hms.write_fire({DAY: FIRE}, repo) == 3
+    assert hms.write_fire({DAY: FIRE}, repo) is None
+    ds = store.open_layer(repo)
+    assert ds.sizes["detection"] == 3
+
+
+def test_smoke_polygons_round_trip(local_config, tmp_path):
+    repo = store.repo("smoke", hms.SMOKE_SOURCE, local_config)
+    assert hms.write_smoke({DAY: smoke_zip(tmp_path)}, repo) == 2
+    ds = store.open_layer(repo)
+    assert list(ds["src_density"].values) == [1, 3]
+    assert list(ds["fire_id"].values) == ["20240101-0", "20240101-1"]
+    assert ds.attrs["fire_schema"] == "smoke"
+    assert (ds["area_km2"].values > 5000).all()
