@@ -53,6 +53,8 @@ USER_AGENT = "planetary-datasets (ghcnh_stations)"
 FIRST_YEAR = 1718
 #: Stations per station chunk, and per commit.
 STATION_BLOCK = 2048
+#: Variables written at once.
+WRITE_THREADS = 6
 #: Hours per time chunk.
 TIME_CHUNK = 24
 #: Quality codes that mark a value suspect or erroneous.
@@ -333,6 +335,7 @@ class GHCNHourlyArchiveProvider(BaseProvider):
         self.first_year = first_year
         self.last_year = last_year or pd.Timestamp.now("UTC").year
         self.processes = processes
+        self._pool: ProcessPoolExecutor | None = None
         self.blocks = None if blocks is None else sorted(blocks)
         self._roster: pd.DataFrame | None = None
         self._listing: dict[int, set[str]] = {}
@@ -469,10 +472,11 @@ class GHCNHourlyArchiveProvider(BaseProvider):
                 arrays[name][rows[keep], column] = frame[name].to_numpy()[keep]
 
         if self.processes:
-            with ProcessPoolExecutor(self.processes) as pool:
-                frames = pool.map(_read_one, [(s, year) for s in input_files], chunksize=2)
-                for station_id, frame in zip(input_files, frames):
-                    place(station_id, frame)
+            if self._pool is None:
+                self._pool = ProcessPoolExecutor(self.processes)
+            frames = self._pool.map(_read_one, [(s, year) for s in input_files], chunksize=2)
+            for station_id, frame in zip(input_files, frames):
+                place(station_id, frame)
         else:
             with ThreadPoolExecutor(self.max_workers) as pool:
                 list(pool.map(lambda s: place(s, read_station_year(s, year)), input_files))
@@ -496,18 +500,25 @@ class GHCNHourlyArchiveProvider(BaseProvider):
         for block in self.blocks if self.blocks is not None else range(self.n_blocks()):
             if block in done:
                 continue
+            started = time.time()
             stations = self.fetch(it, block=block)
             session = self.get_icechunk_repo().writable_session("main")
             group = zarr.open_group(session.store, mode="r+")
             if stations:
                 ds = self.process(stations, it, block=block)
+                parsed = time.time()
                 self.write_block(group, ds, year, block)
+                written = time.time()
                 wrote = True
             row = year - self.first_year_in_store(group)
             group["block_done"][row, block] = 1
             session.commit(f"{self.name}: {year} block {block} ({len(stations)} stations)")
+            took = f"{time.time() - started:.0f}s"
+            if stations:
+                took += f" (read {parsed - started:.0f}s, write {written - parsed:.0f}s)"
             logger.info(
-                f"{self.name}: {year} block {block}/{self.n_blocks()}: {len(stations)} stations"
+                f"{self.name}: {year} block {block}/{self.n_blocks()}: "
+                f"{len(stations)} stations in {took}"
             )
         return wrote
 
@@ -519,7 +530,11 @@ class GHCNHourlyArchiveProvider(BaseProvider):
             / pd.Timedelta(hours=1)
         )
         low = block * STATION_BLOCK
-        for name in VARIABLES:
+
+        def write(name: str) -> None:
             values = ds[name].values
             if not np.isnan(values).all():
                 group[name][first : first + values.shape[0], low : low + values.shape[1]] = values
+
+        with ThreadPoolExecutor(WRITE_THREADS) as pool:
+            list(pool.map(write, VARIABLES))
