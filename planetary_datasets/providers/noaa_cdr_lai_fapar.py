@@ -7,7 +7,7 @@ scale 0.001 and ``QA`` uint16, gzip chunks of 1200 x 2400 (about 5 MB a day, 113
 AVHRR (``AVHRR-Land_v005``, NOAA-07 to NOAA-19) and VIIRS (``VIIRS-Land_v001``, S-NPP, NOAA-20)
 are different products, so they live in separate groups ``avhrr`` and ``viirs`` of one store.
 
-Store ``bkr/landcover/noaa_cdr_lai_fapar_virtual.icechunk``: VirtualiZarr references to the
+Store ``bkr/obs/landcover/noaa_cdr_lai_fapar_virtual.icechunk``: VirtualiZarr references to the
 source files by byte range (no copy; the bucket is the NOAA-hosted archive). Each group has
 ``LAI``/``FAPAR``/``QA`` ``(time, latitude, longitude)``, appended one day-range at a time.
 Several satellites can report on one date: only the first file by name is referenced, so
@@ -36,7 +36,7 @@ from loguru import logger
 BUCKET = "noaa-cdr-leaf-area-index-fapar-pds"
 REGION = "us-east-1"
 CONTAINER = f"s3://{BUCKET}/"
-STORE_PREFIX = "bkr/landcover/noaa_cdr_lai_fapar_virtual.icechunk"
+STORE_PREFIX = "bkr/obs/landcover/noaa_cdr_lai_fapar_virtual.icechunk"
 PRODUCTS = {"avhrr": "AVHRR-Land_", "viirs": "VIIRS-Land_"}
 LICENSE = (
     "NOAA CDR Program open data policy: non-proprietary, publicly available, no restrictions on use"
