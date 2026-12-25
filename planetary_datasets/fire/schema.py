@@ -275,7 +275,18 @@ def firelines_dataset(frame: pd.DataFrame, geometries: Sequence, source: str) ->
     return ds
 
 
-LAYERS = ("detections", "perimeters", "firelines", "burn_date")
+def smoke_dataset(frame: pd.DataFrame, geometries: Sequence, source: str) -> xr.Dataset:
+    """Smoke extents in the perimeter layout, one analyst-drawn polygon per row.
+
+    As :func:`perimeters_dataset`, but for the ``smoke`` layer: ``fire_id`` is the
+    source's id of the polygon, ``time`` the start of the window it describes.
+    """
+    ds = perimeters_dataset(frame, geometries, source)
+    ds.attrs["fire_schema"] = "smoke"
+    return ds
+
+
+LAYERS = ("detections", "perimeters", "firelines", "burn_date", "smoke")
 
 
 def store_prefix(layer: str, source: str) -> str:
