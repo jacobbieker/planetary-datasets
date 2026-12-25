@@ -124,6 +124,7 @@ def parse_smoke(path: pathlib.Path, day: dt.date) -> tuple[pd.DataFrame, list]:
     import pyogrio
 
     gdf = pyogrio.read_dataframe(f"/vsizip/{path}").to_crs(4326)
+    gdf["geometry"] = shapely.make_valid(gdf.geometry.to_numpy())
     areal = gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
     gdf = gdf[areal & ~gdf.geometry.is_empty].reset_index(drop=True)
     start = pd.to_datetime(gdf["Start"].str.strip(), format="%Y%j %H%M")
