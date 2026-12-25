@@ -90,3 +90,14 @@ def test_smoke_stamps_accept_2400():
         "2024-01-01 12:00:00",
         "2024-01-02 00:00:00",
     ]
+
+
+def test_rows_with_a_truncated_yearday_are_dropped():
+    body = b"""        Lon,        Lat, YearDay, Time,       Satellite,           Method, Ecosystem,        FRP
+ -95.630000,   34.347000,     645, 0012,         UNKNOWN,         ANALYSIS,        24,   -999.000
+-101.124000,   34.733000,     745, 0012,         UNKNOWN,         ANALYSIS,        38,   -999.000
+-120.330000,   50.890000, 2016050, 0008,   AVHRR NOAA-19,            FIMMA,        22,   -999.000
+"""
+    rows = hms.parse_fire(body)
+    assert len(rows) == 1
+    assert rows["time"].astype(str).tolist() == ["2016-02-19 00:08:00"]

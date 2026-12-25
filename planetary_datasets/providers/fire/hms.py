@@ -86,15 +86,17 @@ def smoke_url(day: dt.date) -> str:
 
 
 def _yearday_clock(yearday: pd.Series, clock: pd.Series) -> pd.Series:
-    """``YYYYDDD`` and ``HHMM`` as timestamps.
+    """``YYYYDDD`` and ``HHMM`` as timestamps; NaT where either field is not a valid one.
 
     Some older files run the clock to 2400 (the end of the day, 00:00 of the next one), which
-    a ``%H%M`` parse refuses, so the date and the minutes are added instead.
+    a ``%H%M`` parse refuses, so the date and the minutes are added instead. A few older
+    rows hold a truncated day (``645``) or an impossible clock; they come back as NaT.
     """
-    hhmm = pd.to_numeric(clock.str.strip(), errors="raise").astype("int64")
-    return pd.to_datetime(yearday.str.strip(), format="%Y%j") + pd.to_timedelta(
-        (hhmm // 100) * 60 + hhmm % 100, unit="min"
-    )
+    hhmm = pd.to_numeric(clock.str.strip(), errors="coerce")
+    valid = (hhmm >= 0) & (hhmm <= 2400) & (hhmm % 100 < 60)
+    minutes = ((hhmm // 100) * 60 + hhmm % 100).where(valid)
+    date = pd.to_datetime(yearday.str.strip(), format="%Y%j", errors="coerce")
+    return date + pd.to_timedelta(minutes, unit="min")
 
 
 def _stamp(column: pd.Series) -> pd.Series:
@@ -118,6 +120,15 @@ def parse_fire(body: bytes) -> pd.DataFrame:
             }
         )
     when = _yearday_clock(raw["YearDay"], raw["Time"])
+    unreadable = when.isna().to_numpy()
+    if unreadable.any():
+        logger.warning(
+            f"hms: dropping {int(unreadable.sum())} fire row(s) with an invalid YearDay or Time"
+        )
+        raw, when = (
+            raw[~unreadable].reset_index(drop=True),
+            when[~unreadable].reset_index(drop=True),
+        )
     satellite = (
         raw["Satellite"].str.upper().str.replace("-", " ").str.replace(r"\s+", " ", regex=True)
     )
