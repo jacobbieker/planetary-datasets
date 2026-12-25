@@ -66,3 +66,38 @@ def test_smoke_polygons_round_trip(local_config, tmp_path):
     assert list(ds["fire_id"].values) == ["20240101-0", "20240101-1"]
     assert ds.attrs["fire_schema"] == "smoke"
     assert (ds["area_km2"].values > 5000).all()
+
+
+def test_a_clock_of_2400_is_midnight_of_the_next_day():
+    body = b"""        Lon,        Lat, YearDay, Time,       Satellite,           Method, Ecosystem,        FRP
+-120.330000,  50.890000, 2018332, 0008,   AVHRR NOAA-19,            FIMMA,        22,   -999.000
+-115.106000,  32.202000, 2018332, 2400,   AVHRR NOAA-19,         ANALYSIS,        37,   -999.000
+-120.377000,  38.370000, 2018365, 2400,   AVHRR NOAA-19,         ANALYSIS,        24,   -999.000
+"""
+    rows = hms.parse_fire(body)
+    assert rows["time"].astype(str).tolist() == [
+        "2018-11-28 00:08:00",
+        "2018-11-29 00:00:00",
+        "2019-01-01 00:00:00",
+    ]
+
+
+def test_smoke_stamps_accept_2400():
+    import pandas as pd
+
+    out = hms._stamp(pd.Series(["2024001 1200", " 2024001 2400"]))
+    assert out.astype(str).tolist() == [
+        "2024-01-01 12:00:00",
+        "2024-01-02 00:00:00",
+    ]
+
+
+def test_rows_with_a_truncated_yearday_are_dropped():
+    body = b"""        Lon,        Lat, YearDay, Time,       Satellite,           Method, Ecosystem,        FRP
+ -95.630000,   34.347000,     645, 0012,         UNKNOWN,         ANALYSIS,        24,   -999.000
+-101.124000,   34.733000,     745, 0012,         UNKNOWN,         ANALYSIS,        38,   -999.000
+-120.330000,   50.890000, 2016050, 0008,   AVHRR NOAA-19,            FIMMA,        22,   -999.000
+"""
+    rows = hms.parse_fire(body)
+    assert len(rows) == 1
+    assert rows["time"].astype(str).tolist() == ["2016-02-19 00:08:00"]
