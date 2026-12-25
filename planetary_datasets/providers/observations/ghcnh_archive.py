@@ -352,7 +352,7 @@ class GHCNHourlyArchiveProvider(BaseProvider):
 
     def create_store(self) -> bool:
         """Write the axes and the empty arrays, once. Returns False if the store exists."""
-        import dask.array as da
+        import zarr
 
         repo = self.get_icechunk_repo()
         session = repo.writable_session("main")
@@ -377,25 +377,35 @@ class GHCNHourlyArchiveProvider(BaseProvider):
             "year": years,
             "station_block": np.arange(self.n_blocks()),
         }
-        data = {}
+        encoding = {"time": build_encoding(xr.Dataset(coords={"time": times}))["time"]}
+        xr.Dataset(coords=coords, attrs=ATTRS).to_zarr(
+            session.store, mode="w", consolidated=False, encoding=encoding
+        )
+        group = zarr.open_group(session.store, mode="r+")
+        compressor = zarr.codecs.BloscCodec(cname="zstd", clevel=9, shuffle="bitshuffle")
         for name in VARIABLES:
             attrs = {"units": UNITS[name], "long_name": name.replace("_", " ")}
             if name in NOTES:
                 attrs["note"] = NOTES[name]
-            data[name] = (
-                ("time", "station"),
-                da.full(shape, np.nan, dtype="float32", chunks=chunks),
-                attrs,
+            group.create_array(
+                name,
+                shape=shape,
+                chunks=chunks,
+                dtype="float32",
+                fill_value=float("nan"),
+                dimension_names=("time", "station"),
+                compressors=compressor,
+                attributes=attrs,
             )
-        data["block_done"] = (
-            ("year", "station_block"),
-            da.zeros((len(years), self.n_blocks()), dtype="uint8", chunks=(len(years), 1)),
-            {"long_name": "1 once the (year, station block) has been written and committed"},
+        group.create_array(
+            "block_done",
+            shape=(len(years), self.n_blocks()),
+            chunks=(len(years), 1),
+            dtype="uint8",
+            fill_value=0,
+            dimension_names=("year", "station_block"),
+            attributes={"long_name": "1 once the (year, station block) is written and committed"},
         )
-        ds = xr.Dataset(data, coords=coords, attrs=ATTRS)
-        encoding = build_encoding(ds, append_dim="time")
-        encoding.pop("block_done", None)
-        ds.to_zarr(session.store, mode="w", compute=False, consolidated=False, encoding=encoding)
         session.commit(
             f"Create the hourly time axis {times[0]} to {times[-1]} and the station roster"
         )
