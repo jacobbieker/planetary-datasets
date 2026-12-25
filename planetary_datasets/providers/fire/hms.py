@@ -19,6 +19,12 @@ since 2003 (fire points) and 2005 (smoke). The daily files are final once publis
   light, medium, heavy (the 5, 16 and 27 ug/m3 classes); ``src_satellite`` the imagery's
   source; ``kind`` extent, ``method`` satellite imagery.
 
+Time order: days are written newest first, in blocks of ``BATCH_DAYS``, so ``time`` rises
+within a block but the stores as a whole are not in time order (blockwise descending).
+This is accepted: the stores have no coordinate on their append dimension (``detection``
+and ``perimeter``; ``time`` is a variable), so ``sort_append_axis`` does not apply.
+Readers should select on ``time`` and sort what they read.
+
 Licence: NOAA OSPO data, a US Government work with no use restrictions (NOAA Open Data
 Dissemination; https://www.ospo.noaa.gov/products/land/hms.html).
 
