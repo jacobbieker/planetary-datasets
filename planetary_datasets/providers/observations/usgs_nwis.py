@@ -51,7 +51,7 @@ from loguru import logger
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
 from planetary_datasets.common.download import read_bytes
-from planetary_datasets.common.store import STORE_READ_ERRORS
+from planetary_datasets.common.store import STORE_READ_ERRORS, StoreReadError, holds_data
 from planetary_datasets.providers.observations._points import naive_utc
 
 SERVICE = "https://nwis.waterservices.usgs.gov/nwis"
@@ -370,14 +370,27 @@ def to_dataset(
 
 
 def _stored(repo: icechunk.Repository) -> Tuple[np.ndarray, int]:
-    """The store's ``station_id`` and its length on ``observation``; empty if not created."""
+    """The store's ``station_id`` and its length on ``observation``; empty if no rows yet.
+
+    Raises:
+        StoreReadError: The store holds committed data but could not be read; reporting
+            it as empty would restart ``station_index`` at 0 and corrupt the archive.
+    """
     try:
         node = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError, KeyError):
+        if "station_id" not in node:
+            return np.array([], dtype=object), 0
+        return (
+            np.asarray(node["station_id"][:]).astype(str).astype(object),
+            int(node["time"].shape[0]),
+        )
+    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError, KeyError) as exc:
+        if holds_data(repo):
+            raise StoreReadError(
+                f"usgs_nwis: store holds committed data but could not be read "
+                f"({type(exc).__name__}: {exc}). Refusing to report it as empty."
+            ) from exc
         return np.array([], dtype=object), 0
-    if "station_id" not in node:
-        return np.array([], dtype=object), 0
-    return np.asarray(node["station_id"][:]).astype(str).astype(object), int(node["time"].shape[0])
 
 
 class _NWISProvider(BaseProvider):
@@ -428,30 +441,29 @@ class _NWISProvider(BaseProvider):
             return []
         return [data_url(s, self.daily, start, end) for s in self.states]
 
-    def _one(self, url: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    def _one(self, url: str) -> Tuple[pd.DataFrame, pd.DataFrame, bool]:
         state = url.split("stateCd=")[1].split("&")[0]
         raw = self._get(url)
-        self._answered += raw is not None
+        answered = raw is not None
         rows = parse_values(raw, self.daily)
         sites = pd.DataFrame()
         if not rows.empty:
             sites = parse_sites(self._get(site_url(state, self.daily)))
         logger.info(f"{self.name}: {state} {len(rows)} row(s)")
-        return rows, sites
+        return rows, sites, answered
 
     def process(self, input_files: List[str], it: pd.Timestamp, temp_dir=None, **kwargs):
         """Every state's rows and sites, as one dataset."""
-        self._answered = 0
         with ThreadPoolExecutor(self.workers) as pool:
             results = list(pool.map(self._one, input_files))
-        if not self._answered:
+        if not any(answered for _, _, answered in results):
             # 404 is the service's "no data for this state"; nothing at all is a refusal,
             # which must not be ledgered as an empty partition.
             raise RuntimeError(f"{self.name}: no state answered for {self.label(it)}")
-        rows = _concat([r for r, _ in results if not r.empty] or [_empty_rows()])
+        rows = _concat([r for r, _, _ in results if not r.empty] or [_empty_rows()])
         start, end = self.bounds(it)
         rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
-        sites = pd.concat([s for _, s in results if not s.empty] or [parse_sites(None)])
+        sites = pd.concat([s for _, s, _ in results if not s.empty] or [parse_sites(None)])
         rows = rows.drop_duplicates(["station_id", "time"], keep="first")
         return pack(rows.reset_index(drop=True), sites, self.label(it))
 
@@ -472,10 +484,8 @@ class _NWISProvider(BaseProvider):
         if partition in multidim.ledger(repo):
             return False
         if rows.empty:
-            if multidim.ledger(repo):
-                multidim.mark_written(repo, partition, label=self.name)
+            multidim.mark_written(repo, partition, label=self.name)
             return False
-        stored_ids, start = _stored(repo)
         attrs = {
             "title": self.title,
             "source": SERVICE,
@@ -484,8 +494,20 @@ class _NWISProvider(BaseProvider):
             "attribution": ATTRIBUTION,
             "history": "RDB from NWIS Water Services; discharge in ft3 s-1, gage height in ft",
         }
-        ds = to_dataset(rows, sites, stored_ids, start, attrs)
-        return multidim.append_partition(repo, ds, partition, label=self.name)
+        # The station ids and the row offset are read afresh on every attempt: a commit
+        # that conflicts is written again from the new tip, and the dataset built against
+        # the old one would point its rows at the wrong stations.
+        for attempt in range(1, multidim.COMMIT_ATTEMPTS + 1):
+            stored_ids, start = _stored(repo)
+            ds = to_dataset(rows, sites, stored_ids, start, attrs)
+            try:
+                return multidim._append_once(repo, ds, partition, set(), self.name)
+            except (icechunk.ConflictError, icechunk.RebaseFailedError) as exc:
+                if attempt == multidim.COMMIT_ATTEMPTS:
+                    raise
+                logger.warning(f"{self.name}: commit conflicted ({exc}); writing it again")
+                time.sleep(attempt)
+        raise AssertionError("unreachable")
 
 
 class USGSInstantaneousProvider(_NWISProvider):

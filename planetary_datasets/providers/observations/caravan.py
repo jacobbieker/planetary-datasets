@@ -26,6 +26,7 @@ Government Licence v3.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import pathlib
 import tarfile
@@ -35,6 +36,7 @@ import icechunk
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr
 from loguru import logger
 
 from planetary_datasets.common import multidim
@@ -212,6 +214,12 @@ def ingest_caravan(
     """
     wanted = list(subsets) if subsets is not None else list(SUBSETS)
     attributes = read_attributes(archive)
+    unknown = [s for s in wanted if s not in SUBSETS]
+    if unknown:
+        raise ValueError(f"caravan: unknown subset(s) {unknown}")
+    lacking = [s for s in wanted if s not in attributes] if subsets is not None else []
+    if lacking:
+        raise ValueError(f"caravan: no attribute tables in the archive for {lacking}")
     axis = time_axis()
     written = 0
     pending: Dict[str, Tuple[List[str], List[xr.Dataset]]] = {s: ([], []) for s in wanted}
@@ -249,15 +257,71 @@ def ingest_caravan(
             flush(subset)
     for subset in wanted:
         flush(subset)
+    write_store_attrs(repo)
     logger.info(f"caravan: wrote {written} batch(es)")
     return written
 
 
-def download_archive(dest: str | pathlib.Path, url: str = ARCHIVE_URL) -> pathlib.Path:
-    """Download the archive to ``dest``, resuming a partial file.
+def write_store_attrs(repo: icechunk.Repository) -> bool:
+    """Put :data:`STORE_ATTRS` on the store's root group; False if they are already there."""
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    if all(root.attrs.get(key) == value for key, value in STORE_ATTRS.items()):
+        return False
+    root.attrs.update(STORE_ATTRS)
+    session.commit("caravan: store attributes", rebase_with=icechunk.ConflictDetector())
+    return True
+
+
+def expected_archive() -> Tuple[int, str]:
+    """The release's size in bytes and md5 of :data:`ARCHIVE_NAME`, from the Zenodo record."""
+    import requests
+
+    response = requests.get(
+        f"https://zenodo.org/api/records/{ZENODO_RECORD}",
+        headers={"User-Agent": "planetary-datasets (caravan)"},
+        timeout=60,
+    )
+    response.raise_for_status()
+    for entry in response.json()["files"]:
+        if entry["key"] == ARCHIVE_NAME:
+            algorithm, _, digest = entry["checksum"].partition(":")
+            if algorithm != "md5":
+                raise RuntimeError(f"caravan: unexpected checksum type {algorithm!r}")
+            return int(entry["size"]), digest
+    raise RuntimeError(f"caravan: {ARCHIVE_NAME} is not in Zenodo record {ZENODO_RECORD}")
+
+
+def verify_archive(path: str | pathlib.Path, size: int, md5: str) -> None:
+    """Check a file's size and md5.
 
     Raises:
-        RuntimeError: The server does not honour the resume request.
+        RuntimeError: The size or the md5 differs, so the download is damaged.
+    """
+    path = pathlib.Path(path)
+    if path.stat().st_size != size:
+        raise RuntimeError(f"caravan: {path.name} is {path.stat().st_size} bytes, expected {size}")
+    digest = hashlib.md5()  # noqa: S324 - Zenodo publishes md5; this is an integrity check
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 24), b""):
+            digest.update(block)
+    if digest.hexdigest() != md5:
+        raise RuntimeError(f"caravan: {path.name} md5 {digest.hexdigest()}, expected {md5}")
+
+
+def download_archive(
+    dest: str | pathlib.Path, url: str = ARCHIVE_URL, verify: bool = True
+) -> pathlib.Path:
+    """Download the archive to ``dest``, resuming a partial file, then verify it.
+
+    Args:
+        dest: Where to write the archive.
+        url: The archive's address.
+        verify: Check the finished file's size and md5 against the Zenodo record.
+
+    Raises:
+        RuntimeError: The server does not honour the resume request, or the finished
+            file's size or md5 is not the record's.
     """
     import requests
 
@@ -269,6 +333,8 @@ def download_archive(dest: str | pathlib.Path, url: str = ARCHIVE_URL) -> pathli
         headers["Range"] = f"bytes={have}-"
     with requests.get(url, headers=headers, stream=True, timeout=120) as response:
         if response.status_code == 416:
+            if verify:
+                verify_archive(dest, *expected_archive())
             return dest
         response.raise_for_status()
         if have and response.status_code != 206:
@@ -276,6 +342,8 @@ def download_archive(dest: str | pathlib.Path, url: str = ARCHIVE_URL) -> pathli
         with open(dest, "ab" if have else "wb") as handle:
             for block in response.iter_content(1 << 20):
                 handle.write(block)
+    if verify:
+        verify_archive(dest, *expected_archive())
     return dest
 
 
@@ -285,6 +353,9 @@ __all__ = [
     "STORE_PREFIX",
     "SUBSETS",
     "download_archive",
+    "expected_archive",
     "ingest_caravan",
     "read_attributes",
+    "verify_archive",
+    "write_store_attrs",
 ]

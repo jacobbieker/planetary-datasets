@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from planetary_datasets.common import multidim
+from planetary_datasets.common.store import StoreReadError
 from planetary_datasets.providers.observations import usgs_nwis as nwis
 from planetary_datasets.providers.observations.usgs_nwis import (
     USGSDailyProvider,
@@ -155,3 +156,30 @@ def test_no_state_answering_is_an_error(local_config, api):
     provider = USGSInstantaneousProvider(config=local_config, states=["ak"])
     with pytest.raises(RuntimeError, match="no state answered"):
         provider.run_partition(pd.Timestamp("2024-02-01"))
+
+
+def test_an_unreadable_populated_store_is_not_reported_empty(local_config, api, monkeypatch):
+    provider = USGSInstantaneousProvider(config=local_config, states=["md"])
+    assert provider.run_partition(pd.Timestamp("2024-02-01")) is True
+    repo = provider.get_icechunk_repo()
+
+    def broken(*args, **kwargs):
+        raise KeyError("unreadable")
+
+    monkeypatch.setattr(nwis.zarr, "open_group", broken)
+    with pytest.raises(StoreReadError):
+        nwis._stored(repo)
+
+
+def test_a_fresh_store_has_no_stations_yet(local_config):
+    ids, start = nwis._stored(USGSInstantaneousProvider(config=local_config).get_icechunk_repo())
+    assert len(ids) == 0 and start == 0
+
+
+def test_an_empty_partition_is_ledgered_on_a_fresh_store(local_config, monkeypatch):
+    monkeypatch.setattr(nwis, "read_bytes", lambda url, **kw: b"# nothing\n")
+    monkeypatch.setattr(nwis._NWISProvider, "request_interval", 0.0)
+    provider = USGSDailyProvider(config=local_config, states=["md"])
+    assert provider.run_partition(pd.Timestamp("2024-01-01")) is False
+    assert multidim.ledger(provider.get_icechunk_repo()) == {"2024"}
+    assert provider.missing_timesteps([pd.Timestamp("2024-06-01")]) == []

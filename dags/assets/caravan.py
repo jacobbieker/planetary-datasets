@@ -17,9 +17,9 @@ from planetary_datasets.providers.observations import caravan
 @dg.asset(
     name="caravan",
     description=(
-        "Caravan v1.6 (CC BY 4.0): daily ERA5-Land forcing, observed streamflow and "
-        "attributes of ~16,000 catchments from seven CAMELS-type datasets, a group per "
-        "dataset in bkr/obs/caravan.icechunk."
+        "Caravan v1.6 (CC BY 4.0; the LamaH-CE group is CC BY-SA 4.0, share-alike): daily "
+        "ERA5-Land forcing, observed streamflow and attributes of ~16,000 catchments from "
+        "seven CAMELS-type datasets, a group per dataset in bkr/obs/caravan.icechunk."
     ),
     key_prefix=["observation"],
     compute_kind="python",

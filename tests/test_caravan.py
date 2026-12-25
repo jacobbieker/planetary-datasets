@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import zarr
 
 from planetary_datasets.common import multidim
 from planetary_datasets.providers.observations import caravan
@@ -98,3 +99,28 @@ def test_subset_filter(archive, local_config):
     repo = local_config.icechunk_repo("bkr/obs/caravan_test2.icechunk")
     assert caravan.ingest_caravan(archive, repo, subsets=["lamah"]) == 1
     assert multidim.ledger(repo, "camels") == set()
+
+
+def test_store_root_carries_the_licence_and_attribution(archive, local_config):
+    repo = local_config.icechunk_repo("bkr/obs/caravan_test3.icechunk")
+    caravan.ingest_caravan(archive, repo, batch=2)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root.attrs["license"] == caravan.STORE_ATTRS["license"]
+    assert "Kratzert" in root.attrs["attribution"]
+    assert caravan.write_store_attrs(repo) is False
+
+
+def test_a_subset_without_attribute_tables_is_an_error(archive, local_config):
+    repo = local_config.icechunk_repo("bkr/obs/caravan_test4.icechunk")
+    with pytest.raises(ValueError, match="no attribute tables"):
+        caravan.ingest_caravan(archive, repo, subsets=["hysets"])
+
+
+def test_a_damaged_download_is_refused(tmp_path):
+    path = tmp_path / "a.tar.gz"
+    path.write_bytes(b"abc")
+    caravan.verify_archive(path, 3, "900150983cd24fb0d6963f7d28e17f72")
+    with pytest.raises(RuntimeError, match="expected 4"):
+        caravan.verify_archive(path, 4, "900150983cd24fb0d6963f7d28e17f72")
+    with pytest.raises(RuntimeError, match="md5"):
+        caravan.verify_archive(path, 3, "0" * 32)

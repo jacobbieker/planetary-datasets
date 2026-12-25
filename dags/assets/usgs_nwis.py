@@ -2,7 +2,9 @@
 
 ``usgs_nwis_iv`` writes a UTC month and ``usgs_nwis_dv`` a calendar year into
 ``bkr/obs/usgs_nwis_iv.icechunk`` and ``bkr/obs/usgs_nwis_dv.icechunk``; see
-:mod:`planetary_datasets.providers.observations.usgs_nwis`.
+:mod:`planetary_datasets.providers.observations.usgs_nwis`. Each store has its own
+concurrency key, so one writer per store; ``concurrency.pools.default_limit`` in
+``dags/dagster.yaml`` is 1, which is the limit that applies to both keys.
 """
 
 # NOTE: no ``from __future__ import annotations`` here: Dagster compares the *string* of
@@ -47,7 +49,7 @@ def _run(context, provider) -> dg.Output[bool]:
     key_prefix=["observation"],
     compute_kind="python",
     partitions_def=MONTHLY_IV,
-    op_tags={"dagster/concurrency_key": "usgs_nwis"},
+    op_tags={"dagster/concurrency_key": "usgs_nwis_iv"},
     metadata={
         "source": dg.MetadataValue.text(usgs_nwis.SERVICE),
         "format": dg.MetadataValue.text("icechunk"),
@@ -68,7 +70,7 @@ def usgs_nwis_iv(context: dg.AssetExecutionContext) -> dg.Output[bool]:
     key_prefix=["observation"],
     compute_kind="python",
     partitions_def=YEARLY_DV,
-    op_tags={"dagster/concurrency_key": "usgs_nwis"},
+    op_tags={"dagster/concurrency_key": "usgs_nwis_dv"},
     metadata={
         "source": dg.MetadataValue.text(usgs_nwis.SERVICE),
         "format": dg.MetadataValue.text("icechunk"),
