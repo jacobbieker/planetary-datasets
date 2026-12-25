@@ -54,3 +54,38 @@ def test_static_reaches_refuses_a_source_without_reach_fields():
 def test_store_location_is_the_hydrology_prefix():
     """The store lives under bkr/obs/hydrology and ends in .icechunk."""
     assert n.NwmRouteLinkProvider.store_prefix == "bkr/obs/hydrology/nwm_routelink.icechunk"
+
+
+def test_routelink_dataset_is_tagged_with_its_origin(tmp_path):
+    """The copy carries the NCO release, URL, checksum and size, and the values untouched."""
+    path = tmp_path / "RouteLink_CONUS.nc"
+    xr.Dataset(
+        {
+            "link": ("feature_id", np.arange(4, dtype="int32")),
+            "Length": ("feature_id", np.ones(4, "f4")),
+        }
+    ).to_netcdf(path)
+    ds = n.routelink_dataset(path, n.ROUTELINK_URL, "ab" * 32, 123)
+    assert ds.attrs["nwm_release"] == "nwm.v3.1.7"
+    assert ds.attrs["source_sha256"] == "ab" * 32
+    assert ds.attrs["source_size_bytes"] == 123
+    np.testing.assert_array_equal(ds["link"].values, np.arange(4))
+
+
+def test_routelink_group_is_written_beside_existing_root(tmp_path):
+    """Writing the group leaves the root's arrays alone."""
+    import icechunk
+
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "r")))
+    session = repo.writable_session("main")
+    xr.Dataset({"x": ("feature_id", np.arange(3))}).to_zarr(session.store, consolidated=False)
+    session.commit("root")
+    assert not n.NwmRouteLinkProvider.has_routelink(repo)
+    session = repo.writable_session("main")
+    xr.Dataset({"Length": ("feature_id", np.ones(3, "f4"))}).to_zarr(
+        session.store, group=n.ROUTELINK_GROUP, mode="w-", consolidated=False
+    )
+    session.commit("routelink")
+    assert n.NwmRouteLinkProvider.has_routelink(repo)
+    root = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert list(root.data_vars) == ["x"]
