@@ -44,20 +44,19 @@ def test_granule_day_is_the_name_day():
     assert mcd43.granule_day(ENTRY) == np.datetime64("2010-06-09", "ns")
 
 
-def test_list_granules_asks_for_the_window_start(local_config, monkeypatch):
-    """CMR dates a granule 8 days before its name; only the named one is kept."""
+def test_list_granules_keeps_the_named_one(local_config, monkeypatch):
+    """CMR lists the window's neighbours too; only the granule named for the day is kept."""
     asked = []
     other = {"title": "MCD43C3.A2010161.061.2021162212832", "links": []}
-    base = mcd43.EarthdataVirtualProvider
 
-    def fake(self, day):
-        asked.append(day)
+    def fake(short_name, version, start, end, *args):
+        asked.append((start, end))
         return [ENTRY, other]
 
-    monkeypatch.setattr(base, "list_granules", fake)
+    monkeypatch.setattr(mcd43, "granules", fake)
     p = mcd43.Mcd43c3Provider(config=local_config)
     assert p.list_granules(pd.Timestamp("2010-06-09")) == [ENTRY]
-    assert asked == [pd.Timestamp("2010-06-01")]
+    assert asked == [(pd.Timestamp("2010-06-01"), pd.Timestamp("2010-06-10"))]
 
 
 def test_open_granule_references_decode_attrs(local_config, tmp_path):

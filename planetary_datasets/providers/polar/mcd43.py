@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from planetary_datasets.common.earthdata import granules
 from planetary_datasets.providers.virtualized.earthdata_virtual import EarthdataVirtualProvider
 
 BANDS = [f"Band{i}" for i in range(1, 8)] + ["vis", "nir", "shortwave"]
@@ -88,10 +89,18 @@ class Mcd43c3Provider(EarthdataVirtualProvider):
     start = "2000-02-16"
     attrs = ATTRS
     manifest_time_split = 366
+    allow_older = True
 
     def list_granules(self, day: pd.Timestamp) -> list[dict[str, Any]]:
-        """The granule named for ``day``, which CMR dates 8 days earlier (a 16-day window)."""
-        entries = super().list_granules(day - pd.Timedelta(8, "D"))
+        """The granule named for ``day``.
+
+        CMR dates a granule from its window's start, 8 days before its name for the
+        reprocessed record but the name day itself for recent ones, so the days either
+        side are listed and the named one kept.
+        """
+        entries = granules(
+            self.short_name, self.version, day - pd.Timedelta(8, "D"), day + pd.Timedelta(1, "D")
+        )
         return [e for e in entries if granule_day(e) == np.datetime64(day, "ns")]
 
     def open_granule(self, path: pathlib.Path, entry: dict[str, Any]) -> xr.Dataset:
