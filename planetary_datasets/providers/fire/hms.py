@@ -41,6 +41,7 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 import requests
+import shapely
 from loguru import logger
 
 from planetary_datasets.config import get_config
