@@ -166,6 +166,12 @@ def test_days_go_recent_first_then_oldest_first():
     assert ordered[4:] == sorted(ordered[4:])
 
 
+def test_newest_first_orders_every_day_newest_first():
+    days = [DAY - dt.timedelta(days=n) for n in range(12)]
+    ordered = g.order_days(days, DAY, recent=36500)
+    assert ordered == sorted(days, reverse=True)
+
+
 def test_a_day_is_referenced_once_and_reads_back_bit_for_bit(archive, local_config):
     start = dt.datetime.combine(DAY, dt.time())
     paths = [
@@ -534,6 +540,19 @@ def test_a_file_without_a_scalar_time_is_left_out_not_the_whole_day(archive, loc
     now = dt.datetime.combine(DAY + dt.timedelta(days=2), dt.time())
     assert g.run_product(product, local_config, now=now) == 2
     assert g.known_unreadable(product) == set(), "an intact file is not ledgered"
+
+
+def test_cloud_optical_depth_and_particle_size_get_their_own_stores():
+    listing = ["ABI-L2-CODF", "ABI-L2-CODC", "ABI-L2-CPSF", "ABI-L2-CPSC", "ABI-L2-CPSM"]
+    products = g.products_from_listing(18, listing)
+    assert {p.store_prefix for p in products} == {
+        f"bkr/geo/virtualized/goes18_l2/{code}_{sector}.icechunk"
+        for code in ("cod", "cps")
+        for sector in ("f", "c")
+    }
+    cps = g.Product(18, "CPS", "C")
+    assert cps.source_prefix == "ABI-L2-CPSC" and cps.files_per_day == 288
+    assert cps.wants("ABI-L2-CPSC/2026/300/12/OR_ABI-L2-CPSC-M6_G18_s20263001201172_e.nc")
 
 
 def test_mesoscale_sectors_are_split_by_sector_and_year():
