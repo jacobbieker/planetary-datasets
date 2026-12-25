@@ -107,7 +107,10 @@ class MetopIasiProvider(EumdacProvider):
         )
         times = np.asarray(ds["datetime"].values)
         ds = ds.drop_vars(["datetime", "orbit_index"], errors="ignore")
-        return ds.assign_coords(time=times)
+        ds = ds.assign_coords(time=times)
+        # A sounding with no time is unusable and, stored, becomes the int64 minimum
+        # (NaT), which a reader that ignores the units decodes as 1677.
+        return ds.isel(time=np.flatnonzero(~pd.isna(times)))
 
     def process(
         self,
