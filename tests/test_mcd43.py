@@ -1,13 +1,13 @@
-"""MCD43C3 albedo: a synthetic HDF4 file, no network."""
+"""MCD43C3 albedo references: a synthetic HDF4 file, no network."""
 
 from __future__ import annotations
 
 import pathlib
+import shutil
 
 import numpy as np
 import pandas as pd
 import pytest
-import xarray as xr
 
 from planetary_datasets.providers.polar import mcd43
 
@@ -15,10 +15,15 @@ pytest.importorskip("pyhdf")
 from pyhdf.SD import SD, SDC  # noqa: E402
 
 ROWS, COLS = 6, 8
+URL = (
+    "https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/MCD43C3.061/"
+    "MCD43C3.A2010160.061.2021162163724/MCD43C3.A2010160.061.2021162163724.hdf"
+)
+ENTRY = {"title": "MCD43C3.A2010160.061.2021162163724", "links": [{"href": URL}]}
 
 
 def write_file(path: pathlib.Path) -> None:
-    """A small grid with every field the reader takes; one albedo cell is fill."""
+    """A small deflate-compressed grid with every field the provider takes."""
     sd = SD(str(path), SDC.WRITE | SDC.CREATE)
     for name in mcd43.ALBEDO + list(mcd43.OTHER):
         small = (
@@ -27,45 +32,61 @@ def write_file(path: pathlib.Path) -> None:
             or name == "BRDF_Albedo_Uncertainty"
         )
         kind, dtype = (SDC.INT16, "int16") if small else (SDC.UINT8, "uint8")
-        values = np.full((ROWS, COLS), 250, dtype)
-        if small:
-            values[0, 0] = 32767
-        sds = sd.create(name, kind, values.shape)
-        sds[:] = values
+        sds = sd.create(name, kind, (ROWS, COLS))
+        sds.setcompress(SDC.COMP_DEFLATE, 6)
+        sds[:] = np.full((ROWS, COLS), 250, dtype)
         sds.endaccess()
     sd.end()
 
 
-def test_read_day_packs_and_decodes(tmp_path):
-    """Albedos decode to 0.25 with NaN fill; the grid is the 0.05 degree CMG."""
-    write_file(tmp_path / "f.hdf")
-    ds = mcd43.read_day(tmp_path / "f.hdf", np.datetime64("2010-06-09"))
-    assert ds.Albedo_BSA_vis.dtype == np.int16 and ds.Albedo_Quality.dtype == np.uint8
-    assert float(ds.latitude[0]) == pytest.approx(89.975) and float(
-        ds.longitude[0]
-    ) == pytest.approx(-179.975)
-    assert ds.time.values[0] == np.datetime64("2010-06-09")
+def test_granule_day_is_the_name_day():
+    """The partition day is the granule's name (the centre of its 16-day window)."""
+    assert mcd43.granule_day(ENTRY) == np.datetime64("2010-06-09", "ns")
 
 
-def test_provider_round_trip(local_config, tmp_path, monkeypatch):
-    """A day is written, decodes through xarray, and is not written twice."""
-    write_file(tmp_path / "f.hdf")
-    monkeypatch.setattr(mcd43, "granules", lambda *a, **k: [{"links": []}])
-    monkeypatch.setattr(mcd43, "data_link", lambda e: "u")
-    monkeypatch.setattr(mcd43, "download_file", lambda u, d, c=None: tmp_path / "f.hdf")
+def test_list_granules_asks_for_the_window_start(local_config, monkeypatch):
+    """CMR dates a granule 8 days before its name; only the named one is kept."""
+    asked = []
+    other = {"title": "MCD43C3.A2010161.061.2021162212832", "links": []}
+    base = mcd43.EarthdataVirtualProvider
+
+    def fake(self, day):
+        asked.append(day)
+        return [ENTRY, other]
+
+    monkeypatch.setattr(base, "list_granules", fake)
     p = mcd43.Mcd43c3Provider(config=local_config)
-    monkeypatch.setattr(
-        mcd43.Mcd43c3Provider,
-        "process",
-        lambda self, files, it, temp_dir=None: mcd43.read_day(
-            pathlib.Path(files[0]), np.datetime64("2010-06-09")
-        ).assign_attrs(mcd43.ATTRS),
-    )
+    assert p.list_granules(pd.Timestamp("2010-06-09")) == [ENTRY]
+    assert asked == [pd.Timestamp("2010-06-01")]
+
+
+def test_open_granule_references_decode_attrs(local_config, tmp_path):
+    """A time step on latitude x longitude: albedos scaled with fill, flags as published."""
+    write_file(tmp_path / "f.hdf")
+    p = mcd43.Mcd43c3Provider(config=local_config)
+    ds = p.open_granule(tmp_path / "f.hdf", ENTRY)
+    assert ds.Albedo_BSA_vis.dims == ("time", "latitude", "longitude")
+    assert ds.Albedo_BSA_vis.shape == (1, ROWS, COLS)
+    assert ds.Albedo_BSA_vis.attrs["scale_factor"] == 0.001
+    assert ds.Albedo_BSA_vis.attrs["_FillValue"] == 32767
+    assert "scale_factor" not in ds.Albedo_Quality.attrs
+    assert ds.time.values[0] == np.datetime64("2010-06-09")
+    assert float(ds.latitude[0]) == pytest.approx(89.975)
+    assert float(ds.longitude[0]) == pytest.approx(-179.975)
+
+
+def test_provider_writes_references(local_config, tmp_path, monkeypatch):
+    """A day is written as chunk references to LP DAAC's bucket and not written twice."""
+    write_file(tmp_path / "f.hdf")
+
+    def fetcher(url: str, directory: pathlib.Path) -> pathlib.Path:
+        dest = directory / url.rsplit("/", 1)[1]
+        shutil.copy(tmp_path / "f.hdf", dest)
+        return dest
+
+    p = mcd43.Mcd43c3Provider(config=local_config, fetcher=fetcher)
+    monkeypatch.setattr(p, "list_granules", lambda day: [ENTRY])
     day = pd.Timestamp("2010-06-09")
     assert p.run_partition(day)
     assert not p.run_partition(day)
-    ds = xr.open_zarr(p.get_icechunk_repo().readonly_session("main").store, consolidated=False)
-    assert ds.Albedo_WSA_Band3.shape == (1, ROWS, COLS)
-    assert np.isnan(ds.Albedo_WSA_Band3.values[0, 0, 0])
-    assert ds.Albedo_WSA_Band3.values[0, 1, 1] == pytest.approx(0.25)
-    assert ds.attrs["doi"] == "10.5067/MODIS/MCD43C3.061"
+    assert list(p.stored_times()) == [np.datetime64("2010-06-09", "ns")]

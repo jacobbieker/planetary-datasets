@@ -51,6 +51,7 @@ HTTPS_HOSTS = {
     "asdc-prod-protected": "https://data.asdc.earthdata.nasa.gov",
     "gesdisc-cumulus-prod-protected": "https://data.gesdisc.earthdata.nasa.gov",
     "lp-prod-protected": "https://data.lpdaac.earthdatacloud.nasa.gov",
+    "lp-prod-protected": "https://data.lpdaac.earthdatacloud.nasa.gov",
 }
 #: Granules read into the store per commit.
 BATCH = 8
