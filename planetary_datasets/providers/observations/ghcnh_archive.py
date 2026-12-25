@@ -32,7 +32,7 @@ from __future__ import annotations
 import io
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -292,6 +292,11 @@ def read_station_year(station_id: str, year: int) -> pd.DataFrame | None:
     return frame
 
 
+def _read_one(args: tuple[str, int]) -> pd.DataFrame | None:
+    """Process-pool entry point for :func:`read_station_year`."""
+    return read_station_year(*args)
+
+
 class GHCNHourlyArchiveProvider(BaseProvider):
     """GHCNh hourly station observations, one partition per year, written by region.
 
@@ -311,6 +316,7 @@ class GHCNHourlyArchiveProvider(BaseProvider):
         first_year: int = FIRST_YEAR,
         last_year: int | None = None,
         blocks=None,
+        processes: int = 0,
     ):
         """Build the provider.
 
@@ -320,10 +326,13 @@ class GHCNHourlyArchiveProvider(BaseProvider):
             last_year: Last year on the time axis (only used when creating; default this
                 year).
             blocks: Only run these station blocks (pilots); default all.
+            processes: Download and parse in this many worker processes (the parsing is
+                CPU bound); 0 uses threads.
         """
         super().__init__(config=config)
         self.first_year = first_year
         self.last_year = last_year or pd.Timestamp.now("UTC").year
+        self.processes = processes
         self.blocks = None if blocks is None else sorted(blocks)
         self._roster: pd.DataFrame | None = None
         self._listing: dict[int, set[str]] = {}
@@ -447,8 +456,7 @@ class GHCNHourlyArchiveProvider(BaseProvider):
             for name in VARIABLES
         }
 
-        def one(station_id: str) -> None:
-            frame = read_station_year(station_id, year)
+        def place(station_id: str, frame: pd.DataFrame | None) -> None:
             if frame is None:
                 raise FileNotFoundError(f"{station_id} {year}: listed but not downloadable")
             if frame.empty:
@@ -460,8 +468,14 @@ class GHCNHourlyArchiveProvider(BaseProvider):
             for name in VARIABLES:
                 arrays[name][rows[keep], column] = frame[name].to_numpy()[keep]
 
-        with ThreadPoolExecutor(self.max_workers) as pool:
-            list(pool.map(one, input_files))
+        if self.processes:
+            with ProcessPoolExecutor(self.processes) as pool:
+                frames = pool.map(_read_one, [(s, year) for s in input_files], chunksize=2)
+                for station_id, frame in zip(input_files, frames):
+                    place(station_id, frame)
+        else:
+            with ThreadPoolExecutor(self.max_workers) as pool:
+                list(pool.map(lambda s: place(s, read_station_year(s, year)), input_files))
         return xr.Dataset(
             {name: (("time", "station"), arrays[name]) for name in VARIABLES},
             coords={"time": times, "station": np.array(stations, dtype=object)},
