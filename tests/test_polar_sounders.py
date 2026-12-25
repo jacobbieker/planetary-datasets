@@ -591,6 +591,17 @@ def test_iasi_reads_soundings_without_inventing_rows(iasi, fake_harp):
     assert (ds["time"].values == np.sort(ds["time"].values)).all()
 
 
+def test_iasi_drops_soundings_without_a_time(iasi, monkeypatch):
+    product = iasi_product(4)
+    product["datetime"].values[1] = np.datetime64("NaT")
+    monkeypatch.setattr(
+        "planetary_datasets.providers.polar.metop_iasi.harp_to_dataset", lambda _: product
+    )
+    ds = iasi.process_granule("IASI_xxx_1C_M01_2025.nat")
+    assert ds.sizes["time"] == 3
+    assert not np.isnat(ds["time"].values).any()
+
+
 def test_iasi_process_restricts_to_the_window_and_chunks(iasi, fake_harp, monkeypatch):
     iasi.chunk_soundings = 2
     monkeypatch.setattr(iasi, "iter_natives", lambda *a, **k: iter(["one.nat"]))
