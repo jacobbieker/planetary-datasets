@@ -85,6 +85,24 @@ def smoke_url(day: dt.date) -> str:
     return f"{BASE}/Smoke_Polygons/Shapefile/{day:%Y/%m}/hms_smoke{day:%Y%m%d}.zip"
 
 
+def _yearday_clock(yearday: pd.Series, clock: pd.Series) -> pd.Series:
+    """``YYYYDDD`` and ``HHMM`` as timestamps.
+
+    Some older files run the clock to 2400 (the end of the day, 00:00 of the next one), which
+    a ``%H%M`` parse refuses, so the date and the minutes are added instead.
+    """
+    hhmm = pd.to_numeric(clock.str.strip(), errors="raise").astype("int64")
+    return pd.to_datetime(yearday.str.strip(), format="%Y%j") + pd.to_timedelta(
+        (hhmm // 100) * 60 + hhmm % 100, unit="min"
+    )
+
+
+def _stamp(column: pd.Series) -> pd.Series:
+    """``YYYYDDD HHMM`` strings (smoke ``Start`` and ``End``) as timestamps."""
+    parts = column.str.strip().str.split(r"\s+", n=1, expand=True)
+    return _yearday_clock(parts[0], parts[1])
+
+
 def parse_fire(body: bytes) -> pd.DataFrame:
     """Fire points as columns of :data:`schema.DETECTION_VARIABLES` (plus ``src_*``)."""
     raw = pd.read_csv(io.BytesIO(body), skipinitialspace=True, dtype=str)
@@ -99,8 +117,7 @@ def parse_fire(body: bytes) -> pd.DataFrame:
                 "platform": pd.Series([], dtype="int8"),
             }
         )
-    clock = raw["Time"].str.zfill(4)
-    when = pd.to_datetime(raw["YearDay"] + clock, format="%Y%j%H%M")
+    when = _yearday_clock(raw["YearDay"], raw["Time"])
     satellite = (
         raw["Satellite"].str.upper().str.replace("-", " ").str.replace(r"\s+", " ", regex=True)
     )
@@ -134,8 +151,8 @@ def parse_smoke(path: pathlib.Path, day: dt.date) -> tuple[pd.DataFrame, list]:
     gdf["geometry"] = shapely.make_valid(gdf.geometry.to_numpy())
     areal = gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
     gdf = gdf[areal & ~gdf.geometry.is_empty].reset_index(drop=True)
-    start = pd.to_datetime(gdf["Start"].str.strip(), format="%Y%j %H%M")
-    end = pd.to_datetime(gdf["End"].str.strip(), format="%Y%j %H%M")
+    start = _stamp(gdf["Start"])
+    end = _stamp(gdf["End"])
     density = gdf["Density"].str.strip().str.lower().map(DENSITY)
     if density.isna().any():
         raise ValueError(f"hms_smoke {day}: unknown density {sorted(set(gdf['Density']))}")
