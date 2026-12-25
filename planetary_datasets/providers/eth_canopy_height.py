@@ -6,7 +6,7 @@ degrees (36000 x 36000 px, EPSG:4326, uint8 metres, 255 = no data). The share is
 the share itself documents: HTTP Basic with the public share token as the user name and an
 empty password. Each tile is downloaded whole, copied into the store and deleted.
 
-Store ``bkr/landcover/eth_canopy_height_2020.icechunk``: ``canopy_height(lat, lon)`` uint8 on
+Store ``bkr/obs/landcover/eth_canopy_height_2020.icechunk``: ``canopy_height(lat, lon)`` uint8 on
 the global 1/12000 degree grid (same grid as the ESA WorldCover store), chunked 3000 x 3000.
 Unwritten chunks read as 255 (no data). ``tile_done(tile_lat, tile_lon)`` is the resume ledger:
 it is set in the same commit as the tile's pixels, so a tile is either complete or absent. Only
@@ -32,7 +32,7 @@ import numpy as np
 import xarray as xr
 from loguru import logger
 
-STORE_PREFIX = "bkr/landcover/eth_canopy_height_2020.icechunk"
+STORE_PREFIX = "bkr/obs/landcover/eth_canopy_height_2020.icechunk"
 SHARE_TOKEN = "cO8or7iOe5dT2Rt"  # public share token, used as the share's own Basic-auth user
 BASE_URL = "https://libdrive.ethz.ch/public.php/webdav/3deg_cogs/"
 USER_AGENT = "planetary-datasets (eth-canopy-height)"
