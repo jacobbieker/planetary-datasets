@@ -15,7 +15,7 @@ nwm_routelink_asset = make_provider_asset(
     # One static snapshot: a single day partition, whose date means nothing.
     partitions_def=dg.DailyPartitionsDefinition(start_date="2023-01-01", end_date="2023-01-02"),
     tags={SCHEDULE_TAG: "manual"},
-    description="NWM v3.0 CONUS reach geometry as references into the NOAA retrospective bucket",
+    description="NWM v3.0 CONUS reach refs plus the RouteLink_CONUS.nc copy (group routelink)",
     kinds={"icechunk", "s3"},
 )
 
