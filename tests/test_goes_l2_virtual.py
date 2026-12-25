@@ -168,7 +168,7 @@ def test_days_go_recent_first_then_oldest_first():
 
 def test_newest_first_orders_every_day_newest_first():
     days = [DAY - dt.timedelta(days=n) for n in range(12)]
-    ordered = g.order_days(days, DAY, recent=10**6)
+    ordered = g.order_days(days, DAY, recent=36500)
     assert ordered == sorted(days, reverse=True)
 
 

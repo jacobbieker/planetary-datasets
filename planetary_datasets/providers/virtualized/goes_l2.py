@@ -818,7 +818,7 @@ def run_product(
     days = [d for d in available_days(store, product) if d <= last]
     days = [d for d in days if (start is None or d >= start) and (end is None or d <= end)]
     done = written_days(product, config)
-    todo = [d for d in order_days(days, last, recent=10**6 if newest_first else RECENT_DAYS) if d.isoformat() not in done]
+    todo = [d for d in order_days(days, last, recent=36500 if newest_first else RECENT_DAYS) if d.isoformat() not in done]
     total = 0
     for day in todo:
         keys = day_files(store, product, day)
