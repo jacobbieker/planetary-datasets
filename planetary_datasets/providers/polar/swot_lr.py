@@ -94,7 +94,10 @@ def combine_passes(parts: Sequence[xr.Dataset]) -> xr.Dataset:
     Built one variable at a time, each pass's array released as it is joined, so the peak is
     about one day plus one variable rather than two copies of the day.
     """
+    first = parts[0]
     parts = [p for p in parts if p.sizes.get("time", 0)]
+    if not parts:
+        return first.isel(time=slice(0, 0)).assign_attrs(ATTRS)
     times = np.concatenate([p["time"].values for p in parts])
     if times.size < 2 or (times[1:] > times[:-1]).all():
         index = None
