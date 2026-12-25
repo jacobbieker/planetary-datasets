@@ -50,6 +50,8 @@ HTTPS_HOSTS = {
     "podaac-ops-cumulus-protected": "https://archive.podaac.earthdata.nasa.gov",
     "asdc-prod-protected": "https://data.asdc.earthdata.nasa.gov",
     "gesdisc-cumulus-prod-protected": "https://data.gesdisc.earthdata.nasa.gov",
+    "lp-prod-protected": "https://data.lpdaac.earthdatacloud.nasa.gov",
+    "lp-prod-protected": "https://data.lpdaac.earthdatacloud.nasa.gov",
 }
 #: Granules read into the store per commit.
 BATCH = 8
@@ -120,6 +122,9 @@ class EarthdataVirtualProvider(BaseProvider):
     start: str = "2015-03-31"
     #: Global attributes of the store.
     attrs: dict[str, str] = {}
+    #: Write granules older than the newest stored one too (a newest-first backfill); the
+    #: ``time`` axis is then unsorted until ``sort_append_axis``. Off: they are skipped.
+    allow_older = False
     #: Largest chunk-manifest split along ``time``.
     manifest_time_split = 366
 
@@ -225,7 +230,7 @@ class EarthdataVirtualProvider(BaseProvider):
             times = vds[self.append_dim].values
             if len(stored) and np.isin(times, stored).all():
                 return 0
-            if len(stored) and times.min() <= stored.max():
+            if len(stored) and times.min() <= stored.max() and not self.allow_older:
                 logger.warning(f"{self.name}: {url} is not newer than the store; skipped")
                 return 0
             session = self.get_icechunk_repo().writable_session("main")
