@@ -220,6 +220,7 @@ def ingest_caravan(
     lacking = [s for s in wanted if s not in attributes] if subsets is not None else []
     if lacking:
         raise ValueError(f"caravan: no attribute tables in the archive for {lacking}")
+    checked: set = set()
     axis = time_axis()
     written = 0
     pending: Dict[str, Tuple[List[str], List[xr.Dataset]]] = {s: ([], []) for s in wanted}
@@ -246,6 +247,9 @@ def ingest_caravan(
     for subset, gauge, raw in iter_gauges(archive):
         if subset not in pending:
             continue
+        if subset not in checked:
+            check_attribute_kinds(subset, attributes.get(subset))
+            checked.add(subset)
         ids, series = pending[subset]
         if f"{subset}:{counts[subset]:05d}" in done[subset]:
             ids.append(gauge)
@@ -260,6 +264,19 @@ def ingest_caravan(
     write_store_attrs(repo)
     logger.info(f"caravan: wrote {written} batch(es)")
     return written
+
+
+def check_attribute_kinds(subset: str, table: pd.DataFrame | None) -> None:
+    """Refuse a subset whose attribute tables are not all there.
+
+    Raises:
+        ValueError: The subset has no attribute table, or lacks one of
+            :data:`ATTRIBUTE_FILES`' kinds (``caravan``, ``hydroatlas``, ``other``).
+    """
+    columns = [] if table is None else list(table.columns)
+    lacking = [k for k in ATTRIBUTE_FILES if not any(c.startswith(f"{k}_") for c in columns)]
+    if lacking:
+        raise ValueError(f"caravan: subset {subset!r} has no {lacking} attribute table(s)")
 
 
 def write_store_attrs(repo: icechunk.Repository) -> bool:
@@ -309,6 +326,15 @@ def verify_archive(path: str | pathlib.Path, size: int, md5: str) -> None:
         raise RuntimeError(f"caravan: {path.name} md5 {digest.hexdigest()}, expected {md5}")
 
 
+def _verify_or_set_aside(dest: pathlib.Path) -> None:
+    """Verify ``dest``; on a mismatch rename it ``.corrupt`` so a rerun downloads afresh."""
+    try:
+        verify_archive(dest, *expected_archive())
+    except RuntimeError:
+        dest.rename(dest.with_name(dest.name + ".corrupt"))
+        raise
+
+
 def download_archive(
     dest: str | pathlib.Path, url: str = ARCHIVE_URL, verify: bool = True
 ) -> pathlib.Path:
@@ -334,7 +360,7 @@ def download_archive(
     with requests.get(url, headers=headers, stream=True, timeout=120) as response:
         if response.status_code == 416:
             if verify:
-                verify_archive(dest, *expected_archive())
+                _verify_or_set_aside(dest)
             return dest
         response.raise_for_status()
         if have and response.status_code != 206:
@@ -343,7 +369,7 @@ def download_archive(
             for block in response.iter_content(1 << 20):
                 handle.write(block)
     if verify:
-        verify_archive(dest, *expected_archive())
+        _verify_or_set_aside(dest)
     return dest
 
 

@@ -183,3 +183,15 @@ def test_an_empty_partition_is_ledgered_on_a_fresh_store(local_config, monkeypat
     assert provider.run_partition(pd.Timestamp("2024-01-01")) is False
     assert multidim.ledger(provider.get_icechunk_repo()) == {"2024"}
     assert provider.missing_timesteps([pd.Timestamp("2024-06-01")]) == []
+
+
+def test_the_first_real_partition_keeps_the_ledger_of_empty_ones(local_config, monkeypatch):
+    monkeypatch.setattr(nwis._NWISProvider, "request_interval", 0.0)
+    monkeypatch.setattr(nwis, "read_bytes", lambda url, **kw: b"# nothing\n")
+    provider = USGSDailyProvider(config=local_config, states=["md"])
+    assert provider.run_partition(pd.Timestamp("2023-01-01")) is False
+    monkeypatch.setattr(
+        nwis, "read_bytes", lambda url, **kw: (SITES if "/site/" in url else DV).encode()
+    )
+    assert provider.run_partition(pd.Timestamp("2024-01-01")) is True
+    assert multidim.ledger(provider.get_icechunk_repo()) == {"2023", "2024"}

@@ -633,7 +633,9 @@ def _append_once(
         if not missing_group and has_committed_data(repo):
             raise StoreReadError(f"{label}: store holds data but could not be read: {exc}") from exc
         exists, attrs = False, {}
-    written = list(attrs.get(LEDGER_ATTR, []))
+    # A store holding only ledger entries (empty partitions) has no arrays yet, but its
+    # ledger is kept: the first real write adds to it.
+    written = list(group.attrs.get(LEDGER_ATTR, [])) if node_exists else []
     if partition is not None and any(p in written for p in (partition, *also)):
         return False
     if exists:

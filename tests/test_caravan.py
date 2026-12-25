@@ -54,6 +54,11 @@ def archive(tmp_path):
             )
             add(
                 tar,
+                f"{base}/attributes_hydroatlas_{subset}.csv",
+                ("gauge_id,elev\n" + "".join(f"{i},10.0\n" for i in ids)).encode(),
+            )
+            add(
+                tar,
                 f"{base}/attributes_caravan_{subset}.csv",
                 ("gauge_id,p_mean\n" + "".join(f"{i},2.5\n" for i in ids)).encode(),
             )
@@ -124,3 +129,34 @@ def test_a_damaged_download_is_refused(tmp_path):
         caravan.verify_archive(path, 4, "900150983cd24fb0d6963f7d28e17f72")
     with pytest.raises(RuntimeError, match="md5"):
         caravan.verify_archive(path, 3, "0" * 32)
+
+
+def test_a_missing_attribute_kind_is_an_error_on_the_default_path(tmp_path, local_config):
+    path = tmp_path / "Caravan-nc.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        add(tar, "Caravan-nc/attributes/camels/attributes_other_camels.csv", b"gauge_id,x\ng1,1\n")
+        add(
+            tar, "Caravan-nc/attributes/camels/attributes_caravan_camels.csv", b"gauge_id,y\ng1,1\n"
+        )
+        add(tar, "Caravan-nc/timeseries/netcdf/camels/g1.nc", nc_bytes(0))
+    repo = local_config.icechunk_repo("bkr/obs/caravan_test5.icechunk")
+    with pytest.raises(ValueError, match="hydroatlas"):
+        caravan.ingest_caravan(path, repo)
+
+
+def test_a_subset_with_gauges_but_no_attributes_is_an_error(tmp_path, local_config):
+    path = tmp_path / "Caravan-nc.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        add(tar, "Caravan-nc/timeseries/netcdf/camels/g1.nc", nc_bytes(0))
+    repo = local_config.icechunk_repo("bkr/obs/caravan_test6.icechunk")
+    with pytest.raises(ValueError, match="attribute"):
+        caravan.ingest_caravan(path, repo)
+
+
+def test_a_failed_verification_sets_the_archive_aside(tmp_path, monkeypatch):
+    path = tmp_path / "Caravan-nc.tar.gz"
+    path.write_bytes(b"abc")
+    monkeypatch.setattr(caravan, "expected_archive", lambda: (3, "0" * 32))
+    with pytest.raises(RuntimeError, match="md5"):
+        caravan._verify_or_set_aside(path)
+    assert not path.exists() and (tmp_path / "Caravan-nc.tar.gz.corrupt").exists()
