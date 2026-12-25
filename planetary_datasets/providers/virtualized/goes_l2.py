@@ -809,6 +809,7 @@ def run_product(
     start: dt.date | None = None,
     end: dt.date | None = None,
     now: dt.datetime | None = None,
+    newest_first: bool = False,
 ) -> int:
     """Write every settled, unwritten day of one product. Returns files written."""
     now = now or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
@@ -817,7 +818,7 @@ def run_product(
     days = [d for d in available_days(store, product) if d <= last]
     days = [d for d in days if (start is None or d >= start) and (end is None or d <= end)]
     done = written_days(product, config)
-    todo = [d for d in order_days(days, last) if d.isoformat() not in done]
+    todo = [d for d in order_days(days, last, recent=10**6 if newest_first else RECENT_DAYS) if d.isoformat() not in done]
     total = 0
     for day in todo:
         keys = day_files(store, product, day)
@@ -861,6 +862,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--start", type=dt.date.fromisoformat)
     parser.add_argument("--end", type=dt.date.fromisoformat)
+    parser.add_argument(
+        "--newest-first",
+        action="store_true",
+        help="write every day newest first, not the last week and then oldest first",
+    )
     parser.add_argument("--workers", type=int, default=4, help="products written at once")
     parser.add_argument("--follow", action="store_true", help="keep passing, hourly")
     args = parser.parse_args(argv)
@@ -873,7 +879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info(f"goes{args.satellite} L2: {len(products)} store(s) to keep")
         with ThreadPoolExecutor(args.workers) as pool:
             written = sum(
-                pool.map(lambda p: run_product(p, config, args.start, args.end), products)
+                pool.map(lambda p: run_product(p, config, args.start, args.end, newest_first=args.newest_first), products)
             )
         logger.info(f"goes{args.satellite} L2: pass done, {written:,} file(s) referenced")
         if not args.follow:

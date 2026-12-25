@@ -166,6 +166,12 @@ def test_days_go_recent_first_then_oldest_first():
     assert ordered[4:] == sorted(ordered[4:])
 
 
+def test_newest_first_orders_every_day_newest_first():
+    days = [DAY - dt.timedelta(days=n) for n in range(12)]
+    ordered = g.order_days(days, DAY, recent=10**6)
+    assert ordered == sorted(days, reverse=True)
+
+
 def test_a_day_is_referenced_once_and_reads_back_bit_for_bit(archive, local_config):
     start = dt.datetime.combine(DAY, dt.time())
     paths = [
