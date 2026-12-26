@@ -68,6 +68,19 @@ MAX_RECORDS = 256
 #: this exact number.
 MISSING = -999
 
+#: Terms of use, quoted from https://www.nhc.noaa.gov/disclaimer.shtml.
+LICENSE = (
+    'US Government work, public domain: "The information on government servers are in the '
+    "public domain, unless specifically annotated otherwise, and may be used freely by the "
+    "public. This information shall not be modified in content and then presented as offical "
+    'government material." https://www.nhc.noaa.gov/disclaimer.shtml'
+)
+CITATION = (
+    "Landsea, C. W., and J. L. Franklin, 2013: Atlantic Hurricane Database Uncertainty and "
+    "Presentation of a New Database Format. Mon. Wea. Rev., 141, 3576-3592, "
+    "doi:10.1175/MWR-D-12-00254.1. NOAA National Hurricane Center HURDAT2."
+)
+
 BASINS: dict[str, dict] = {
     "atlantic": {
         # hurdat2-1851-2025-091226.txt
@@ -85,9 +98,7 @@ BASINS: dict[str, dict] = {
 
 # Field order of a HURDAT2 track line, after the date and time.
 _RADII_NAMES = tuple(
-    f"wind_radii_{kt}kt_{quadrant}"
-    for kt in (34, 50, 64)
-    for quadrant in ("ne", "se", "sw", "nw")
+    f"wind_radii_{kt}kt_{quadrant}" for kt in (34, 50, 64) for quadrant in ("ne", "se", "sw", "nw")
 )
 
 #: Numeric per-record variables, in the order they appear on a track line.
@@ -437,7 +448,11 @@ def storms_to_dataset(
 
     time_attrs = {"units": "seconds since 1970-01-01", "calendar": "proleptic_gregorian"}
     data_vars: dict = {
-        "storm_id": (("time", "storm"), storm_id[None, :], {"long_name": "ATCF cyclone identifier"}),
+        "storm_id": (
+            ("time", "storm"),
+            storm_id[None, :],
+            {"long_name": "ATCF cyclone identifier"},
+        ),
         "storm_name": (("time", "storm"), storm_name[None, :], {"long_name": "storm name"}),
         "basin_code": (("time", "storm"), basin_code[None, :], {"long_name": "ATCF basin code"}),
         "storm_number": (
@@ -487,6 +502,9 @@ def storms_to_dataset(
             "source": source or INDEX_URL,
             "institution": "NOAA National Hurricane Center",
             "references": "https://www.nhc.noaa.gov/data/#hurdat",
+            "source_url": source or INDEX_URL,
+            "license": LICENSE,
+            "attribution": CITATION,
             "comment": (
                 "Seasons are padded onto fixed storm and record dimensions; record_count "
                 "gives the number of real entries per storm."
@@ -535,7 +553,7 @@ class HURDAT2Provider(NaiveUTCPartitions, BaseProvider):
         self.spec = _basin_spec(basin)
         self.basin = basin
         self.name = f"hurdat2_{basin}"
-        self.store_prefix = f"bkr/noaa/hurdat2_{basin}.icechunk"
+        self.store_prefix = f"bkr/obs/tc/hurdat2_{basin}.icechunk"
         self.max_storms = max_storms
         self.max_records = max_records
         self._url = url
