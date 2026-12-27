@@ -92,3 +92,39 @@ def test_files_on_the_3m_grid_are_skipped(tmp_path):
         dst.write(np.ones((4, 4), "float32"), 1)
     ds = aso_snow.flight_pixels({"SD": path}, "USCATB", "20150403")
     assert ds.sizes["time"] == 0
+
+
+def test_depth_and_swe_on_different_grids_skip_the_flight(tmp_path):
+    depth = tmp_path / "ASO_50M_SD_USCATB_20130403.tif"
+    swe = tmp_path / "ASO_50M_SWE_USCATB_20130403.tif"
+    for path, west in ((depth, 254247.0), (swe, 264247.0)):
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="float32",
+            crs="EPSG:32611",
+            transform=from_origin(west, 4229667.0, 50.0, 50.0),
+            nodata=-9999.0,
+        ) as dst:
+            dst.write(np.ones((2, 2), "float32"), 1)
+    ds = aso_snow.flight_pixels({"SD": depth, "SWE": swe}, "USCATB", "20130403")
+    assert ds.sizes["time"] == 0
+
+
+def test_a_crs_without_an_epsg_code_gets_its_zone_code():
+    crs = rasterio.crs.CRS.from_proj4("+proj=utm +zone=11 +ellps=GRS80 +units=m +no_defs")
+    assert aso_snow.utm_epsg(crs) == 32611
+    south = rasterio.crs.CRS.from_proj4("+proj=utm +zone=19 +south +ellps=GRS80 +units=m +no_defs")
+    assert aso_snow.utm_epsg(south) == 32719
+
+
+def test_year_with_no_usable_files_writes_nothing(tmp_path, local_config):
+    provider = aso_snow.AsoSnowProvider()
+    ds = provider.process(["not_an_aso_file.tif"], pd.Timestamp("2015-01-01"))
+    assert ds.sizes["time"] == 0
+    assert provider.process([], pd.Timestamp("2015-01-01")).sizes["time"] == 0
+    assert not provider.write_to_icechunk(provider.get_icechunk_repo(), ds)

@@ -61,6 +61,30 @@ NAME = re.compile(r"ASO_50M_(?P<kind>SD|SWE)_(?P<basin>[A-Z0-9]+)_(?P<date>\d{8}
 KINDS = {"SD": "snow_depth", "SWE": "swe"}
 
 
+def no_pixels() -> xr.Dataset:
+    """A table with no rows."""
+    return xr.Dataset(coords={"time": np.array([], "datetime64[ns]")})
+
+
+def utm_epsg(crs) -> int:
+    """The EPSG code of a UTM grid, from its zone unless the file's CRS is already a WGS 84 UTM code.
+
+    The code is the WGS 84 UTM zone of the same number (``326zz`` north, ``327zz`` south); pixel
+    coordinates are still transformed with the file's own CRS.
+    """
+    from pyproj import CRS
+
+    code = crs.to_epsg()
+    if code is not None and 32601 <= code <= 32760:
+        return int(code)
+    zone = CRS.from_wkt(crs.to_wkt()).utm_zone
+    if zone is not None:
+        return (32600 if zone[-1] == "N" else 32700) + int(zone[:-1])
+    if code is None:
+        raise ValueError(f"not a UTM grid: {crs.to_wkt()[:80]}")
+    return int(code)
+
+
 def flight_pixels(paths: dict[str, pathlib.Path], basin: str, date: str) -> xr.Dataset:
     """One flight's data pixels as a table; ``paths`` maps ``SD``/``SWE`` to the GeoTIFF.
 
@@ -80,24 +104,25 @@ def flight_pixels(paths: dict[str, pathlib.Path], basin: str, date: str) -> xr.D
                 logger.warning(f"{basin} {date}: {path.name} is a {src.transform.a} m grid, skipped")
                 continue
             values[kind] = src.read(1).astype("float32")
-            this = (src.crs.to_epsg(), src.transform, src.shape)
+            this = (utm_epsg(src.crs), src.transform, src.shape, src.crs.to_wkt())
             if grid is not None and (
                 this[0] != grid[0]
                 or this[2] != grid[2]
                 or not np.allclose(this[1][:6], grid[1][:6], atol=0.5)
             ):
-                raise ValueError(f"{basin} {date}: depth and SWE are on different grids")
+                logger.warning(f"{basin} {date}: depth and SWE are on different grids, flight skipped")
+                return no_pixels()
             grid = grid or this
     if grid is None:
-        return xr.Dataset(coords={"time": np.array([], "datetime64[ns]")})
-    epsg, transform, (rows, cols) = grid
+        return no_pixels()
+    epsg, transform, (rows, cols), wkt = grid
     valid = np.zeros((rows, cols), bool)
     for array in values.values():
         valid |= (array != FILL) & np.isfinite(array)
     row, col = np.nonzero(valid)
     easting = transform.c + (col + 0.5) * transform.a
     northing = transform.f + (row + 0.5) * transform.e
-    lon, lat = Transformer.from_crs(epsg, 4326, always_xy=True).transform(easting, northing)
+    lon, lat = Transformer.from_crs(wkt, 4326, always_xy=True).transform(easting, northing)
     n = row.size
     data: dict[str, Any] = {
         "basin": ("time", np.full(n, basin)),
@@ -118,7 +143,12 @@ def flight_pixels(paths: dict[str, pathlib.Path], basin: str, date: str) -> xr.D
 
 
 class AsoSnowProvider(PointObservationProvider):
-    """A UTC year of ASO 50 m snow depth and SWE pixels."""
+    """A UTC year of ASO 50 m snow depth and SWE pixels.
+
+    The year of a partition is the CMR temporal range of the files fetched; the row ``time`` is the
+    date in the file name. A flight whose coverage and file-name date fall in different years would
+    land in the partition of its coverage (none of the 161 flights do).
+    """
 
     name = "aso_snow_50m"
     store_prefix = "bkr/obs/aso_snow_50m.icechunk"
@@ -153,11 +183,14 @@ class AsoSnowProvider(PointObservationProvider):
         for file in input_files:
             match = NAME.search(file)
             if match is None:
-                raise ValueError(f"not an ASO 50 m file: {file}")
+                logger.warning(f"not an ASO 50 m file, skipped: {file}")
+                continue
             key = (match["date"], match["basin"])
             flights.setdefault(key, {})[match["kind"]] = pathlib.Path(file)
         parts = [flight_pixels(paths, basin, date) for (date, basin), paths in sorted(flights.items())]
         parts = [part for part in parts if part.sizes["time"]]
+        if not parts:
+            return no_pixels()
         ds = xr.concat(parts, dim="time", data_vars="all")
         ds = widen_string_vars(ds)
         ds.attrs = {
@@ -165,6 +198,8 @@ class AsoSnowProvider(PointObservationProvider):
             "source": "NASA/JPL Airborne Snow Observatory, NSIDC DAAC",
             "source_url": "https://nsidc.org/data/aso_50m_swe",
             "doi": "10.5067/STOT5I0U1WVI, 10.5067/M4TUH28NHL4Z",
+            "pixel_size_m": PIXEL_SIZE,
+            "pixel_origin": "easting/northing are pixel centres in the grid's UTM zone (utm_epsg)",
             "license": LICENSE,
         }
         return ds.chunk({"time": max(1, ds.sizes["time"])})
