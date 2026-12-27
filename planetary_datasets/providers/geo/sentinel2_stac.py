@@ -180,7 +180,7 @@ def _to_reflectance(ds: xr.Dataset, items: list, names: list[str]) -> xr.Dataset
             scale, offset = _scale_offset(item, name)
             raw = ds[name].isel(time=position)
             slices.append((raw.where(raw != 0) * scale + offset).astype("float32"))
-        ds[name] = xr.concat(slices, dim="time")
+        ds[name] = xr.concat(slices, dim="time", coords="minimal", compat="override")
         ds[name].attrs = {"units": "1", "long_name": f"{name} surface reflectance"}
     return ds
 
