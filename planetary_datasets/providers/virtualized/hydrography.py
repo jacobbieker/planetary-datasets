@@ -70,6 +70,8 @@ GEOMETRY_COLUMNS = ("geometry", "wkb_geometry")
 HYDROLAKES_URL = "https://data.hydrosheds.org/file/hydrolakes/HydroLAKES_polys_v10_shp.zip"
 HYDROLAKES_ZIP_BYTES = 820_295_132
 HYDROLAKES_SHAPEFILE = "HydroLAKES_polys_v10_shp/HydroLAKES_polys_v10.shp"
+SWORD_NO_DATA = -9999
+HYDROLAKES_PARTS = (".shp", ".shx", ".dbf", ".prj")
 
 TERMS: dict[str, dict[str, str]] = {
     "sword": {
@@ -125,12 +127,12 @@ class LicenceNotAccepted(PermissionError):
 
 
 def _filesystem(root: str) -> "tuple[Any, str]":
-    """A pyarrow filesystem and base path for a bucket path (anonymous S3) or a local directory."""
+    """A pyarrow filesystem and base path (anonymous S3 for s3:// or the mirror, else local)."""
     import pyarrow.fs as pafs
 
-    if root.startswith(("/", ".", "file:")):
-        return pafs.LocalFileSystem(), root.removeprefix("file://")
-    return pafs.S3FileSystem(anonymous=True, region=REGION), root.removeprefix("s3://")
+    if root.startswith(("s3://", BUCKET)):
+        return pafs.S3FileSystem(anonymous=True, region=REGION), root.removeprefix("s3://")
+    return pafs.LocalFileSystem(), root.removeprefix("file://")
 
 
 def _box(
@@ -215,6 +217,19 @@ def _columns(path: str, fs: Any, columns: Sequence[str] | None, geometry: bool) 
     return wanted
 
 
+def _sentinels_to_null(table: "pa.Table", value: float) -> "pa.Table":
+    """Replace a no-data sentinel in the numeric columns by null, keeping the schema metadata."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    columns = []
+    for field, column in zip(table.schema, table.columns):
+        if pa.types.is_integer(field.type) or pa.types.is_floating(field.type):
+            column = pc.if_else(pc.equal(column, pa.scalar(value, field.type)), None, column)
+        columns.append(column)
+    return pa.Table.from_arrays(columns, schema=table.schema)
+
+
 def read_sword(
     region: str,
     *,
@@ -244,6 +259,11 @@ def read_sword(
         max_rows: Largest result; a larger one is refused.
         retries: Attempts for the read.
 
+    Returns:
+        The table with SWORD's no-data value -9999 turned into null in every numeric column.
+        Units as SWORD documents them: ``width``, ``wse`` and ``reach_len`` in metres,
+        ``slope`` in m/km, ``facc`` in km2.
+
     Raises:
         ValueError: For an unknown region, kind or column, a partial or antimeridian box, or a
             result above ``max_rows``.
@@ -257,7 +277,7 @@ def read_sword(
     box = _box(west, south, east, north)
     fs, base = _filesystem(root)
     path = f"{base}/{kind}/{region}/{region}.parquet"
-    return _read(
+    table = _read(
         path,
         fs=fs,
         columns=_columns(path, fs, columns, geometry),
@@ -266,6 +286,7 @@ def read_sword(
         retries=retries,
         terms=TERMS["sword"],
     )
+    return _sentinels_to_null(table, SWORD_NO_DATA)
 
 
 def hydrolakes_shapefile(cache_dir: str | None = None, *, retries: int = 4) -> str:
@@ -285,6 +306,8 @@ def hydrolakes_shapefile(cache_dir: str | None = None, *, retries: int = 4) -> s
     """
     import os
     import pathlib
+    import shutil
+    import tempfile
     import zipfile
 
     from planetary_datasets.common.download import download_one
@@ -299,24 +322,43 @@ def hydrolakes_shapefile(cache_dir: str | None = None, *, retries: int = 4) -> s
         )
     )
     shapefile = root / HYDROLAKES_SHAPEFILE
-    if shapefile.exists():
+    parts = [shapefile.with_suffix(ext) for ext in HYDROLAKES_PARTS]
+    if all(part.exists() for part in parts):
         return str(shapefile)
     root.mkdir(parents=True, exist_ok=True)
     archive = root / "HydroLAKES_polys_v10_shp.zip"
     if not archive.exists() or archive.stat().st_size != HYDROLAKES_ZIP_BYTES:
         logger.info(f"downloading HydroLAKES from {HYDROLAKES_URL} to {archive}")
         got = download_one(HYDROLAKES_URL, archive, retries=retries, backoff=5.0, overwrite=True)
-        if got is None or archive.stat().st_size != HYDROLAKES_ZIP_BYTES:
+        size = archive.stat().st_size if archive.exists() else None
+        if got is None or size != HYDROLAKES_ZIP_BYTES:
             archive.unlink(missing_ok=True)
             raise RuntimeError(
-                f"could not download {HYDROLAKES_URL} ({HYDROLAKES_ZIP_BYTES} bytes expected)"
+                f"could not download {HYDROLAKES_URL}: expected {HYDROLAKES_ZIP_BYTES} bytes and "
+                f"got {size}. If HydroSHEDS has re-uploaded the file, HYDROLAKES_ZIP_BYTES is out "
+                "of date."
             )
-    with zipfile.ZipFile(archive) as bundle:
-        members = [m for m in bundle.namelist() if m.startswith("HydroLAKES_polys_v10_shp/")]
-        if HYDROLAKES_SHAPEFILE not in members:
-            raise RuntimeError(f"{archive} does not hold {HYDROLAKES_SHAPEFILE}")
-        for member in members:  # ZipFile.extract refuses paths that leave the directory
-            bundle.extract(member, root)
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=".extract-", dir=root))
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            members = [m for m in bundle.namelist() if m.startswith("HydroLAKES_polys_v10_shp/")]
+            if HYDROLAKES_SHAPEFILE not in members:
+                raise RuntimeError(f"{archive} does not hold {HYDROLAKES_SHAPEFILE}")
+            for member in members:  # ZipFile.extract refuses paths that leave the directory
+                bundle.extract(member, staging)
+        extracted = staging / "HydroLAKES_polys_v10_shp"
+        if not all(extracted.joinpath(part.name).exists() for part in parts):
+            raise RuntimeError(f"{archive} lacks one of {HYDROLAKES_PARTS}")
+        target = root / "HydroLAKES_polys_v10_shp"
+        if target.exists():  # an interrupted older extraction; keep it aside, never delete it
+            target.rename(root / f"HydroLAKES_polys_v10_shp.incomplete-{os.getpid()}")
+        extracted.rename(target)
+    except zipfile.BadZipFile as exc:
+        archive.unlink(missing_ok=True)
+        raise RuntimeError(f"{archive} is not a valid zip; removed it, try again") from exc
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    archive.unlink(missing_ok=True)  # the 820 MB zip is not needed once extracted
     return str(shapefile)
 
 

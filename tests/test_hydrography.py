@@ -328,3 +328,119 @@ def test_the_module_records_the_licence_findings():
     assert hy.TERMS["sword"]["license"] == "CC-BY-4.0"
     assert hy.TERMS["globathy"]["license"] == "CC0-1.0"
     assert "hydrosheds.org" in hy.HYDROLAKES_URL and hy.HYDROLAKES_ZIP_BYTES == 820_295_132
+
+
+def test_sword_no_data_becomes_null(tmp_path):
+    """-9999 is SWORD's no-data value; it is null in numeric columns and untouched elsewhere."""
+    write_table(
+        tmp_path / "reaches" / "eu" / "eu.parquet",
+        {
+            "reach_id": [1, 2],
+            "width": [120.0, -9999.0],
+            "n_nodes": [3, -9999],
+            "bbox": [bbox(9.4, 47.4, 9.6, 47.6), bbox(9.4, 47.4, 9.6, 47.6)],
+        },
+    )
+    table = hy.read_sword("eu", root=str(tmp_path), **BOX)
+    assert table.column("width").to_pylist() == [120.0, None]
+    assert table.column("n_nodes").to_pylist() == [3, None]
+    assert table.column("reach_id").to_pylist() == [1, 2]
+    assert table.schema.metadata[b"license"] == b"CC-BY-4.0"
+
+
+def test_a_relative_local_root_is_read_locally(tmp_path, monkeypatch):
+    """Only s3:// and the mirror bucket go to S3; a relative folder is a local folder."""
+    write_table(
+        tmp_path / "data" / "reaches" / "eu" / "eu.parquet",
+        {"reach_id": [1], "bbox": [bbox(9.4, 47.4, 9.6, 47.6)]},
+    )
+    monkeypatch.chdir(tmp_path)
+    assert hy.read_sword("eu", root="data").column("reach_id").to_pylist() == [1]
+
+
+def zip_of(dest, source, names=None):
+    """Write the files of ``source`` into a HydroLAKES-like zip at ``dest``."""
+    with zipfile.ZipFile(dest, "w") as bundle:
+        for part in source.iterdir():
+            if names is None or part.suffix in names:
+                bundle.write(part, f"HydroLAKES_polys_v10_shp/{part.name}")
+
+
+def test_a_wrong_size_download_names_the_expected_size(tmp_path, monkeypatch):
+    """A file of another size is refused with the constant to update, and removed."""
+    import planetary_datasets.common.download as download
+
+    def fake_download(url, dest, **kwargs):
+        dest.write_bytes(b"not the file")
+        return dest
+
+    monkeypatch.setattr(download, "download_one", fake_download)
+    with pytest.raises(RuntimeError, match="HYDROLAKES_ZIP_BYTES is out of date"):
+        hy.hydrolakes_shapefile(str(tmp_path / "cache"))
+    assert not (tmp_path / "cache" / "HydroLAKES_polys_v10_shp.zip").exists()
+
+
+def test_a_corrupt_zip_is_removed_and_reported(tmp_path, monkeypatch):
+    """A zip of the right size that is not a zip raises RuntimeError and is deleted."""
+    import planetary_datasets.common.download as download
+
+    def fake_download(url, dest, **kwargs):
+        dest.write_bytes(b"x" * 10)
+        return dest
+
+    monkeypatch.setattr(download, "download_one", fake_download)
+    monkeypatch.setattr(hy, "HYDROLAKES_ZIP_BYTES", 10)
+    with pytest.raises(RuntimeError, match="not a valid zip"):
+        hy.hydrolakes_shapefile(str(tmp_path / "cache"))
+    assert not (tmp_path / "cache" / "HydroLAKES_polys_v10_shp.zip").exists()
+
+
+def test_an_incomplete_extraction_is_redone_and_the_zip_is_dropped(tmp_path, monkeypatch):
+    """A cache with only the .shp is not used; the archive is extracted afresh, then removed."""
+    import planetary_datasets.common.download as download
+
+    source = tmp_path / "src"
+    write_hydrolakes(source / "HydroLAKES_polys_v10.shp")
+    cache = tmp_path / "cache"
+    stale = cache / "HydroLAKES_polys_v10_shp"
+    stale.mkdir(parents=True)
+    (stale / "HydroLAKES_polys_v10.shp").write_bytes(b"half")
+    calls = []
+
+    def fake_download(url, dest, **kwargs):
+        calls.append(url)
+        zip_of(dest, source)
+        monkeypatch.setattr(hy, "HYDROLAKES_ZIP_BYTES", dest.stat().st_size)
+        return dest
+
+    monkeypatch.setattr(download, "download_one", fake_download)
+    path = hy.hydrolakes_shapefile(str(cache))
+    assert hy.read_hydrolakes(path=path, **BOX).num_rows == 1
+    assert not (cache / "HydroLAKES_polys_v10_shp.zip").exists()
+    assert not [p for p in cache.iterdir() if p.name.startswith(".extract-")]
+    assert any(p.name.startswith("HydroLAKES_polys_v10_shp.incomplete-") for p in cache.iterdir())
+    assert len(calls) == 1
+
+
+def test_a_zip_without_every_shapefile_part_is_refused(tmp_path, monkeypatch):
+    """A zip that lacks the .prj is not accepted as the shapefile."""
+    import planetary_datasets.common.download as download
+
+    source = tmp_path / "src"
+    write_hydrolakes(source / "HydroLAKES_polys_v10.shp")
+
+    def fake_download(url, dest, **kwargs):
+        zip_of(dest, source, names={".shp", ".shx", ".dbf"})
+        monkeypatch.setattr(hy, "HYDROLAKES_ZIP_BYTES", dest.stat().st_size)
+        return dest
+
+    monkeypatch.setattr(download, "download_one", fake_download)
+    with pytest.raises(RuntimeError, match="lacks one of"):
+        hy.hydrolakes_shapefile(str(tmp_path / "cache"))
+
+
+def test_globathy_parameters_default_columns(globathy_root):
+    """With no columns, every attribute column comes back and the bbox filter still applies."""
+    table = hy.read_globathy_parameters(root=str(globathy_root / "lake-parameters"), **BOX)
+    assert {"Hylak_id", "Dmax_use_m", "Dmean_m"} <= set(table.column_names)
+    assert table.num_rows == 1
