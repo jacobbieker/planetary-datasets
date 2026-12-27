@@ -134,3 +134,15 @@ def test_download_removes_a_short_file(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         mls.download(f"{mls.HOST}/dir/file.he5", tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_l3_start_inside_a_year_runs_that_year(monkeypatch):
+    seen = []
+
+    class Recorder:
+        def run_partition(self, stamp):
+            seen.append(stamp)
+
+    monkeypatch.setattr(mls, "MlsL3ZmRhiProvider", Recorder)
+    mls.main(["--product", "l3", "--start", "2005-06-15", "--end", "2006-12-31"])
+    assert [t.year for t in seen] == [2005, 2006]

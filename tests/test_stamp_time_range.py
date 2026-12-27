@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import sys
 
@@ -47,5 +48,5 @@ def test_stamp_writes_a_matching_marker(local_config, monkeypatch):
     monkeypatch.setitem(sys.modules, __name__, sys.modules[__name__])
     module.main()
     array = zarr.open_group(repo.readonly_session("main").store, mode="r")["time"]
-    marker = array.attrs[_points.MARKER_KEY]
+    marker = json.loads(array.attrs[_points.MARKER_KEY])
     assert marker["rows"] == 6 and marker["last"].startswith("2024-03-02T02")

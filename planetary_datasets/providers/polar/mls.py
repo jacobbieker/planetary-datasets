@@ -304,7 +304,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.product
     ]()
     freq = "YS" if args.product == "l3" else "D"
-    for day in pd.date_range(args.start, args.end, freq=freq):
+    start = pd.Timestamp(args.start)
+    if args.product == "l3":
+        start = start.normalize().replace(month=1, day=1)
+    for day in pd.date_range(start, args.end, freq=freq):
         provider.run_partition(day)
 
 

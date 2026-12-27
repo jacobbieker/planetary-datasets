@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 
 import numpy as np
 import zarr
@@ -61,10 +62,10 @@ def main() -> None:
         logger.info(f"would write {marker}")
         return
     session = repo.writable_session("main")
-    zarr.open_group(session.store, mode="r+")[dim].attrs[MARKER_KEY] = marker
+    zarr.open_group(session.store, mode="r+")[dim].attrs[MARKER_KEY] = json.dumps(marker)
     session.commit(f"time_range marker: {marker['rows']} rows")
     check = zarr.open_group(repo.readonly_session("main").store, mode="r")[dim]
-    stored = dict(check.attrs[MARKER_KEY])
+    stored = json.loads(check.attrs[MARKER_KEY])
     ok = stored == marker and stored["rows"] == int(check.shape[0])
     logger.info(f"readback marker {stored}: {'match' if ok else 'MISMATCH'}")
     if not ok:
