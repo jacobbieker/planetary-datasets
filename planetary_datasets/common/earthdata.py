@@ -20,6 +20,7 @@ import pandas as pd
 import requests
 from loguru import logger
 
+from planetary_datasets.common.download import _with_retries
 from planetary_datasets.config import Config, MissingCredential, get_config
 
 CMR_GRANULES = "https://cmr.earthdata.nasa.gov/search/granules.json"
@@ -43,6 +44,8 @@ REFRESH_MARGIN_S = 600
 PAGE_SIZE = 2000
 #: Reuse a signed download link this long (they last about an hour).
 SIGNED_LINK_S = 1200
+#: Base seconds of the exponential backoff between retries.
+RETRY_BACKOFF_S = 2.0
 
 
 def earthdata_login(config: Config | None = None) -> tuple[str, str]:
@@ -66,8 +69,23 @@ def earthdata_login(config: Config | None = None) -> tuple[str, str]:
     return entry[0], entry[2]
 
 
+class EarthdataHTTPError(requests.HTTPError):
+    """A 4xx answer; names the path and never the (possibly signed) URL."""
+
+    def __init__(self, status: int, path: str):
+        super().__init__(f"{status} for {path}")
+        self.status = status
+
+
+class EarthdataTransientError(requests.RequestException):
+    """A failure worth retrying (connection, 5xx, expired signed link), with no URL in it."""
+
+
 class _UrsSession(requests.Session):
     """A session that logs in to Earthdata Login (and only there) when redirected to it."""
+
+    #: The login is only ever sent over this scheme (tests serve plain HTTP on localhost).
+    auth_scheme = "https"
 
     def __init__(self, login: str, password: str):
         super().__init__()
@@ -79,7 +97,8 @@ class _UrsSession(requests.Session):
         """Send the login to the Earthdata Login host and strip it everywhere else."""
         super().rebuild_auth(prepared_request, response)
         prepared_request.headers.pop("Authorization", None)
-        if requests.utils.urlparse(prepared_request.url).hostname == URS_HOST:
+        target = requests.utils.urlparse(prepared_request.url)
+        if target.hostname == URS_HOST and target.scheme == self.auth_scheme:
             prepared_request.prepare_auth(self._login)
 
 
@@ -94,6 +113,8 @@ class EarthdataHttpStore:
 
     def __init__(self, url: str, config: Config | None = None, attempts: int = 5):
         """Serve objects under ``url`` (an ``https://`` host and optional prefix)."""
+        if attempts < 1:
+            raise ValueError("attempts must be at least 1")
         self.url = url.rstrip("/")
         self.config = config or get_config()
         self.attempts = attempts
@@ -106,29 +127,52 @@ class EarthdataHttpStore:
         return self._local.session
 
     def _request(self, path: str, headers: dict[str, str]) -> requests.Response:
-        """GET ``path``; the signed link its first read redirects to serves the next reads."""
+        """GET ``path``; the signed link its first read redirects to serves the next reads.
+
+        Transient failures (connection errors, 5xx, an expired signed link) are retried with
+        backoff by :func:`planetary_datasets.common.download._with_retries`; a 4xx is final.
+        Errors name the path only: a signed link carries its credentials in the query string.
+
+        Raises:
+            EarthdataHTTPError: The host answered 4xx.
+            EarthdataTransientError: Every attempt hit a transient failure.
+        """
         url = f"{self.url}/{path.lstrip('/')}"
-        for attempt in range(1, self.attempts + 1):
+        final: list[EarthdataHTTPError] = []
+
+        def once() -> requests.Response:
             signed = self._signed.get(path)
             fresh = signed is not None and time.time() - signed[1] < SIGNED_LINK_S
-            target = signed[0] if fresh else url
             try:
-                response = self._session().get(target, headers=headers, timeout=120)
-                if fresh and response.status_code in (400, 401, 403):
-                    self._signed.pop(path, None)
-                    continue
-                if response.status_code < 500:
-                    response.raise_for_status()
-                    if not fresh and response.history:
-                        self._signed[path] = (response.url, time.time())
-                    return response
-                error: Exception = requests.HTTPError(f"{response.status_code} for {path}")
-            except (requests.ConnectionError, requests.Timeout) as exc:
-                error = exc
-            if attempt == self.attempts:
+                response = self._session().get(
+                    signed[0] if fresh else url, headers=headers, timeout=120
+                )
+            except requests.RequestException as exc:
+                raise EarthdataTransientError(f"{type(exc).__name__} for {path}") from None
+            status = response.status_code
+            if fresh and status in (400, 401, 403):
+                self._signed.pop(path, None)
+                raise EarthdataTransientError(f"signed link for {path} refused ({status})")
+            if status >= 500:
+                raise EarthdataTransientError(f"{status} for {path}")
+            if status >= 400:
+                error = EarthdataHTTPError(status, path)
+                final.append(error)
                 raise error
-            time.sleep(2**attempt)
-        raise AssertionError("unreachable")
+            if not fresh and response.history:
+                self._signed[path] = (response.url, time.time())
+            return response
+
+        response = _with_retries(
+            once,
+            path,
+            retries=self.attempts,
+            backoff=RETRY_BACKOFF_S,
+            is_permanent=lambda exc: isinstance(exc, EarthdataHTTPError),
+        )
+        if response is None:
+            raise final[-1]
+        return response
 
     def head(self, path: str) -> dict[str, Any]:
         """``{"size": bytes}`` of the object, from a one-byte range read."""
@@ -142,7 +186,13 @@ class EarthdataHttpStore:
         stop = end if end is not None else start + length
         if stop <= start:
             return b""
-        return self._request(path, {"Range": f"bytes={start}-{stop - 1}"}).content
+        response = self._request(path, {"Range": f"bytes={start}-{stop - 1}"})
+        if response.status_code != 206 and len(response.content) != stop - start:
+            raise OSError(
+                f"{path}: the server ignored the Range header ({response.status_code}, "
+                f"{len(response.content)} bytes for {stop - start})"
+            )
+        return response.content
 
     async def get_range_async(self, path: str, start: int, end: int | None = None, **kw):
         """:meth:`get_range` off the event loop."""
@@ -167,6 +217,42 @@ class EarthdataHttpStore:
                 yield data
 
         return _Result()
+
+
+def download_object(store: EarthdataHttpStore, key: str, directory, chunk: int = 64 << 20):
+    """Fetch ``key`` into ``directory`` by byte range, atomically.
+
+    The bytes go to a private ``.part`` file that is renamed into place only once the byte
+    count matches, so a killed run never leaves a short file under the real name and
+    concurrent downloads of one key never remove each other's file.
+
+    Returns:
+        The path of the downloaded file, named as the last part of ``key``.
+    """
+    import os
+    import pathlib
+    import tempfile
+
+    dest = pathlib.Path(directory) / key.rpartition("/")[2]
+    size = store.head(key)["size"]
+    written = 0
+    handle = tempfile.NamedTemporaryFile(
+        dir=dest.parent, prefix=f"{dest.name}.", suffix=".part", delete=False
+    )
+    partial = pathlib.Path(handle.name)
+    try:
+        with handle:
+            for start in range(0, size, chunk):
+                data = store.get_range(key, start=start, end=min(size, start + chunk))
+                handle.write(data)
+                written += len(data)
+        if written != size:
+            raise OSError(f"{dest.name}: got {written} of {size} bytes")
+        os.replace(partial, dest)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return dest
 
 
 class EarthdataS3:
@@ -199,6 +285,7 @@ class EarthdataS3:
     def _fetch(self) -> tuple[dict[str, str], float]:
         login, password = earthdata_login(self.config)
         session = requests.Session()
+        session.trust_env = False
         session.auth = (login, password)
         response = session.get(self.url, timeout=60)
         if response.status_code in (401, 403):
@@ -220,6 +307,8 @@ def granules(
 ) -> Iterator[dict[str, Any]]:
     """CMR granule entries of a collection starting in ``[start, end)``, every page."""
     http = session or requests.Session()
+    if session is None:
+        http.trust_env = False
     params = {
         "short_name": short_name,
         "version": version,
@@ -241,7 +330,7 @@ def granules(
 
 
 def _get_with_retries(
-    http: requests.Session, params: dict, headers: dict, attempts: int = 5
+    http: requests.Session, params: dict, headers: dict, attempts: int = 5, sleep=time.sleep
 ) -> requests.Response:
     """GET a CMR page, riding out its occasional 5xx and dropped connections."""
     for attempt in range(1, attempts + 1):
@@ -256,7 +345,7 @@ def _get_with_retries(
         if attempt == attempts:
             raise error
         logger.debug(f"earthdata: CMR attempt {attempt} failed ({error}); retrying")
-        time.sleep(5 * 2 ** (attempt - 1))
+        sleep(5 * 2 ** (attempt - 1))
     raise AssertionError("unreachable")
 
 
