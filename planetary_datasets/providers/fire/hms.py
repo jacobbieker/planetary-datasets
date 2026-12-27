@@ -158,7 +158,15 @@ def parse_smoke(path: pathlib.Path, day: dt.date) -> tuple[pd.DataFrame, list]:
     """Smoke rows (shared perimeter columns plus ``src_*``) and their polygons."""
     import pyogrio
 
-    gdf = pyogrio.read_dataframe(f"/vsizip/{path}").to_crs(4326)
+    source = f"/vsizip/{path}"
+    # on_invalid="fix" (pyogrio >= 0.13) closes unclosed rings but reports nothing. Read once
+    # with invalid geometries as None and re-read with the repair only if any were found.
+    gdf = pyogrio.read_dataframe(source, on_invalid="ignore")
+    unreadable = int(gdf.geometry.isna().sum())
+    if unreadable:
+        logger.warning(f"hms_smoke {day}: {unreadable} geometries unreadable before repair")
+        gdf = pyogrio.read_dataframe(source, on_invalid="fix")
+    gdf = gdf.to_crs(4326)
     gdf["geometry"] = shapely.make_valid(gdf.geometry.to_numpy())
     areal = gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
     gdf = gdf[areal & ~gdf.geometry.is_empty].reset_index(drop=True)
