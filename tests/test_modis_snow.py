@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 import rasterio
 from helpers import read_store
 from rasterio.transform import Affine
@@ -27,13 +28,9 @@ def _tile(path, values, transform=EQUATOR_TRANSFORM):
         dst.write(values, 1)
 
 
-import pytest
-
-
 @pytest.fixture(autouse=True)
-def _few_tiles(request, monkeypatch):
-    if "thin_listing" not in request.node.name:
-        monkeypatch.setattr(mod, "MIN_TILES", 1)
+def _few_tiles(monkeypatch):
+    monkeypatch.setattr(mod, "MIN_TILES", 1)
 
 
 def test_cell_reduction_counts_classes():
@@ -245,6 +242,7 @@ def test_sas_token_cache_refreshes_near_expiry_and_invalidates(monkeypatch):
 
 
 def test_thin_listing_fails_the_day(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "MIN_TILES", 150)
     provider = ModisSnowProvider()
     for listing in ([], [("aqua", 1, 1, "u1")]):
         monkeypatch.setattr(mod, "list_tiles", lambda d, listing=listing: listing)

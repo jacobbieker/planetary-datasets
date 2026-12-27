@@ -295,3 +295,96 @@ def test_last_day_picks_up_late_profiles_from_the_next_directory(
     assert len(set(read_store(provider).profile_id.values)) == 2
     assert provider.fetch(pd.Timestamp("2025-07-30")) == []
     assert provider.fetch(pd.Timestamp("2025-07-31")) == []
+
+
+def _client_error(code, status):
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {"Error": {"Code": code, "Message": "x"}, "ResponseMetadata": {"HTTPStatusCode": status}},
+        "GetObject",
+    )
+
+
+def _break_s3(monkeypatch, error):
+    """Make every S3 call of s3fs fail with ``error`` after s3fs's own (two-try) retry loop."""
+    import s3fs
+    from s3fs.core import _error_wrapper
+
+    calls = []
+
+    async def call_s3(self, method, *args, **kwargs):
+        async def fail():
+            calls.append(method)
+            raise error
+
+        return await _error_wrapper(fail, retries=2)
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "_call_s3", call_s3)
+    monkeypatch.setattr(mod._with_retries.__globals__["time"], "sleep", lambda s: None)
+    return calls
+
+
+KEY = "s3://gnss-ro-data/contributed/v2.0/gnssro_cosmic2_ucar_l2a/2025/07/29/x.nc4"
+
+
+def test_s3_404_is_the_only_error_read_as_gone(monkeypatch):
+    calls = _break_s3(monkeypatch, _client_error("NoSuchKey", 404))
+    assert GnssRoProvider()._read_bytes(KEY) is None
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_client_error("AccessDenied", 403), PermissionError),
+        (_client_error("InternalError", 500), OSError),
+        (_client_error("ServiceUnavailable", 503), OSError),
+    ],
+)
+def test_s3_denials_and_server_errors_are_retried_then_raised(monkeypatch, error, expected):
+    calls = _break_s3(monkeypatch, error)
+    with pytest.raises(expected):
+        GnssRoProvider()._read_bytes(KEY)
+    assert len(calls) == mod.READ_ATTEMPTS
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_client_error("AccessDenied", 403), PermissionError),
+        (_client_error("InternalError", 500), OSError),
+    ],
+)
+def test_s3_listing_errors_are_retried_then_raised(monkeypatch, error, expected):
+    import s3fs
+    from s3fs.errors import translate_boto_error
+
+    calls = []
+
+    async def lsdir(self, *args, **kwargs):
+        calls.append(args)
+        raise translate_boto_error(error)
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "_lsdir", lsdir)
+    monkeypatch.setattr(mod._with_retries.__globals__["time"], "sleep", lambda s: None)
+    provider = GnssRoProvider()
+    with pytest.raises(expected):
+        provider._list(provider._fs(), "cosmic2_ucar", pd.Timestamp("2025-07-29"))
+    assert len(calls) == mod.LIST_ATTEMPTS
+
+
+def test_s3_read_timeout_is_retried_then_raised(monkeypatch):
+    from botocore.exceptions import ReadTimeoutError
+
+    import s3fs
+
+    monkeypatch.setattr(s3fs.core.asyncio, "sleep", _instant)
+    calls = _break_s3(monkeypatch, ReadTimeoutError(endpoint_url="https://example"))
+    with pytest.raises(ReadTimeoutError):
+        GnssRoProvider()._read_bytes(KEY)
+    assert len(calls) >= mod.READ_ATTEMPTS
+
+
+async def _instant(seconds):
+    return None

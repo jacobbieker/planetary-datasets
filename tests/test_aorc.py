@@ -146,3 +146,42 @@ def test_commit_retries_after_a_conflict(local_config, tmp_path, monkeypatch):
     assert provider.write_to_icechunk(repo, mod.year_dataset(2025))
     assert len(calls) == 2
     assert not provider.write_to_icechunk(repo, mod.year_dataset(2025))
+
+
+def test_a_concurrent_duplicate_commit_is_rejected(local_config, tmp_path, monkeypatch):
+    import icechunk
+
+    _patch_source(monkeypatch, tmp_path)
+    provider = AorcProvider()
+    repo = provider.get_icechunk_repo()
+    real = icechunk.Session.commit
+    state = {"raced": False}
+
+    def racing(self, *args, **kwargs):
+        if not state["raced"]:
+            state["raced"] = True
+            rival = repo.writable_session("main")
+            mod.year_dataset(2025).vz.to_icechunk(rival.store, group="2025", mode="w")
+            real(rival, "rival writer")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(icechunk.Session, "commit", racing)
+    assert not provider.write_to_icechunk(repo, mod.year_dataset(2025))
+    messages = [c.message for c in repo.ancestry(branch="main")]
+    assert sum("rival writer" in m for m in messages) == 1
+    assert not any(m.startswith("aorc-1km: 2025") for m in messages)
+
+
+def test_verify_years_flags_a_changed_last_modified_alone(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = AorcProvider()
+    assert provider.run_partition(pd.Timestamp("2025-01-01"))
+    repo = provider.get_icechunk_repo()
+    real = mod.source_fingerprint
+    monkeypatch.setattr(
+        mod,
+        "source_fingerprint",
+        lambda year: {**real(year), "source_zmetadata_last_modified": "2030-01-01T00:00:00"},
+    )
+    assert mod.verify_years(repo) == [2025]

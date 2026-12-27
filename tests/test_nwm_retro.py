@@ -86,13 +86,49 @@ def test_references_are_virtual(local_config, tmp_path, monkeypatch):
     assert locations and all(str(src) in loc for loc in locations)
 
 
-def test_missing_source_fails_and_writes_nothing(local_config, tmp_path, monkeypatch):
-    _patch_source(monkeypatch, tmp_path)
-    monkeypatch.setattr(mod, "product_url", lambda product: f"file://{tmp_path}/absent.zarr")
+def test_a_source_that_answers_http_404_fails_and_writes_nothing(
+    local_config, tmp_path, monkeypatch
+):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from obstore.store import HTTPStore
+    from virtualizarr.registry import ObjectStoreRegistry
+
+    hits = []
+
+    class NotFound(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(404)
+            self.end_headers()
+
+        do_HEAD = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), NotFound)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setattr(mod, "product_url", lambda product: f"{base}/{product}.zarr")
+    monkeypatch.setattr(
+        mod,
+        "_registry",
+        lambda: ObjectStoreRegistry(
+            {base: HTTPStore.from_url(base, client_options={"allow_http": True})}
+        ),
+    )
+    monkeypatch.setattr(NwmRetroProvider, "virtual_bucket", f"{base}/")
     provider = NwmRetroProvider("ldasout")
-    with pytest.raises(Exception):
-        provider.run_partition(mod.START)
-    assert mod.stored_products(provider.get_icechunk_repo()) == set()
+    try:
+        with pytest.raises(Exception) as err:
+            provider.run_partition(mod.START)
+        assert isinstance(err.value, zarr.errors.GroupNotFoundError)
+        assert hits, "the mocked server was never asked"
+        assert mod.stored_products(provider.get_icechunk_repo()) == set()
+    finally:
+        server.shutdown()
 
 
 def test_commit_retries_after_a_conflict_then_fails_loudly(local_config, tmp_path, monkeypatch):
