@@ -153,15 +153,16 @@ def file_md5(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download(entry: dict, directory: Path) -> Path:
+def download(entry: dict, directory: Path, record: str = "?") -> Path:
     """Download one file into ``directory`` (reusing a verified copy), verified by md5.
 
-    A copy that fails its md5 is removed and fetched once more before giving up.
+    A copy that fails its size or md5 (a truncated body included) is removed and fetched once
+    more before giving up. ``record`` names the Zenodo record in error messages.
 
     Raises:
         RuntimeError: The file cannot be fetched or is not the one Zenodo describes.
     """
-    _check_key("?", entry["key"])
+    _check_key(record, entry["key"])
     target = directory / entry["key"]
 
     def good() -> bool:
@@ -177,9 +178,11 @@ def download(entry: dict, directory: Path) -> Path:
         target.unlink(missing_ok=True)
         fetched = download_one(entry["url"], target, retries=4, backoff=2.0, timeout=300)
         if fetched is None:
-            raise RuntimeError(f"zenodo_labels: could not download {entry['key']}")
+            raise RuntimeError(f"zenodo_labels: record {record}: could not download {entry['key']}")
     if not good():
-        raise RuntimeError(f"zenodo_labels: {entry['key']} does not match Zenodo's size or md5")
+        raise RuntimeError(
+            f"zenodo_labels: record {record}: {entry['key']} does not match Zenodo's size or md5"
+        )
     return target
 
 
@@ -239,6 +242,22 @@ def write_raw(group: zarr.Group, path: Path, entry: dict) -> None:
     array.attrs.update(attrs)
 
 
+def precheck(meta: dict, paths: Dict[str, Path]) -> None:
+    """Fail before anything is written if a CSV or netCDF file cannot be stored as described."""
+    for entry in meta["files"]:
+        key, path = entry["key"], paths[entry["key"]]
+        if key.lower().endswith(".csv"):
+            try:
+                header = pd.read_csv(path, encoding="utf-8-sig", nrows=0)
+            except (ValueError, pd.errors.ParserError) as exc:
+                raise RuntimeError(f"zenodo_labels: cannot read {key}: {exc}") from exc
+            _check_names(key, [str(c) for c in header.columns], "CSV columns")
+        elif key.lower().endswith((".nc", ".nc4")):
+            with xr.open_datatree(path) as tree:
+                if tree.children:
+                    raise RuntimeError(f"zenodo_labels: {key} has netCDF groups; not supported")
+
+
 def write_record(session, path_name: str, record: str, meta: dict, paths: Dict[str, Path]) -> None:
     """Write raw files and the parsed top-level CSV/netCDF files of one record."""
     store = session.store
@@ -251,9 +270,6 @@ def write_record(session, path_name: str, record: str, meta: dict, paths: Dict[s
         if key.lower().endswith(".csv"):
             csv_dataset(path).to_zarr(store, group=f"tables/{name}", mode="w", consolidated=False)
         elif key.lower().endswith((".nc", ".nc4")):
-            with xr.open_datatree(path) as tree:
-                if tree.children:
-                    raise RuntimeError(f"zenodo_labels: {key} has netCDF groups; not supported")
             with xr.open_dataset(path, chunks={}) as ds:
                 ds.to_zarr(store, group=f"grids/{name}", mode="w", consolidated=False)
 
@@ -281,7 +297,8 @@ def ingest(
         )
     directory = workdir / record
     directory.mkdir(parents=True, exist_ok=True)
-    paths = {e["key"]: download(e, directory) for e in meta["files"]}
+    paths = {e["key"]: download(e, directory, record) for e in meta["files"]}
+    precheck(meta, paths)
     session = repo.writable_session("main")
     write_record(session, path_name, record, meta, paths)
     root = zarr.open_group(session.store, mode="a", zarr_format=3)

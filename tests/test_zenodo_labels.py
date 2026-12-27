@@ -39,7 +39,7 @@ def meta(license_id="cc-by-4.0"):
 def fake(monkeypatch, license_id="cc-by-4.0"):
     monkeypatch.setattr(zl, "record_metadata", lambda record: meta(license_id))
 
-    def download(entry, directory):
+    def download(entry, directory, record="?"):
         path = directory / entry["key"]
         path.write_bytes(FILES[entry["key"]])
         return path
@@ -127,14 +127,27 @@ def test_a_verified_copy_is_not_downloaded_again(tmp_path, monkeypatch):
 
 def test_a_failed_fetch_is_an_error(tmp_path, monkeypatch):
     serving(monkeypatch, [None])
-    with pytest.raises(RuntimeError, match="could not download"):
-        zl.download(entry_for(b"good"), tmp_path)
+    with pytest.raises(RuntimeError, match="record 9: could not download"):
+        zl.download(entry_for(b"good"), tmp_path, "9")
 
 
-def test_a_truncated_part_file_is_not_taken_for_the_file(tmp_path, monkeypatch):
+def test_a_truncated_body_is_rejected_by_the_size_and_md5_check(tmp_path, monkeypatch):
+    serving(monkeypatch, [b"go", b"go"])
+    with pytest.raises(RuntimeError, match="record 9: x does not match"):
+        zl.download(entry_for(b"good"), tmp_path, "9")
+    assert not (tmp_path / "x").exists() or (tmp_path / "x").read_bytes() == b"go"
+
+
+def test_a_stale_part_file_does_not_stand_in_for_the_file(tmp_path, monkeypatch):
     (tmp_path / "x.part").write_bytes(b"go")
     serving(monkeypatch, [b"good"])
-    assert zl.download(entry_for(b"good"), tmp_path).read_bytes() == b"good"
+    assert zl.download(entry_for(b"good"), tmp_path, "9").read_bytes() == b"good"
+
+
+def test_a_404_names_the_record(monkeypatch):
+    monkeypatch.setattr(zl, "download_one", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="record 5"):
+        zl.record_metadata("5")
 
 
 def test_md5_gates_ingest(local_config, monkeypatch, tmp_path):
@@ -198,3 +211,48 @@ def test_csv_columns_that_collide_name_the_file(tmp_path):
     path.write_text("a-b,a_b\n1,2\n")
     with pytest.raises(RuntimeError, match="collide"):
         zl.csv_dataset(path)
+
+
+def test_csv_column_collision_aborts_ingest_before_any_write(local_config, monkeypatch, tmp_path):
+    bad = b"a-b,a_b\n1,2\n"
+    entry = {"key": "t.csv", "size": len(bad), "md5": hashlib.md5(bad).hexdigest(), "url": "t"}  # noqa: S324
+    monkeypatch.setattr(zl, "record_metadata", lambda record: {**meta(), "files": [entry]})
+    monkeypatch.setattr(
+        zl, "download", lambda e, d, record="?": (d / "t.csv").write_bytes(bad) and d / "t.csv"
+    )
+    repo = local_config.icechunk_repo(zl.store_prefix("fronts/test5"))
+    with pytest.raises(RuntimeError, match="collide"):
+        zl.ingest(repo, "fronts/dwd", tmp_path)
+    assert zl._ledger(repo) == []
+
+
+def test_netcdf_with_groups_is_refused_and_flat_one_is_read(local_config, monkeypatch, tmp_path):
+    import xarray as xr
+
+    flat, nested = tmp_path / "flat.nc", tmp_path / "nested.nc"
+    xr.Dataset({"v": ("x", [1.0, 2.0])}).to_netcdf(flat)
+    xr.Dataset({"v": ("x", [1.0])}).to_netcdf(nested)
+    xr.Dataset({"w": ("x", [1.0])}).to_netcdf(nested, group="g", mode="a")
+
+    def entry(path):
+        data = path.read_bytes()
+        return {
+            "key": path.name,
+            "size": len(data),
+            "md5": hashlib.md5(data).hexdigest(),
+            "url": "u",
+        }  # noqa: S324
+
+    for path, ok in ((flat, True), (nested, False)):
+        monkeypatch.setattr(
+            zl, "record_metadata", lambda r, e=entry(path): {**meta(), "files": [e]}
+        )
+        monkeypatch.setattr(zl, "download", lambda e, d, record="?", p=path: p)
+        repo = local_config.icechunk_repo(zl.store_prefix(f"fronts/nc_{ok}"))
+        if ok:
+            assert zl.ingest(repo, "fronts/dwd", tmp_path) is True
+            root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+            assert root["grids/flat_nc/v"][:].tolist() == [1.0, 2.0]
+        else:
+            with pytest.raises(RuntimeError, match="groups"):
+                zl.ingest(repo, "fronts/dwd", tmp_path)
