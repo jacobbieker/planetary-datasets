@@ -144,3 +144,25 @@ def test_errors_never_carry_a_signed_query_string(login):
     with pytest.raises(earthdata.EarthdataTransientError) as error:
         store_.head("f.nc")
     assert "?" not in str(error.value) and "secret" not in str(error.value)
+
+
+def test_download_object_writes_the_file_and_removes_short_ones(login, tmp_path):
+    body = b"0123456789"
+
+    def routes(path, n):
+        return 206, {"Content-Range": f"bytes 0-{len(body) - 1}/{len(body)}"}, body
+
+    with serve(routes) as server:
+        path = earthdata.download_object(store(server.url()), "dir/f.nc", tmp_path)
+        assert path.read_bytes() == body
+
+    class Short:
+        def head(self, key):
+            return {"size": 10}
+
+        def get_range(self, key, start, end):
+            return b"abc"
+
+    with pytest.raises(OSError):
+        earthdata.download_object(Short(), "dir/g.nc", tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == ["f.nc"]
