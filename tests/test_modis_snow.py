@@ -271,3 +271,38 @@ def test_sas_token_is_reused_while_it_has_time_left(monkeypatch):
     for _ in range(5):
         cache.sign("u")
     assert len(calls) == 1
+
+
+def _forbid_listing(monkeypatch):
+    def boom(day):
+        raise AssertionError("the catalogue must not be listed")
+
+    monkeypatch.setattr(mod, "list_tiles", boom)
+
+
+def test_known_gap_days_are_skipped_without_listing(tmp_path, monkeypatch):
+    _forbid_listing(monkeypatch)
+    provider = ModisSnowProvider()
+    for day in ("2001-06-15", "2001-06-20", "2001-07-02"):
+        assert provider.fetch(pd.Timestamp(day), temp_dir=tmp_path) == []
+
+
+def test_days_around_the_known_gap_are_still_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "MIN_TILES", 150)
+    monkeypatch.setattr(mod, "list_tiles", lambda d: [])
+    provider = ModisSnowProvider()
+    for day in ("2001-06-14", "2001-07-03"):
+        with pytest.raises(RuntimeError, match="tiles listed"):
+            provider.fetch(pd.Timestamp(day), temp_dir=tmp_path)
+
+
+def test_unpublished_days_are_deferred_not_failed(tmp_path, monkeypatch):
+    _forbid_listing(monkeypatch)
+    monkeypatch.setattr(mod, "_today", lambda: pd.Timestamp("2026-12-27"))
+    provider = ModisSnowProvider()
+    for day in ("2026-12-24", "2026-12-26"):
+        assert provider.fetch(pd.Timestamp(day), temp_dir=tmp_path) == []
+    monkeypatch.setattr(mod, "list_tiles", lambda d: [])
+    monkeypatch.setattr(mod, "MIN_TILES", 150)
+    with pytest.raises(RuntimeError, match="tiles listed"):
+        provider.fetch(pd.Timestamp("2026-12-23"), temp_dir=tmp_path)
