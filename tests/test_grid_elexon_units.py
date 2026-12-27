@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
+import xarray as xr
 
 from planetary_datasets.providers.grid import elexon_units as u
 
@@ -51,7 +53,9 @@ def test_boav_clips_to_window_and_survives_empty_side():
         boav("T_A-1", 1, 1, 1.0),
         boav("T_A-1", 3, 2, 1.0, start="2024-08-01T00:00:00Z", date="2024-08-01"),
     ]
-    ds = u.build_boav_dataset(pd.Timestamp("2024-06-30 23:00"), pd.Timestamp("2024-08-01"), [], rows, REF)
+    ds = u.build_boav_dataset(
+        pd.Timestamp("2024-06-30 23:00"), pd.Timestamp("2024-08-01"), [], rows, REF
+    )
     assert ds.sizes["time"] == 1 and float(ds["bid_volume_mwh"][0]) == 0.0
 
 
@@ -109,3 +113,18 @@ def test_provider_writes_and_skips_unfinished_month(local_config, tmp_path):
     assert prov.missing_timesteps([pd.Timestamp("2024-07-01"), pd.Timestamp("2024-08-01")]) == [
         pd.Timestamp("2024-08-01")
     ]
+
+
+def test_boav_days_include_the_next_settlement_date():
+    prov = u.ElexonBoavProvider()
+    days = prov._days(pd.Timestamp("2025-07-01"), pd.Timestamp("2025-08-01"))
+    assert days[0] == pd.Timestamp("2025-06-30") and days[-1] == pd.Timestamp("2025-08-01")
+
+
+def test_boav_coverage_check_flags_a_missing_last_hour():
+    start, end = pd.Timestamp("2025-07-01"), pd.Timestamp("2025-07-02")
+    full = pd.date_range(start, end, freq="30min", inclusive="left")
+    short = xr.Dataset(coords={"time": full[:-2]})
+    u.check_boav_coverage("t", start, end, xr.Dataset(coords={"time": full}))
+    with pytest.raises(u.IncompleteMonthError):
+        u.check_boav_coverage("t", start, end, short)

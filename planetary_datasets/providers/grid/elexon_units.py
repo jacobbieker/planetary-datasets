@@ -38,11 +38,13 @@ from loguru import logger
 from planetary_datasets.providers.grid.elexon import (
     ATTRIBUTION,
     FIRST_MONTH,
+    IncompleteMonthError,
     LICENSE_TEXT,
     LICENSE_URL,
     SOURCE_URL,
     get_json,
 )
+from planetary_datasets.providers.grid.elexon_market import month_window
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     clip_to_window,
@@ -51,16 +53,13 @@ from planetary_datasets.providers.observations._points import (
 
 #: A month is fetched only when its last settlement day is this old (BOAV publishes about a day late).
 PUBLISH_LAG = pd.Timedelta(3, "D")
+#: Share of a month's half hours BOAV must have at least one row in for the month to be written.
+MIN_COVERAGE = 0.99
+#: Half hours of the month's last UTC day that must have a row (a BST month missing its last hour has 46).
+MIN_LAST_DAY_HALF_HOURS = 47
 ID_WIDTH = 32
 NAME_WIDTH = 64
 SETTLEMENT_ZONE = "Europe/London"
-
-
-def month_bounds(it) -> tuple[pd.Timestamp, pd.Timestamp]:
-    """The calendar month ``it`` falls in, naive UTC, as ``[start, end)``."""
-    t = pd.Timestamp(it)
-    start = (t.tz_convert("UTC").tz_localize(None) if t.tzinfo else t).normalize().replace(day=1)
-    return start, start + pd.offsets.MonthBegin(1)
 
 
 def _data(payload) -> list[dict]:
@@ -254,6 +253,18 @@ def build_boalf_dataset(
     return clip_to_window(widen_string_vars(ds, NAME_WIDTH), start, end)
 
 
+def check_boav_coverage(name: str, start: pd.Timestamp, end: pd.Timestamp, ds: xr.Dataset) -> None:
+    """Raise :class:`IncompleteMonthError` unless BOAV has rows across the month and in its last day."""
+    stamps = pd.Series(pd.to_datetime(ds["time"].values)).drop_duplicates()
+    want = int((end - start) / pd.Timedelta(30, "min"))
+    last_day = int((stamps >= end - pd.Timedelta(1, "D")).sum())
+    if len(stamps) < MIN_COVERAGE * want or last_day < MIN_LAST_DAY_HALF_HOURS:
+        raise IncompleteMonthError(
+            f"{name}: {len(stamps)} of {want} half hours of {start:%Y-%m} have BOAV rows, "
+            f"{last_day} in the last day"
+        )
+
+
 class _MonthlyUnitProvider(PointObservationProvider):
     """Shared month window, publication guard and BM unit reference fetch."""
 
@@ -262,7 +273,7 @@ class _MonthlyUnitProvider(PointObservationProvider):
     suffix = ""
 
     def _ready(self, it) -> tuple[pd.Timestamp, pd.Timestamp] | None:
-        start, end = month_bounds(it)
+        start, end = month_window(it)
         now = pd.Timestamp.now("UTC").tz_localize(None)
         if end <= pd.Timestamp(FIRST_MONTH) or end + PUBLISH_LAG > now:
             return None
@@ -272,7 +283,7 @@ class _MonthlyUnitProvider(PointObservationProvider):
         return _data(get_json("/reference/bmunits/all", {}))
 
     def _days(self, start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
-        return pd.date_range(start - pd.Timedelta(1, "D"), end - pd.Timedelta(1, "D"))
+        return pd.date_range(start - pd.Timedelta(1, "D"), end)
 
 
 class ElexonBoavProvider(_MonthlyUnitProvider):
@@ -303,14 +314,16 @@ class ElexonBoavProvider(_MonthlyUnitProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir: pathlib.Path | None = None, **kwargs):
-        start, end = month_bounds(it)
+        start, end = month_window(it)
         payload = json.loads(pathlib.Path(input_files[0]).read_text())
         logger.info(
             f"{self.name}: {len(payload['bid'])} bid / {len(payload['offer'])} offer rows for {start:%Y-%m}"
         )
-        return build_boav_dataset(
+        ds = build_boav_dataset(
             start, end, payload["bid"], payload["offer"], reference_table(payload["reference"])
         )
+        check_boav_coverage(self.name, start, end, ds)
+        return ds
 
 
 class ElexonBoalfProvider(_MonthlyUnitProvider):
@@ -336,7 +349,7 @@ class ElexonBoalfProvider(_MonthlyUnitProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir: pathlib.Path | None = None, **kwargs):
-        start, end = month_bounds(it)
+        start, end = month_window(it)
         payload = json.loads(pathlib.Path(input_files[0]).read_text())
         logger.info(f"{self.name}: {len(payload['rows'])} BOALF rows for {start:%Y-%m}")
         return build_boalf_dataset(
