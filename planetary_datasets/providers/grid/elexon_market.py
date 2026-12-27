@@ -36,6 +36,7 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.providers.grid.elexon import (
     ATTRIBUTION,
     FIRST_MONTH,
+    IncompleteMonthError,
     LICENSE_TEXT,
     LICENSE_URL,
     SOURCE_URL,
@@ -403,10 +404,6 @@ class ElexonPricesProvider(BaseProvider):
                 f"{self.name}: system prices cover {have} of {ds.sizes['time']} periods of {start:%Y-%m}"
             )
         return ds
-
-
-class IncompleteMonthError(RuntimeError):
-    """The month is still being published."""
 
 
 # ---------------------------------------------------------------------------------------------
