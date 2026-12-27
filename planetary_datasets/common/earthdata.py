@@ -207,6 +207,31 @@ class EarthdataHttpStore:
         return _Result()
 
 
+def download_object(store: EarthdataHttpStore, key: str, directory, chunk: int = 64 << 20):
+    """Fetch ``key`` into ``directory`` by byte range; a short or failed file is removed.
+
+    Returns:
+        The path of the downloaded file, named as the last part of ``key``.
+    """
+    import pathlib
+
+    dest = pathlib.Path(directory) / key.rsplit("/", 1)[1]
+    size = store.head(key)["size"]
+    written = 0
+    try:
+        with open(dest, "wb") as out:
+            for start in range(0, size, chunk):
+                data = store.get_range(key, start=start, end=min(size, start + chunk))
+                out.write(data)
+                written += len(data)
+        if written != size:
+            raise OSError(f"{dest.name}: got {written} of {size} bytes")
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    return dest
+
+
 class EarthdataS3:
     """Temporary S3 credentials for one DAAC, refreshed before they lapse. Thread-safe."""
 
