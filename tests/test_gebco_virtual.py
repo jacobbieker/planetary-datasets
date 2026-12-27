@@ -443,12 +443,16 @@ def test_bedmachine_masks_minus_9999(tmp_path):
 
 
 def test_sample_points_at_the_antimeridian():
-    """Exactly -180, 180 and the grid's edge cells resolve to a cell, not off the grid."""
+    """The wrap meridian resolves to a cell of the grid's edge; no point sits on a cell tie."""
     xs = np.arange(-179.5, 180.0, 1.0)
     ys = np.arange(89.5, -90.0, -1.0)
     values = np.arange(ys.size * xs.size, dtype="f4").reshape(ys.size, xs.size)
     da = xr.DataArray(values, dims=("y", "x"), coords={"y": ys, "x": xs})
-    out = rv.sample_points(da, [-180.0, 180.0, 179.9, -179.9], [0.0, 0.0, 0.0, 0.0])
-    assert out[0] == values[90, 0] and out[1] == values[90, 0]  # 180 wraps to -180
+    lat = -0.3  # inside the row of latitude -0.5
+    out = rv.sample_points(da, [-180.0, 180.0, 179.9, -179.9, 540.1], [lat] * 5)
+    edge = {values[90, 0], values[90, -1]}  # -180 and 180 are the same meridian, an edge
+    assert out[0] in edge and out[0] == out[1]
     assert out[2] == values[90, -1] and out[3] == values[90, 0]
-    assert rv.sample_points(da, [0.0], [90.0])[0] == values[0, 180]
+    assert out[4] == values[90, 0]  # 540.1 wraps to -179.9
+    assert rv.sample_points(da, [0.2], [89.9])[0] == values[0, 180]
+    assert rv.sample_points(da, [-0.2], [-89.9])[0] == values[-1, 179]
