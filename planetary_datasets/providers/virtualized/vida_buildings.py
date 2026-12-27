@@ -11,8 +11,9 @@ Source: ``vida/google-microsoft-open-buildings`` on Source Cooperative (v2.0, 20
 GeoParquet 1.1.0 with a ``bbox`` struct, 2,579,035,323 footprints in 185 country files, read in
 place with ranged requests (nothing is copied). Footprints are Google's Open Buildings V3 (Africa,
 South and South-East Asia, Latin America and the Caribbean) and Microsoft's
-GlobalMLBuildingFootprints (as of 2024-05-28), tagged ``bf_source``. There is no height and no building type; for heights use a
-separate layer. Google V3 is CC BY 4.0 or ODbL; Microsoft's is ODbL.
+GlobalMLBuildingFootprints (as of 2024-05-28), tagged ``bf_source``. There is no height and no
+building type; for heights use a separate layer. Google V3 is CC BY 4.0 or ODbL; Microsoft's is
+ODbL.
 
 Attribution: "Contains information from Google Open Buildings and Microsoft Global ML Building
 Footprints, combined by VIDA, made available under the Open Database License (ODbL) v1.0."

@@ -119,7 +119,8 @@ def test_nothing_imports_the_opt_in_module():
     """Importing the virtualized package does not import the ODbL module."""
     code = (
         "import sys, planetary_datasets.providers.virtualized as v;"
-        "sys.exit(1 if 'planetary_datasets.providers.virtualized.vida_buildings' in sys.modules else 0)"
+        "name = 'planetary_datasets.providers.virtualized.vida_buildings';"
+        "sys.exit(1 if name in sys.modules else 0)"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
 
