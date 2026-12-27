@@ -2,10 +2,10 @@
 
 ``gs://noaa-ufs-gefsv13replay/ufs-hr1/0.25-degree/03h-freq/zarr/fv3.zarr`` (anonymous) is the
 GEFSv13 replay of the coupled UFS (HR1) towards ERA5 and ORAS5: 87,020 three-hourly steps
-(1993-12-31 18Z to 2023-10-13 03Z) on the 768 x 1536 Gaussian-like 0.25 degree grid, one Zarr (v2) chunk per time step
-(and per level). This module references the chunks of the two-dimensional (surface, near-surface
-and soil) fields without copying them: each variable is a set of Icechunk virtual chunk
-references into the bucket, with ``time``, ``cftime``, ``ftime``, the grid coordinates and
+(1993-12-31 18Z to 2023-10-13 03Z) on the 768 x 1536 Gaussian-like 0.25 degree grid, one Zarr
+(v2) chunk per time step (and per level). This module references the chunks of the
+two-dimensional (surface, near-surface and soil) fields without copying them: each variable
+is a set of Icechunk virtual chunk references into the bucket, with ``time``, ``cftime``, ``ftime``, the grid coordinates and
 ``pfull`` materialised.
 
 The 127-level fields (``tmp``, ``ugrd``, ``vgrd``, ``spfh``, ``clwmr``, ...) are not referenced:
