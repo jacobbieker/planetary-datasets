@@ -101,8 +101,8 @@ def _yearday_clock(yearday: pd.Series, clock: pd.Series) -> pd.Series:
 
 def _stamp(column: pd.Series) -> pd.Series:
     """``YYYYDDD HHMM`` strings (smoke ``Start`` and ``End``) as timestamps."""
-    parts = column.str.strip().str.split(r"\s+", n=1, expand=True)
-    return _yearday_clock(parts[0], parts[1])
+    parts = column.astype("string").str.strip().str.split(r"\s+", n=1, expand=True).reindex(columns=[0, 1])
+    return _yearday_clock(parts[0].astype("string"), parts[1].astype("string"))
 
 
 def parse_fire(body: bytes) -> pd.DataFrame:
@@ -164,20 +164,20 @@ def parse_smoke(path: pathlib.Path, day: dt.date) -> tuple[pd.DataFrame, list]:
     gdf = gdf[areal & ~gdf.geometry.is_empty].reset_index(drop=True)
     start = _stamp(gdf["Start"])
     end = _stamp(gdf["End"])
-    density = gdf["Density"].str.strip().str.lower().map(DENSITY)
+    density = gdf["Density"].astype("string").str.strip().str.lower().map(DENSITY)
     if density.isna().any():
         raise ValueError(f"hms_smoke {day}: unknown density {sorted(set(gdf['Density']))}")
     rows = pd.DataFrame(
         {
             "fire_id": [f"{day:%Y%m%d}-{i}" for i in range(len(gdf))],
-            "name": gdf["Density"].str.strip().to_numpy(),
+            "name": gdf["Density"].astype("string").str.strip().to_numpy(dtype=object),
             "time": start.to_numpy(dtype="datetime64[ns]"),
             "time_start": start.to_numpy(dtype="datetime64[ns]"),
             "kind": schema.PERIMETER_KINDS["extent"],
             "method": schema.METHODS["satellite_imagery"],
             "src_end": end.to_numpy(dtype="datetime64[ns]"),
             "src_density": density.to_numpy("int8"),
-            "src_satellite": gdf["Satellite"].str.strip().to_numpy(),
+            "src_satellite": gdf["Satellite"].astype("string").str.strip().to_numpy(dtype=object),
         }
     )
     return rows, list(gdf.geometry)

@@ -101,3 +101,10 @@ def test_rows_with_a_truncated_yearday_are_dropped():
     rows = hms.parse_fire(body)
     assert len(rows) == 1
     assert rows["time"].astype(str).tolist() == ["2016-02-19 00:08:00"]
+
+
+def test_smoke_stamps_of_an_empty_day_are_empty():
+    import pandas as pd
+
+    stamps = hms._stamp(pd.Series([], dtype=object))
+    assert len(stamps) == 0
