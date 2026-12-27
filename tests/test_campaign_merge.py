@@ -177,3 +177,53 @@ def test_the_data_link_is_the_one_named_like_the_granule():
     assert cm.data_link(entry).endswith("/a_R1.nc")
     with pytest.raises(ValueError):
         cm.data_link({"title": "b.nc", "links": entry["links"]})
+
+
+def test_limit_of_detection_flags_are_masked_and_counted(tmp_path):
+    text = ICARTT.format(nlhead=19).replace("0, 1, 40.0, -999999", "0, 1, 40.0, -7777").replace(
+        "1, 2, 40.1, 5.5", "1, 2, 40.1, -8888"
+    )
+    path = tmp_path / "a.ict"
+    path.write_text(text)
+    ds = cm.read_icartt(path)
+    assert np.isnan(ds["Temp_X"].values[:2]).all() and ds["Temp_X"].values[2] == 5.6
+    assert ds["Temp_X"].attrs["n_above_ulod"] == 1 and ds["Temp_X"].attrs["n_below_lod"] == 1
+    assert "n_above_ulod" not in ds["Latitude_X"].attrs
+
+
+def test_netcdf_flags_are_masked_even_if_undeclared_and_counts_add_up(tmp_path):
+    provider = cm.Camp2exP3bProvider()
+    files = []
+    for date in ("20190824", "20190826"):
+        path = tmp_path / f"CAMP2Ex-mrg01-P3B-NC_merge_{date}_R1.nc"
+        ds = xr.Dataset(
+            {"T": ("time", np.array([1.0, -7777.0, -8888.0, 2.0]))}, coords={"time": np.arange(4.0)}
+        )
+        ds["time"].attrs["units"] = f"seconds since {date[:4]}-{date[4:6]}-{date[6:]} 00:00:00"
+        ds.to_netcdf(path)
+        files.append(str(path))
+    out = provider.process(files, pd.Timestamp(provider.first_day))
+    assert int(np.isnan(out["T"].values).sum()) == 4
+    assert out["T"].attrs["n_above_ulod"] == 2 and out["T"].attrs["n_below_lod"] == 2
+
+
+def test_rows_carry_the_flight_id_and_revision(tmp_path):
+    provider = cm.Camp2exP3bProvider()
+    path = tmp_path / "CAMP2Ex-mrg01-P3B-NC_merge_20190824_R3.nc"
+    write_nc(path, "2019-08-24", with_extra=False)
+    out = provider.process([str(path)], pd.Timestamp(provider.first_day))
+    assert set(out["flight_id"].values) == {"CAMP2Ex-mrg01-P3B-NC_merge_20190824"}
+    assert set(out["revision"].values) == {3}
+
+
+def test_latest_revision_is_by_file_stem_not_by_date():
+    class Loose(cm.Camp2exP3bProvider):
+        pattern = cm.re.compile(r"(?:CAMP2Ex-mrg01-P3B-NC_merge_|OTHER_)(?P<date>\d{8})_R(?P<revision>\d+)\.nc$")
+
+    entries = [
+        {"title": "CAMP2Ex-mrg01-P3B-NC_merge_20190824_R1.nc"},
+        {"title": "CAMP2Ex-mrg01-P3B-NC_merge_20190824_R2.nc"},
+        {"title": "OTHER_20190824_R5.nc"},
+    ]
+    chosen = {e["title"] for _, _, e in Loose().latest_flights(entries)}
+    assert chosen == {"CAMP2Ex-mrg01-P3B-NC_merge_20190824_R2.nc", "OTHER_20190824_R5.nc"}

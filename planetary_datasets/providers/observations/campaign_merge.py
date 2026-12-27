@@ -12,8 +12,12 @@ Each file's variables keep their file names (for ACTIVATE, those of the ICARTT m
 ``Latitude_THORNHILL``), so the instrument that made them stays in the name; units and
 descriptions are attributes. Every instrument of any flight is a column; a flight without that
 instrument has NaN there. Bin-resolved instruments (size distributions, spectra) keep their bin
-dimension. Missing-value codes are NaN. A variable that is an integer in the files but missing
-on some flights is a float. ``flight_date`` (``YYYYMMDD``, the flight's start day) and
+dimension. Missing-value codes are NaN: the file's own, -9999, -999 and netCDF default fills, and the ICARTT
+limit-of-detection flags -7777 (above the upper limit) and -8888 (below the lower limit), whose
+per-variable counts are the ``n_above_ulod``/``n_below_lod`` attributes. 9999 is masked only where
+a file declares it. An integer variable with a missing code, or missing on some flights, is a
+float. ``flight_id`` (the file name without its revision), ``flight_date`` (``YYYYMMDD``, the
+flight's start day) and
 ``revision`` (the merge file's revision) identify the flight of each row; where a flight has several
 revisions, the latest is the one stored.
 
@@ -53,20 +57,34 @@ LICENSE = (
 )
 #: Values at or beyond this are a netCDF default fill (9.97e36) or the float32 maximum.
 FLOAT_FILL = 1e30
-#: Missing-data codes masked in every float column, besides the file's own codes.
+#: Missing-data codes masked in every numeric column, besides the file's own codes. 9999 is not
+#: here: it is masked only where a file declares it as a fill (``missing_value``, ``_FillValue`` or
+#: the ICARTT fills row), because it can be a real value (an altitude in feet).
 MISSING_CODES = (-9999.0, -999.0)
+#: ICARTT limit-of-detection flags, masked everywhere whether or not a file declares them, with
+#: the number of flagged values per variable kept in the variable's attributes.
+LIMIT_CODES = {"n_above_ulod": -7777.0, "n_below_lod": -8888.0}
+
+
+def limit_counts(values: np.ndarray) -> dict[str, int]:
+    """Per-flag counts of the ICARTT limit-of-detection codes in ``values`` (nonzero ones only)."""
+    values = np.asarray(values)
+    if values.dtype.kind not in "fiu":
+        return {}
+    counts = {name: int((values == code).sum()) for name, code in LIMIT_CODES.items()}
+    return {name: n for name, n in counts.items() if n}
 
 
 def mask_missing(values: np.ndarray, codes: Sequence[float] = ()) -> np.ndarray:
     """``values`` with the file's missing codes, ``MISSING_CODES`` and default fills as NaN.
 
-    Integer columns stay integer unless they hold a missing code.
+    Integer columns stay integer unless they hold a missing code, in which case they become float.
     """
     values = np.asarray(values)
     if values.dtype.kind not in "fiu":
         return values
     missing = np.abs(values) >= FLOAT_FILL
-    for code in (*MISSING_CODES, *codes):
+    for code in (*MISSING_CODES, *LIMIT_CODES.values(), *codes):
         missing |= values == code
     if not missing.any():
         return values
@@ -104,11 +122,12 @@ def read_netcdf(path: pathlib.Path) -> xr.Dataset:
                 codes = np.atleast_1d(var.attrs.get("missing_value", [])).tolist()
                 if "_FillValue" in var.attrs:
                     codes.append(float(var.attrs["_FillValue"]))
+                counts = limit_counts(var.values)
                 values = mask_missing(var.values, codes)
                 scale, offset = var.attrs.get("scale_factor"), var.attrs.get("add_offset")
                 if scale is not None or offset is not None:
                     values = values * (1.0 if scale is None else scale) + (0.0 if offset is None else offset)
-                data[name] = (var.dims, values, _keep_attrs(var.attrs))
+                data[name] = (var.dims, values, {**_keep_attrs(var.attrs), **counts})
             elif var.dims == (name,):
                 axes[name] = (var.dims, var.values, _keep_attrs(var.attrs))
         time = times_from(raw["time"].values, epoch)
@@ -147,8 +166,9 @@ def read_icartt(path: pathlib.Path) -> xr.Dataset:
     for name, fill, scale in zip(names[1:], fills, scales):
         if name in DROP:
             continue
-        values = mask_missing(frame[name].to_numpy(dtype="float64"), [fill]) * scale
-        data[name] = ("time", values, {"units": units.get(name, "")})
+        raw_values = frame[name].to_numpy(dtype="float64")
+        values = mask_missing(raw_values, [fill]) * scale
+        data[name] = ("time", values, {"units": units.get(name, ""), **limit_counts(raw_values)})
     return xr.Dataset(data, coords={"time": time})
 
 
@@ -271,11 +291,16 @@ class CampaignMergeProvider(PointObservationProvider):
             match = self.pattern.search(pathlib.Path(file).name)
             flight = self.read_flight(pathlib.Path(file))
             n = flight.sizes["time"]
-            flight["flight_id"] = ("time", np.full(n, pathlib.Path(file).name[: match.start("revision")]))
+            flight["flight_id"] = ("time", np.full(n, pathlib.Path(file).name[: match.start("revision") - 2]))
             flight["flight_date"] = ("time", np.full(n, match["date"]))
             flight["revision"] = ("time", np.full(n, int(match["revision"]), "int16"))
             parts.append(flight)
         ds = union_concat(parts)
+        for name in ds.data_vars:
+            for flag in LIMIT_CODES:
+                total = sum(part[name].attrs.get(flag, 0) for part in parts if name in part)
+                if total:
+                    ds[name].attrs[flag] = total
         ds = ds.isel(time=np.argsort(ds["time"].values, kind="stable"))
         ds.attrs = {
             "title": self.title,
