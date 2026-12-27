@@ -108,7 +108,7 @@ def test_bad_inputs_and_missing_countries(root):
     with pytest.raises(ValueError, match="alpha-3"):
         vida.read_footprints("xyz", **kw, **BOX)
     with pytest.raises(ValueError, match="west < east"):
-        vida.read_footprints("XYZ", west=1, south=0, east=0, north=1, **kw)
+        vida.read_footprints("XYZ", west=0, south=1, east=1, north=0, **kw)
     with pytest.raises(ValueError, match="max_rows"):
         vida.read_footprints("XYZ", max_rows=1, **kw, **BOX)
     with pytest.raises(FileNotFoundError):
@@ -118,7 +118,8 @@ def test_bad_inputs_and_missing_countries(root):
 def test_nothing_imports_the_opt_in_module():
     """Importing the virtualized package does not import the ODbL module."""
     code = (
-        "import sys, planetary_datasets.providers.virtualized as v;"
+        "import sys, planetary_datasets, planetary_datasets.providers as p;"
+        "import planetary_datasets.providers.virtualized as v;"
         "name = 'planetary_datasets.providers.virtualized.vida_buildings';"
         "sys.exit(1 if name in sys.modules else 0)"
     )
@@ -129,3 +130,59 @@ def test_module_constants():
     """The record of the terms: licence name, ODbL attribution wording."""
     assert vida.LICENSE == "ODbL-1.0"
     assert math.isfinite(vida.MAX_ROWS)
+
+
+def test_cell_edges_are_half_open_and_do_not_flip_with_rounding():
+    """A centre on a meridian edge goes east, on a parallel edge south, despite float error."""
+    west, south = 10.0, 20.0
+    box = {"west": west, "south": south, "east": west + 0.03, "north": south + 0.03}
+    lon = np.array([10.01, 10.02, 10.0 + 0.1 * 0.1 + 0.1 * 0.1, 10.03])
+    lat = np.array([20.015, 20.015, 20.015, 20.015])
+    grid = fg.aggregate(lon, lat, np.ones(4), cell_deg=0.01, **box)
+    # 10.01 and 10.02 start columns 1 and 2; the third is 10.02 up to rounding; 10.03 is outside.
+    assert grid["count"].values[1].tolist() == [0, 1, 2]
+    lat_edge = np.array([20.03, 20.02, 20.0])  # (south, north]: 20.03 is in row 0, 20.0 is out
+    grid = fg.aggregate(np.full(3, 10.005), lat_edge, np.ones(3), cell_deg=0.01, **box)
+    assert grid["count"].values[:, 0].tolist() == [1, 1, 0]
+
+
+def test_boxes_that_are_not_whole_cells_or_cross_the_antimeridian_are_refused():
+    """A partial cell, west > east and a wrong height length each raise a ValueError."""
+    with pytest.raises(ValueError, match="whole number of cells"):
+        fg.aggregate(
+            [10.0], [20.0], [1.0], west=10.0, south=20.0, east=10.025, north=20.02, cell_deg=0.01
+        )
+    with pytest.raises(ValueError, match="antimeridian"):
+        fg.aggregate(
+            [179.0], [20.0], [1.0], west=179.0, south=20.0, east=-179.0, north=21.0, cell_deg=1.0
+        )
+    with pytest.raises(ValueError, match="height_m"):
+        fg.aggregate([10.0], [20.0], [1.0], cell_deg=0.01, height_m=[1.0, 2.0], **BOX)
+
+
+def test_empty_input_gives_an_empty_grid():
+    """No footprints: zero counts, NaN heights, zero fractions."""
+    grid = fg.aggregate([], [], [], cell_deg=0.01, **BOX)
+    assert grid["count"].values.sum() == 0 and grid["plan_fraction"].values.sum() == 0.0
+    assert np.isnan(grid["mean_height_m"].values).all()
+
+
+def test_vida_refuses_a_box_across_the_antimeridian(root):
+    """A box with west above east is a clear ValueError, not an empty result."""
+    with pytest.raises(ValueError, match="antimeridian"):
+        vida.read_footprints(
+            "XYZ", west=179.0, south=0.0, east=-179.0, north=1.0, accept_odbl=True, root=root
+        )
+
+
+def test_a_permission_error_is_raised_as_itself(root, monkeypatch):
+    """A 403 is not reported as a missing country."""
+    import pyarrow.dataset as pads
+
+    def denied(*args, **kwargs):
+        raise PermissionError("403 forbidden")
+
+    monkeypatch.setattr(pads, "dataset", denied)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    with pytest.raises(PermissionError, match="403"):
+        vida.read_footprints("XYZ", accept_odbl=True, root=root, retries=3, **BOX)

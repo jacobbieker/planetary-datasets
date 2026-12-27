@@ -50,8 +50,8 @@ def aggregate(
         area_m2: Plan area of each footprint, square metres.
         west: West edge of the grid, degrees east.
         south: South edge, degrees north.
-        east: East edge; the grid has ``ceil((east - west) / cell_deg)`` columns.
-        north: North edge.
+        east: East edge; the box must be a whole number of cells wide.
+        north: North edge; the box must be a whole number of cells high.
         cell_deg: Cell size in degrees.
         height_m: Height of each footprint in metres; values at or below zero (and NaN) mean
             no height and are left out of the height statistics.
@@ -61,22 +61,34 @@ def aggregate(
         ``plan_fraction`` (footprint area over cell area, 0 to about 1), ``mean_height_m``
         (mean over footprints that have a height, NaN where none) and ``volume_m3_m2``
         (sum of height times area over footprints with a height, over the cell's ground area).
-        Footprints whose centre is outside the box are ignored.
+        Footprints whose centre is outside the box are ignored. A centre exactly on a cell edge
+        belongs to the cell east of a meridian edge and to the cell south of a parallel edge: cells
+        are half-open, ``[west, east)`` in longitude and ``(south, north]`` in latitude.
 
     Raises:
-        ValueError: For a non-positive cell size, an empty box, or arrays of different lengths.
+        ValueError: For a non-positive cell size, a box that is empty, crosses the antimeridian
+            (``west > east``) or is not a whole number of cells, or arrays of different lengths.
     """
     import xarray as xr
 
+    if west > east:
+        raise ValueError(
+            f"west={west} is east of east={east}: a box across the antimeridian is two boxes"
+        )
     if cell_deg <= 0 or not (west < east and south < north):
         raise ValueError("need cell_deg > 0, west < east and south < north")
     lon, lat, area_m2 = (np.asarray(a, dtype="f8") for a in (lon, lat, area_m2))
     if not (lon.shape == lat.shape == area_m2.shape):
         raise ValueError("lon, lat and area_m2 must have the same length")
-    n_cols = math.ceil(round((east - west) / cell_deg, 9))
-    n_rows = math.ceil(round((north - south) / cell_deg, 9))
-    col = np.floor((lon - west) / cell_deg).astype("i8")
-    row = np.floor((north - lat) / cell_deg).astype("i8")
+    if height_m is not None and np.shape(height_m) != lon.shape:
+        raise ValueError("height_m must have the same length as lon")
+    wide, high = (east - west) / cell_deg, (north - south) / cell_deg
+    if abs(wide - round(wide)) > 1e-6 or abs(high - round(high)) > 1e-6:
+        raise ValueError("the box must be a whole number of cells wide and high")
+    n_cols, n_rows = round(wide), round(high)
+    # Rounding to 9 decimals keeps a centre on an edge from flipping cells through float error.
+    col = np.floor(np.round((lon - west) / cell_deg, 9)).astype("i8")
+    row = np.floor(np.round((north - lat) / cell_deg, 9)).astype("i8")
     keep = (col >= 0) & (col < n_cols) & (row >= 0) & (row < n_rows)
     flat = row[keep] * n_cols + col[keep]
     size = n_rows * n_cols

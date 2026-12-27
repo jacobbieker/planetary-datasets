@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from planetary_datasets.common.download import with_retries
+from planetary_datasets.common.download import PERMANENT_ERRORS, with_retries
 from planetary_datasets.providers.virtualized.footprint_grid import aggregate
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -110,14 +110,22 @@ def read_footprints(
 
     Raises:
         LicenceNotAccepted: Unless ``accept_odbl`` is True.
-        ValueError: For a bad country code or box, or more than ``max_rows`` footprints.
-        FileNotFoundError: If the country has no file.
+        ValueError: For a bad country code, a box that is empty or crosses the antimeridian
+            (``west > east``), or more than ``max_rows`` footprints.
+        FileNotFoundError: If the country has no file; other permanent errors (for example a
+            403 PermissionError) are raised as themselves.
     """
     import pyarrow.dataset as pads
 
     if accept_odbl is not True:
         raise LicenceNotAccepted(
             "VIDA's building footprints are ODbL (share-alike); pass accept_odbl=True to use them"
+        )
+    if not (len(country_iso) == 3 and country_iso.isalpha() and country_iso.isupper()):
+        raise ValueError(f"country_iso {country_iso!r} is not an upper-case ISO 3166 alpha-3 code")
+    if west > east:
+        raise ValueError(
+            f"west={west} is east of east={east}: a box across the antimeridian is two reads"
         )
     if not (west < east and south < north):
         raise ValueError("need west < east and south < north")
@@ -128,23 +136,26 @@ def read_footprints(
         & (pads.field(("bbox", "ymax")) >= south)
     )
 
-    def read():
-        try:
-            return _dataset(country_iso, root).to_table(
-                columns=["bf_source", "area_in_meters", "bbox"], filter=box
-            )
-        except (FileNotFoundError, OSError) as exc:
-            if (
-                isinstance(exc, FileNotFoundError)
-                or "does not exist" in str(exc)
-                or "NoSuchKey" in str(exc)
-            ):
-                raise FileNotFoundError(f"{root}/country_iso={country_iso}") from exc
-            raise
+    errors: list[BaseException] = []
 
-    table = with_retries(read, f"{root}/country_iso={country_iso}", retries=retries, backoff=2.0)
-    if table is None:
-        raise FileNotFoundError(f"{root}/country_iso={country_iso}")
+    def read():
+        return _dataset(country_iso, root).to_table(
+            columns=["bf_source", "area_in_meters", "bbox"], filter=box
+        )
+
+    def permanent(exc: BaseException) -> bool:
+        """A missing file or a denial will not change on a retry; keep the real error."""
+        if isinstance(exc, PERMANENT_ERRORS):
+            errors.append(exc)
+            return True
+        return False
+
+    where = f"{root}/country_iso={country_iso}"
+    table = with_retries(read, where, retries=retries, backoff=2.0, is_permanent=permanent)
+    if errors:
+        raise errors[0]
+    if table is None:  # pragma: no cover - permanent errors are re-raised above
+        raise FileNotFoundError(where)
     if table.num_rows > max_rows:
         raise ValueError(
             f"{table.num_rows} footprints exceed max_rows={max_rows}; use a smaller box"
