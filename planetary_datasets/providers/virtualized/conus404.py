@@ -205,6 +205,11 @@ class Conus404Provider(BaseProvider):
         """
         import icechunk
 
+        if self.listed_at is None:
+            raise RuntimeError(
+                f"{self.name}: write_to_icechunk needs the listing time that process() records; "
+                "without it the references would carry no stale-source checksum"
+            )
         for attempt in range(1, COMMIT_ATTEMPTS + 1):
             if is_written(repo):
                 logger.info(f"{self.name}: references already in the store")

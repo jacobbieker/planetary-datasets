@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import time
 
+import icechunk
 import numpy as np
 import pandas as pd
 import pytest
@@ -155,7 +156,7 @@ def test_grid_mapping_round_trips(local_config, tmp_path, monkeypatch):
     ds = _open(provider)
     assert ds["crs"].attrs["grid_mapping_name"] == "lambert_conformal_conic"
     assert list(ds["crs"].attrs["standard_parallel"]) == [30.0, 50.0]
-    assert ds["T2"].encoding.get("grid_mapping", ds["T2"].attrs.get("grid_mapping")) == "crs"
+    assert ds["T2"].attrs["grid_mapping"] == "crs"
 
 
 def test_lowest_level_variables_say_so(local_config, tmp_path, monkeypatch):
@@ -169,13 +170,21 @@ def test_lowest_level_variables_say_so(local_config, tmp_path, monkeypatch):
 
 
 def test_a_source_chunk_replaced_after_listing_fails_to_read(local_config, tmp_path, monkeypatch):
-    import pytest
-
     src = _patch_source(monkeypatch, tmp_path)
     provider = Conus404Provider()
     assert provider.run_partition(mod.START)
     assert float(_open(provider)["T2"].isel(time=0, y=0, x=0)) == 280.0
     chunk = src / "conus404_hourly.zarr" / "T2" / "0.0.0"
     os.utime(chunk, (chunk.stat().st_atime, time.time() + 100))
-    with pytest.raises(Exception, match="checksum"):
+    with pytest.raises(icechunk.StorageError, match="checksum"):
         float(_open(provider)["T2"].isel(time=0, y=0, x=0))
+
+
+def test_writing_without_processing_first_is_refused(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = Conus404Provider()
+    with pytest.raises(RuntimeError, match="listing time"):
+        provider.write_to_icechunk(
+            provider.get_icechunk_repo(), mod.source_dataset(source=provider.source)
+        )
+    assert not mod.is_written(provider.get_icechunk_repo())
