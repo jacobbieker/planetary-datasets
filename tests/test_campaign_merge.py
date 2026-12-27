@@ -6,6 +6,7 @@ import pathlib
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 
 from planetary_datasets.providers.observations import campaign_merge as cm
@@ -124,3 +125,55 @@ def test_bin_axes_of_different_lengths_are_padded(tmp_path):
     assert stacked["Size"].shape == (4, 5)
     assert np.isnan(stacked["Size"].values[:2, 3:]).all()
     assert "Bin" not in stacked.coords
+
+
+def test_bin_axes_with_different_values_are_refused():
+    parts = [
+        xr.Dataset(
+            {"Size": (("time", "Bin"), np.ones((2, 3), "float32"))},
+            coords={"time": pd.date_range("2019-08-24", periods=2, freq="s"), "Bin": values},
+        )
+        for values in (np.array([1.0, 2.0, 3.0]), np.array([1.0, 2.0, 4.0]))
+    ]
+    with pytest.raises(ValueError, match="different values"):
+        cm.union_concat(parts)
+
+
+def test_netcdf_masks_default_fill_and_missing_value_codes(tmp_path):
+    path = tmp_path / "a.nc"
+    ds = xr.Dataset(
+        {"T": ("time", np.array([280.0, 9.969209968386869e36, -9999.0, -999.0, -7777.0, 5.0]))},
+        coords={"time": np.arange(6.0)},
+    )
+    ds["time"].attrs["units"] = "seconds since 2019-08-24 00:00:00"
+    ds["T"].attrs["missing_value"] = np.array([-9999.0, -7777.0, -8888.0])
+    ds["T"].encoding["_FillValue"] = None
+    ds.to_netcdf(path)
+    out = cm.read_netcdf(path)["T"].values
+    assert np.isnan(out).tolist() == [False, True, True, True, True, False]
+
+
+def test_icartt_applies_scale_factors_and_times_past_a_day(tmp_path):
+    text = ICARTT.format(nlhead=19).replace("1, 1, 1\n", "1, 1, 0.5\n", 1)
+    text = text.replace("0, 1, 40.0, -999999", "86400, 86401, 40.0, -999").replace(
+        "1, 2, 40.1, 5.5", "86401, 86402, 40.1, 5.5"
+    )
+    path = tmp_path / "a.ict"
+    path.write_text(text)
+    ds = cm.read_icartt(path)
+    assert ds["time"].values[0] == np.datetime64("2020-02-15T00:00:00", "ns")
+    assert np.isnan(ds["Temp_X"].values[0])
+    assert ds["Temp_X"].values[1] == 2.75
+
+
+def test_the_data_link_is_the_one_named_like_the_granule():
+    entry = {
+        "title": "a_R1.nc",
+        "links": [
+            {"href": f"{cm.HOST}/asdc-prod-protected/x/readme.pdf"},
+            {"href": f"{cm.HOST}/asdc-prod-protected/x/a_R1.nc"},
+        ],
+    }
+    assert cm.data_link(entry).endswith("/a_R1.nc")
+    with pytest.raises(ValueError):
+        cm.data_link({"title": "b.nc", "links": entry["links"]})
