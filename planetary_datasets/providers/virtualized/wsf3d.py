@@ -192,7 +192,7 @@ def read_window(
     result = with_retries(attempt, path, retries=retries, backoff=2.0, is_permanent=permanent)
     if wrong_grid:
         raise wrong_grid[0]
-    if result is None:
+    if result is None:  # pragma: no cover - only reachable with retries < 1
         raise FileNotFoundError(path)
     data, file_scale, file_offset = result
     # DLR's height file declares its gain 0.1 as a GDAL scale; use it, or the documented gain.

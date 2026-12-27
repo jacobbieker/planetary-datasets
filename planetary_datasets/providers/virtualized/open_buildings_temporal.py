@@ -152,7 +152,7 @@ def find_tiles(
         )
         if errors:
             raise errors[0]
-        if table is None:  # pragma: no cover - permanent errors are re-raised above
+        if table is None:  # pragma: no cover - only reachable with retries < 1
             raise FileNotFoundError(path)
         return table
 
@@ -274,7 +274,7 @@ def read_bands(
     result = with_retries(attempt, path, retries=retries, backoff=2.0, is_permanent=permanent)
     if errors:
         raise errors[0]
-    if result is None:
+    if result is None:  # pragma: no cover - only reachable with retries < 1
         raise FileNotFoundError(path)
     data, transform = result
     data[data == NODATA] = np.nan
