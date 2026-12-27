@@ -195,7 +195,7 @@ class AirsL2Provider(PointObservationProvider):
     append_dim = "time"
     partition_freq = "D"
     clevel = 3
-    start = "2002-08-30"
+    start = "2024-01-01"
     short_name = "AIRS2RET"
     version = "7.0"
     doi = "10.5067/VP1M6OG1X7M1"

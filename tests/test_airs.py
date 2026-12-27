@@ -78,3 +78,7 @@ def test_provider_writes_a_day_locally(stub_hdf4, local_config):
     assert ds.attrs["doi"] == "10.5067/VP1M6OG1X7M1"
     assert "license" in ds.attrs
     assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+
+
+def test_default_start_is_the_recent_only_backfill():
+    assert airs.AirsL2Provider.start == "2024-01-01"
