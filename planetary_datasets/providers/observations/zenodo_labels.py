@@ -285,17 +285,14 @@ def _open_grid(path: Path) -> xr.Dataset:
     """
     try:
         return xr.open_dataset(path, chunks={})
-    except ValueError as exc:
-        if "decode" not in str(exc):
-            raise
+    except (ValueError, OverflowError):
+        pass
     raw = xr.open_dataset(path, chunks={}, decode_cf=False)
     undecodable = []
     for name, variable in raw.variables.items():
         try:
             xr.conventions.decode_cf_variable(name, variable)
-        except ValueError as exc:
-            if "decode" not in str(exc):
-                raise
+        except (ValueError, OverflowError):
             undecodable.append(name)
     logger.warning(f"zenodo_labels: {path.name}: kept as stored (undecodable times): {undecodable}")
     ds = xr.decode_cf(raw.drop_vars(undecodable))
