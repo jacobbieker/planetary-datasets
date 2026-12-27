@@ -265,7 +265,7 @@ def test_open_repo_authorises_every_source_container(monkeypatch):
 
     monkeypatch.setattr(icechunk.Repository, "open", staticmethod(lambda storage: Bare()))
     with pytest.raises(RuntimeError, match="no virtual chunk containers"):
-        gc.open_repo("202611", retries=1)
+        gc.open_repo("202611", retries=1, fallback=False)
     with pytest.raises(ValueError, match="unknown store"):
         gc.open_repo("202603")
 
@@ -281,3 +281,29 @@ def test_probe_keys_follow_the_time_chunk_size():
     assert key == f"CHL/c/2/{lat.start // 256}/{lon.start // 256}"
     assert gc._chunk_key(ds, 0, "CHL")[0].startswith("CHL/c/0/")
     assert gc._chunk_key(ds, 1, "CHL")[0].startswith("CHL/c/0/")
+
+
+def test_open_repo_falls_back_to_the_fish_pace_store_with_a_warning(monkeypatch):
+    """When the bkr store cannot be opened the old store is used; fallback=False refuses."""
+    import icechunk
+
+    real = gc.open_repo
+
+    class Repo:
+        config = types.SimpleNamespace(virtual_chunk_containers={"https://s3.example/": object()})
+
+        def reopen(self, authorize_virtual_chunk_access):
+            return "reopened"
+
+    def opener(storage):
+        if storage == "s3":
+            raise ConnectionError("no bkr")
+        return Repo()
+
+    monkeypatch.setattr(icechunk, "http_storage", lambda url: "http")
+    monkeypatch.setattr(icechunk, "s3_storage", lambda **kw: "s3")
+    monkeypatch.setattr(icechunk.Repository, "open", staticmethod(opener))
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    assert real("202611", retries=1) == "reopened"  # fish-pace, after a warning
+    with pytest.raises(ConnectionError):
+        real("202611", retries=1, fallback=False)

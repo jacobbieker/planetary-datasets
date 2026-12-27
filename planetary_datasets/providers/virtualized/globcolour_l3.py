@@ -11,10 +11,14 @@ appended day by day along ``time``.
 Staleness. Copernicus replaces files (the ``..._202603`` folder an earlier store pointed into
 was rewritten from 2026-02 on, which broke 167 days of
 :mod:`planetary_datasets.providers.virtualized.globcolour`). Every reference written here is
-therefore bound to its file's last-modified time (``last_updated_at`` of the write, with the
-second resolution Icechunk stores): a file replaced later reads as an error
-(``icechunk.StorageError``, "checksum ... has changed"), never as other bytes. Each day is
-referenced only if the listing shows the file unchanged between listing and write.
+therefore bound to the time the files were listed (``last_updated_at`` of the write, with the
+second resolution Icechunk stores; at least the newest last-modified time of the batch, so
+stricter than a per-file stamp): a file replaced afterwards reads as an error
+(``icechunk.StorageError``, "checksum ... has changed"), never as other bytes. A file replaced
+between listing and the header read is newer than the stamp, so it reads as an error too.
+
+Limitation: days are appended in date order. A day that appears in the source after a later day
+was committed is reported as a warning and not written; rebuild the store to include it.
 
 Variables are those of the files: ``CHL`` (chlorophyll-a, linear mg m-3), the phytoplankton-type
 chlorophylls ``DIATO``, ``DINO``, ``HAPTO``, ``GREEN``, ``PROKAR``, ``PROCHLO``, ``MICRO``,
@@ -49,6 +53,7 @@ import pandas as pd
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
+from planetary_datasets.common.download import with_retries
 from planetary_datasets.providers.virtualized.virtual_repo import (
     committed_times,
     open_virtual_repo,
@@ -95,6 +100,7 @@ STORE_ATTRS = {
     ),
 }
 LOADABLE = ("time", "lat", "lon")
+RETRIES = 4
 MANIFEST_SPLIT_DAYS = 366
 _DAY = re.compile(r"/(\d{4})(\d{2})(\d{2})_[^/]+\.nc$")
 
@@ -107,7 +113,7 @@ class SourceFile:
         day: UTC day of the file.
         url: Full URL the references will carry.
         size: Bytes.
-        last_modified: The object's modification time, the checksum of its references.
+        last_modified: The object's modification time; the batch stamp is at least this.
     """
 
     day: pd.Timestamp
@@ -180,35 +186,58 @@ def list_files(
     found: dict[pd.Timestamp, SourceFile] = {}
     for month in months:
         prefix = f"{source.prefix}{month.year:04d}/{month.month:02d}/"
-        for batch in obstore.list(source.listing, prefix=prefix, chunk_size=1000):
-            for meta in batch:
-                match = _DAY.search("/" + meta["path"])
-                if match is None:
-                    continue
-                day = pd.Timestamp(f"{match[1]}-{match[2]}-{match[3]}")
-                if not first <= day <= last:
-                    continue
-                url = f"{source.base_url}{meta['path']}"
-                found[day] = SourceFile(day, url, int(meta["size"]), meta["last_modified"])
+        metas = with_retries(
+            lambda prefix=prefix: [
+                meta
+                for batch in obstore.list(source.listing, prefix=prefix, chunk_size=1000)
+                for meta in batch
+            ],
+            f"{source.base_url}{prefix}",
+            retries=RETRIES,
+            backoff=2.0,
+        )
+        if metas is None:
+            raise RuntimeError(f"cannot list {source.base_url}{prefix}")
+        for meta in metas:
+            match = _DAY.search("/" + meta["path"])
+            if match is None:
+                continue
+            day = pd.Timestamp(f"{match[1]}-{match[2]}-{match[3]}")
+            if not first <= day <= last:
+                continue
+            url = f"{source.base_url}{meta['path']}"
+            found[day] = SourceFile(day, url, int(meta["size"]), meta["last_modified"])
     return [found[day] for day in sorted(found)]
 
 
 def virtual_day(source: Source, entry: SourceFile) -> "xr.Dataset":
     """The virtual dataset of one day's file: references plus ``time``, ``lat``, ``lon``.
 
+    The whole file (about 34 MB) is fetched in one request and parsed from memory. Parsing from
+    ranged reads is serialised by the HDF5 library's global lock, so it is latency bound and does
+    not speed up with threads (measured 0.3 files/s at 1 to 16 threads against 1.2 files/s here).
+
     Raises:
         ValueError: If the file's own time is not the day its name says.
     """
     import virtualizarr as vz
+    from obspec_utils.readers import EagerStoreReader
     from obspec_utils.registry import ObjectStoreRegistry
 
     registry = ObjectStoreRegistry({source.registry_prefix: source.reader})
-    vds = vz.open_virtual_dataset(
+    vds = with_retries(
+        lambda: vz.open_virtual_dataset(
+            entry.url,
+            registry=registry,
+            parser=vz.parsers.HDFParser(reader_factory=EagerStoreReader),
+            loadable_variables=list(LOADABLE),
+        ),
         entry.url,
-        registry=registry,
-        parser=vz.parsers.HDFParser(),
-        loadable_variables=list(LOADABLE),
+        retries=RETRIES,
+        backoff=2.0,
     )
+    if vds is None:
+        raise RuntimeError(f"cannot read the header of {entry.url}")
     times = pd.DatetimeIndex(vds["time"].values)
     if len(times) != 1 or times[0].normalize() != entry.day:
         raise ValueError(f"{entry.url}: time {list(times)} is not the day {entry.day:%Y-%m-%d}")
@@ -270,6 +299,7 @@ class GlobColourL3Provider(BaseProvider):
         Returns:
             The number of days written.
         """
+        listed_at = datetime.datetime.now(datetime.timezone.utc)
         entries = list_files(self.source, pd.Timestamp(start), pd.Timestamp(end))
         stored = self.stored_days()
         last = pd.Timestamp(stored.max()) if len(stored) else None
@@ -287,21 +317,41 @@ class GlobColourL3Provider(BaseProvider):
             for i in range(0, len(todo), batch):
                 chunk = todo[i : i + batch]
                 datasets = list(pool.map(lambda e: virtual_day(self.source, e), chunk))
-                written += self._append(chunk, datasets)
+                written += self._append(chunk, datasets, listed_at)
                 logger.info(f"{self.name}: {chunk[-1].day:%Y-%m-%d} done ({written} written)")
         return written
 
-    def _append(self, entries: Sequence[SourceFile], datasets: "Sequence[xr.Dataset]") -> int:
-        """Append the days to the store in one commit, each bound to its file's checksum."""
+    def _append(
+        self,
+        entries: Sequence[SourceFile],
+        datasets: "Sequence[xr.Dataset]",
+        listed_at: datetime.datetime,
+    ) -> int:
+        """Append the days to the store in one write and one commit.
+
+        The days are concatenated into one virtual dataset, which is stamped with
+        ``listed_at``, when the files were listed: a file that is replaced afterwards is newer
+        than the stamp, so reading it fails instead of returning the new bytes.
+        """
+        import xarray as xr
+
         repo = self.get_icechunk_repo()
         session = repo.writable_session("main")
         first = not len(self.stored_days())
-        for k, (entry, vds) in enumerate(zip(entries, datasets, strict=True)):
-            vds.vz.to_icechunk(
-                session.store,
-                **({} if first and k == 0 else {"append_dim": self.append_dim}),
-                last_updated_at=entry.last_modified,
-            )
+        stamp = max([listed_at, *(entry.last_modified for entry in entries)])
+        days = xr.concat(
+            list(datasets),
+            dim=self.append_dim,
+            coords="minimal",
+            compat="override",
+            join="exact",
+            combine_attrs="override",
+        )
+        days.vz.to_icechunk(
+            session.store,
+            **({} if first else {"append_dim": self.append_dim}),
+            last_updated_at=stamp,
+        )
         session.commit(f"{self.name}: {entries[0].day:%Y-%m-%d}..{entries[-1].day:%Y-%m-%d}")
         return len(entries)
 

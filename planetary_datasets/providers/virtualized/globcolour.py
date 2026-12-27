@@ -113,7 +113,9 @@ def _is_stale(exc: BaseException) -> bool:
     return _STALE in str(exc)
 
 
-def open_repo(store: str = "202611", *, retries: int = 4) -> "icechunk.Repository":
+def open_repo(
+    store: str = "202611", *, retries: int = 4, fallback: bool = True
+) -> "icechunk.Repository":
     """Open one of the two published stores anonymously, authorising its source containers.
 
     Args:
@@ -122,12 +124,25 @@ def open_repo(store: str = "202611", *, retries: int = 4) -> "icechunk.Repositor
             the file set is the whole series to 2026-12-19), or ``"fish-pace"`` for the older
             store of the 202603 folder, most of whose references from 2026-02-01 are stale.
         retries: Attempts before the last error is raised.
+        fallback: For ``"202611"``, open the ``"fish-pace"`` store instead, with a warning, when
+            the bkr store cannot be opened. Its days from 2026-02-01 are stale and raise
+            :class:`StaleReference` when read.
 
     Raises:
         ValueError: For another ``store`` name.
         FileNotFoundError: If the store does not exist.
     """
     import icechunk
+
+    if store == "202611" and fallback:
+        try:
+            return open_repo(store, retries=retries, fallback=False)
+        except Exception as exc:  # noqa: BLE001 - any failure to open the primary store
+            logger.warning(
+                f"the {store} store could not be opened ({type(exc).__name__}: {exc}); "
+                "falling back to the fish-pace store, whose days from 2026-02-01 are stale"
+            )
+            return open_repo("fish-pace", retries=retries, fallback=False)
 
     if store not in ("202611", "fish-pace"):
         raise ValueError(f"unknown store {store!r}; use '202611' or 'fish-pace'")

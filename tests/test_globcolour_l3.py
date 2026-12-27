@@ -107,7 +107,9 @@ def test_run_days_writes_the_referenced_bytes(provider):
 
 
 def test_a_replaced_file_fails_loudly_and_others_still_read(provider, tmp_path):
-    """References are bound to the file's modification time: a newer file raises."""
+    """References are bound to the time the files were listed: a file replaced later raises."""
+    import time
+
     import icechunk
 
     provider.run_days("1997-09-01", "1997-10-31", workers=1, batch=4)
@@ -117,7 +119,7 @@ def test_a_replaced_file_fails_loudly_and_others_still_read(provider, tmp_path):
         / "src"
         / RELEASE
         / "1997/09/19970906_cmems_obs-oc_glo_bgc-plankton_my_l3-multi-4km_P1D.nc",
-        (STAMP + 7200, STAMP + 7200),
+        (time.time() + 3600, time.time() + 3600),
     )
     ds = read_store(provider)
     with pytest.raises(icechunk.StorageError, match="checksum"):
@@ -154,3 +156,47 @@ def test_the_unused_provider_hooks_say_so(provider):
         provider.fetch(pd.Timestamp("1997-09-04"))
     with pytest.raises(NotImplementedError, match="run_days"):
         provider.process([], pd.Timestamp("1997-09-04"))
+
+
+def test_a_transient_header_error_is_retried(source, monkeypatch):
+    """One failed read of a file's header does not abort the run."""
+    import virtualizarr as vz
+
+    real = vz.open_virtual_dataset
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("reset by peer")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(vz, "open_virtual_dataset", flaky)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    entry = mod.list_files(source, pd.Timestamp("1997-09-04"), pd.Timestamp("1997-09-04"))[0]
+    ds = mod.virtual_day(source, entry)
+    assert len(calls) == 2 and ds["CHL"].shape[0] == 1
+
+
+def test_a_transient_listing_error_is_retried(source, monkeypatch):
+    """One failed month listing is retried and the files are still found."""
+    import obstore
+
+    real = obstore.list
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("reset by peer")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(obstore, "list", flaky)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    found = mod.list_files(source, pd.Timestamp("1997-09-01"), pd.Timestamp("1997-09-30"))
+    assert [entry.day for entry in found] == [
+        pd.Timestamp("1997-09-04"),
+        pd.Timestamp("1997-09-06"),
+        pd.Timestamp("1997-09-09"),
+    ]
+    assert len(calls) == 2
