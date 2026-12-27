@@ -24,7 +24,10 @@ def _write_source(root):
         arr.attrs["_ARRAY_DIMENSIONS"] = [name]
     group["time"].attrs.update({"units": "hours since 1979-02-01T03:00:00", "calendar": "standard"})
     arr = group.create_array(
-        "SNEQV", data=np.full((NT, NY, NX), 25, dtype="int32"), chunks=(NT, NY, NX), compressors=None
+        "SNEQV",
+        data=np.full((NT, NY, NX), 25, dtype="int32"),
+        chunks=(NT, NY, NX),
+        compressors=None,
     )
     arr.attrs.update(
         {
@@ -38,11 +41,12 @@ def _write_source(root):
 
 
 def test_unknown_product_is_refused():
-    with pytest.raises(ValueError):
-        NwmRetroProvider("rtout")
+    for product in ("rtout", "chrtout", "gwout", "lakeout"):
+        with pytest.raises(ValueError):
+            NwmRetroProvider(product)
 
 
-def test_group_roundtrip(local_config, tmp_path, monkeypatch):
+def _patch_source(monkeypatch, tmp_path):
     from obstore.store import LocalStore
     from virtualizarr.registry import ObjectStoreRegistry
 
@@ -52,7 +56,11 @@ def test_group_roundtrip(local_config, tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "product_url", lambda product: f"file://{src}/{product}.zarr")
     monkeypatch.setattr(mod, "_registry", lambda: ObjectStoreRegistry({"file://": LocalStore()}))
     monkeypatch.setattr(NwmRetroProvider, "virtual_bucket", f"file://{src}/")
+    return src
 
+
+def test_group_roundtrip(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
     provider = NwmRetroProvider("ldasout")
     assert provider.run_partition(mod.START)
     assert not provider.run_partition(mod.START)
@@ -67,3 +75,55 @@ def test_group_roundtrip(local_config, tmp_path, monkeypatch):
     assert ds.time.values[0] == np.datetime64("1979-02-01T03:00")
     assert pytest.approx(float(ds["SNEQV"].isel(time=0, y=0, x=0)), rel=1e-6) == 2.5
     assert "NOAA" in ds.attrs["license"]
+
+
+def test_references_are_virtual(local_config, tmp_path, monkeypatch):
+    src = _patch_source(monkeypatch, tmp_path)
+    provider = NwmRetroProvider("ldasout")
+    assert provider.run_partition(mod.START)
+    session = provider.get_icechunk_repo().readonly_session("main")
+    locations = session.all_virtual_chunk_locations()
+    assert locations and all(str(src) in loc for loc in locations)
+
+
+def test_missing_source_fails_and_writes_nothing(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "product_url", lambda product: f"file://{tmp_path}/absent.zarr")
+    provider = NwmRetroProvider("ldasout")
+    with pytest.raises(Exception):
+        provider.run_partition(mod.START)
+    assert mod.stored_products(provider.get_icechunk_repo()) == set()
+
+
+def test_commit_retries_after_a_conflict_then_fails_loudly(local_config, tmp_path, monkeypatch):
+    import icechunk
+
+    _patch_source(monkeypatch, tmp_path)
+    provider = NwmRetroProvider("ldasout")
+    repo = provider.get_icechunk_repo()
+    real = icechunk.Session.commit
+    calls = []
+
+    def flaky(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise icechunk.ConflictError("simulated")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(icechunk.Session, "commit", flaky)
+    assert provider.write_to_icechunk(
+        repo, mod.product_dataset("ldasout", mod.PRODUCT_COORDINATES["ldasout"])
+    )
+    assert len(calls) == 2
+
+    def always(self, *args, **kwargs):
+        raise icechunk.ConflictError("simulated")
+
+    other = NwmRetroProvider("ldasout")
+    monkeypatch.setattr(mod, "stored_products", lambda repo: set())
+    monkeypatch.setattr(icechunk.Session, "commit", always)
+    with pytest.raises(icechunk.ConflictError):
+        other.write_to_icechunk(
+            repo, mod.product_dataset("ldasout", mod.PRODUCT_COORDINATES["ldasout"])
+        )

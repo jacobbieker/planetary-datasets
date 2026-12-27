@@ -7,7 +7,7 @@ chunks without copying them: each product is a group of ``bkr/obs/hydrology/nwm_
 whose variables are Icechunk virtual chunk references, with ``time``, ``x`` and ``y``
 materialised. Products are independent groups so one can be added later without touching
 another; ``ldasout`` (3-hourly land surface: snow water equivalent, snow depth, snow cover
-fraction, soil moisture and temperature-related fluxes, 20 variables) comes first.
+fraction, soil moisture and temperature-related fluxes, 20 variables) is the one supported.
 
 The variables keep NOAA's packing (int32 with ``scale_factor``/``missing_value`` attributes,
 which xarray decodes). ``time`` is the valid time of the 3 hourly output.
@@ -24,6 +24,7 @@ endorsement is not implied.
 from __future__ import annotations
 
 import pathlib
+import time
 import warnings
 from typing import List
 
@@ -38,7 +39,14 @@ BUCKET = "noaa-nwm-retrospective-3-0-pds"
 SOURCE_REGION = "us-east-1"
 STORE_PREFIX = "bkr/obs/hydrology/nwm_retro_v3.icechunk"
 #: Products of ``CONUS/zarr`` this module can reference (each becomes a group).
-PRODUCTS = ("ldasout", "chrtout", "gwout", "lakeout")
+#: Only ``ldasout`` is supported: ``chrtout``, ``gwout`` and ``lakeout`` are indexed by
+#: ``feature_id`` rather than ``x``/``y`` and need their own coordinate set.
+PRODUCT_COORDINATES = {"ldasout": ("time", "x", "y")}
+PRODUCTS = tuple(PRODUCT_COORDINATES)
+COMMIT_ATTEMPTS = 5
+#: Manifest split along ``time``, counted in chunks (not steps): 64 chunks of 224 three-hourly
+#: steps is about 4.9 years, giving 9 manifests per array (192 for the 21 arrays written).
+SPLIT_CHUNKS = 64
 START = pd.Timestamp("1979-02-01")
 CITATION = (
     "NOAA Office of Water Prediction, National Water Model CONUS Retrospective Dataset, "
@@ -106,8 +114,6 @@ class NwmRetroProvider(BaseProvider):
     store_prefix = STORE_PREFIX
     guard_memory = False
     names_in_writer = True
-    #: Coordinates read into memory rather than referenced.
-    loadable = ("time", "x", "y")
     #: Bucket prefix the references point into.
     virtual_bucket = f"s3://{BUCKET}"
 
@@ -125,7 +131,7 @@ class NwmRetroProvider(BaseProvider):
             self._repo = open_virtual_repo(
                 self.store_prefix,
                 virtual_buckets=[self.virtual_bucket],
-                split_size=64,
+                split_size=SPLIT_CHUNKS,
                 split_dim="time",
                 source_region=SOURCE_REGION,
                 config=self.config,
@@ -150,20 +156,34 @@ class NwmRetroProvider(BaseProvider):
         **kwargs,
     ) -> xr.Dataset:
         """The product as virtual references."""
-        return product_dataset(self.product, self.loadable)
+        return product_dataset(self.product, PRODUCT_COORDINATES[self.product])
 
     def write_to_icechunk(self, repo, processed: xr.Dataset) -> bool:
-        """Write the product as its own group in one commit."""
-        if self.product in stored_products(repo):
-            logger.info(f"{self.name}: group already in the store")
-            return False
-        session = repo.writable_session("main")
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            processed.vz.to_icechunk(session.store, group=self.product, mode="w")
-        session.commit(f"{self.name}: references to {product_url(self.product)}")
-        logger.info(f"{self.name}: wrote group {self.product} to {self.store_path}")
-        return True
+        """Write the product as its own group, rebasing and retrying on commit conflicts."""
+        import icechunk
+
+        for attempt in range(1, COMMIT_ATTEMPTS + 1):
+            if self.product in stored_products(repo):
+                logger.info(f"{self.name}: group already in the store")
+                return False
+            session = repo.writable_session("main")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                processed.vz.to_icechunk(session.store, group=self.product, mode="w")
+            try:
+                session.commit(
+                    f"{self.name}: references to {product_url(self.product)}",
+                    rebase_with=icechunk.ConflictDetector(),
+                )
+            except (icechunk.ConflictError, icechunk.RebaseFailedError) as exc:
+                if attempt == COMMIT_ATTEMPTS:
+                    raise
+                logger.warning(f"{self.name}: commit conflicted ({exc}); retrying")
+                time.sleep(2**attempt)
+                continue
+            logger.info(f"{self.name}: wrote group {self.product} to {self.store_path}")
+            return True
+        return False
 
 
 def open_nwm_retro(product: str = "ldasout", repo=None) -> xr.Dataset:

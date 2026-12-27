@@ -9,7 +9,7 @@ the archive is closed, so they are manual.
 import dagster as dg
 
 from dags.factory import SCHEDULE_TAG
-from planetary_datasets.providers.virtualized.nwm_retro import START, NwmRetroProvider
+from planetary_datasets.providers.virtualized.nwm_retro import PRODUCTS, START, NwmRetroProvider
 
 
 def _asset(product: str) -> dg.AssetsDefinition:
@@ -27,6 +27,6 @@ def _asset(product: str) -> dg.AssetsDefinition:
     return _materialise
 
 
-nwm_retro_assets = [_asset(product) for product in ("ldasout",)]
+nwm_retro_assets = [_asset(product) for product in PRODUCTS]
 
 __all__ = ["nwm_retro_assets"]
