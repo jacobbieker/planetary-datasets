@@ -154,9 +154,10 @@ def read_buildings(
         retries: Attempts for each tile read.
 
     Returns:
-        A table with ``id``, ``source``, ``height``, ``bbox`` and ``geometry`` (WKB), each ``id``
-        once: a building whose bounding box meets two tiles is kept from the first. Tiles that do
-        not exist (no buildings there) are skipped.
+        A table with ``id``, ``source``, ``height``, ``bbox`` and ``geometry`` (WKB), each
+        (``source``, ``id``) pair once: a building whose bounding box meets two tiles is kept from
+        the first (an id is only unique within its source; a null id is never merged). Tiles that
+        do not exist (no buildings there) are skipped.
 
     Raises:
         LicenceNotAccepted: Unless both terms are accepted with ``True``.
@@ -221,11 +222,12 @@ def read_buildings(
         )
         return schema.empty_table()
     table = pa.concat_tables(tables)
-    ids = np.asarray(table.column("id").to_pylist(), dtype=object)
-    _, first = np.unique(ids, return_index=True)
-    if len(first) < table.num_rows:
-        logger.debug(f"dropped {table.num_rows - len(first)} buildings seen in two tiles")
-        table = table.take(pa.array(np.sort(first)))
+    keys = table.select(["source", "id"]).to_pandas()
+    # An id is only unique within its source, and a missing id cannot be matched: keep those.
+    repeated = keys.duplicated(keep="first") & keys["id"].notna()
+    if repeated.any():
+        logger.debug(f"dropped {int(repeated.sum())} buildings seen in two tiles")
+        table = table.filter(pa.array(~repeated.to_numpy()))
     return table
 
 

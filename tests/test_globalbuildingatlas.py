@@ -80,6 +80,7 @@ def test_tiles_for_box_cover_the_box_and_validate():
         {},
         {"accept_odbl": True},
         {"accept_noncommercial_research": True},
+        {"accept_odbl": 1},
         {"accept_noncommercial_research": True, "accept_odbl": 1},
         {"accept_noncommercial_research": "yes", "accept_odbl": True},
     ],
@@ -170,3 +171,35 @@ def test_the_attribution_credits_the_odbl_sources():
     """GBA.ODbLPolygon comes from OpenStreetMap and Microsoft: both are credited."""
     assert "OpenStreetMap contributors" in gba.ATTRIBUTION
     assert "Microsoft" in gba.ATTRIBUTION and "ODbL" in gba.LICENSE_NOTE
+
+
+def test_dedup_keys_on_source_and_id_and_keeps_null_ids(tmp_path):
+    """The same id from two sources is two buildings; repeated null ids are all kept."""
+    side = 0.0002
+    box = {"xmin": 14.999, "ymin": 20.01, "xmax": 14.999 + side, "ymax": 20.01 + side}
+    polygon = shapely.to_wkb(square(14.999, 20.01, side))
+    table = pa.table(
+        {
+            "source": ["google", "osm", "google", "osm", "ms", "ms"],
+            "id": ["same", "same", "same", "other", None, None],
+            "height": [1.0] * 6,
+            "var": [0.0] * 6,
+            "region": ["XYZ"] * 6,
+            "bbox": [box] * 6,
+            "geometry": [polygon] * 6,
+        }
+    )
+    for name in ("e010_n25_e015_n20", "e015_n25_e020_n20"):
+        pq.write_table(table, tmp_path / f"{name}.parquet")
+    got = gba.read_buildings(
+        west=14.99, south=20.0, east=15.01, north=20.02, root=str(tmp_path), **GATE
+    )
+    pairs = list(zip(got.column("source").to_pylist(), got.column("id").to_pylist(), strict=True))
+    # 12 rows read (6 per tile): the 3 distinct non-null pairs once each, all 4 null-id rows.
+    assert got.num_rows == 7
+    assert sorted(p for p in pairs if p[1] is not None) == [
+        ("google", "same"),
+        ("osm", "other"),
+        ("osm", "same"),
+    ]
+    assert sum(1 for _, ident in pairs if ident is None) == 4
