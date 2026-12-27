@@ -125,8 +125,8 @@ def open_repo(
             store of the 202603 folder, most of whose references from 2026-02-01 are stale.
         retries: Attempts before the last error is raised.
         fallback: For ``"202611"``, open the ``"fish-pace"`` store instead, with a warning, when
-            the bkr store does not exist (other errors are raised). Its days from 2026-02-01 are stale and raise
-            :class:`StaleReference` when read.
+            the bkr store does not exist (other errors are raised). Its days from 2026-02-01 are
+            stale and raise :class:`StaleReference` when read.
 
     Raises:
         ValueError: For another ``store`` name.
