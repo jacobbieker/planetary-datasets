@@ -122,7 +122,25 @@ def read_icartt(path: pathlib.Path) -> xr.Dataset:
 
 
 def union_concat(parts: Sequence[xr.Dataset]) -> xr.Dataset:
-    """The flights stacked on ``time``; a variable a flight lacks is NaN there."""
+    """The flights stacked on ``time``; a variable a flight lacks is NaN there.
+
+    A bin axis whose length differs between flights (an instrument's bins changed) is padded
+    with NaN to the longest and loses its coordinate values, which no longer fit every flight.
+    """
+    sizes: dict[str, set[int]] = {}
+    for part in parts:
+        for dim, size in part.sizes.items():
+            sizes.setdefault(dim, set()).add(size)
+    ragged = {dim: max(found) for dim, found in sizes.items() if dim != "time" and len(found) > 1}
+    parts = [
+        part.drop_vars([d for d in ragged if d in part.variables]).pad(
+            {d: (0, ragged[d] - part.sizes[d]) for d in ragged if d in part.dims},
+            constant_values=np.nan,
+        )
+        if ragged
+        else part
+        for part in parts
+    ]
     shapes: dict[str, tuple[tuple[str, ...], tuple[int, ...]]] = {}
     for part in parts:
         for name, var in part.data_vars.items():

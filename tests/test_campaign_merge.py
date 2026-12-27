@@ -110,3 +110,17 @@ def test_campaign_is_one_partition_written_in_time_order(tmp_path, local_config)
     assert list(ds["flight_date"].values[[0, -1]]) == ["20190824", "20190826"]
     assert ds.attrs["doi"] == "10.5067/Airborne/CAMP2Ex_Merge_Data_1"
     assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+
+
+def test_bin_axes_of_different_lengths_are_padded(tmp_path):
+    parts = []
+    for bins in (3, 5):
+        ds = xr.Dataset(
+            {"Size": (("time", "Bin"), np.ones((2, bins), "float32"))},
+            coords={"time": pd.date_range("2019-08-24", periods=2, freq="s"), "Bin": np.arange(bins)},
+        )
+        parts.append(ds)
+    stacked = cm.union_concat(parts)
+    assert stacked["Size"].shape == (4, 5)
+    assert np.isnan(stacked["Size"].values[:2, 3:]).all()
+    assert "Bin" not in stacked.coords
