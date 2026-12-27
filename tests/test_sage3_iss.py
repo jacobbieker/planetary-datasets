@@ -73,3 +73,9 @@ def test_month_takes_late_events_of_the_previous_file_and_clips(tmp_path, local_
     assert ds["time"].values[0] == np.datetime64("2017-08-01T00:01:53", "ns")
     assert ds.attrs["doi"].endswith("SOLAR_NetCDF4_L2-V6.0") and "license" in ds.attrs
     assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+
+
+def test_float_fill_is_masked_without_a_fill_attribute():
+    values = np.array([1.0, FILL, 3.0, -999.0], "float32")
+    out, _ = sage3_iss.decode_variable(xr.Variable(("time",), values, {"missing_value": -999.0}))
+    assert np.isnan(out).tolist() == [False, True, False, True]

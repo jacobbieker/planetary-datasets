@@ -111,8 +111,8 @@ def test_old_dict_form_marker_is_still_read(local_config):
         "rows": 3,
     }
     session.commit("dict marker")
-    # The stored data are three hours of 2024-03-01; a marker claiming a wider range makes a
-    # window the data do not cover look occupied only if the marker is what answers.
+    # The stored data are three hours of 2024-03-01. A marker claiming a wider range makes a
+    # window the data do not cover look occupied, which shows the marker is what answers.
     session = repo.writable_session("main")
     zarr.open_group(session.store, mode="r+")["time"].attrs[_points.MARKER_KEY] = {
         "first": "2024-03-01T00:00:00",
