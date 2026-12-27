@@ -427,3 +427,28 @@ def test_bedmachine_terms_and_codes(repo):
     assert bedmachine.release().prefix.endswith("bedmachine-v4.1/icechunk")
     assert bedmachine.MASK[3] == "floating ice"
     assert bedmachine.SOURCE[8] == "IceBoost"
+
+
+def test_bedmachine_masks_minus_9999(tmp_path):
+    """BedMachine's -9999 is NaN in the float fields; the code fields are untouched."""
+    names = ["bed", "surface", "thickness", "firn", "errbed", "mask"]
+    ds, _ = centred_on(106.8, -75.1, names)
+    for name in names:
+        ds[name][3, 4] = -9999.0
+    out = bedmachine.open_bedmachine(repo=local_repo(tmp_path / "bm9", ds))
+    for name in ("bed", "surface", "thickness", "firn", "errbed"):
+        assert np.isnan(out[name].values[3, 4]) and np.isfinite(out[name].values[3, 5])
+    assert out["mask"].values[3, 4] == -9999.0  # codes are not masked
+    assert out.attrs["crs"] == "EPSG:3031"
+
+
+def test_sample_points_at_the_antimeridian():
+    """Exactly -180, 180 and the grid's edge cells resolve to a cell, not off the grid."""
+    xs = np.arange(-179.5, 180.0, 1.0)
+    ys = np.arange(89.5, -90.0, -1.0)
+    values = np.arange(ys.size * xs.size, dtype="f4").reshape(ys.size, xs.size)
+    da = xr.DataArray(values, dims=("y", "x"), coords={"y": ys, "x": xs})
+    out = rv.sample_points(da, [-180.0, 180.0, 179.9, -179.9], [0.0, 0.0, 0.0, 0.0])
+    assert out[0] == values[90, 0] and out[1] == values[90, 0]  # 180 wraps to -180
+    assert out[2] == values[90, -1] and out[3] == values[90, 0]
+    assert rv.sample_points(da, [0.0], [90.0])[0] == values[0, 180]

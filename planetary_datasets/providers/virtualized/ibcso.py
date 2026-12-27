@@ -106,6 +106,11 @@ def open_ibcso(
     level), with ``vertical_datum`` saying what the publisher states: it does not state one,
     and it differs from GEBCO's and BedMachine's, so do not difference them directly.
 
+    ``rid`` and ``tid`` are integer codes, but the published stores hold them as float32 (the
+    COGs' Int16 with nodata decoded to NaN), so they come back as float32 with NaN for nodata;
+    cast with ``.astype("int16")`` after filling NaN if integers are needed. In v1 the stores
+    already read ``bed`` and ``ice_surface`` nodata (+inf) as NaN; ``sid`` nodata is -3.4e38.
+
     Args:
         name: ``v2``, ``2024``, ``2025``, ``2026`` or ``v1``.
         factor: ``1``, or an overview factor if the release has one.
