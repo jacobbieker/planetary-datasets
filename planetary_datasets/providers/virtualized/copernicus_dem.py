@@ -10,7 +10,7 @@ asset   dtype    nodata   meaning
 dem     float32  none     height in metres above the EGM2008 geoid, a surface model (buildings,
                           infrastructure and vegetation are in the heights)
 hem     float32  -32767   height error (standard deviation, m); -32767 marks edited pixels
-edm     uint8    0        editing mask (handbook table 6); 0 is void
+edm     uint8    0        editing mask (handbook table 6); 0 is void, 1 not edited
 flm     uint8    0        filling mask (handbook table 7), which source filled an edited pixel
 wbm     uint8    none     water body mask: 0 no water, 1 ocean, 2 lake, 3 river
 ======  =======  =======  ======================================================================
@@ -44,7 +44,8 @@ Usage::
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Sequence
+import re
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 from loguru import logger
@@ -55,7 +56,7 @@ if TYPE_CHECKING:  # pragma: no cover
     import xarray as xr
 
 BASE_URL = "https://data.source.coop/portolan-mirrors/copernicus-dem/glo-30-2024-1"
-LICENSE = "COP-DEM-GLO-30-F (Licence for the use of the Copernicus WorldDEM-30)"
+LICENSE = "COP-DEM-GLO-30-F, Full, Free & Open (Licence for the use of the Copernicus WorldDEM-30)"
 ATTRIBUTION = (
     "(c) DLR e.V. 2010-2014 and (c) Airbus Defence and Space GmbH 2014-2018 provided under "
     "COPERNICUS by the European Union and ESA; all rights reserved"
@@ -69,7 +70,18 @@ CITATION = (
     "European Space Agency, Sinergise (2024). Copernicus Global Digital Elevation Model, "
     "release 2024_1. Distributed by OpenTopography. https://doi.org/10.5270/ESA-c5d3d65"
 )
+NO_ENDORSEMENT = (
+    "This product is not endorsed by the European Union, ESA, DLR, Airbus Defence and Space "
+    "GmbH or any other entity in charge of the Copernicus programme"
+)
+ONWARD_DUTY = (
+    "Anyone you pass this data on to (modified or not) must be bound by the same obligations: "
+    "the attribution notice, the liability sentence and no implied endorsement"
+)
 ROWS = 3600
+#: columns per tile by latitude band: 1.0, 1.5, 2, 3, 5 and 10 arc-second pixels in longitude
+WIDTHS = (3600, 2400, 1800, 1200, 720, 360)
+EXTENT_TOLERANCE = 0.01
 MAX_TILES = 64
 EDITED = -32767.0
 
@@ -113,8 +125,24 @@ def tile_url(tile: str, asset: str = "dem", root: str = BASE_URL) -> str:
     return f"{root}/{tile}/{tile}_{ASSETS[asset][0]}.tif"
 
 
+_MISSING = re.compile(r"HTTP response code: 404|No such file|does not exist|NoSuchKey")
+
+
+MISSING = object()
+
+
+def _in_cell(tile: str, bounds: Any) -> bool:
+    """Whether bounds lie on the 1 degree cell the tile id names (pixel-centre offset allowed)."""
+    south = (1 if tile[0] == "N" else -1) * int(tile[1:3])
+    west = (1 if tile[4] == "E" else -1) * int(tile[5:8])
+    expect = (west, south, west + 1, south + 1)
+    got = (bounds.left, bounds.bottom, bounds.right, bounds.top)
+    return all(abs(a - b) <= EXTENT_TOLERANCE for a, b in zip(got, expect))
+
+
 def _read(
     path: str,
+    tile: str,
     window_box: tuple[float, float, float, float] | None,
     asset: str,
     retries: int,
@@ -126,17 +154,18 @@ def _read(
 
     missing: list[BaseException] = []
 
-    def attempt() -> "tuple[np.ndarray, np.ndarray, np.ndarray] | None":
+    def attempt() -> "tuple[np.ndarray, np.ndarray, np.ndarray] | object":
         try:
             src = rasterio.open(path)
         except rasterio.errors.RasterioIOError as exc:
-            text = str(exc)
-            if "No such file" in text or "404" in text or "does not exist" in text:
-                return None
+            if _MISSING.search(str(exc)):
+                return MISSING
             raise
         with src:
-            if src.shape[0] != ROWS or src.crs is None or src.crs.to_epsg() != 4326:
+            if src.shape[0] != ROWS or src.shape[1] not in WIDTHS or src.crs is None:
                 raise ValueError(f"{path}: shape {src.shape} / crs {src.crs} is not a GLO-30 tile")
+            if src.crs.to_epsg() != 4326 or not _in_cell(tile, src.bounds):
+                raise ValueError(f"{path}: extent {tuple(src.bounds)} is not a GLO-30 tile {tile}")
             t = src.transform
             col0, col1, row0, row1 = 0, src.width, 0, src.height
             if window_box is not None:
@@ -152,7 +181,7 @@ def _read(
                     row0 = min(row0, src.height - 1)
                     row1 = row0 + 1
                 if col1 <= col0 or row1 <= row0:
-                    return None
+                    return MISSING
             data = src.read(1, window=Window(col0, row0, col1 - col0, row1 - row0))
             lons = t.c + t.a * (np.arange(col0, col1) + 0.5)
             lats = t.f + t.e * (np.arange(row0, row1) + 0.5)
@@ -169,6 +198,8 @@ def _read(
     if missing:
         raise missing[0]
     if result is None:
+        raise ValueError(f"retries={retries} must be at least 1")
+    if result is MISSING:
         return None
     data, lats, lons = result
     nodata = ASSETS[asset][2]
@@ -184,7 +215,10 @@ def _read(
             "vertical_datum": "EGM2008 (EPSG:3855)",
             "license": LICENSE,
             "attribution": ATTRIBUTION,
+            "attribution_if_modified": ATTRIBUTION_MODIFIED,
             "liability_notice": LIABILITY_NOTICE,
+            "no_endorsement": NO_ENDORSEMENT,
+            "onward_recipients": ONWARD_DUTY,
             "citation": CITATION,
             "comment": (
                 "Surface model: buildings, infrastructure and vegetation are in the heights. "
@@ -243,7 +277,9 @@ def read_box(
     for lat in range(lat0, lat1 + 1):
         for lon in range(lon0, lon1 + 1):
             tile = tile_id(lon + 0.5, lat + 0.5)
-            part = _read(tile_url(tile, asset, root), (west, south, east, north), asset, retries)
+            part = _read(
+                tile_url(tile, asset, root), tile, (west, south, east, north), asset, retries
+            )
             if part is not None:
                 out[tile] = part
     logger.debug(f"read {len(out)} of {count} tiles of {asset}")
@@ -277,6 +313,7 @@ def sample(
         tile = tile_id(float(lon.flat[k]), float(lat.flat[k]))
         part = _read(
             tile_url(tile, asset, root),
+            tile,
             (float(lon.flat[k]), float(lat.flat[k]), float(lon.flat[k]), float(lat.flat[k])),
             asset,
             retries,

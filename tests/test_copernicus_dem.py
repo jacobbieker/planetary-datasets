@@ -139,3 +139,60 @@ def test_a_file_that_is_not_a_tile_is_refused_without_retry(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="not a GLO-30 tile"):
         cd.read_box("dem", west=34.0, south=1.0, east=34.5, north=1.5, root=str(tmp_path))
     assert slept == []
+
+
+def test_every_licence_duty_is_in_the_attrs(root):
+    """Attribution, the adapted-data notice, liability, no endorsement and onward duty travel."""
+    da = cd.read_box("dem", west=34.0, south=1.0, east=34.01, north=1.01, root=str(root))[
+        "N01_E034"
+    ]
+    assert da.attrs["license"] == cd.LICENSE and "Full, Free & Open" in cd.LICENSE
+    assert da.attrs["attribution"] == cd.ATTRIBUTION
+    assert da.attrs["attribution_if_modified"].startswith("produced using Copernicus WorldDEM-30")
+    assert da.attrs["liability_notice"] == cd.LIABILITY_NOTICE
+    assert "not endorsed" in da.attrs["no_endorsement"]
+    assert "bound by the same obligations" in da.attrs["onward_recipients"]
+
+
+def test_full_url_follows_the_mirror_layout():
+    """The default root is the Source Coop mirror."""
+    assert cd.tile_url("S01_W001") == (
+        "https://data.source.coop/portolan-mirrors/copernicus-dem/glo-30-2024-1/"
+        "S01_W001/S01_W001_DEM.tif"
+    )
+
+
+def test_edm_and_flm_keep_their_integers(tmp_path):
+    """The editing and filling masks are returned as uint8, 0 included."""
+    for asset, value in (("EDM", 0), ("FLM", 3)):
+        write_tile(tmp_path, "N01_E034", 34, 1, 360, asset=asset, dtype="uint8", fill=value)
+    for asset, value in (("edm", 0), ("flm", 3)):
+        out = cd.read_box(asset, west=34.0, south=1.0, east=34.01, north=1.01, root=str(tmp_path))
+        arr = out["N01_E034"]
+        assert arr.dtype == np.uint8 and int(arr.values[0, 0]) == value
+
+
+def test_box_edges_and_poles(tmp_path):
+    """A box that ends exactly on a tile edge reads one tile; 90 N and 180 E hit the last tiles."""
+    write_tile(tmp_path, "N01_E034", 34, 1, 3600)
+    write_tile(tmp_path, "N89_E179", 179, 89, 360)
+    write_tile(tmp_path, "S90_E000", 0, -90, 360)
+    out = cd.read_box("dem", west=34.0, south=1.0, east=35.0, north=2.0, root=str(tmp_path))
+    assert list(out) == ["N01_E034"] and out["N01_E034"].shape == (3600, 3600)
+    out = cd.read_box("dem", west=179.5, south=89.5, east=180.0, north=90.0, root=str(tmp_path))
+    assert list(out) == ["N89_E179"] and out["N89_E179"].shape == (1800, 180)
+    assert not np.isnan(cd.sample("dem", [180.0], [90.0], root=str(tmp_path))[0])
+    assert not np.isnan(cd.sample("dem", [0.5], [-90.0], root=str(tmp_path))[0])
+
+
+def test_a_tile_in_the_wrong_place_is_refused(tmp_path):
+    """A tile whose extent is not the cell its name says is a permanent error."""
+    write_tile(tmp_path, "N01_E034", 40, 1, 3600)
+    with pytest.raises(ValueError, match="not a GLO-30 tile N01_E034"):
+        cd.read_box("dem", west=34.0, south=1.0, east=34.5, north=1.5, root=str(tmp_path))
+
+
+def test_zero_retries_is_an_error_not_ocean(root):
+    """Nothing attempted must not read as a missing tile."""
+    with pytest.raises(ValueError, match="at least 1"):
+        cd.read_box("dem", west=34.0, south=1.0, east=34.5, north=1.5, root=str(root), retries=0)
