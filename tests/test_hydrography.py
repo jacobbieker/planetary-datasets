@@ -444,3 +444,49 @@ def test_globathy_parameters_default_columns(globathy_root):
     table = hy.read_globathy_parameters(root=str(globathy_root / "lake-parameters"), **BOX)
     assert {"Hylak_id", "Dmax_use_m", "Dmean_m"} <= set(table.column_names)
     assert table.num_rows == 1
+
+
+def test_sentinel_guard_skips_unsigned_and_small_integers_and_marks_nullable():
+    """Unsigned and int8 columns cannot hold -9999 and are untouched; changed ones are nullable."""
+    import pyarrow as pa
+
+    schema = pa.schema(
+        [
+            pa.field("u", pa.uint16(), nullable=False),
+            pa.field("small", pa.int8(), nullable=False),
+            pa.field("w", pa.float64(), nullable=False),
+            pa.field("n", pa.int32(), nullable=False),
+        ],
+        metadata={b"license": b"CC-BY-4.0"},
+    )
+    table = pa.table(
+        {"u": [1, 65535], "small": [1, -5], "w": [-9999.0, 2.0], "n": [-9999, 3]}, schema=schema
+    )
+    out = hy._sentinels_to_null(table, -9999)
+    assert out.column("u").to_pylist() == [1, 65535] and not out.schema.field("u").nullable
+    assert out.column("small").to_pylist() == [1, -5] and not out.schema.field("small").nullable
+    assert out.column("w").to_pylist() == [None, 2.0] and out.schema.field("w").nullable
+    assert out.column("n").to_pylist() == [None, 3] and out.schema.field("n").nullable
+    assert out.schema.metadata == {b"license": b"CC-BY-4.0"}
+
+
+def test_an_incomplete_older_extraction_is_kept_aside_under_a_unique_name(tmp_path, monkeypatch):
+    """Two stale folders do not collide: each is moved aside under its own name."""
+    import planetary_datasets.common.download as download
+
+    source = tmp_path / "src"
+    write_hydrolakes(source / "HydroLAKES_polys_v10.shp")
+    cache = tmp_path / "cache"
+    (cache / "HydroLAKES_polys_v10_shp").mkdir(parents=True)
+    (cache / "HydroLAKES_polys_v10_shp.incomplete-1").mkdir()
+
+    def fake_download(url, dest, **kwargs):
+        zip_of(dest, source)
+        monkeypatch.setattr(hy, "HYDROLAKES_ZIP_BYTES", dest.stat().st_size)
+        return dest
+
+    monkeypatch.setattr(download, "download_one", fake_download)
+    path = hy.hydrolakes_shapefile(str(cache))
+    assert hy.read_hydrolakes(path=path, **BOX).num_rows == 1
+    aside = sorted(p.name for p in cache.iterdir() if ".incomplete-" in p.name)
+    assert len(aside) == 2 and "HydroLAKES_polys_v10_shp.incomplete-1" in aside

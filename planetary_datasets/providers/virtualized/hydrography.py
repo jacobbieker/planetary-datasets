@@ -218,16 +218,36 @@ def _columns(path: str, fs: Any, columns: Sequence[str] | None, geometry: bool) 
 
 
 def _sentinels_to_null(table: "pa.Table", value: float) -> "pa.Table":
-    """Replace a no-data sentinel in the numeric columns by null, keeping the schema metadata."""
+    """Replace a no-data sentinel in the signed numeric columns by null, keeping the metadata.
+
+    Unsigned columns cannot hold the sentinel and are left alone; the columns that get a null
+    are marked nullable in the returned schema.
+    """
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    columns = []
+    columns, fields = [], []
     for field, column in zip(table.schema, table.columns):
-        if pa.types.is_integer(field.type) or pa.types.is_floating(field.type):
+        signed_or_float = pa.types.is_floating(field.type) or (
+            pa.types.is_integer(field.type) and not pa.types.is_unsigned_integer(field.type)
+        )
+        if signed_or_float and _holds(field.type, value):
             column = pc.if_else(pc.equal(column, pa.scalar(value, field.type)), None, column)
+            field = field.with_nullable(True)
         columns.append(column)
-    return pa.Table.from_arrays(columns, schema=table.schema)
+        fields.append(field)
+    return pa.Table.from_arrays(columns, schema=pa.schema(fields, metadata=table.schema.metadata))
+
+
+def _holds(arrow_type, value: float) -> bool:
+    """Whether a numeric Arrow type can represent a value (int8 cannot hold -9999)."""
+    import numpy as np
+
+    kind = np.dtype(arrow_type.to_pandas_dtype())
+    if kind.kind == "f":
+        return True
+    info = np.iinfo(kind)
+    return info.min <= value <= info.max
 
 
 def read_sword(
@@ -261,8 +281,10 @@ def read_sword(
 
     Returns:
         The table with SWORD's no-data value -9999 turned into null in every numeric column.
-        Units as SWORD documents them: ``width``, ``wse`` and ``reach_len`` in metres,
-        ``slope`` in m/km, ``facc`` in km2.
+        SWORD's own units: ``reach_length``, ``node_length``, ``width`` and ``wse`` in metres,
+        ``slope`` (MERIT DEM) in m/km, ``facc`` and ``facc_total`` in km2, and the SWOT
+        ``slope_obs_*`` percentiles in m/m. The GeoParquet already holds null for missing
+        values (the NetCDF's -9999 is not in these files); the -9999 guard is defensive.
 
     Raises:
         ValueError: For an unknown region, kind or column, a partial or antimeridian box, or a
@@ -351,8 +373,16 @@ def hydrolakes_shapefile(cache_dir: str | None = None, *, retries: int = 4) -> s
             raise RuntimeError(f"{archive} lacks one of {HYDROLAKES_PARTS}")
         target = root / "HydroLAKES_polys_v10_shp"
         if target.exists():  # an interrupted older extraction; keep it aside, never delete it
-            target.rename(root / f"HydroLAKES_polys_v10_shp.incomplete-{os.getpid()}")
-        extracted.rename(target)
+            aside = pathlib.Path(
+                tempfile.mkdtemp(prefix="HydroLAKES_polys_v10_shp.incomplete-", dir=root)
+            )
+            aside.rmdir()  # only the unique name is wanted; rename needs it not to exist
+            target.rename(aside)
+        try:
+            extracted.rename(target)
+        except OSError as exc:  # another process put a complete copy there first
+            if not all((target / part.name).exists() for part in parts):
+                raise RuntimeError(f"could not put the extracted shapefile at {target}") from exc
     except zipfile.BadZipFile as exc:
         archive.unlink(missing_ok=True)
         raise RuntimeError(f"{archive} is not a valid zip; removed it, try again") from exc
