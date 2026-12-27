@@ -27,7 +27,8 @@ not versions of one, so neither replaces the other. Meta also publishes 10 m agg
 (``..._10m_mean`` and ``..._10m_p95``, nodata 255, 722 GB each) in its own bucket
 ``s3://dataforgood-fb-data/forests/v2/global/``; those are not read here.
 
-Licence: the repackager's ``LICENSE`` states CC-BY-4.0 for the data and the repackaging, crediting
+Licence (the ``license`` attr says so): the repackager's ``LICENSE`` states CC-BY-4.0 for the
+data and the repackaging, crediting
 Meta (Data for Good) and Taylor Geospatial Engine Labs. Meta's own pages and bucket do not state
 the data licence (checked 2026-12-27), so the CC-BY-4.0 rests on that statement. Cite Tolan et al.
 (2024), https://arxiv.org/abs/2304.07213, and Brandt et al. (2026), CHMv2,
@@ -70,9 +71,11 @@ RADIUS = 6378137.0
 ORIGIN = math.pi * RADIUS
 #: Latitude at which Web Mercator ends.
 MAX_LAT = 85.0511287798066
-LICENSE = "CC-BY-4.0"
+LICENSE = "CC-BY-4.0 (repackager-stated; unverified upstream)"
+_STALE = "checksum of the object owning the virtual chunk has changed"
+MAX_BYTES = 256 * 2**20
 ATTRIBUTION = (
-    "Canopy height: Meta (Data for Good) and the World Resources Institute, DINOv3 CHMv2; "
+    "Canopy height: Meta (Data for Good), DINOv3 CHMv2; "
     "cloud-native repackaging by Taylor Geospatial Engine Labs"
 )
 CITATION = (
@@ -88,7 +91,9 @@ ATTRS = {
     "license_note": (
         "CC-BY-4.0 as stated by the repackager (tge-labs/meta-chm-v2 LICENSE) for Meta's data and "
         "the repackaging; credit both Meta (Data for Good) and Taylor Geospatial Engine Labs, "
-        "link the licence and indicate changes. Meta's own pages do not state the licence."
+        "link the licence and indicate changes. Meta's own pages do not state the licence; "
+        "the AWS registry entry for Meta's v1 "
+        "canopy height maps states CC BY 4.0, which only corroborates."
     ),
     "attribution": ATTRIBUTION,
     "citation": CITATION,
@@ -99,6 +104,10 @@ ATTRS = {
     "crs": "EPSG:3857",
     "comment": "Read in place: chunks are byte ranges of the publisher's Cloud-Optimized GeoTIFFs.",
 }
+
+
+class StaleReference(RuntimeError):
+    """A reference whose source COG has been replaced since the store was built."""
 
 
 def open_repo(*, retries: int = 4) -> "icechunk.Repository":
@@ -211,6 +220,7 @@ def read_window(
     east: float,
     north: float,
     retries: int = 4,
+    max_bytes: int = MAX_BYTES,
 ) -> "xr.DataArray":
     """Read the cells whose centres lie in a longitude/latitude box, with ``x`` and ``y`` in metres.
 
@@ -221,6 +231,11 @@ def read_window(
         east: East edge.
         north: North edge.
         retries: Attempts for transient read errors.
+        max_bytes: The largest window to read (one byte per cell).
+
+    Raises:
+        ValueError: If the window is larger than ``max_bytes``; read a coarser level.
+        StaleReference: If a source COG was replaced after the store was built; not retried.
 
     Returns:
         uint8 canopy height (metres; 0 also means no data) on EPSG:3857 cell-centre
@@ -228,9 +243,32 @@ def read_window(
     """
     rows, cols = _window_indices(ds, west, south, east, north)
     x0, dx, y0, dy = geotransform(ds)
+    cells = (rows.stop - rows.start) * (cols.stop - cols.start)
+    if cells > max_bytes:
+        factor = ds.attrs.get("factor")
+        raise ValueError(
+            f"window of {cells} cells exceeds max_bytes={max_bytes} at the {factor}x level; "
+            "read a coarser level or a smaller box, or raise max_bytes"
+        )
     block = ds["chm"].isel(y=rows, x=cols)
 
-    result = with_retries(block.load, "chm window", retries=retries, backoff=2.0)
+    stale: list[BaseException] = []
+
+    def permanent(exc: BaseException) -> bool:
+        """A replaced source file is not going to come back on a retry."""
+        if _STALE in str(exc):
+            stale.append(exc)
+            return True
+        return False
+
+    result = with_retries(
+        block.load, "chm window", retries=retries, backoff=2.0, is_permanent=permanent
+    )
+    if stale:
+        raise StaleReference(
+            f"a source COG of the {ds.attrs.get('factor')}x level was replaced since the store "
+            f"was built: {stale[0]}"
+        ) from stale[0]
     if result is None:  # pragma: no cover - a permanent error from the store
         raise FileNotFoundError("chm window")
     ys = y0 + dy * (np.arange(rows.start, rows.stop) + 0.5)
@@ -240,11 +278,16 @@ def read_window(
 
 
 def sample(ds: "xr.Dataset", lon: Sequence[float], lat: Sequence[float]) -> np.ndarray:
-    """Canopy height (m) of the cell containing each point; NaN outside the grid.
+    """Canopy height (m) of the cell containing each point.
 
-    0 is returned as 0 and cannot be told from no data; see :func:`has_tile`.
+    Longitudes are wrapped to [-180, 180). 0 is returned as 0 and cannot be told from no data;
+    see :func:`has_tile`. NaN marks a point that falls outside the level's grid.
+
+    Raises:
+        ValueError: For a latitude beyond 85.05 degrees, where Web Mercator ends.
     """
     x0, dx, y0, dy = geotransform(ds)
+    lon = (np.asarray(lon, dtype="f8") + 180.0) % 360.0 - 180.0
     x, y = lonlat_to_xy(lon, lat)
     col = np.floor((x - x0) / dx).astype("i8")
     row = np.floor((y - y0) / dy).astype("i8")
@@ -271,19 +314,29 @@ def quadkey(lon: float, lat: float, zoom: int = TILE_ZOOM) -> str:
     return "".join(digits)
 
 
-def has_tile(repo: "icechunk.Repository", lon: float, lat: float) -> bool:
+def has_tile(
+    repo: "icechunk.Repository", lon: float, lat: float, *, level: "xr.Dataset | None" = None
+) -> bool:
     """Whether the source has a tile (a reference at the 64x level) where the point is.
 
-    A cell with no tile reads as 0, as a treeless cell does; this tells them apart. The 64x
-    chunk of 512 cells is one 39 km tile.
+    A cell with no tile reads as 0, as a treeless cell does; this tells them apart. In the
+    published store a 64x chunk of 512 cells is one 39 km tile; the chunk size is read from the
+    store.
+
+    Args:
+        repo: From :func:`open_repo`.
+        lon: Longitude, degrees east.
+        lat: Latitude, degrees north.
+        level: The 64x level from :func:`open_level`, to avoid reopening it on every call.
     """
     from zarr.core.sync import sync
 
-    ds = open_level(repo, 64)
+    ds = level if level is not None else open_level(repo, 64)
+    chunk_rows, chunk_cols = ds["chm"].encoding["chunks"]
     x0, dx, y0, dy = geotransform(ds)
-    x, y = lonlat_to_xy([lon], [lat])
-    col = int((x[0] - x0) // dx) // 512
-    row = int((y[0] - y0) // dy) // 512
+    x, y = lonlat_to_xy([(lon + 180.0) % 360.0 - 180.0], [lat])
+    col = int((x[0] - x0) // dx) // chunk_cols
+    row = int((y[0] - y0) // dy) // chunk_rows
     store = repo.readonly_session("main").store
     return bool(sync(store.exists(f"64x/chm/c/{row}/{col}")))
 

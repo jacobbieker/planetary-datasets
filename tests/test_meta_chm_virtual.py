@@ -13,7 +13,7 @@ import zarr
 from planetary_datasets.providers.virtualized import meta_chm as m
 
 SIZE_1X = 1024  # cells across the world at the finest level of the test store
-CHUNK = 16
+CHUNK = 64
 
 
 def level_values(factor: int) -> np.ndarray:
@@ -21,7 +21,8 @@ def level_values(factor: int) -> np.ndarray:
     n = SIZE_1X // factor
     rows, cols = np.indices((n, n))
     values = ((rows + cols) % 200 + 1).astype("u1")
-    values[:CHUNK, :CHUNK] = 0  # the top-left chunk is empty: no tile there
+    chunk = min(CHUNK, n // 2) if factor == 64 else min(CHUNK, n)
+    values[:chunk, :chunk] = 0  # the top-left chunk is empty: no tile there
     return values
 
 
@@ -40,7 +41,7 @@ def repo(tmp_path):
         chm = group.create_array(
             "chm",
             shape=(n, n),
-            chunks=(min(CHUNK, n), min(CHUNK, n)),
+            chunks=(min(CHUNK, n // 2),) * 2 if factor == 64 else (min(CHUNK, n),) * 2,
             dtype="u1",
             fill_value=0,
             dimension_names=("y", "x"),
@@ -66,7 +67,7 @@ def test_open_level_attrs_and_validation(repo):
     """A level opens lazily with the licence, citation and transform; a bad factor is refused."""
     ds = m.open_level(repo, 8)
     assert ds["chm"].dtype == np.uint8 and ds["chm"].shape == (128, 128)
-    assert ds.attrs["license"] == "CC-BY-4.0"
+    assert ds.attrs["license"].startswith("CC-BY-4.0")
     assert "Meta" in ds.attrs["attribution"] and "Taylor" in ds.attrs["attribution"]
     assert "2603.06382" in ds.attrs["citation"] and "2304.07213" in ds.attrs["citation"]
     assert ds.attrs["factor"] == 8
@@ -123,14 +124,51 @@ def test_read_window_edge_cases(repo):
     assert everything.shape[0] <= 32 and everything.shape[1] == 32
 
 
-def test_zero_is_not_nodata_but_has_tile_tells_them_apart(repo):
-    """A chunk with no reference reads 0; has_tile sees the difference."""
-    empty = m.open_level(repo, 64)
-    assert empty["chm"].values[0, 0] == 0  # fill, no tile
-    # Level 64 has 16 cells across; the top-left chunk is the whole grid at this size.
-    assert level_values(64)[0, 0] == 0
-    # With 16-cell chunks the whole 64x level is one chunk, which holds data elsewhere.
-    assert m.has_tile(repo, 10.0, 10.0) in (True, False)
+def test_has_tile_tells_a_missing_chunk_from_zero_height(repo):
+    """The all-zero north-west chunk is not stored; has_tile reads the chunk size from the store."""
+    level = m.open_level(repo, 64)
+    assert level["chm"].encoding["chunks"] == (8, 8)
+    assert level["chm"].shape == (16, 16)
+    assert m.has_tile(repo, -90.0, 45.0, level=level) is False  # chunk (0, 0): not stored
+    assert m.has_tile(repo, 90.0, 45.0, level=level) is True
+    assert m.has_tile(repo, -90.0, -45.0) is True  # reopens the level itself
+    assert m.has_tile(repo, 270.0, -45.0) is True  # longitude wraps
+    assert level["chm"].values[0, 0] == 0  # reads as zero all the same
+
+
+def test_sample_wraps_longitude(repo):
+    """Longitudes above 180 are the same cell as their wrapped value."""
+    ds = m.open_level(repo, 16)
+    np.testing.assert_array_equal(m.sample(ds, [190.0], [10.0]), m.sample(ds, [-170.0], [10.0]))
+
+
+def test_read_window_refuses_a_window_over_max_bytes(repo):
+    """A window bigger than max_bytes points at a coarser level and reads nothing."""
+    ds = m.open_level(repo, 1)
+    with pytest.raises(ValueError, match="coarser level"):
+        m.read_window(ds, west=-100, south=-50, east=100, north=50, max_bytes=1000)
+
+
+def test_a_replaced_source_raises_stale_reference_without_retrying(repo, monkeypatch):
+    """The checksum error is permanent: it is raised as StaleReference after one attempt."""
+    calls = []
+
+    def load(self, *args, **kwargs):
+        calls.append(1)
+        raise RuntimeError(f"the {m._STALE}")
+
+    monkeypatch.setattr(xr.DataArray, "load", load)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    with pytest.raises(m.StaleReference, match="replaced"):
+        m.read_window(m.open_level(repo, 16), west=-10, south=-10, east=10, north=10)
+    assert len(calls) == 1
+
+
+def test_licence_attr_says_the_licence_is_unverified_upstream(repo):
+    """The licence attribute carries the caveat; no WRI credit that nothing supports."""
+    ds = m.open_level(repo, 4)
+    assert ds.attrs["license"].startswith("CC-BY-4.0") and "unverified" in ds.attrs["license"]
+    assert "World Resources" not in ds.attrs["attribution"]
 
 
 def test_quadkey_matches_the_published_tile_index():
