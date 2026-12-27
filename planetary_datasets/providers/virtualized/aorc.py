@@ -102,6 +102,13 @@ def _registry():
     return ObjectStoreRegistry({f"s3://{BUCKET}": store})
 
 
+#: Manifest split size, counted in chunks (not time steps): 144 * 64 chunks is far above the
+#: ~61 chunks of a year, so each variable of a year stays one manifest.
+MANIFEST_SPLIT_CHUNKS = 144 * 64
+#: Attributes of a year group that identify the source object its references were made from.
+FINGERPRINT_KEYS = ("source_zmetadata_etag", "source_zmetadata_last_modified")
+
+
 def source_fingerprint(year: int) -> dict[str, str]:
     """ETag and last-modified time of the year's ``.zmetadata`` object.
 
@@ -128,8 +135,8 @@ def verify_years(repo=None) -> list[int]:
     root = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
     changed = []
     for year in sorted(stored_years(repo)):
-        recorded = {k: root[str(year)].attrs.get(k) for k in ("source_zmetadata_etag",)}
-        if recorded != {k: source_fingerprint(year)[k] for k in recorded}:
+        recorded = {k: root[str(year)].attrs.get(k) for k in FINGERPRINT_KEYS}
+        if recorded != source_fingerprint(year):
             changed.append(year)
     return changed
 
@@ -214,7 +221,7 @@ class AorcProvider(BaseProvider):
             self._repo = open_virtual_repo(
                 self.store_prefix,
                 virtual_buckets=[self.virtual_bucket],
-                split_size=144 * 64,
+                split_size=MANIFEST_SPLIT_CHUNKS,
                 split_dim="time",
                 source_region=SOURCE_REGION,
                 config=self.config,

@@ -55,6 +55,13 @@ FILL = 255
 #: Fewest tiles a day may list: one platform covers about 290 land tiles (about 190 at the
 #: least, early in the Terra record).
 MIN_TILES = 150
+#: Inclusive date ranges the archive does not hold (checked against the catalogue listing on
+#: 2026-12-27): Terra lists 101 tiles on 2001-06-15 and none until 2001-07-02. These days are
+#: skipped; any other day below :data:`MIN_TILES` fails.
+KNOWN_GAPS = ((pd.Timestamp("2001-06-15"), pd.Timestamp("2001-07-02")),)
+#: Days the catalogue needs to publish a day: on 2026-12-27 the newest listed day was 12-23 and
+#: 12-24 was empty, so a day is only fetched once it is more than four days old.
+PUBLICATION_LAG = pd.Timedelta(days=4)
 #: Land classes that say nothing about sky or snow: night (211) and detector saturated (254).
 UNOBSERVABLE = (211, 254)
 CITATION = (
@@ -260,6 +267,11 @@ def _download(
     return _with_retries(attempt, clean, retries=retries, backoff=backoff)
 
 
+def _today() -> pd.Timestamp:
+    """Today's date in UTC (a seam for tests)."""
+    return pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+
+
 class ModisSnowProvider(BaseProvider):
     """Daily MODIS snow cover reduced to a global 0.05 degree grid (Terra and Aqua)."""
 
@@ -282,11 +294,21 @@ class ModisSnowProvider(BaseProvider):
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download every snow cover tile of the day.
 
+        Days in :data:`KNOWN_GAPS` and days newer than today minus :data:`PUBLICATION_LAG`
+        return nothing (skipped, so they are not stored and are retried later).
+
         Raises:
             RuntimeError: When the catalogue lists fewer than :data:`MIN_TILES` tiles for the
-                day (not yet published, or a listing failure) or any listed tile is missing.
+                day (a listing failure) or any listed tile is missing.
         """
-        if pd.Timestamp(it) < START:
+        day = pd.Timestamp(it).normalize()
+        if day < START:
+            return []
+        if any(first <= day <= last for first, last in KNOWN_GAPS):
+            logger.warning(f"{self.name}: {day:%Y-%m-%d} is in a known archive gap, skipping")
+            return []
+        if day > _today() - PUBLICATION_LAG:
+            logger.warning(f"{self.name}: {day:%Y-%m-%d} is not published yet, deferring")
             return []
         tiles = list_tiles(it)
         if len(tiles) < MIN_TILES:
