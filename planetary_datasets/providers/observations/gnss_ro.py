@@ -278,7 +278,7 @@ class GnssRoProvider(PointObservationProvider):
         ds = clip_to_window(profiles_to_dataset(profiles), start, end)
         if ds.sizes["time"] == 0:
             raise ValueError(f"no radio-occultation levels in {start} .. {end}")
-        return ds.chunk({"time": min(500_000, ds.sizes["time"])})
+        return ds.chunk({"time": ds.sizes["time"]})
 
 
 __all__ = ["GnssRoProvider", "read_profile", "profiles_to_dataset", "thin_levels"]

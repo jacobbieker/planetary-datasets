@@ -9,7 +9,7 @@ from planetary_datasets.providers.observations import gnss_ro as mod
 from planetary_datasets.providers.observations.gnss_ro import GnssRoProvider
 
 
-def _profile(path, hour, minute, centre="ucar", mission="cosmic2", levels=40):
+def _profile(path, hour, minute, centre="ucar", mission="cosmic2", levels=40, day=29):
     altitude = np.linspace(1000.0, 41000.0, levels)
     with netCDF4.Dataset(path, "w") as nc:
         nc.institution = centre
@@ -19,7 +19,7 @@ def _profile(path, hour, minute, centre="ucar", mission="cosmic2", levels=40):
         for key, value in (
             ("year", 2025),
             ("month", 7),
-            ("day", 29),
+            ("day", day),
             ("hour", hour),
             ("minute", minute),
         ):
@@ -93,3 +93,30 @@ def test_run_partition_roundtrip(local_config, tmp_path, monkeypatch):
     assert ds.sizes["time"] > 3
     assert set(np.unique(ds.profile_id.values)) == {f"gnssro_x_{i}" for i in range(3)}
     assert provider.fetch(pd.Timestamp("2019-01-01")) == []
+
+
+def test_appending_days_of_different_sizes(local_config, tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    for day in (29, 30, 31):
+        for i in range(5):
+            _profile(str(src / f"d{day}_{i}.nc4"), i, 0, levels=30 + 7 * i, day=day)
+
+    class FakeFs:
+        def __init__(self, day, count):
+            self.day, self.count = day, count
+
+        def ls(self, prefix, detail=False):
+            return [f"{prefix}d{self.day}_{i}.nc4" for i in range(self.count)]
+
+        def open(self, key, mode="rb"):
+            return open(src / key.rsplit("/", 1)[1], "rb")
+
+    provider = GnssRoProvider()
+    for day, count in ((29, 2), (30, 5), (31, 3)):
+        monkeypatch.setattr(provider, "_fs", lambda day=day, count=count: FakeFs(day, count))
+        assert provider.run_partition(pd.Timestamp(f"2025-07-{day}"))
+    ds = read_store(provider)
+    days = pd.DatetimeIndex(ds.time.values).normalize()
+    assert days.nunique() == 3
+    assert (np.diff(ds.time.values.astype("int64")) >= 0).all()
