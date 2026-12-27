@@ -70,8 +70,6 @@ def _dataset(country_iso: str, root: str) -> "Any":
     import pyarrow.dataset as pads
     import pyarrow.fs as pafs
 
-    if not (len(country_iso) == 3 and country_iso.isalpha() and country_iso.isupper()):
-        raise ValueError(f"country_iso {country_iso!r} is not an upper-case ISO 3166 alpha-3 code")
     path = f"{root.removeprefix('s3://')}/country_iso={country_iso}/{country_iso}.parquet"
     local = root.startswith(("/", ".", "file:"))
     fs = pafs.LocalFileSystem() if local else pafs.S3FileSystem(anonymous=True, region=REGION)
@@ -138,10 +136,18 @@ def read_footprints(
 
     errors: list[BaseException] = []
 
+    where = f"{root}/country_iso={country_iso}"
+
     def read():
-        return _dataset(country_iso, root).to_table(
-            columns=["bf_source", "area_in_meters", "bbox"], filter=box
-        )
+        try:
+            return _dataset(country_iso, root).to_table(
+                columns=["bf_source", "area_in_meters", "bbox"], filter=box
+            )
+        except OSError as exc:
+            # pyarrow reports a missing S3 object as a plain OSError: it is a missing country.
+            if any(text in str(exc) for text in ("does not exist", "NoSuchKey", "Not Found")):
+                raise FileNotFoundError(where) from exc
+            raise
 
     def permanent(exc: BaseException) -> bool:
         """A missing file or a denial will not change on a retry; keep the real error."""
@@ -150,11 +156,10 @@ def read_footprints(
             return True
         return False
 
-    where = f"{root}/country_iso={country_iso}"
     table = with_retries(read, where, retries=retries, backoff=2.0, is_permanent=permanent)
     if errors:
         raise errors[0]
-    if table is None:  # pragma: no cover - permanent errors are re-raised above
+    if table is None:  # pragma: no cover - only reachable with retries < 1
         raise FileNotFoundError(where)
     if table.num_rows > max_rows:
         raise ValueError(
