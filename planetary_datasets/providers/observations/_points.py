@@ -20,6 +20,7 @@ per-timestamp deduplication.
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import List, Sequence
 
@@ -326,6 +327,7 @@ def append_point_observations(
     if first_write:
         with quiet_timedelta_decoding():
             to_icechunk(ds, session, encoding=build_encoding(ds, append_dim=append_dim, clevel=clevel))
+        write_time_markers(session, ds, append_dim)
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
         return True
@@ -341,12 +343,69 @@ def append_point_observations(
 
     with quiet_timedelta_decoding():
         to_icechunk(ds, session, append_dim=append_dim)
+    write_time_markers(session, ds, append_dim)
     session.commit(
         message or f"Append {count} observations from {first}",
         rebase_with=icechunk.ConflictDetector(),
     )
     logger.info(f"appended {count} observation(s) starting {first}")
     return True
+
+
+#: Attribute of the append coordinate holding the stored time range (see :func:`write_time_markers`).
+MARKER_KEY = "time_range"
+
+
+def write_time_markers(session, ds: xr.Dataset, append_dim: str) -> None:
+    """Record the stored first and last time on the coordinate, in the commit being made.
+
+    ``stored_windows`` uses it to answer windows outside the stored range without reading
+    the coordinate, so restarting a long ascending backfill does not rescan the archive.
+    ``rows`` is the coordinate's length the marker describes; a store later appended to by
+    code that does not write markers has a different length and the marker is ignored.
+    A store written before markers existed gets none (its range is unknown without a scan).
+
+    Args:
+        session: The writable session about to be committed.
+        ds: The rows just written.
+        append_dim: The append coordinate.
+    """
+    values = np.atleast_1d(ds[append_dim].values).astype("datetime64[ns]")
+    valid = values[~np.isnat(values)]
+    group = zarr.open_group(session.store, mode="r+")
+    array = group[append_dim]
+    if valid.size == 0:
+        return
+    before = array.shape[0] - values.shape[0]
+    previous = _read_marker(array)
+    if before > 0 and (not previous or int(previous.get("rows", -1)) != before):
+        return
+    low, high = valid.min(), valid.max()
+    if before > 0:
+        low = min(low, np.datetime64(previous["first"], "ns"))
+        high = max(high, np.datetime64(previous["last"], "ns"))
+    array.attrs[MARKER_KEY] = json.dumps(
+        {"first": str(low), "last": str(high), "rows": int(array.shape[0])}
+    )
+
+
+def _read_marker(array) -> dict | None:
+    """The coordinate's marker (stored as JSON text, which every store format can hold)."""
+    raw = array.attrs.get(MARKER_KEY)
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _marker_range(array, total: int) -> tuple[np.datetime64, np.datetime64] | None:
+    """The stored ``(first, last)`` time if the coordinate carries an up-to-date marker."""
+    marker = _read_marker(array)
+    if not marker or int(marker.get("rows", -1)) != total:
+        return None
+    return np.datetime64(marker["first"], "ns"), np.datetime64(marker["last"], "ns")
 
 
 #: Values read per block when scanning a stored coordinate. 4M int64s is 32 MB.
@@ -409,6 +468,24 @@ def stored_windows(
     bounds = [
         (np.datetime64(naive_utc(s), "ns"), np.datetime64(naive_utc(e), "ns")) for s, e in windows
     ]
+    stored = _marker_range(array, total)
+    if stored is not None:
+        # Windows wholly outside the stored range are empty: no need to read the coordinate.
+        inside = [i for i, (lo, hi) in enumerate(bounds) if hi > stored[0] and lo <= stored[1]]
+        if not inside:
+            return answers
+        bounds = [bounds[i] for i in inside]
+        scanned = _scan(array, attrs, bounds, total, block)
+        for i, found in zip(inside, scanned):
+            answers[i] = found
+        return answers
+    answers = _scan(array, attrs, bounds, total, block)
+    return answers
+
+
+def _scan(array, attrs: dict, bounds: list, total: int, block: int) -> List[bool]:
+    """Whether each ``[lo, hi)`` bound holds a stored time, scanning the coordinate in blocks."""
+    answers = [False] * len(bounds)
     for offset in range(0, total, block):
         stamps = _decode_block(np.asarray(array[offset : offset + block]), attrs)
         for index, (lo, hi) in enumerate(bounds):
