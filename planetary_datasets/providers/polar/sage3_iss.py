@@ -54,6 +54,8 @@ from planetary_datasets.providers.observations._points import (
     widen_string_vars,
 )
 
+#: The product's float fill (float32 maximum), masked even where a variable has no ``_FillValue``.
+FLOAT_FILL = 3.4e38
 HOST = "https://data.asdc.earthdata.nasa.gov"
 LICENSE = (
     "NASA EOSDIS open data: data use and citation guidance at "
@@ -81,8 +83,12 @@ def decode_variable(var: xr.Variable) -> tuple[np.ndarray, dict[str, Any]]:
         if fill is not None:
             times = np.where(seconds == fill, np.datetime64("NaT"), times)
         return times.astype("datetime64[ns]"), {"description": attrs.get("description", "")}
-    if values.dtype.kind == "f" and fill is not None:
-        values = np.where(values == fill, np.nan, values).astype(values.dtype)
+    if values.dtype.kind == "f":
+        missing = np.abs(values) >= FLOAT_FILL
+        for code in (fill, var.attrs.get("missing_value")):
+            if code is not None:
+                missing |= values == code
+        values = np.where(missing, np.nan, values).astype(values.dtype)
     elif values.dtype.kind in ("O", "U", "S"):
         values = values.astype(str)
     return values, attrs
