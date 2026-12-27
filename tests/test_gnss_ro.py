@@ -51,6 +51,8 @@ class FakeArchive:
         self.listings: dict[str, list[str]] = {}
         self.gone: set[str] = set()
         self.broken: set[str] = set()
+        self.denied: set[str] = set()
+        self.denied_dirs: set[str] = set()
         self.list_failures = 0
 
     def add(self, prefix, name, **kwargs):
@@ -66,21 +68,23 @@ class FakeArchive:
                 if archive.list_failures:
                     archive.list_failures -= 1
                     raise TimeoutError("transient")
+                if prefix in archive.denied_dirs:
+                    raise PermissionError(prefix)
                 if prefix not in archive.listings:
                     raise FileNotFoundError(prefix)
                 return list(archive.listings[prefix])
 
-        def read(uri):
-            key = uri.removeprefix("s3://")
-            name = key.rsplit("/", 1)[1]
-            if name in archive.gone:
-                return None
-            if name in archive.broken:
-                return b"not a netcdf file"
-            return (archive.root / name).read_bytes()
+            def cat_file(self, key):
+                name = key.rsplit("/", 1)[1]
+                if name in archive.gone:
+                    raise FileNotFoundError(key)
+                if name in archive.denied:
+                    raise PermissionError(key)
+                if name in archive.broken:
+                    return b"not a netcdf file"
+                return (archive.root / name).read_bytes()
 
         monkeypatch.setattr(provider, "_fs", lambda: Fs())
-        monkeypatch.setattr(provider, "_read_bytes", read)
         monkeypatch.setattr(mod._with_retries.__globals__["time"], "sleep", lambda s: None)
 
 
@@ -243,3 +247,51 @@ def test_appending_days_of_different_sizes(local_config, tmp_path, monkeypatch):
     ds = read_store(provider)
     assert pd.DatetimeIndex(ds.time.values).normalize().nunique() == 3
     assert (np.diff(ds.time.values.astype("int64")) >= 0).all()
+
+
+def test_a_denied_file_or_listing_fails_the_day_while_a_404_is_skipped(
+    local_config, tmp_path, monkeypatch
+):
+    archive = FakeArchive(tmp_path)
+    provider = GnssRoProvider()
+    prefix = _prefix("cosmic2_ucar", "2025-07-29")
+    for i in range(3):
+        archive.add(prefix, _name(f"2025072900{i}0", tag=i), hour=i, minute=0)
+    archive.install(monkeypatch, provider)
+    day = pd.Timestamp("2025-07-29")
+    archive.denied.add(_name("202507290000", tag=0))
+    with pytest.raises(PermissionError):
+        provider.run_partition(day)
+    assert provider.missing_timesteps([day]) == [day]
+    archive.denied.clear()
+    archive.gone.add(_name("202507290000", tag=0))
+    assert provider.run_partition(day)
+    assert len(np.unique(read_store(provider).profile_id.values)) == 2
+
+    other = FakeArchive(tmp_path)
+    other.add(_prefix("cosmic2_ucar", "2025-07-28"), _name("202507281200"), hour=12, minute=0)
+    other.denied_dirs.add(_prefix("cosmic2_ucar", "2025-07-28"))
+    other.install(monkeypatch, provider)
+    with pytest.raises(PermissionError):
+        provider.fetch(pd.Timestamp("2025-07-28"))
+
+
+def test_last_day_picks_up_late_profiles_from_the_next_directory(
+    local_config, tmp_path, monkeypatch
+):
+    """Without patching END: the archive's last day still gets the edge file stamped after it."""
+    archive = FakeArchive(tmp_path)
+    provider = GnssRoProvider()
+    last, after = _prefix("cosmic2_ucar", "2025-07-29"), _prefix("cosmic2_ucar", "2025-07-30")
+    archive.add(last, _name("202507291200", tag="mid"), hour=12, minute=0, day=29)
+    archive.add(after, _name("202507300001", tag="late"), hour=23, minute=58, day=29)
+    archive.add(after, _name("202507301200", tag="next"), hour=12, minute=0, day=30)
+    archive.install(monkeypatch, provider)
+    files = provider.fetch(pd.Timestamp("2025-07-29"))
+    assert sorted(f.rsplit("/", 1)[1] for f in files) == sorted(
+        [_name("202507291200", tag="mid"), _name("202507300001", tag="late")]
+    )
+    assert provider.run_partition(pd.Timestamp("2025-07-29"))
+    assert len(set(read_store(provider).profile_id.values)) == 2
+    assert provider.fetch(pd.Timestamp("2025-07-30")) == []
+    assert provider.fetch(pd.Timestamp("2025-07-31")) == []

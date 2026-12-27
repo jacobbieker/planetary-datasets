@@ -35,7 +35,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.download import _with_retries, read_bytes
+from planetary_datasets.common.download import _with_retries
 from planetary_datasets.providers.observations._points import PointObservationProvider
 
 BUCKET = "gnss-ro-data"
@@ -220,6 +220,11 @@ def profiles_to_dataset(profiles: list[dict]) -> xr.Dataset:
     return ds
 
 
+def _is_not_found(exc: BaseException) -> bool:
+    """True only for a missing object or directory (HTTP 404)."""
+    return isinstance(exc, FileNotFoundError)
+
+
 class GnssRoProvider(PointObservationProvider):
     """Daily COSMIC-2 and Metop radio-occultation profiles from the AWS archive."""
 
@@ -240,10 +245,18 @@ class GnssRoProvider(PointObservationProvider):
         return s3fs.S3FileSystem(**S3_OPTIONS)
 
     def _list(self, fs, product: str, day: pd.Timestamp) -> list[str]:
-        """The ``.nc4`` keys of one product's day directory (empty if it does not exist)."""
+        """The ``.nc4`` keys of one product's day directory.
+
+        A directory that does not exist (404) lists as empty. Every other failure, permission
+        errors included, is retried and then raised, so a product is never dropped silently.
+        """
         prefix = f"{ROOT}/gnssro_{product}_{LEVEL}/{day:%Y/%m/%d}/"
         found = _with_retries(
-            lambda: fs.ls(prefix, detail=False), prefix, retries=LIST_ATTEMPTS, backoff=2.0
+            lambda: fs.ls(prefix, detail=False),
+            prefix,
+            retries=LIST_ATTEMPTS,
+            backoff=2.0,
+            is_permanent=_is_not_found,
         )
         return [key for key in found or [] if key.endswith(".nc4")]
 
@@ -263,7 +276,9 @@ class GnssRoProvider(PointObservationProvider):
             last = PRODUCT_END.get(product, END)
             for offset in (-1, 0, 1):
                 day = start + pd.Timedelta(days=offset)
-                if day > last:
+                # The directory after the product's last day can still hold files stamped just
+                # after midnight whose profiles belong to that last day.
+                if day > last + pd.Timedelta(days=1):
                     continue
                 for key in self._list(fs, product, day):
                     stamp = _STAMP.search(key)
@@ -285,8 +300,20 @@ class GnssRoProvider(PointObservationProvider):
         return day - EDGE_MARGIN <= moment < day + pd.Timedelta(days=1) + EDGE_MARGIN
 
     def _read_bytes(self, uri: str) -> bytes | None:
-        """The object's bytes, retried; None only when it is gone (404)."""
-        return read_bytes(uri, retries=READ_ATTEMPTS, backoff=2.0, storage_options=S3_OPTIONS)
+        """The object's bytes, retried; None only when it is gone (404).
+
+        401/403 (``PermissionError``), timeouts and 5xx are retried and then raised: the
+        shared ``read_bytes`` helper treats denials as "unavailable" and would let a denied
+        file pass for a missing one.
+        """
+        fs = self._fs()
+        return _with_retries(
+            lambda: fs.cat_file(uri.removeprefix("s3://")),
+            uri,
+            retries=READ_ATTEMPTS,
+            backoff=2.0,
+            is_permanent=_is_not_found,
+        )
 
     def process(
         self,
