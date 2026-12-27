@@ -12,7 +12,7 @@ Every row is one 50 m pixel with data: ``time`` (the flight date, 00:00 UTC; the
 time of day) ascending, ``basin`` (the product's six-letter basin code, e.g. ``USCATB`` for the
 Tuolumne), ``latitude`` and ``longitude`` of the pixel centre, ``easting``, ``northing`` and
 ``utm_epsg`` of the grid, ``snow_depth`` (m) and ``swe`` (m, NaN where only the depth product has the
-flight). Fill (-9999) pixels are dropped. The 3 m depth tiles (``ASO_3M_SD``, 209 GB) are not
+flight). Fill (-9999) pixels are dropped. A few files in the 50 m collections are on the 3 m grid (297 million pixels) and are skipped. The 3 m depth tiles (``ASO_3M_SD``, 209 GB) are not
 copied.
 
 Copied, not referenced: GeoTIFF flights are 4 MB each and are read once.
@@ -38,6 +38,7 @@ from typing import Any, List, Sequence
 import numpy as np
 import pandas as pd
 import xarray as xr
+from loguru import logger
 
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
 from planetary_datasets.providers.observations._points import (
@@ -47,6 +48,8 @@ from planetary_datasets.providers.observations._points import (
 
 HOST = "https://data.nsidc.earthdatacloud.nasa.gov"
 FILL = -9999.0
+#: Pixel size (m) of the 50 m products; a few files in them are on the 3 m grid and are skipped.
+PIXEL_SIZE = 50.0
 LICENSE = (
     "NASA EOSDIS open data, NSIDC DAAC: freely, openly and fully available without restrictions "
     "provided the data are cited (https://nsidc.org/about/use_copyright.html; "
@@ -73,11 +76,16 @@ def flight_pixels(paths: dict[str, pathlib.Path], basin: str, date: str) -> xr.D
     grid = None
     for kind, path in paths.items():
         with rasterio.open(path) as src:
+            if abs(src.transform.a - PIXEL_SIZE) > 1e-6:
+                logger.warning(f"{basin} {date}: {path.name} is a {src.transform.a} m grid, skipped")
+                continue
             values[kind] = src.read(1).astype("float32")
             this = (src.crs.to_epsg(), src.transform, src.shape)
             if grid is not None and this != grid:
                 raise ValueError(f"{basin} {date}: depth and SWE are on different grids")
             grid = this
+    if grid is None:
+        return xr.Dataset(coords={"time": np.array([], "datetime64[ns]")})
     epsg, transform, (rows, cols) = grid
     valid = np.zeros((rows, cols), bool)
     for array in values.values():
@@ -151,6 +159,7 @@ class AsoSnowProvider(PointObservationProvider):
             key = (match["date"], match["basin"])
             flights.setdefault(key, {})[match["kind"]] = pathlib.Path(file)
         parts = [flight_pixels(paths, basin, date) for (date, basin), paths in sorted(flights.items())]
+        parts = [part for part in parts if part.sizes["time"]]
         ds = xr.concat(parts, dim="time", data_vars="all")
         ds = widen_string_vars(ds)
         ds.attrs = {

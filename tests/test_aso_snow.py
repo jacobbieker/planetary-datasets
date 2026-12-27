@@ -73,3 +73,22 @@ def test_year_is_ascending_and_written(tmp_path, local_config):
         provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
     )
     assert stored.sizes["time"] == 8
+
+
+def test_files_on_the_3m_grid_are_skipped(tmp_path):
+    path = tmp_path / "ASO_50M_SD_USCATB_20150403.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=1,
+        dtype="float32",
+        crs="EPSG:32611",
+        transform=from_origin(254247.0, 4229667.0, 3.0, 3.0),
+        nodata=-9999.0,
+    ) as dst:
+        dst.write(np.ones((4, 4), "float32"), 1)
+    ds = aso_snow.flight_pixels({"SD": path}, "USCATB", "20150403")
+    assert ds.sizes["time"] == 0
