@@ -4,6 +4,7 @@ import datetime
 import os
 import time
 
+import icechunk
 import numpy as np
 import pandas as pd
 import pytest
@@ -30,7 +31,7 @@ def _write_source(root):
     steps = np.arange(NT, dtype="int64") * 3
     add("time", steps, ["time"], (NT // 2,), units=time_units, calendar="proleptic_gregorian")
     add("cftime", steps, ["time"], (NT // 2,), units=time_units, calendar="julian")
-    add("ftime", np.arange(NT, dtype="int64") % 2 * 3, ["time"], (NT // 2,), units="hours")
+    add("ftime", np.where(np.arange(NT) % 2 == 0, -6, -3), ["time"], (NT // 2,), units="hours")
     add("grid_xt", np.arange(NX) * 0.25, ["grid_xt"])
     add("grid_yt", np.arange(NY) * 0.25, ["grid_yt"])
     dims = ["time", "grid_yt", "grid_xt"]
@@ -134,16 +135,22 @@ def test_cftime_and_ftime_round_trip(local_config, tmp_path, monkeypatch):
     assert ds.cftime.values[0].isoformat().startswith("1993-12-31T18:00")
     assert ds.cftime.values[-1] - ds.cftime.values[0] == datetime.timedelta(hours=3 * (NT - 1))
     assert ds.ftime.attrs["units"] == "hours"
-    assert list(ds.ftime.values[:4]) == [0, 3, 0, 3]
+    assert list(ds.ftime.values) == [-6, -3] * (NT // 2)
+    assert "source quirk" in ds.ftime.attrs["source_note"]
+    assert "-6" in ds.attrs["ftime_note"]
 
 
-def test_one_chunk_per_time_step_is_referenced(local_config, tmp_path, monkeypatch):
+def test_one_chunk_per_time_step_is_referenced_for_every_variable(
+    local_config, tmp_path, monkeypatch
+):
     src = _patch_source(monkeypatch, tmp_path)
     provider = UfsReplayProvider()
     assert provider.run_partition(mod.START)
     locations = provider.get_icechunk_repo().readonly_session("main").all_virtual_chunk_locations()
-    tmp2m = [loc for loc in locations if "/tmp2m/" in loc]
-    assert len(tmp2m) == NT and all(str(src) in loc for loc in tmp2m)
+    root = f"file://{src}/fv3.zarr"
+    expected = {f"{root}/{name}/{step}.0.0" for name in ("tmp2m", "snod") for step in range(NT)}
+    assert set(locations) == expected
+    assert len(locations) == len(expected)
 
 
 def test_a_source_chunk_replaced_after_listing_fails_to_read(local_config, tmp_path, monkeypatch):
@@ -153,5 +160,15 @@ def test_a_source_chunk_replaced_after_listing_fails_to_read(local_config, tmp_p
     assert float(_open(provider)["tmp2m"].isel(time=0, grid_yt=0, grid_xt=0)) == 280.0
     chunk = src / "fv3.zarr" / "tmp2m" / "0.0.0"
     os.utime(chunk, (chunk.stat().st_atime, time.time() + 100))
-    with pytest.raises(Exception, match="checksum"):
+    with pytest.raises(icechunk.StorageError, match="checksum"):
         float(_open(provider)["tmp2m"].isel(time=0, grid_yt=0, grid_xt=0))
+
+
+def test_writing_without_processing_first_is_refused(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = UfsReplayProvider()
+    with pytest.raises(RuntimeError, match="listing time"):
+        provider.write_to_icechunk(
+            provider.get_icechunk_repo(), mod.source_dataset(source=provider.source)
+        )
+    assert not mod.is_written(provider.get_icechunk_repo())

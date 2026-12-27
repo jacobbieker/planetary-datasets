@@ -60,6 +60,13 @@ LOADABLE = "grid_xt grid_yt pfull".split()
 #: stray object one past their last chunk (``time/4`` of four chunks), which the reference
 #: parser rejects.
 TIME_COORDINATES = "time cftime ftime".split()
+#: ``ftime`` is described by the source as "time passed since forecast initialization" in hours,
+#: but it holds -6 (even steps) and -3 (odd steps) only, 43,510 of each over all 87,020 steps
+#: (checked 2026-12-27), not a lead time from 0. It is kept unchanged.
+FTIME_NOTE = (
+    "source quirk, kept as is: takes only -6 (even steps) and -3 (odd steps) hours, "
+    "not a lead time from 0; do not use as a forecast lead"
+)
 CITATION = (
     "NOAA, 2024: The Global Ensemble Forecast System (version 13) Replay dataset. NOAA Open "
     "Data Dissemination Program, https://psl.noaa.gov/data/ufs_replay/."
@@ -70,6 +77,7 @@ STORE_ATTRS = {
     "source_url": "https://psl.noaa.gov/data/ufs_replay/",
     "license": "CC BY 4.0 (as stated in the source Zarr); cite NOAA 2024, GEFSv13 Replay dataset",
     "attribution": CITATION,
+    "ftime_note": FTIME_NOTE,
 }
 
 
@@ -98,6 +106,8 @@ def source_dataset(
             loadable_variables=[name for name in LOADABLE if name in names],
         )
     ds = ds.assign_coords(_time_coordinates(registry, source, names))
+    if "ftime" in ds.coords:
+        ds["ftime"].attrs["source_note"] = FTIME_NOTE
     ds.attrs.update(STORE_ATTRS)
     ds.attrs["virtual_source"] = source
     return ds
@@ -199,6 +209,11 @@ class UfsReplayProvider(BaseProvider):
         """
         import icechunk
 
+        if self.listed_at is None:
+            raise RuntimeError(
+                f"{self.name}: write_to_icechunk needs the listing time that process() records; "
+                "without it the references would carry no stale-source checksum"
+            )
         for attempt in range(1, COMMIT_ATTEMPTS + 1):
             if is_written(repo):
                 logger.info(f"{self.name}: references already in the store")
