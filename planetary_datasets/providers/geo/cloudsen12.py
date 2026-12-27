@@ -1,8 +1,8 @@
 """Read CloudSEN12+ cloud and cloud-shadow labels in place from the Hugging Face TACO files.
 
 CloudSEN12+ (Aybar et al., 50,247 expert-labelled Sentinel-2 patches in the ``l2a`` mode,
-509 x 509 or 2000 x 2000 pixels at 10 m, padded to 512 / 2048) is published as cloud-native TACO files
-(``tacofoundation/cloudsen12`` on Hugging Face, ``cloudsen12-l1c``, ``cloudsen12-l2a`` and
+509 x 509 or 2000 x 2000 pixels at 10 m, padded to 512 / 2048) is published as
+cloud-native TACO files (``tacofoundation/cloudsen12`` on Hugging Face, ``cloudsen12-l1c``, ``cloudsen12-l2a`` and
 ``cloudsen12-extra``), with HTTP range reads into ~20 GB part files. The metadata table loads
 in seconds and each patch is then read with a ranged ``/vsisubfile`` request, so the data are
 read where they are and nothing is copied. They are not on Source Cooperative.
