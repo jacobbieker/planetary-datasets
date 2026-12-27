@@ -189,6 +189,10 @@ def _with_retries(
     return None
 
 
+#: Public name of :func:`_with_retries`, for providers outside this module.
+with_retries = _with_retries
+
+
 def download_one(
     url: str,
     dest: str | os.PathLike,
