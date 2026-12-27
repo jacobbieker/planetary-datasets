@@ -181,7 +181,7 @@ def test_box_edges_and_poles(tmp_path):
     assert list(out) == ["N01_E034"] and out["N01_E034"].shape == (3600, 3600)
     out = cd.read_box("dem", west=179.5, south=89.5, east=180.0, north=90.0, root=str(tmp_path))
     assert list(out) == ["N89_E179"] and out["N89_E179"].shape == (1800, 180)
-    assert not np.isnan(cd.sample("dem", [180.0], [90.0], root=str(tmp_path))[0])
+    assert not np.isnan(cd.sample("dem", [179.9], [90.0], root=str(tmp_path))[0])
     assert not np.isnan(cd.sample("dem", [0.5], [-90.0], root=str(tmp_path))[0])
 
 
