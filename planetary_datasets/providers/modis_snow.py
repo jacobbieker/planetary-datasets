@@ -10,7 +10,9 @@ fractions of the land pixels. Terra (MOD10A1) and Aqua (MYD10A1) are kept apart 
 
 Pixel classes of ``NDSI_Snow_Cover``: 0-100 NDSI snow cover (a clear land observation; 0 is
 snow free), 200 missing, 201 no decision, 211 night, 237 inland water, 239 ocean, 250 cloud,
-254 detector saturated, 255 fill. Land pixels are every class except 237, 239 and 255.
+254 detector saturated, 255 fill. Land pixels are every class except 237, 239 and 255; the
+observable land pixels, the denominator of ``clear_fraction`` and ``cloud_fraction``, leave out
+night (211) and saturated (254) as well.
 
 Licence: NASA MODIS data are open ("NASA EOSDIS data are free of use restrictions"); the
 Planetary Computer catalogue lists the collection as ``proprietary`` only as a placeholder.
@@ -33,6 +35,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
+from planetary_datasets.common.download import _with_retries
 
 PC_STAC = "https://planetarycomputer.microsoft.com/api/stac/v1"
 PC_SAS = "https://planetarycomputer.microsoft.com/api/sas/v1/token"
@@ -49,6 +52,8 @@ NLAT = 3600
 NLON = 7200
 EARTH_RADIUS = 6371007.181
 FILL = 255
+#: Land classes that say nothing about sky or snow: night (211) and detector saturated (254).
+UNOBSERVABLE = (211, 254)
 CITATION = (
     "Hall, D. K. & Riggs, G. A. MODIS/Terra Snow Cover Daily L3 Global 500m SIN Grid, Version 61 "
     "(MOD10A1), https://doi.org/10.5067/MODIS/MOD10A1.061; MODIS/Aqua Snow Cover Daily L3 Global "
@@ -56,6 +61,16 @@ CITATION = (
     "DAAC. Accessed through the Microsoft Planetary Computer."
 )
 _TILE = re.compile(r"^(terra|aqua)__h(\d\d)v(\d\d)\.tif$")
+
+
+class _Signed(str):
+    """A URL carrying a SAS token whose ``repr`` never shows the token.
+
+    loguru prints local variables in tracebacks, so a signed URL must not repr as itself.
+    """
+
+    def __repr__(self) -> str:
+        return f"<signed {str(self).split('?', 1)[0]}>"
 
 
 class SasTokenCache:
@@ -69,21 +84,33 @@ class SasTokenCache:
         self._expires = 0.0
         self._lock = threading.Lock()
 
-    def get(self) -> str:
-        """Return a valid token, fetching a new one when less than ten minutes remain."""
+    def _fetch(self) -> None:
+        resp = requests.get(
+            f"{PC_SAS}/{self.account}/{self.container}",
+            headers={"User-Agent": USER_AGENT},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        self._token = body["token"]
+        self._expires = pd.Timestamp(body["msft:expiry"]).tz_convert("UTC").timestamp()
+
+    def sign(self, url: str) -> str:
+        """Return ``url`` with a valid token appended.
+
+        A new token is fetched when less than ten minutes of the current one remain.
+        """``url`` with a valid token appended, fetching a new token when less than ten
+        minutes of the current one remain."""
         with self._lock:
             if self._token is None or time.time() > self._expires - 600:
-                resp = requests.get(
-                    f"{PC_SAS}/{self.account}/{self.container}",
-                    headers={"User-Agent": USER_AGENT},
-                    timeout=60,
-                )
-                resp.raise_for_status()
-                body = resp.json()
-                self._token = body["token"]
-                expiry = pd.Timestamp(body["msft:expiry"]).tz_convert("UTC")
-                self._expires = expiry.timestamp()
-            return self._token
+                self._fetch()
+            return _Signed(f"{url}?{self._token}")
+
+    def invalidate(self, signed: str) -> None:
+        """Drop the token ``signed`` used, unless another thread has already replaced it."""
+        with self._lock:
+            if self._token is not None and str(signed).endswith(f"?{self._token}"):
+                self._token = None
 
 
 def list_tiles(day: pd.Timestamp) -> list[tuple[str, int, int, str]]:
@@ -128,6 +155,7 @@ class CellAccumulator:
         """Allocate zeroed count grids."""
         shape = (NLAT, NLON)
         self.land = np.zeros(shape, np.uint16)
+        self.observable = np.zeros(shape, np.uint16)
         self.clear = np.zeros(shape, np.uint16)
         self.snow = np.zeros(shape, np.uint16)
         self.cloud = np.zeros(shape, np.uint16)
@@ -156,6 +184,7 @@ class CellAccumulator:
         window = (slice(lat0, lat0 + height), slice(lon0, lon0 + width))
         for grid, weight in (
             (self.land, None),
+            (self.observable, ~np.isin(pix, UNOBSERVABLE)),
             (self.clear, is_clear),
             (self.snow, is_snow),
             (self.cloud, pix == 250),
@@ -168,14 +197,14 @@ class CellAccumulator:
 
     def finalize(self) -> dict[str, np.ndarray]:
         """Turn counts into the stored fields (uint8 percent, 255 where undefined)."""
-        land = self.land.astype(np.float32)
+        observable = self.observable.astype(np.float32)
         clear = self.clear.astype(np.float32)
         with np.errstate(invalid="ignore", divide="ignore"):
             out = {
                 "snow_cover_fraction": 100.0 * self.snow / clear,
                 "mean_ndsi": self.ndsi_sum / clear,
-                "clear_fraction": 100.0 * clear / land,
-                "cloud_fraction": 100.0 * self.cloud / land,
+                "clear_fraction": 100.0 * clear / observable,
+                "cloud_fraction": 100.0 * self.cloud / observable,
             }
         packed = {}
         for name, field in out.items():
@@ -185,26 +214,48 @@ class CellAccumulator:
         return packed
 
 
-def _download(url: str, dest: pathlib.Path, tokens: SasTokenCache) -> pathlib.Path | None:
-    """Fetch one tile into ``dest`` (None if the blob is absent)."""
-    for attempt in range(4):
-        resp = requests.get(
-            f"{url}?{tokens.get()}", headers={"User-Agent": USER_AGENT}, timeout=120
-        )
-        if resp.status_code == 404:
-            return None
-        if resp.status_code == 403 and attempt < 3:
-            tokens._token = None
-            continue
-        if resp.status_code >= 500 and attempt < 3:
-            time.sleep(2**attempt)
-            continue
-        resp.raise_for_status()
-        part = dest.with_suffix(".part")
-        part.write_bytes(resp.content)
-        part.rename(dest)
-        return dest
-    return None
+class TileDownloadError(RuntimeError):
+    """A tile download failed in a way worth retrying; the message never holds a token."""
+
+
+def _download(
+    url: str,
+    dest: pathlib.Path,
+    tokens: SasTokenCache,
+    retries: int = 5,
+    backoff: float = 2.0,
+) -> pathlib.Path | None:
+    """Stream one tile into ``dest``, retrying transient failures.
+
+    Returns None only for a 404. Every other failure is retried and, once the attempts are
+    spent, raised as :class:`TileDownloadError`. Nothing logged or raised carries the SAS
+    token: the generic ``download_one`` helper logs the full URL, so it is not used here.
+    """
+    clean = url.split("?", 1)[0]
+
+    def attempt() -> pathlib.Path:
+        signed = tokens.sign(url)
+        try:
+            with requests.get(
+                signed, headers={"User-Agent": USER_AGENT}, stream=True, timeout=(30, 120)
+            ) as resp:
+                status = resp.status_code
+                if status == 404:
+                    raise FileNotFoundError(clean)
+                if status == 403:
+                    tokens.invalidate(signed)
+                if status >= 400:
+                    raise TileDownloadError(f"HTTP {status} for {clean}")
+                part = dest.with_suffix(".part")
+                with open(part, "wb") as out:
+                    for block in resp.iter_content(1 << 20):
+                        out.write(block)
+                part.replace(dest)
+                return dest
+        except requests.RequestException as exc:
+            raise TileDownloadError(f"{type(exc).__name__} for {clean}") from None
+
+    return _with_retries(attempt, clean, retries=retries, backoff=backoff)
 
 
 class ModisSnowProvider(BaseProvider):
@@ -212,7 +263,11 @@ class ModisSnowProvider(BaseProvider):
 
     name = "modis-snow"
     append_dim = "time"
-    store_prefix = "bkr/obs/modis_snow.icechunk"
+    store_prefix = "bkr/obs/modis_snow_v2.icechunk"
+    encoding_overrides = {
+        name: {"_FillValue": FILL}
+        for name in ("snow_cover_fraction", "mean_ndsi", "clear_fraction", "cloud_fraction")
+    }
     alignment_coords = ("latitude", "longitude", "platform")
     #: Workers downloading tiles in parallel.
     download_workers = 2
@@ -237,6 +292,11 @@ class ModisSnowProvider(BaseProvider):
 
         with ThreadPoolExecutor(self.download_workers) as pool:
             paths = [p for p in pool.map(one, tiles) if p is not None]
+        if len(paths) < len(tiles):
+            raise RuntimeError(
+                f"{self.name}: {len(tiles) - len(paths)} of {len(tiles)} tiles of "
+                f"{pd.Timestamp(it):%Y-%m-%d} returned 404; refusing to write a day with holes"
+            )
         logger.info(f"{self.name}: {len(paths)}/{len(tiles)} tiles for {it:%Y-%m-%d}")
         return [str(p) for p in paths]
 
@@ -289,15 +349,25 @@ class ModisSnowProvider(BaseProvider):
         for name in names:
             ds[name].attrs = {
                 "units": "percent",
-                "_FillValue_note": "255 where undefined (no land pixels, or no clear pixels)",
+                "valid_range": [0, 100],
+                "comment": "255 (the _FillValue) where undefined: no observable land pixels, "
+                "or no clear pixels for the snow fields",
             }
         ds["snow_cover_fraction"].attrs["long_name"] = (
             "share of clear-sky land pixels (NDSI snow cover 0-100) that are snow covered"
         )
         ds["mean_ndsi"].attrs["long_name"] = "mean NDSI snow cover over clear-sky land pixels"
-        ds["clear_fraction"].attrs["long_name"] = "share of land pixels with a clear observation"
-        ds["cloud_fraction"].attrs["long_name"] = "share of land pixels flagged cloud (250)"
-        ds["land_pixel_count"].attrs["long_name"] = "500 m land pixels reduced into the cell"
+        ds["clear_fraction"].attrs["long_name"] = (
+            "share of observable land pixels with a clear observation"
+        )
+        ds["cloud_fraction"].attrs["long_name"] = (
+            "share of observable land pixels flagged cloud (250)"
+        )
+        ds["land_pixel_count"].attrs.update(
+            long_name="500 m land pixels reduced into the cell", units="1"
+        )
+        ds["latitude"].attrs.update(standard_name="latitude", units="degrees_north")
+        ds["longitude"].attrs.update(standard_name="longitude", units="degrees_east")
         ds.attrs = {
             "title": "MODIS Terra/Aqua daily snow cover (10A1 v061) on a 0.05 degree grid",
             "source": "NASA NSIDC DAAC MOD10A1/MYD10A1 v061 via the Microsoft Planetary Computer",
@@ -309,6 +379,8 @@ class ModisSnowProvider(BaseProvider):
             "pixel_classes": "0-100 NDSI snow cover, 200 missing, 201 no decision, 211 night, "
             "237 inland water, 239 ocean, 250 cloud, 254 saturated, 255 fill",
             "land_pixels": "all classes except 237, 239, 255",
+            "observable_pixels": "land pixels except night (211) and detector saturated (254); "
+            "the denominator of clear_fraction and cloud_fraction",
             "snow_pixel": "NDSI snow cover value 1-100",
         }
         return ds

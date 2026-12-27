@@ -87,10 +87,131 @@ def test_run_partition_roundtrip(local_config, tmp_path, monkeypatch):
     assert int(ds.land_pixel_count.sel(platform="terra").sum()) == 24 * 24
     assert int(ds.land_pixel_count.sel(platform="aqua").sum()) == 0
     assert "NASA" in ds.attrs["license"]
-    assert ds.snow_cover_fraction.sel(platform="aqua").max() == 255
+    assert ds.snow_cover_fraction.sel(platform="aqua").isnull().all()
+    assert ds.snow_cover_fraction.attrs["valid_range"] == [0, 100]
+    assert ds.land_pixel_count.attrs["units"] == "1"
+    assert ds.latitude.attrs["units"] == "degrees_north"
 
 
-def test_sas_token_refreshes_near_expiry(monkeypatch):
+def test_unobservable_classes_leave_the_denominator():
+    values = np.full((24, 24), 239, np.uint8)
+    block = np.array([[0, 100, 250, 211, 254, 200]] * 12)
+    values[:12, :12] = np.tile(block, (1, 2))
+    acc = CellAccumulator()
+    acc.add_tile(values, EQUATOR_TRANSFORM)
+    assert acc.land.sum() == 144 and acc.observable.sum() == 144 * 4 // 6
+    out = acc.finalize()
+    cell = np.unravel_index(np.argmax(out["land_pixel_count"]), out["land_pixel_count"].shape)
+    assert out["clear_fraction"][cell] == 50 and out["cloud_fraction"][cell] == 25
+
+
+def test_classes_200_to_254_are_never_snow_or_clear():
+    values = np.full((24, 24), 200, np.uint8)
+    for cls in (200, 201, 211, 237, 239, 250, 254, 255):
+        values[:] = cls
+        acc = CellAccumulator()
+        acc.add_tile(values, EQUATOR_TRANSFORM)
+        assert acc.snow.sum() == 0 and acc.clear.sum() == 0 and acc.ndsi_sum.sum() == 0
+
+
+class _Resp:
+    def __init__(self, status, body=b"abc"):
+        self.status_code, self.body = status, body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def iter_content(self, size):
+        yield self.body
+
+
+class _Tokens:
+    def __init__(self):
+        self.invalidated = 0
+
+    def sign(self, url):
+        return mod._Signed(f"{url}?sig=SECRET123")
+
+    def invalidate(self, signed):
+        self.invalidated += 1
+
+
+URL = "https://example.blob.core.windows.net/c/tile.tif"
+
+
+def _get_sequence(monkeypatch, outcomes):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        outcome = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _Resp(outcome)
+
+    monkeypatch.setattr(mod.requests, "get", fake_get)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    return calls
+
+
+def test_download_404_is_none(monkeypatch, tmp_path):
+    _get_sequence(monkeypatch, [404])
+    assert mod._download(URL, tmp_path / "t.tif", _Tokens(), backoff=0) is None
+
+
+def test_download_retries_403_and_5xx_then_succeeds(monkeypatch, tmp_path):
+    calls = _get_sequence(monkeypatch, [403, 503, 429, 200])
+    tokens = _Tokens()
+    out = mod._download(URL, tmp_path / "t.tif", tokens, backoff=0)
+    assert out.read_bytes() == b"abc" and len(calls) == 4 and tokens.invalidated == 1
+
+
+def test_download_connection_errors_are_retried_and_then_raised(monkeypatch, tmp_path):
+    exc = mod.requests.ConnectionError("failed https://x/t.tif?sig=SECRET123")
+    _get_sequence(monkeypatch, [exc])
+    try:
+        mod._download(URL, tmp_path / "t.tif", _Tokens(), retries=3, backoff=0)
+    except mod.TileDownloadError as err:
+        assert "SECRET123" not in str(err) and "SECRET123" not in repr(err)
+        assert "SECRET123" not in "".join(__import__("traceback").format_exception(err))
+    else:
+        raise AssertionError("expected TileDownloadError")
+
+
+def test_download_5xx_exhaustion_does_not_leak_token(monkeypatch, tmp_path):
+    messages = []
+    sink = mod.logger.add(lambda m: messages.append(str(m)), level="DEBUG")
+    try:
+        _get_sequence(monkeypatch, [500])
+        try:
+            mod._download(URL, tmp_path / "t.tif", _Tokens(), retries=2, backoff=0)
+        except mod.TileDownloadError as err:
+            assert "SECRET123" not in str(err)
+    finally:
+        mod.logger.remove(sink)
+    assert messages and not any("SECRET123" in m for m in messages)
+
+
+def test_signed_url_repr_hides_token():
+    assert "SECRET123" not in repr(mod._Signed(f"{URL}?sig=SECRET123"))
+
+
+def test_fetch_fails_the_day_when_a_tile_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "list_tiles", lambda d: [("aqua", 1, 1, "u1"), ("aqua", 1, 2, "u2")])
+    monkeypatch.setattr(mod, "_download", lambda url, dest, tokens: dest if url == "u1" else None)
+    provider = ModisSnowProvider()
+    try:
+        provider.fetch(pd.Timestamp("2026-12-02"), temp_dir=tmp_path)
+    except RuntimeError as err:
+        assert "1 of 2 tiles" in str(err)
+    else:
+        raise AssertionError("expected RuntimeError")
+
+
+def test_sas_token_cache_refreshes_near_expiry_and_invalidates(monkeypatch):
     calls = []
 
     class Resp:
@@ -104,5 +225,11 @@ def test_sas_token_refreshes_near_expiry(monkeypatch):
 
     monkeypatch.setattr(mod.requests, "get", lambda *a, **k: Resp())
     cache = mod.SasTokenCache()
-    assert cache.get() == "t1"
-    assert cache.get() == "t2"
+    first = cache.sign("u")
+    assert str(first) == "u?t1"
+    assert str(cache.sign("u")) == "u?t2"
+    stale = cache.sign("u")
+    cache.invalidate(first)
+    assert cache._token is not None
+    cache.invalidate(stale)
+    assert cache._token is None
