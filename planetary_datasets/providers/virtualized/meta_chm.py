@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING, Sequence
 import numpy as np
 from loguru import logger
 
-from planetary_datasets.common.download import with_retries
+from planetary_datasets.common.download import PERMANENT_ERRORS, with_retries
 
 if TYPE_CHECKING:
     import icechunk
@@ -259,7 +259,7 @@ def read_window(
         if _STALE in str(exc):
             stale.append(exc)
             return True
-        return False
+        return isinstance(exc, PERMANENT_ERRORS)
 
     result = with_retries(
         block.load, "chm window", retries=retries, backoff=2.0, is_permanent=permanent

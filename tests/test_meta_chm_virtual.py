@@ -233,3 +233,36 @@ def test_window_is_a_dataarray_of_uint8(repo):
     """The result keeps the stored dtype: no scaling or masking is applied to heights."""
     window = m.read_window(m.open_level(repo, 16), west=-10, south=-10, east=10, north=10)
     assert isinstance(window, xr.DataArray) and window.dtype == np.uint8
+
+
+def test_a_missing_source_is_not_retried_and_other_errors_are(repo, monkeypatch):
+    """FileNotFoundError is permanent (one attempt); a ConnectionError uses every attempt."""
+    calls = []
+
+    def failing(error):
+        def load(self, *args, **kwargs):
+            calls.append(1)
+            raise error
+
+        return load
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    ds = m.open_level(repo, 16)
+    box = {"west": -10, "south": -10, "east": 10, "north": 10}
+    monkeypatch.setattr(xr.DataArray, "load", failing(FileNotFoundError("gone")))
+    with pytest.raises(FileNotFoundError):
+        m.read_window(ds, **box)
+    assert len(calls) == 1
+    calls.clear()
+    monkeypatch.setattr(xr.DataArray, "load", failing(ConnectionError("reset")))
+    with pytest.raises(ConnectionError):
+        m.read_window(ds, retries=3, **box)
+    assert len(calls) == 3
+
+
+def test_default_window_limit_is_256_mib():
+    """The constant and the argument default agree."""
+    import inspect
+
+    assert m.MAX_BYTES == 256 * 2**20
+    assert inspect.signature(m.read_window).parameters["max_bytes"].default == 256 * 2**20
