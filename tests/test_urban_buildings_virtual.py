@@ -322,3 +322,22 @@ def test_a_missing_tile_file_is_not_retried(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError):
         obt.read_bands(tile, lon=LON, lat=LAT, half_width_m=10, source=str(tmp_path / "gone.tif"))
     assert sleeps == []
+
+
+def test_a_permission_error_is_raised_as_itself_everywhere(tmp_path, monkeypatch):
+    """A 403 is not reported as a missing file, in the window reads and in the index."""
+    import pyarrow.parquet as pq
+
+    def denied(*args, **kwargs):
+        raise PermissionError("403 forbidden")
+
+    monkeypatch.setattr(rasterio, "open", denied)
+    monkeypatch.setattr(pq, "read_table", denied)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    with pytest.raises(PermissionError, match="403"):
+        wsf3d.read_window("building_height", source="x.tif", **cell_box((0, 2), (0, 2)))
+    tile = obt.Tile(2023, "t", "x", CRS, (0, 0, 1, 1))
+    with pytest.raises(PermissionError, match="403"):
+        obt.read_bands(tile, lon=LON, lat=LAT, half_width_m=10, source="x.tif")
+    with pytest.raises(PermissionError, match="403"):
+        obt.find_tiles(LON, LAT, 2023, root=str(tmp_path))

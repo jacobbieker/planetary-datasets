@@ -120,7 +120,8 @@ def find_tiles(
 
     Raises:
         ValueError: For a year outside :data:`YEARS` or a latitude outside [-90, 90].
-        FileNotFoundError: If an index file is missing.
+        FileNotFoundError: If an index file is missing; other permanent errors are raised as
+            themselves.
     """
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
@@ -134,13 +135,24 @@ def find_tiles(
     collection = f"{base}/open-buildings-temporal-{year}"
 
     def read(path: str, columns: list[str]):
+        errors: list[BaseException] = []
+
+        def permanent(exc: BaseException) -> bool:
+            if isinstance(exc, PERMANENT_ERRORS):
+                errors.append(exc)
+                return True
+            return False
+
         table = with_retries(
             lambda: pq.read_table(path, columns=columns, filesystem=fs),
             path,
             retries=retries,
             backoff=2.0,
+            is_permanent=permanent,
         )
-        if table is None:
+        if errors:
+            raise errors[0]
+        if table is None:  # pragma: no cover - permanent errors are re-raised above
             raise FileNotFoundError(path)
         return table
 
@@ -197,7 +209,9 @@ def read_bands(
         half_width_m: Half the side of the square, in metres.
         source: A path or URL to read instead of ``tile.href`` (tests).
         overview_level: GDAL overview level to read (0 is the coarsest, 2 pixels wide; 13 is
-            the 12,500 pixel level of 1 m), or None for the full 0.5 m resolution.
+            the 12,500 pixel level of 1 m), or None for the full 0.5 m resolution. An overview is
+            resampled: its building count is not comparable with a full-resolution count and its
+            heights and presence are smoothed.
         max_cells: The largest window to read, in pixels of the level read.
         retries: Attempts for transient read errors.
 
@@ -208,7 +222,8 @@ def read_bands(
 
     Raises:
         ValueError: For a window larger than ``max_cells`` or one that misses the tile.
-        FileNotFoundError: If the file is missing.
+        FileNotFoundError: If the file is missing; any other permanent error (for example a 403
+            PermissionError) is raised as itself.
     """
     import rasterio
     import xarray as xr
@@ -247,14 +262,14 @@ def read_bands(
             window = Window(col0, row0, col1 - col0, row1 - row0)
             return src.read(window=window).astype("f4"), src.window_transform(window)
 
-    errors: list[ValueError] = []
+    errors: list[BaseException] = []
 
     def permanent(exc: BaseException) -> bool:
-        """A window that misses the tile or is too large will not change on a retry."""
-        if isinstance(exc, ValueError):
+        """A window off the tile, a missing file or a denial will not change on a retry."""
+        if isinstance(exc, (ValueError, *PERMANENT_ERRORS)):
             errors.append(exc)
             return True
-        return isinstance(exc, PERMANENT_ERRORS)
+        return False
 
     result = with_retries(attempt, path, retries=retries, backoff=2.0, is_permanent=permanent)
     if errors:

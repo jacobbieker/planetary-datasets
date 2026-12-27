@@ -137,7 +137,8 @@ def read_window(
         ValueError: For an unknown layer, a box that is not west < east and south < north inside
             the globe, a box that does not meet the grid, a window above ``max_cells``, or a file
             that is not the WSF 3D grid.
-        FileNotFoundError: If the file is missing.
+        FileNotFoundError: If the file is missing; any other permanent error (for example a 403
+            PermissionError) is raised as itself.
     """
     import rasterio
     import xarray as xr
@@ -166,7 +167,7 @@ def read_window(
             f"window of {cells} cells exceeds max_cells={max_cells}; read a smaller box or raise it"
         )
 
-    wrong_grid: list[ValueError] = []
+    wrong_grid: list[BaseException] = []
 
     def attempt() -> "tuple[np.ndarray, float, float]":
         try:
@@ -182,11 +183,11 @@ def read_window(
             return np.ma.filled(data.astype("f4"), np.nan), src.scales[0], src.offsets[0]
 
     def permanent(exc: BaseException) -> bool:
-        """A wrong grid or a missing file will not change on a retry."""
-        if isinstance(exc, ValueError):
+        """A wrong grid, a missing file or a denial will not change on a retry; keep the error."""
+        if isinstance(exc, (ValueError, *PERMANENT_ERRORS)):
             wrong_grid.append(exc)
             return True
-        return isinstance(exc, PERMANENT_ERRORS)
+        return False
 
     result = with_retries(attempt, path, retries=retries, backoff=2.0, is_permanent=permanent)
     if wrong_grid:
