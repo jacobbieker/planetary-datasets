@@ -11,11 +11,12 @@ import dagster as dg
 import pandas as pd
 
 from dags.factory import SCHEDULE_TAG
-from planetary_datasets.providers.virtualized.aorc import FIRST_YEAR, AorcProvider
+from planetary_datasets.providers.virtualized.aorc import REGENERATED_YEARS, AorcProvider
 
-YEARLY = dg.TimeWindowPartitionsDefinition(
-    start=f"{FIRST_YEAR}-01-01", cron_schedule="0 0 1 1 *", fmt="%Y-%m-%d", end_offset=0
-)
+YEARLY = dg.StaticPartitionsDefinition([f"{year}-01-01" for year in REGENERATED_YEARS])
+#: Commits of different years may race; the provider rebases and retries them, and the
+#: pool keeps the writers of this one store to a single run at a time.
+POOL = {"dagster/concurrency_key": "aorc_1km"}
 
 
 @dg.asset(
@@ -25,10 +26,11 @@ YEARLY = dg.TimeWindowPartitionsDefinition(
     compute_kind="virtualizarr",
     partitions_def=YEARLY,
     tags={SCHEDULE_TAG: "manual"},
+    op_tags=POOL,
 )
 def aorc_1km(context: dg.AssetExecutionContext) -> dg.Output[bool]:
     """Write one year of AORC references."""
-    year_start = pd.Timestamp(context.partition_time_window.start).tz_localize(None)
+    year_start = pd.Timestamp(context.partition_key)
     written = AorcProvider().run_partition(year_start)
     return dg.Output(value=written, metadata={"year": dg.MetadataValue.text(f"{year_start:%Y}")})
 
