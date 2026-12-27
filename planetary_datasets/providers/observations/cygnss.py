@@ -82,9 +82,6 @@ FIELDS = {
     "yslf_sample_flags": "yslf_sample_flags",
     "mss_sample_flags": "mss_sample_flags",
 }
-#: Rows per chunk.
-CHUNK = 262144
-
 
 def sample_times(seconds: np.ndarray, units: str) -> np.ndarray:
     """UTC ``datetime64[ns]`` from ``seconds`` since the epoch in a ``seconds since ...`` unit."""
@@ -179,7 +176,7 @@ class CygnssL2Provider(PointObservationProvider):
                 "license": LICENSE,
             }
         )
-        return ds.chunk({"time": min(CHUNK, max(1, ds.sizes["time"]))})
+        return ds.chunk({"time": max(1, ds.sizes["time"])})
 
 
 def main(argv: Sequence[str] | None = None) -> None:

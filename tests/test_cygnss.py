@@ -13,7 +13,7 @@ from planetary_datasets.providers.observations import cygnss
 N = 6
 
 
-def write_day(path: pathlib.Path) -> None:
+def write_day(path: pathlib.Path, day: str = "2024-03-01") -> None:
     """A file shaped like a CYGNSS L2 day, with a descending sample and a fill value."""
     seconds = np.array([5.0, 3.0, 1.0, 2.0, 4.0, 0.0])
     ds = xr.Dataset(
@@ -26,7 +26,7 @@ def write_day(path: pathlib.Path) -> None:
         },
         coords={"sample_time": ("sample", seconds)},
     )
-    ds["sample_time"].attrs["units"] = "seconds since 2024-03-01 00:00:00.5"
+    ds["sample_time"].attrs["units"] = f"seconds since {day} 00:00:00.5"
     ds["wind_speed"].attrs["_FillValue"] = np.float32(-9999)
     ds.to_netcdf(path)
     with xr.open_dataset(path) as _:
@@ -53,3 +53,19 @@ def test_provider_processes_and_writes_a_day(tmp_path, local_config):
     assert ds.attrs["doi"] == "10.5067/CYGNS-L2X32"
     assert "CC BY 4.0" in ds.attrs["license"]
     assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+
+
+def test_second_day_appends_after_the_first(tmp_path, local_config):
+    import xarray as xr
+
+    provider = cygnss.CygnssL2Provider()
+    for day in ("2024-03-01", "2024-03-02"):
+        path = tmp_path / f"{day}.nc"
+        write_day(path, day)
+        ds = provider.process([str(path)], pd.Timestamp(day))
+        assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+    stored = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+    assert stored.sizes["time"] == 2 * N
+    assert (np.diff(stored["time"].values.astype("int64")) >= 0).all()
