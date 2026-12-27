@@ -290,13 +290,48 @@ def test_a_subset_naming_an_unknown_file_is_an_error(local_config, monkeypatch, 
     assert zl._ledger(repo) == []
 
 
-def test_a_netcdf_with_non_cf_time_units_is_kept_as_stored(tmp_path):
+def test_a_rerun_with_a_different_subset_is_an_error(local_config, monkeypatch, tmp_path):
+    fake(monkeypatch)
+    repo = local_config.icechunk_repo(zl.store_prefix("regimes/test_subset3"))
+    first = {"regimes/x": ("1", zl.CC_BY, ("t.csv",))}
+    assert zl.ingest(repo, "regimes/x", tmp_path, first) is True
+    assert zl.ingest(repo, "regimes/x", tmp_path, first) is False
+    with pytest.raises(RuntimeError, match="holds files"):
+        zl.ingest(repo, "regimes/x", tmp_path, {"regimes/x": ("1", zl.CC_BY)})
+    with pytest.raises(RuntimeError, match="holds files"):
+        zl.ingest(repo, "regimes/x", tmp_path, {"regimes/x": ("1", zl.CC_BY, ("a.zip",))})
+
+
+def test_only_the_undecodable_time_variable_is_kept_as_stored(local_config, monkeypatch, tmp_path):
     import xarray as xr
 
+    odd = "slope is in m per day since 1979-01-01"
+    ds = xr.Dataset(
+        {"v": ("time", [1.0, 2.0]), "trend": ("k", [0.5, 0.25])},
+        coords={"time": [0, 1], "k": [0, 1]},
+    )
+    ds["time"].attrs["units"] = "days since 1979-01-01"
+    ds["trend"].attrs["units"] = odd
     path = tmp_path / "odd.nc"
-    ds = xr.Dataset({"v": ("t", [1.0, 2.0])}, coords={"t": [0, 1]})
-    ds["t"].attrs["units"] = "slope is in m per day since 1979-01-01"
     ds.to_netcdf(path)
+    data = path.read_bytes()
+    entry = {"key": "odd.nc", "size": len(data), "md5": hashlib.md5(data).hexdigest(), "url": "u"}  # noqa: S324
+    monkeypatch.setattr(zl, "record_metadata", lambda record: {**meta(), "files": [entry]})
+    monkeypatch.setattr(zl, "download", lambda e, d, record="?": path)
+    messages = []
+    sink = zl.logger.add(messages.append, level="WARNING")
+    repo = local_config.icechunk_repo(zl.store_prefix("regimes/test_odd"))
+    try:
+        zl.ingest(repo, "regimes/x", tmp_path, {"regimes/x": ("1", zl.CC_BY)})
+    finally:
+        zl.logger.remove(sink)
+    assert any("undecodable times): ['trend']" in str(m) for m in messages)
     with zl._open_grid(path) as opened:
-        assert opened["t"].values.tolist() == [0, 1]
-        assert opened["v"].values.tolist() == [1.0, 2.0]
+        assert str(opened["time"].dtype).startswith("datetime64")
+        assert opened["trend"].dtype == "float64"
+        assert opened["trend"].attrs["units"] == odd
+    store = repo.readonly_session("main").store
+    stored = xr.open_zarr(store, group="grids/odd_nc", consolidated=False, decode_cf=False)
+    assert stored["trend"].attrs["units"] == odd
+    assert stored["trend"].values.tolist() == [0.5, 0.25]
+    assert stored["time"].attrs["units"] == "days since 1979-01-01"

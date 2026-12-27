@@ -276,12 +276,32 @@ def precheck(meta: dict, paths: Dict[str, Path]) -> None:
 
 
 def _open_grid(path: Path) -> xr.Dataset:
-    """A netCDF file opened lazily; times with non-CF units are kept as stored numbers."""
+    """A netCDF file opened lazily, each variable decoded on its own.
+
+    A variable whose time units cannot be decoded (for example a ``trend`` variable whose
+    ``units`` is the sentence "slope is in m per day since 1979-01-01") is kept as stored,
+    with its ``units`` attribute, and its name is logged; every other variable is decoded
+    as usual.
+    """
     try:
         return xr.open_dataset(path, chunks={})
     except ValueError as exc:
-        logger.warning(f"zenodo_labels: {path.name}: times kept undecoded ({exc})")
-        return xr.open_dataset(path, chunks={}, decode_times=False, decode_timedelta=False)
+        if "decode" not in str(exc):
+            raise
+    raw = xr.open_dataset(path, chunks={}, decode_cf=False)
+    undecodable = []
+    for name, variable in raw.variables.items():
+        try:
+            xr.conventions.decode_cf_variable(name, variable)
+        except ValueError as exc:
+            if "decode" not in str(exc):
+                raise
+            undecodable.append(name)
+    logger.warning(f"zenodo_labels: {path.name}: kept as stored (undecodable times): {undecodable}")
+    ds = xr.decode_cf(raw.drop_vars(undecodable))
+    for name in undecodable:
+        ds[name] = raw[name]
+    return ds
 
 
 def write_record(session, path_name: str, record: str, meta: dict, paths: Dict[str, Path]) -> None:
@@ -309,8 +329,15 @@ def ingest(
         RuntimeError: The Zenodo licence is not the expected one, or a file fails its md5.
     """
     record, expected, *subset = (datasets or {**DATASETS, **EXTRA})[path_name]
+    requested = sorted(subset[0]) if subset and subset[0] else "all"
     written = _ledger(repo)
     if written == [record]:
+        copied = _copied(repo)
+        if copied is not None and copied != requested:
+            raise RuntimeError(
+                f"zenodo_labels: {path_name} holds files {copied} of record {record}, "
+                f"not {requested}"
+            )
         return False
     if written:
         raise RuntimeError(
@@ -354,6 +381,7 @@ def ingest(
             "zenodo_record": record,
             "files": [{k: e[k] for k in ("key", "size", "md5")} for e in meta["files"]],
             "files_not_copied": skipped,
+            "files_requested": requested,
             LEDGER: [record],
         }
     )
@@ -368,6 +396,12 @@ def _ledger(repo: icechunk.Repository) -> List[str]:
     except (zarr.errors.GroupNotFoundError, FileNotFoundError, KeyError):
         return []
     return list(root.attrs.get(LEDGER, []))
+
+
+def _copied(repo: icechunk.Repository) -> object:
+    """The file selection recorded in a store (``None`` for stores written before it existed)."""
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
+    return root.attrs.get("files_requested")
 
 
 def store_prefix(path_name: str) -> str:
