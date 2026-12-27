@@ -54,6 +54,11 @@ def test_blank_size_class_is_unknown():
     assert sorted(df["system_size"]) == ["0 to ≤ 4 kWp", "unknown"]
 
 
+def test_rows_without_a_key_are_dropped():
+    df = cap.read_csv(gz("lsoa11cd,dc_capacity_MWp,system_count\nE01,0.5,3\n,0.1,1\n"))
+    assert list(df["llsoa"]) == ["E01"]
+
+
 def test_index_parsed_from_page_and_sitelist_ignored():
     files = {
         "20260209T1_capacity_by_20260209_GSP.csv.gz": "u1",

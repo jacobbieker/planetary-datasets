@@ -165,6 +165,9 @@ def read_csv(data: bytes) -> pd.DataFrame:
         # The 2023 releases head the size table ``install_month,system_size`` over rows that
         # hold the size class first.
         df = df.rename(columns={"install_month": "system_size", "system_size": "install_month"})
+    for key in ("gsp", "llsoa"):
+        if key in df:
+            df = df.dropna(subset=[key])
     if "system_size" in df:
         # Some releases leave the unknown class blank rather than naming it.
         df["system_size"] = df["system_size"].fillna("unknown").astype(str)
