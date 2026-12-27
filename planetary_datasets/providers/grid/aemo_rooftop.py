@@ -141,7 +141,8 @@ class AemoRooftopProvider(_AemoMonthly, BaseProvider):
         have = int(np.isfinite(ds["power_mw"].values).any(axis=(1, 2)).sum())
         if have < MIN_COVERAGE * ds.sizes["time"]:
             raise IncompleteMonthError(
-                f"{self.name}: estimates cover {have} of {ds.sizes['time']} intervals of {start:%Y-%m}"
+                f"{self.name}: estimates cover {have} of {ds.sizes['time']} intervals "
+                f"of {start:%Y-%m}"
             )
         return ds
 
