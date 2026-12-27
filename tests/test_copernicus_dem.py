@@ -196,3 +196,22 @@ def test_zero_retries_is_an_error_not_ocean(root):
     """Nothing attempted must not read as a missing tile."""
     with pytest.raises(ValueError, match="at least 1"):
         cd.read_box("dem", west=34.0, south=1.0, east=34.5, north=1.5, root=str(root), retries=0)
+
+
+def test_180_east_wraps_to_the_west_180_tile_and_90_north_clamps(tmp_path):
+    """Longitude 180 is longitude -180 (tile W180); latitude 90 reads the top row of tile N89."""
+    write_tile(tmp_path, "N89_W180", -180, 89, 360)
+    write_tile(tmp_path, "N89_E179", 179, 89, 360)
+    got = cd.sample("dem", [180.0, 179.5], [90.0, 90.0], root=str(tmp_path))
+    assert got[0] == pytest.approx(0.0, abs=1e-3)  # row 0, column 0 of N89_W180
+    assert got[1] == pytest.approx(0.0 + 180 / 1000.0, abs=1e-3)  # row 0, column 180 of N89_E179
+    assert cd.tile_id(180.0, 90.0) == "N89_E179"
+
+
+def test_with_retries_below_one_makes_no_attempt():
+    """The reader's retries<1 error relies on with_retries returning None without trying."""
+    from planetary_datasets.common.download import with_retries
+
+    calls = []
+    assert with_retries(lambda: calls.append(1), "x", retries=0, backoff=0.0) is None
+    assert calls == []
