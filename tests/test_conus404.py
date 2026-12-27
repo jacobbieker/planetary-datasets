@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import time
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -32,7 +35,23 @@ def _write_source(root):
     add("y", np.arange(NY) * 4000.0, ["y"])
     add("lat", np.full((NY, NX), 40.0, "f4"), ["y", "x"])
     add("lon", np.full((NY, NX), -100.0, "f4"), ["y", "x"])
-    add("T2", np.full((NT, NY, NX), 280.0, "f4"), ["time", "y", "x"], units="K")
+    add(
+        "crs",
+        np.array(0, "i4"),
+        [],
+        grid_mapping_name="lambert_conformal_conic",
+        standard_parallel=[30.0, 50.0],
+        longitude_of_central_meridian=-97.9,
+        latitude_of_projection_origin=39.1,
+    )
+    add(
+        "T2",
+        np.full((NT, NY, NX), 280.0, "f4"),
+        ["time", "y", "x"],
+        units="K",
+        grid_mapping="crs",
+    )
+    add("TK", np.full((NT, NY, NX), 270.0, "f4"), ["time", "y", "x"], units="K")
     add("SNOW", np.full((NT, NY, NX), 5.0, "f4"), ["time", "y", "x"], units="kg m-2")
     add("UNREFERENCED", np.zeros((NT, NY, NX), "f4"), ["time", "y", "x"])
     zarr.consolidate_metadata(str(path), zarr_format=2)
@@ -110,3 +129,53 @@ def test_commit_retries_after_a_conflict(local_config, tmp_path, monkeypatch):
 def test_variable_list_has_no_duplicates():
     assert len(set(mod.VARIABLES)) == len(mod.VARIABLES)
     assert not set(mod.VARIABLES) & set(mod.LOADABLE)
+
+
+def _open(provider):
+    return xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+
+
+def test_time_axis_first_last_and_spacing(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = Conus404Provider()
+    assert provider.run_partition(mod.START)
+    times = pd.DatetimeIndex(_open(provider).time.values)
+    assert len(times) == NT
+    assert times[0] == pd.Timestamp("1979-10-01 00:00")
+    assert times[-1] == pd.Timestamp("1979-10-01") + pd.Timedelta(hours=NT - 1)
+    assert set(np.diff(times)) == {np.timedelta64(1, "h")}
+
+
+def test_grid_mapping_round_trips(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = Conus404Provider()
+    assert provider.run_partition(mod.START)
+    ds = _open(provider)
+    assert ds["crs"].attrs["grid_mapping_name"] == "lambert_conformal_conic"
+    assert list(ds["crs"].attrs["standard_parallel"]) == [30.0, 50.0]
+    assert ds["T2"].encoding.get("grid_mapping", ds["T2"].attrs.get("grid_mapping")) == "crs"
+
+
+def test_lowest_level_variables_say_so(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = Conus404Provider()
+    assert provider.run_partition(mod.START)
+    ds = _open(provider)
+    assert "lowest model level only" in ds["TK"].attrs["vertical_coverage"]
+    assert "vertical_coverage" not in ds["T2"].attrs
+    assert "TK" in ds.attrs["vertical_coverage_note"]
+
+
+def test_a_source_chunk_replaced_after_listing_fails_to_read(local_config, tmp_path, monkeypatch):
+    import pytest
+
+    src = _patch_source(monkeypatch, tmp_path)
+    provider = Conus404Provider()
+    assert provider.run_partition(mod.START)
+    assert float(_open(provider)["T2"].isel(time=0, y=0, x=0)) == 280.0
+    chunk = src / "conus404_hourly.zarr" / "T2" / "0.0.0"
+    os.utime(chunk, (chunk.stat().st_atime, time.time() + 100))
+    with pytest.raises(Exception, match="checksum"):
+        float(_open(provider)["T2"].isel(time=0, y=0, x=0))

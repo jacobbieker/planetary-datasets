@@ -23,6 +23,7 @@ CC BY 4.0 for CONUS404, so credit the USGS and cite the data release (attributio
 
 from __future__ import annotations
 
+import datetime
 import pathlib
 import time
 import warnings
@@ -53,6 +54,12 @@ VARIABLES = (
     "T2 TD2 Q2 PSFC U10 V10 PREC_ACC_NC SNOW_ACC_NC SNOW SNOWH SNOWC SMOIS SH2O TSLB PBLH "
     "MLCAPE TSK SR PWAT ACSWDNB ACLWDNB ALBEDO CANWAT TK QVAPOR Z U V"
 ).split()
+#: 3-D model variables of which the source holds only the lowest model level.
+LOWEST_LEVEL_ONLY = ("TK", "QVAPOR", "Z", "U", "V")
+LOWEST_LEVEL_NOTE = (
+    "lowest model level only: the source CONUS404 Zarr stores the first model level of this "
+    "3-D variable, not the full column"
+)
 #: Coordinates and static fields read into memory (small) rather than referenced.
 LOADABLE = "time x y lat lon lat_u lon_u lat_v lon_v HGT LANDMASK XLAND crs".split()
 CITATION = (
@@ -107,7 +114,13 @@ def source_dataset(
             loadable_variables=[name for name in LOADABLE if name in names],
         )
     ds = ds.vz.rename_paths(_to_http)
+    for name in LOWEST_LEVEL_ONLY:
+        if name in ds:
+            ds[name].attrs["vertical_coverage"] = LOWEST_LEVEL_NOTE
     ds.attrs.update(STORE_ATTRS)
+    ds.attrs["vertical_coverage_note"] = (
+        f"{', '.join(LOWEST_LEVEL_ONLY)}: {LOWEST_LEVEL_NOTE.split(': ', 1)[1]}"
+    )
     ds.attrs["virtual_source"] = source
     return ds
 
@@ -143,6 +156,8 @@ class Conus404Provider(BaseProvider):
     #: Prefix the references point into.
     virtual_bucket = HTTP_BUCKET
     source = SOURCE_ZARR
+    #: When the source was listed; set by :meth:`process`.
+    listed_at: datetime.datetime | None = None
 
     def get_icechunk_repo(self):
         """Open or create the store with the OSN HTTPS prefix as a virtual container."""
@@ -171,11 +186,23 @@ class Conus404Provider(BaseProvider):
         temp_dir: pathlib.Path | None = None,
         **kwargs,
     ) -> xr.Dataset:
-        """The variables as virtual references."""
+        """The variables as virtual references.
+
+        The time of listing is kept as the references' checksum (see :meth:`write_to_icechunk`).
+        """
+        # One second on, as the references' checksum has whole-second resolution.
+        self.listed_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            seconds=1
+        )
         return source_dataset(source=input_files[0])
 
     def write_to_icechunk(self, repo, processed: xr.Dataset) -> bool:
-        """Write the references in one commit, rebasing and retrying on conflicts."""
+        """Write the references in one commit, rebasing and retrying on conflicts.
+
+        Every reference carries the time the source was listed as its checksum, so a source
+        chunk replaced after that fails to read (``StorageError``) instead of returning new
+        bytes under old metadata.
+        """
         import icechunk
 
         for attempt in range(1, COMMIT_ATTEMPTS + 1):
@@ -185,7 +212,7 @@ class Conus404Provider(BaseProvider):
             session = repo.writable_session("main")
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                processed.vz.to_icechunk(session.store)
+                processed.vz.to_icechunk(session.store, last_updated_at=self.listed_at)
             try:
                 session.commit(
                     f"{self.name}: references to {self.source}",
