@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import zipfile
 
 import numpy as np
@@ -78,12 +79,122 @@ def test_share_alike_is_flagged(local_config, monkeypatch, tmp_path):
     assert root.attrs["share_alike"] is True
 
 
-def test_corrupt_download_is_refused(tmp_path, monkeypatch):
-    class Response(io.BytesIO):
-        def __enter__(self):
-            return self
+def entry_for(data: bytes, key: str = "x"):
+    return {
+        "key": key,
+        "size": len(data),
+        "md5": hashlib.md5(data).hexdigest(),  # noqa: S324
+        "url": "https://example.org/x",
+    }
 
-    monkeypatch.setattr(zl.urllib.request, "urlopen", lambda *a, **k: Response(b"abc"))
-    entry = {"key": "x", "size": 3, "md5": "0" * 32, "url": "https://example.org/x"}
+
+def serving(monkeypatch, bodies):
+    """Fake the shared downloader: each call writes the next body (``None`` is a failed fetch)."""
+    calls = []
+
+    def fake_download_one(url, dest, **kwargs):
+        calls.append(url)
+        body = bodies[min(len(calls), len(bodies)) - 1]
+        if body is None:
+            return None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body)
+        return dest
+
+    monkeypatch.setattr(zl, "download_one", fake_download_one)
+    return calls
+
+
+def test_corrupt_download_is_refused(tmp_path, monkeypatch):
+    serving(monkeypatch, [b"abc", b"abc"])
     with pytest.raises(RuntimeError, match="md5"):
-        zl.download(entry, tmp_path)
+        zl.download(entry_for(b"xyz"), tmp_path)
+
+
+def test_corrupt_file_is_downloaded_again(tmp_path, monkeypatch):
+    (tmp_path / "x").write_bytes(b"corrupt")
+    calls = serving(monkeypatch, [b"good"])
+    assert zl.download(entry_for(b"good"), tmp_path).read_bytes() == b"good"
+    assert len(calls) == 1
+
+
+def test_a_verified_copy_is_not_downloaded_again(tmp_path, monkeypatch):
+    (tmp_path / "x").write_bytes(b"good")
+    calls = serving(monkeypatch, [None])
+    zl.download(entry_for(b"good"), tmp_path)
+    assert calls == []
+
+
+def test_a_failed_fetch_is_an_error(tmp_path, monkeypatch):
+    serving(monkeypatch, [None])
+    with pytest.raises(RuntimeError, match="could not download"):
+        zl.download(entry_for(b"good"), tmp_path)
+
+
+def test_a_truncated_part_file_is_not_taken_for_the_file(tmp_path, monkeypatch):
+    (tmp_path / "x.part").write_bytes(b"go")
+    serving(monkeypatch, [b"good"])
+    assert zl.download(entry_for(b"good"), tmp_path).read_bytes() == b"good"
+
+
+def test_md5_gates_ingest(local_config, monkeypatch, tmp_path):
+    monkeypatch.setattr(zl, "record_metadata", lambda record: meta())
+    serving(monkeypatch, [b"wrong bytes"] * 4)
+    repo = local_config.icechunk_repo(zl.store_prefix("fronts/test3"))
+    with pytest.raises(RuntimeError, match="md5"):
+        zl.ingest(repo, "fronts/dwd", tmp_path)
+    assert zl._ledger(repo) == []
+
+
+def test_ledger_for_another_record_is_an_error(local_config, monkeypatch, tmp_path):
+    fake(monkeypatch)
+    repo = local_config.icechunk_repo(zl.store_prefix("fronts/test4"))
+    zl.ingest(repo, "fronts/dwd", tmp_path)
+    with pytest.raises(RuntimeError, match="already holds"):
+        zl.ingest(repo, "fronts/noaa_usa", tmp_path)
+
+
+def api(record="5", files=None, license_id="cc-by-4.0"):
+    files = [{"key": "a.csv", "size": 1, "checksum": "md5:" + "0" * 32}] if files is None else files
+    return json.dumps(
+        {
+            "id": int(record),
+            "doi": "d",
+            "metadata": {"title": "t", "license": {"id": license_id}},
+            "files": files,
+        }
+    ).encode()
+
+
+def test_record_metadata_checks_the_record_id_and_files(monkeypatch):
+    monkeypatch.setattr(zl, "_get", lambda url, label: api("6"))
+    with pytest.raises(RuntimeError, match="asked for record 5"):
+        zl.record_metadata("5")
+    monkeypatch.setattr(zl, "_get", lambda url, label: api("5", files=[]))
+    with pytest.raises(RuntimeError, match="no files"):
+        zl.record_metadata("5")
+
+
+@pytest.mark.parametrize("key", ["../x.csv", "d/x.csv", ".hidden"])
+def test_unsafe_file_keys_are_refused(monkeypatch, key):
+    files = [{"key": key, "size": 1, "checksum": "md5:" + "0" * 32}]
+    monkeypatch.setattr(zl, "_get", lambda url, label: api("5", files=files))
+    with pytest.raises(RuntimeError, match="unsupported file key"):
+        zl.record_metadata("5")
+
+
+def test_file_keys_that_collide_are_refused(monkeypatch):
+    files = [
+        {"key": "a-b.csv", "size": 1, "checksum": "md5:" + "0" * 32},
+        {"key": "a_b.csv", "size": 1, "checksum": "md5:" + "1" * 32},
+    ]
+    monkeypatch.setattr(zl, "_get", lambda url, label: api("5", files=files))
+    with pytest.raises(RuntimeError, match="collide"):
+        zl.record_metadata("5")
+
+
+def test_csv_columns_that_collide_name_the_file(tmp_path):
+    path = tmp_path / "c.csv"
+    path.write_text("a-b,a_b\n1,2\n")
+    with pytest.raises(RuntimeError, match="collide"):
+        zl.csv_dataset(path)

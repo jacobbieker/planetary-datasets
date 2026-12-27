@@ -7,7 +7,8 @@ the md5 Zenodo publishes:
 * ``raw/<file>``: every file as ``uint8`` (attrs ``file_name``, ``md5``, ``size``). Archives
   (zip/tar) stay as archives; their member names and sizes are in ``archive_members``;
 * ``tables/<file>``: each top-level ``.csv`` as a dataset (one row per line);
-* ``grids/<file>``: each top-level ``.nc`` as the dataset it contains.
+* ``grids/<file>``: each top-level ``.nc`` / ``.nc4`` (root group only; files with groups
+  are refused) as the dataset it contains, streamed lazily.
 
 Root attributes carry the title, DOI, version, licence, creators, source URL and, for
 share-alike records, ``share_alike`` true. Pickles are never loaded. The licence reported by
@@ -23,6 +24,16 @@ Stores (all CC BY 4.0 except the opt-in share-alike one):
 
 The Antarctic blocking set (21115102, 7.7 GB) is left out of the default list for size; it
 can be added with ``--only blocking/antarctic``.
+
+This is a deliberate one-shot command line tool, not a scheduled ``BaseProvider``: Zenodo
+versions are immutable, each record is copied once and a rerun is a no-op. A store that holds
+a different record id than the one requested is an error, never silently skipped.
+
+Naming rule for ``raw/``, ``tables/`` and ``grids/``: a file key (top level only, no ``/``,
+no leading dot) and a CSV column name become array or group names by replacing every run of
+characters outside ``[0-9A-Za-z_]`` with ``_`` and stripping ``_`` from the ends. A name that
+becomes empty, or two names that become equal, abort the record before anything is written.
+CSV columns keep their original text in the ``source_column`` attribute.
 """
 
 from __future__ import annotations
@@ -32,7 +43,7 @@ import hashlib
 import json
 import re
 import tarfile
-import urllib.request
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -44,9 +55,10 @@ import xarray as xr
 import zarr
 from loguru import logger
 
+from planetary_datasets.common.download import download_one
+
 PREFIX = "bkr/obs/labels"
 API = "https://zenodo.org/api/records"
-USER_AGENT = "planetary-datasets (zenodo labels)"
 CC_BY = "cc-by-4.0"
 CC_BY_SA = "cc-by-sa-4.0"
 LICENSE_TEXT = {
@@ -71,16 +83,55 @@ DATASETS: Dict[str, tuple] = {
 EXTRA: Dict[str, tuple] = {"blocking/antarctic": ("21115102", CC_BY)}
 
 
-def _get(url: str) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310
-        return response.read()
+def _get(url: str, label: str) -> bytes:
+    """The body of ``url`` via the shared retrying downloader, errors named by ``label``."""
+    with tempfile.TemporaryDirectory() as scratch:
+        path = download_one(url, Path(scratch) / "body", retries=4, backoff=2.0, timeout=120)
+        if path is None:
+            raise RuntimeError(f"zenodo_labels: {label}: could not fetch {url}")
+        return path.read_bytes()
+
+
+def _check_key(record: str, key: str) -> None:
+    if not key or "/" in key or "\\" in key or key.startswith("."):
+        raise RuntimeError(f"zenodo_labels: record {record}: unsupported file key {key!r}")
+
+
+def _check_names(record: str, names: List[str], what: str) -> None:
+    """Fail if any name is empty or two raw names map to the same safe name."""
+    safe = [_safe(n) for n in names]
+    if any(not n for n in safe):
+        raise RuntimeError(f"zenodo_labels: record {record}: {what} with an empty safe name")
+    clashes = sorted({n for n in safe if safe.count(n) > 1})
+    if clashes:
+        raise RuntimeError(f"zenodo_labels: record {record}: {what} collide as {clashes}")
 
 
 def record_metadata(record: str) -> dict:
-    """The Zenodo API record: ``meta`` (title, doi, ...) and ``files`` (key, size, md5)."""
-    data = json.loads(_get(f"{API}/{record}"))
+    """The Zenodo API record: ``meta`` (title, doi, ...) and ``files`` (key, size, md5).
+
+    Raises:
+        RuntimeError: The API answer is for another record, has no files, or a file key
+            cannot be stored safely.
+    """
+    data = json.loads(_get(f"{API}/{record}", f"record {record}"))
+    if str(data.get("id")) != str(record):
+        raise RuntimeError(f"zenodo_labels: asked for record {record}, got {data.get('id')}")
+    if not data.get("files"):
+        raise RuntimeError(f"zenodo_labels: record {record} lists no files")
     meta = data["metadata"]
+    files = [
+        {
+            "key": f["key"],
+            "size": int(f["size"]),
+            "md5": f["checksum"].split(":", 1)[1],
+            "url": f"{API}/{record}/files/{f['key']}/content",
+        }
+        for f in data["files"]
+    ]
+    for entry in files:
+        _check_key(record, entry["key"])
+    _check_names(record, [e["key"] for e in files], "file keys")
     return {
         "title": meta["title"],
         "doi": data["doi"],
@@ -89,15 +140,7 @@ def record_metadata(record: str) -> dict:
         "license": (meta.get("license") or {}).get("id"),
         "creators": [c["name"] for c in meta.get("creators", [])],
         "publication_date": meta.get("publication_date"),
-        "files": [
-            {
-                "key": f["key"],
-                "size": int(f["size"]),
-                "md5": f["checksum"].split(":", 1)[1],
-                "url": f"{API}/{record}/files/{f['key']}/content",
-            }
-            for f in data["files"]
-        ],
+        "files": files,
     }
 
 
@@ -113,18 +156,29 @@ def file_md5(path: Path) -> str:
 def download(entry: dict, directory: Path) -> Path:
     """Download one file into ``directory`` (reusing a verified copy), verified by md5.
 
+    A copy that fails its md5 is removed and fetched once more before giving up.
+
     Raises:
-        RuntimeError: The file is not the one Zenodo describes.
+        RuntimeError: The file cannot be fetched or is not the one Zenodo describes.
     """
+    _check_key("?", entry["key"])
     target = directory / entry["key"]
-    if not (target.exists() and file_md5(target) == entry["md5"]):
-        request = urllib.request.Request(entry["url"], headers={"User-Agent": USER_AGENT})
-        partial = target.with_name(target.name + ".part")
-        with urllib.request.urlopen(request, timeout=300) as response, open(partial, "wb") as out:  # noqa: S310
-            for block in iter(lambda: response.read(1 << 22), b""):
-                out.write(block)
-        partial.replace(target)
-    if target.stat().st_size != entry["size"] or file_md5(target) != entry["md5"]:
+
+    def good() -> bool:
+        return (
+            target.is_file()
+            and target.stat().st_size == entry["size"]
+            and file_md5(target) == entry["md5"]
+        )
+
+    for _ in range(2):
+        if good():
+            return target
+        target.unlink(missing_ok=True)
+        fetched = download_one(entry["url"], target, retries=4, backoff=2.0, timeout=300)
+        if fetched is None:
+            raise RuntimeError(f"zenodo_labels: could not download {entry['key']}")
+    if not good():
         raise RuntimeError(f"zenodo_labels: {entry['key']} does not match Zenodo's size or md5")
     return target
 
@@ -146,7 +200,11 @@ def archive_members(path: Path) -> Optional[List[dict]]:
 
 def csv_dataset(path: Path) -> xr.Dataset:
     """A CSV as a dataset along ``row`` (columns keep their file names, made safe)."""
-    frame = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+    try:
+        frame = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+    except (ValueError, pd.errors.ParserError) as exc:
+        raise RuntimeError(f"zenodo_labels: cannot read {path.name}: {exc}") from exc
+    _check_names(path.name, [str(c) for c in frame.columns], "CSV columns")
     data = {}
     for column in frame.columns:
         values = frame[column]
@@ -192,9 +250,12 @@ def write_record(session, path_name: str, record: str, meta: dict, paths: Dict[s
         name = _safe(key)
         if key.lower().endswith(".csv"):
             csv_dataset(path).to_zarr(store, group=f"tables/{name}", mode="w", consolidated=False)
-        elif key.lower().endswith(".nc"):
-            with xr.open_dataset(path) as ds:
-                ds.load().to_zarr(store, group=f"grids/{name}", mode="w", consolidated=False)
+        elif key.lower().endswith((".nc", ".nc4")):
+            with xr.open_datatree(path) as tree:
+                if tree.children:
+                    raise RuntimeError(f"zenodo_labels: {key} has netCDF groups; not supported")
+            with xr.open_dataset(path, chunks={}) as ds:
+                ds.to_zarr(store, group=f"grids/{name}", mode="w", consolidated=False)
 
 
 def ingest(
@@ -206,8 +267,13 @@ def ingest(
         RuntimeError: The Zenodo licence is not the expected one, or a file fails its md5.
     """
     record, expected = (datasets or {**DATASETS, **EXTRA})[path_name]
-    if _ledger(repo):
+    written = _ledger(repo)
+    if written == [record]:
         return False
+    if written:
+        raise RuntimeError(
+            f"zenodo_labels: {path_name} already holds record {written}, not {record}"
+        )
     meta = record_metadata(record)
     if meta["license"] != expected:
         raise RuntimeError(
@@ -268,12 +334,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     every = {**DATASETS, **EXTRA}
     for name in args.only or list(DATASETS):
         repo = get_config().icechunk_repo(store_prefix(name))
-        print(name, ingest(repo, name, args.workdir, every))
+        state = "written" if ingest(repo, name, args.workdir, every) else "already present"
+        logger.info(f"zenodo_labels: {name}: {state}")
     return 0
+
+
+__all__ = ["DATASETS", "EXTRA", "ingest", "record_metadata", "store_prefix"]
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-__all__ = ["DATASETS", "EXTRA", "ingest", "record_metadata", "store_prefix"]
