@@ -20,6 +20,7 @@ per-timestamp deduplication.
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import List, Sequence
 
@@ -366,26 +367,38 @@ def write_time_markers(session, ds: xr.Dataset, append_dim: str) -> None:
         append_dim: The append coordinate.
     """
     values = np.atleast_1d(ds[append_dim].values).astype("datetime64[ns]")
+    valid = values[~np.isnat(values)]
     group = zarr.open_group(session.store, mode="r+")
     array = group[append_dim]
+    if valid.size == 0:
+        return
     before = array.shape[0] - values.shape[0]
-    previous = array.attrs.get(MARKER_KEY)
+    previous = _read_marker(array)
     if before > 0 and (not previous or int(previous.get("rows", -1)) != before):
         return
-    low, high = values.min(), values.max()
+    low, high = valid.min(), valid.max()
     if before > 0:
         low = min(low, np.datetime64(previous["first"], "ns"))
         high = max(high, np.datetime64(previous["last"], "ns"))
-    array.attrs[MARKER_KEY] = {
-        "first": str(low),
-        "last": str(high),
-        "rows": int(array.shape[0]),
-    }
+    array.attrs[MARKER_KEY] = json.dumps(
+        {"first": str(low), "last": str(high), "rows": int(array.shape[0])}
+    )
+
+
+def _read_marker(array) -> dict | None:
+    """The coordinate's marker (stored as JSON text, which every store format can hold)."""
+    raw = array.attrs.get(MARKER_KEY)
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return None
+    return raw if isinstance(raw, dict) else None
 
 
 def _marker_range(array, total: int) -> tuple[np.datetime64, np.datetime64] | None:
     """The stored ``(first, last)`` time if the coordinate carries an up-to-date marker."""
-    marker = array.attrs.get(MARKER_KEY)
+    marker = _read_marker(array)
     if not marker or int(marker.get("rows", -1)) != total:
         return None
     return np.datetime64(marker["first"], "ns"), np.datetime64(marker["last"], "ns")

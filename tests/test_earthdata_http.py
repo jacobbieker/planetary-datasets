@@ -89,9 +89,10 @@ def test_range_read_returns_bytes(login):
 def test_401_is_final_and_names_the_path_only(login):
     with serve(lambda path, n: (401, {}, b"no")) as server:
         with pytest.raises(earthdata.EarthdataHTTPError) as error:
-            store(server.url()).head("secret/file.nc?X-Amz-Signature=abc")
+            store(server.url()).head("secret/file.nc")
         assert error.value.status == 401
         assert len(server.requests) == 1
+        assert "?" not in str(error.value) and "X-Amz" not in str(error.value)
 
 
 def test_404_is_final_but_5xx_is_retried(login):
@@ -125,6 +126,7 @@ def test_login_goes_to_the_login_host_only(login, monkeypatch):
 
         with serve(login_routes) as urs:
             monkeypatch.setattr(earthdata, "URS_HOST", "127.0.0.1")
+            monkeypatch.setattr(earthdata._UrsSession, "auth_scheme", "http")
 
             def data_routes(path, n):
                 return 302, {"Location": f"{urs.url('127.0.0.1')}/oauth"}, b""
@@ -166,3 +168,88 @@ def test_download_object_writes_the_file_and_removes_short_ones(login, tmp_path)
     with pytest.raises(OSError):
         earthdata.download_object(Short(), "dir/g.nc", tmp_path)
     assert [p.name for p in tmp_path.iterdir()] == ["f.nc"]
+
+
+def test_login_is_not_sent_over_plain_http_to_the_login_host(login, monkeypatch):
+    """Without the test override the login host only gets the login over https."""
+    monkeypatch.setattr(earthdata, "URS_HOST", "127.0.0.1")
+    with serve(lambda path, n: (206, {"Content-Range": "bytes 0-0/3"}, b"z")) as target:
+        with serve(
+            lambda path, n: (302, {"Location": f"{target.url()}/f"}, b"")
+        ) as urs:
+            assert store(urs.url()).head("f.nc")["size"] == 3
+        assert all("Authorization" not in h for _, h in urs.requests + target.requests)
+
+
+def test_expired_signed_link_falls_back_to_the_original_url(login):
+    state = {"signed_hits": 0}
+
+    with serve(lambda path, n: (206, {"Content-Range": "bytes 0-3/10"}, b"abcd")) as final:
+
+        def routes(path, n):
+            if path.startswith("/signed"):
+                state["signed_hits"] += 1
+                return 401, {}, b"expired"
+            return 302, {"Location": f"{final.url('localhost')}/x"}, b""
+
+        with serve(routes) as data:
+            client = store(data.url())
+            client._signed["f.nc"] = (f"{data.url()}/signed?sig=old", __import__("time").time())
+            assert client.get_range("f.nc", start=0, end=4) == b"abcd"
+    assert state["signed_hits"] == 1
+    assert client._signed["f.nc"][0].startswith(final.url("localhost"))
+
+
+def test_server_ignoring_range_is_an_error(login):
+    with serve(lambda path, n: (200, {}, b"0123456789")) as server:
+        with pytest.raises(OSError, match="ignored the Range"):
+            store(server.url()).get_range("f.nc", start=0, end=4)
+        # a 200 whose body is exactly the requested length is accepted
+    with serve(lambda path, n: (200, {}, b"0123")) as server:
+        assert store(server.url()).get_range("f.nc", start=0, end=4) == b"0123"
+
+
+def test_zero_attempts_is_rejected():
+    with pytest.raises(ValueError):
+        earthdata.EarthdataHttpStore("https://example.org", config=object(), attempts=0)
+
+
+def test_download_goes_through_a_part_file_and_handles_a_key_without_slash(login, tmp_path):
+    body = b"0123456789"
+    seen = []
+
+    class Spy:
+        def head(self, key):
+            return {"size": len(body)}
+
+        def get_range(self, key, start, end):
+            seen.extend(p.name for p in tmp_path.iterdir())
+            return body[start:end]
+
+    path = earthdata.download_object(Spy(), "plain.nc", tmp_path)
+    assert path.name == "plain.nc" and path.read_bytes() == body
+    assert seen and all(name.endswith(".part") for name in seen)
+    assert [p.name for p in tmp_path.iterdir()] == ["plain.nc"]
+
+
+def test_cmr_retry_sleep_is_injectable():
+    calls = []
+
+    class Flaky:
+        n = 0
+
+        def get(self, *args, **kwargs):
+            Flaky.n += 1
+            if Flaky.n < 3:
+                raise earthdata.requests.ConnectionError("down")
+
+            class Ok:
+                status_code = 200
+
+                def raise_for_status(self):
+                    pass
+
+            return Ok()
+
+    earthdata._get_with_retries(Flaky(), {}, {}, sleep=calls.append)
+    assert calls == [5, 10]
