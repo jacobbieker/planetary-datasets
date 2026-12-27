@@ -21,6 +21,7 @@ https://psl.noaa.gov/data/ufs_replay/.
 
 from __future__ import annotations
 
+import datetime
 import pathlib
 import time
 import warnings
@@ -149,6 +150,8 @@ class UfsReplayProvider(BaseProvider):
     #: Prefix the references point into.
     virtual_bucket = GCS_BUCKET
     source = SOURCE_ZARR
+    #: When the source was listed; set by :meth:`process`.
+    listed_at: datetime.datetime | None = None
 
     def get_icechunk_repo(self):
         """Open or create the store with the anonymous GCS bucket as a virtual container."""
@@ -177,11 +180,23 @@ class UfsReplayProvider(BaseProvider):
         temp_dir: pathlib.Path | None = None,
         **kwargs,
     ) -> xr.Dataset:
-        """The variables as virtual references."""
+        """The variables as virtual references.
+
+        The time of listing is kept as the references' checksum (see :meth:`write_to_icechunk`).
+        """
+        # One second on, as the references' checksum has whole-second resolution.
+        self.listed_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            seconds=1
+        )
         return source_dataset(source=input_files[0])
 
     def write_to_icechunk(self, repo, processed: xr.Dataset) -> bool:
-        """Write the references in one commit, rebasing and retrying on conflicts."""
+        """Write the references in one commit, rebasing and retrying on conflicts.
+
+        Every reference carries the time the source was listed as its checksum, so a source
+        chunk replaced after that fails to read (``StorageError``) instead of returning new
+        bytes under old metadata.
+        """
         import icechunk
 
         for attempt in range(1, COMMIT_ATTEMPTS + 1):
@@ -191,7 +206,7 @@ class UfsReplayProvider(BaseProvider):
             session = repo.writable_session("main")
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                processed.vz.to_icechunk(session.store)
+                processed.vz.to_icechunk(session.store, last_updated_at=self.listed_at)
             try:
                 session.commit(
                     f"{self.name}: references to {self.source}",

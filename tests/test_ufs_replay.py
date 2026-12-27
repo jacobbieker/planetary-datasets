@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import datetime
+import os
+import time
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,30 +13,31 @@ import zarr
 from planetary_datasets.providers.virtualized import ufs_replay as mod
 from planetary_datasets.providers.virtualized.ufs_replay import UfsReplayProvider
 
-NT, NY, NX = 6, 3, 4
+NT, NY, NX = 8, 3, 4
 
 
 def _write_source(root):
-    """A tiny Zarr v2 store shaped like GEFSv13 Replay hourly, with one unreferenced variable."""
-    path = root / "ufs_replay_hourly.zarr"
+    """A tiny Zarr v2 store shaped like GEFSv13 Replay: 3-hourly, one chunk per time step."""
+    path = root / "fv3.zarr"
     group = zarr.open_group(str(path), mode="w", zarr_format=2)
 
-    def add(name, data, dims, **attrs):
-        arr = group.create_array(name, data=data, chunks=data.shape, compressors=None)
+    def add(name, data, dims, chunks=None, **attrs):
+        chunks = chunks or data.shape
+        arr = group.create_array(name, data=data, chunks=chunks, compressors=None)
         arr.attrs.update({"_ARRAY_DIMENSIONS": dims, **attrs})
 
     time_units = "hours since 1993-12-31 18:00:00"
     steps = np.arange(NT, dtype="int64") * 3
-    add("time", steps, ["time"], units=time_units, calendar="proleptic_gregorian")
-    add("cftime", steps, ["time"], units=time_units, calendar="julian")
-    add("ftime", np.zeros(NT, "int64"), ["time"], units="hours")
+    add("time", steps, ["time"], (NT // 2,), units=time_units, calendar="proleptic_gregorian")
+    add("cftime", steps, ["time"], (NT // 2,), units=time_units, calendar="julian")
+    add("ftime", np.arange(NT, dtype="int64") % 2 * 3, ["time"], (NT // 2,), units="hours")
     add("grid_xt", np.arange(NX) * 0.25, ["grid_xt"])
     add("grid_yt", np.arange(NY) * 0.25, ["grid_yt"])
     dims = ["time", "grid_yt", "grid_xt"]
-    add("tmp2m", np.full((NT, NY, NX), 280.0, "f4"), dims, units="K")
-    add("snod", np.full((NT, NY, NX), 0.5, "f4"), dims, units="m")
-    add("clwmr", np.zeros((NT, NY, NX), "f4"), dims)
-    (path / "time" / "1").write_bytes(b"stray")
+    add("tmp2m", np.full((NT, NY, NX), 280.0, "f4"), dims, (1, NY, NX), units="K")
+    add("snod", np.full((NT, NY, NX), 0.5, "f4"), dims, (1, NY, NX), units="m")
+    add("clwmr", np.zeros((NT, NY, NX), "f4"), dims, (1, NY, NX))
+    (path / "time" / "2").write_bytes(b"stray")
     zarr.consolidate_metadata(str(path), zarr_format=2)
     return path
 
@@ -100,3 +105,53 @@ def test_commit_retries_after_a_conflict(local_config, tmp_path, monkeypatch):
 def test_variable_list_has_no_duplicates():
     assert len(set(mod.VARIABLES)) == len(mod.VARIABLES)
     assert not set(mod.VARIABLES) & set(mod.LOADABLE)
+
+
+def _open(provider):
+    return xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+
+
+def test_time_axis_first_last_and_three_hourly_spacing(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = UfsReplayProvider()
+    assert provider.run_partition(mod.START)
+    times = pd.DatetimeIndex(_open(provider).time.values)
+    assert len(times) == NT
+    assert times[0] == pd.Timestamp("1993-12-31 18:00")
+    assert times[-1] == pd.Timestamp("1993-12-31 18:00") + pd.Timedelta(hours=3 * (NT - 1))
+    assert set(np.diff(times)) == {np.timedelta64(3, "h")}
+    assert times.is_monotonic_increasing
+
+
+def test_cftime_and_ftime_round_trip(local_config, tmp_path, monkeypatch):
+    _patch_source(monkeypatch, tmp_path)
+    provider = UfsReplayProvider()
+    assert provider.run_partition(mod.START)
+    ds = _open(provider)
+    assert ds.cftime.sizes == {"time": NT}
+    assert ds.cftime.values[0].isoformat().startswith("1993-12-31T18:00")
+    assert ds.cftime.values[-1] - ds.cftime.values[0] == datetime.timedelta(hours=3 * (NT - 1))
+    assert ds.ftime.attrs["units"] == "hours"
+    assert list(ds.ftime.values[:4]) == [0, 3, 0, 3]
+
+
+def test_one_chunk_per_time_step_is_referenced(local_config, tmp_path, monkeypatch):
+    src = _patch_source(monkeypatch, tmp_path)
+    provider = UfsReplayProvider()
+    assert provider.run_partition(mod.START)
+    locations = provider.get_icechunk_repo().readonly_session("main").all_virtual_chunk_locations()
+    tmp2m = [loc for loc in locations if "/tmp2m/" in loc]
+    assert len(tmp2m) == NT and all(str(src) in loc for loc in tmp2m)
+
+
+def test_a_source_chunk_replaced_after_listing_fails_to_read(local_config, tmp_path, monkeypatch):
+    src = _patch_source(monkeypatch, tmp_path)
+    provider = UfsReplayProvider()
+    assert provider.run_partition(mod.START)
+    assert float(_open(provider)["tmp2m"].isel(time=0, grid_yt=0, grid_xt=0)) == 280.0
+    chunk = src / "fv3.zarr" / "tmp2m" / "0.0.0"
+    os.utime(chunk, (chunk.stat().st_atime, time.time() + 100))
+    with pytest.raises(Exception, match="checksum"):
+        float(_open(provider)["tmp2m"].isel(time=0, grid_yt=0, grid_xt=0))
