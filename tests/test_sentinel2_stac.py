@@ -239,19 +239,37 @@ def test_scenes_in_different_utm_zones_land_on_one_grid(tmp_path):
     )
 
 
-def test_lazy_reflectance_matches_eager_and_configures_anonymous_reads(catalog, monkeypatch):
+def test_lazy_reflectance_matches_eager_and_leaves_global_gdal_config_alone(catalog, monkeypatch):
     import odc.stac
+    from rasterio._env import get_gdal_config
 
-    calls = []
-    real = odc.stac.configure_rio
-    monkeypatch.setattr(odc.stac, "configure_rio", lambda **kw: calls.append(kw) or real(**kw))
+    def forbidden(**kwargs):
+        raise AssertionError("no process-wide GDAL configuration may be set")
+
+    monkeypatch.setattr(odc.stac, "configure_rio", forbidden)
+    keys = ("AWS_NO_SIGN_REQUEST", "GDAL_HTTP_MAX_RETRY", "CPL_VSIL_CURL_ALLOWED_EXTENSIONS")
+    before = {key: get_gdal_config(key) for key in keys}
     args = (_bbox(), "2024-06-15", "2024-06-25", ["red"])
     lazy = mod.load_sentinel2(*args, reflectance=True, lazy=True, catalog=catalog)
     assert lazy.red.chunks is not None
     eager = mod.load_sentinel2(*args, reflectance=True, catalog=catalog)
-    assert np.allclose(lazy.red.values, eager.red.values, equal_nan=True)
-    assert calls and calls[0]["aws"] == {"aws_unsigned": True}
-    assert calls[0]["GDAL_HTTP_MAX_RETRY"] == "4"
+    with mod.gdal_env():
+        computed = lazy.red.values
+    assert np.allclose(computed, eager.red.values, equal_nan=True)
+    assert {key: get_gdal_config(key) for key in keys} == before
+    assert not get_gdal_config("AWS_NO_SIGN_REQUEST")
+
+
+def test_s3_hrefs_are_turned_into_public_https_urls(tmp_path):
+    when = datetime.datetime(2024, 6, 19, tzinfo=datetime.timezone.utc)
+    item = _item(tmp_path, "x", when, 2000)
+    item.assets["red"].href = "s3://sentinel-cogs/sentinel-s2-l2a-cogs/32/U/PU/B04.tif"
+    kept = str(item.assets["scl"].href)
+    (out,) = mod._https_hrefs([item])
+    assert out.assets["red"].href == (
+        "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/U/PU/B04.tif"
+    )
+    assert out.assets["scl"].href == kept
 
 
 def test_an_eager_result_over_the_size_limit_is_refused(catalog):

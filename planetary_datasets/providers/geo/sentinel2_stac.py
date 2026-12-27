@@ -132,6 +132,42 @@ def search_items(
     return sorted(items, key=lambda item: (item.datetime, item.id))
 
 
+GDAL_OPTIONS = {
+    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+    "GDAL_HTTP_MAX_RETRY": "4",
+    "GDAL_HTTP_RETRY_DELAY": "1",
+    "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif",
+}
+S3_HTTPS = "https://{bucket}.s3.us-west-2.amazonaws.com/{key}"
+
+
+def gdal_env():
+    """A scoped GDAL environment (HTTP retries, no directory listing) for reading the COGs.
+
+    Nothing is set process-wide and no credentials are touched: the COGs are plain public
+    HTTPS objects, so no anonymous-access flag is needed either. ``load_sentinel2`` uses it
+    for eager loads; wrap the ``compute`` of a ``lazy=True`` result in it to get the same
+    retries (it is thread-local, so it must surround the compute call itself).
+    """
+    import rasterio
+
+    return rasterio.Env(**GDAL_OPTIONS)
+
+
+def _https_hrefs(items: list) -> list:
+    """The items with any ``s3://`` asset href turned into the public HTTPS URL.
+
+    Earth Search already lists HTTPS hrefs for L2A; this keeps anonymous access independent
+    of any AWS signing state in the process.
+    """
+    for item in items:
+        for asset in item.assets.values():
+            if asset.href.startswith("s3://"):
+                bucket, _, key = asset.href.removeprefix("s3://").partition("/")
+                asset.href = S3_HTTPS.format(bucket=bucket, key=key)
+    return items
+
+
 def _retry(attempt, what: str):
     """Run ``attempt`` with retries on network failures; any other error is raised at once.
 
@@ -216,7 +252,8 @@ def load_sentinel2(
     Args:
         bbox: ``(west, south, east, north)`` in degrees.
         start: First acquisition time (inclusive; naive times are UTC).
-        end: Last acquisition time (inclusive); a date-only value includes that whole day.
+        end: Last acquisition time (inclusive). A date-only value, or a naive timestamp at
+            exactly midnight, is treated as date-only and includes that whole day.
         bands: Band names (``B04``) or Earth Search asset names (``red``, ``scl``, ...).
         level: ``"l2a"`` only; ``"l1c"`` raises (see the module docstring).
         max_cloud: Keep scenes with scene cloud cover below this percentage.
@@ -228,7 +265,8 @@ def load_sentinel2(
         mask_nodata: Turn the nodata value 0 into NaN (integer bands become float32, so a
             zero is never mistaken for data). False returns the stored integers, whose
             ``nodata`` attribute is 0.
-        lazy: Return dask arrays that read on compute (no retry around those reads).
+        lazy: Return dask arrays that read on compute, without retries unless the compute
+            runs inside :func:`gdal_env`.
         max_bytes: Largest eager result (as returned, in bytes); bigger requests raise and
             should use ``lazy=True`` or a smaller box.
         catalog: A ``pystac_client.Client``-like object, for tests.
@@ -267,15 +305,7 @@ def load_sentinel2(
         kwargs["resolution"] = resolution
     if crs is not None:
         kwargs["crs"] = crs
-    # Process-wide GDAL settings, so lazy reads computed later (on any thread) are anonymous
-    # and retried too.
-    odc.stac.configure_rio(
-        cloud_defaults=True,
-        aws={"aws_unsigned": True},
-        GDAL_HTTP_MAX_RETRY="4",
-        GDAL_HTTP_RETRY_DELAY="1",
-        CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
-    )
+    items = _https_hrefs(items)
 
     def build() -> xr.Dataset:
         ds = odc.stac.load(items, **kwargs)
@@ -293,7 +323,8 @@ def load_sentinel2(
             ds = ds.load()
         return ds
 
-    ds = _retry(build, STAC_URL)
+    with gdal_env():
+        ds = _retry(build, STAC_URL)
     years = sorted({str(pd.Timestamp(item.datetime).year) for item in items})
     ds.attrs.update(
         {
