@@ -9,7 +9,9 @@ in EPSG:3031, one array per field:
 equivalent), ``surface`` (ice surface elevation, m), ``firn`` (firn air content, m), ``geoid``
 (EIGEN-6C4 geoid height above WGS 84, m), ``errbed`` (error of bed and thickness, m),
 ``mask`` (:data:`MASK`), ``source`` (:data:`SOURCE`), ``dataid`` (:data:`DATAID`) and ``rgi``
-(1 inside a Randolph Glacier Inventory v7.0 outline). Heights are above the EIGEN-6C4 geoid;
+(1 inside a Randolph Glacier Inventory v7.0 outline). Antarctica only: no BedMachine Greenland was
+found on Source Cooperative. Heights are above the EIGEN-6C4 geoid, positive up, whereas
+GEBCO's are above mean sea level: do not difference the two without reconciling them;
 height above the ellipsoid is ``bed + geoid``, the top of the snow is ``surface + firn``.
 
 Terms: NSIDC states the data are "freely, openly, and fully available to use without
@@ -69,6 +71,7 @@ SOURCE = {
     10: "multibeam",
 }
 VERSION = "v4.1"
+VERTICAL_DATUM = "EIGEN-6C4 geoid (height above WGS 84 ellipsoid = height + geoid)"
 
 
 def release() -> rv.Release:
@@ -83,6 +86,11 @@ def release() -> rv.Release:
         citation=CITATION,
         doi=DOI,
         crs="EPSG:3031",
+        vertical={
+            "bed": (VERTICAL_DATUM, "up"),
+            "surface": (VERTICAL_DATUM, "up"),
+        },
+        nodata={n: -9999.0 for n in ("bed", "errbed", "firn", "surface", "thickness")},
     )
 
 

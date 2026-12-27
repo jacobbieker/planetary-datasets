@@ -52,6 +52,11 @@ LICENSE_NOTE = (
     "https://www.gebco.net/data-products/gridded-bathymetry/terms-of-use"
 )
 NODATA = -32767
+#: Stated by the GeoTIFF: "height_above_mean_sea_level", vertical CRS EPSG:5831, positive up.
+VERTICAL_DATUM = "mean sea level (as stated by GEBCO; vertical CRS EPSG:5831)"
+#: The grid of the elevation and of the TID: 15 arc-seconds, pixel-is-area, from -180, 90.
+GRID_SHAPE = (43200, 86400)
+GRID_STEP = 1.0 / 240.0
 
 #: DOI of each edition, from the GEBCO page of the edition.
 EDITIONS = {
@@ -114,6 +119,8 @@ def release(year: int) -> rv.Release:
         ),
         doi=doi,
         crs="EPSG:4326",
+        vertical={"elevation": (VERTICAL_DATUM, "up")},
+        nodata={"elevation": NODATA},
     )
 
 
@@ -136,8 +143,11 @@ def open_gebco(
 
 
 def sample(ds: "xr.Dataset", lon: Sequence[float], lat: Sequence[float]) -> np.ndarray:
-    """Elevation at points, nearest cell (metres, negative below sea level)."""
-    return rv.sample_points(ds["elevation"], lon, lat)
+    """Elevation at points, nearest cell, in metres above mean sea level (negative below it).
+
+    NaN where the cell holds the nodata value.
+    """
+    return rv.sample_points(ds["elevation"], lon, lat, nodata=NODATA)
 
 
 def tid_url(year: int) -> str:
@@ -145,6 +155,44 @@ def tid_url(year: int) -> str:
     if year not in TID_EDITIONS:
         raise ValueError(f"no TID grid for {year}; have {list(TID_EDITIONS)}")
     return TID_URL.format(year=year)
+
+
+def check_grid(shape: "tuple[int, int]", transform: Any, what: str) -> None:
+    """Require the GEBCO elevation grid: 43,200 x 86,400 cells of 15 arc-seconds from -180, 90.
+
+    Args:
+        shape: ``(rows, columns)`` of the raster.
+        transform: Its affine transform.
+        what: Name for the error message.
+
+    Raises:
+        ValueError: If the raster is not on the grid every edition of the elevation uses.
+    """
+    expected = (GRID_STEP, -GRID_STEP, -180.0, 90.0)
+    actual = (transform.a, transform.e, transform.c, transform.f)
+    if tuple(shape) != GRID_SHAPE or not np.allclose(actual, expected, rtol=0, atol=1e-9):
+        raise ValueError(f"{what} is not on the GEBCO grid {GRID_SHAPE}: {shape}, {actual}")
+
+
+def check_aligned(tid: "xr.DataArray", elevation: "xr.Dataset") -> None:
+    """Require that a TID window sits on the cells of the elevation Dataset it will mask.
+
+    Args:
+        tid: From :func:`read_tid`.
+        elevation: Level-1 elevation Dataset of the same edition (:func:`open_gebco`).
+
+    Raises:
+        ValueError: If a TID cell centre is not a cell centre of the elevation.
+    """
+    for axis in ("x", "y"):
+        have = np.asarray(elevation[axis].values, dtype="f8")
+        want = np.asarray(tid[axis].values, dtype="f8")
+        step = (have[-1] - have[0]) / (have.size - 1)
+        index = np.rint((want - have[0]) / step).astype("i8")
+        if index.min() < 0 or index.max() >= have.size:
+            raise ValueError(f"TID {axis} cells lie outside the elevation grid")
+        if not np.allclose(have[index], want, rtol=0, atol=GRID_STEP / 100):
+            raise ValueError(f"TID {axis} cells are not cells of the elevation grid")
 
 
 def read_tid(
@@ -176,17 +224,40 @@ def read_tid(
     import xarray as xr
     from rasterio.windows import from_bounds
 
-    path = source if source is not None else tid_url(year)
+    url = tid_url(year)  # validates the edition, whatever ``source`` is
+    path = source if source is not None else url
+    if not (-180.0 <= west < east <= 180.0 and -90.0 <= south < north <= 90.0):
+        raise ValueError(
+            f"box west={west} south={south} east={east} north={north} must lie inside the grid "
+            "with west < east and south < north (a box across the antimeridian is two reads)"
+        )
 
     def attempt() -> "tuple[np.ndarray, Any]":
-        with rasterio.open(path) as src:
+        try:
+            src = rasterio.open(path)
+        except rasterio.errors.RasterioIOError as exc:
+            if "No such file" in str(exc) or "404" in str(exc):
+                raise FileNotFoundError(path) from exc
+            raise
+        with src:
+            check_grid(src.shape, src.transform, path)
             window = (
                 from_bounds(west, south, east, north, src.transform).round_offsets().round_lengths()
             )
             data = src.read(1, window=window, boundless=False)
             return data, src.window_transform(window)
 
-    result = _with_retries(attempt, path, retries=retries, backoff=2.0)
+    wrong_grid: list[ValueError] = []
+
+    def permanent(exc: BaseException) -> bool:
+        """A wrong grid will not become the right one on a retry; neither will a missing file."""
+        if isinstance(exc, ValueError):
+            wrong_grid.append(exc)
+        return isinstance(exc, (ValueError, FileNotFoundError))
+
+    result = _with_retries(attempt, path, retries=retries, backoff=2.0, is_permanent=permanent)
+    if wrong_grid:
+        raise wrong_grid[0]
     if result is None:
         raise FileNotFoundError(path)
     data, transform = result

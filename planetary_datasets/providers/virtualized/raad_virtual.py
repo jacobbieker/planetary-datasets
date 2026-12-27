@@ -12,6 +12,12 @@ the COGs that have overviews, one per overview factor named ``<variable>_x<facto
 own coordinates ``y_x<factor>``, ``x_x<factor>``. :func:`open_level` returns any one level as
 a Dataset with the plain names.
 
+Vertical datums differ between the products and must not be mixed: GEBCO is height above
+mean sea level, BedMachine is height above the EIGEN-6C4 geoid, and the IBCSO files do not
+state their datum. Every elevation variable carries ``vertical_datum`` and ``positive``
+attributes saying what its publisher states; do not difference variables of different
+products without reconciling them first.
+
 Where the GeoTIFF used a predictor (GEBCO 2025 and 2026) its chunks carry the
 ``imagecodecs_delta`` filter, so reading those needs ``imagecodecs`` installed.
 """
@@ -53,6 +59,10 @@ class Release:
         citation: Full recommended citation.
         doi: DOI of the release (empty if the publisher gives none).
         crs: EPSG code of the grid.
+        vertical: ``{variable: (vertical_datum, positive)}`` for elevation variables, as the
+            publisher states them (``positive`` is ``up`` for heights, so negative depths).
+        nodata: ``{variable: value}`` that the arrays mark as missing; masked to NaN on open
+            if the store did not already do so.
     """
 
     dataset: str
@@ -64,6 +74,8 @@ class Release:
     citation: str
     doi: str
     crs: str
+    vertical: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
+    nodata: dict[str, float] = dataclasses.field(default_factory=dict)
 
     @property
     def attrs(self) -> dict[str, str]:
@@ -85,10 +97,16 @@ class Release:
 
 
 def authorized_containers() -> "dict[str, Any]":
-    """The anonymous HTTPS credential the stores' virtual chunk container needs."""
+    """The anonymous HTTPS credential the stores' virtual chunk container needs.
+
+    Raises:
+        RuntimeError: If this icechunk has no ``credentials.HttpAccess`` (it is older than 2).
+    """
     import icechunk
 
     access = getattr(getattr(icechunk, "credentials", None), "HttpAccess", None)
+    if access is None:
+        raise RuntimeError("icechunk >= 2 is needed: icechunk.credentials.HttpAccess is missing")
     return icechunk.containers_credentials({SOURCE_URL: access})
 
 
@@ -117,6 +135,12 @@ def open_repo(
     repo = _with_retries(attempt, f"s3://{bucket}/{prefix}", retries=retries, backoff=2.0)
     if repo is None:
         raise FileNotFoundError(f"no Icechunk repository at s3://{bucket}/{prefix}")
+    containers = repo.config.virtual_chunk_containers or {}
+    if not any(str(url).startswith(SOURCE_URL) for url in containers):
+        raise RuntimeError(
+            f"{prefix} has no virtual chunk container for {SOURCE_URL}: its chunks could "
+            f"not be read (it has {sorted(containers)})"
+        )
     return repo
 
 
@@ -159,8 +183,20 @@ def open_level(ds: "xr.Dataset", factor: int = 1) -> "xr.Dataset":
 
 
 def with_attrs(ds: "xr.Dataset", release: Release) -> "xr.Dataset":
-    """``ds`` with the release's licence, citation and DOI as global attributes."""
+    """``ds`` with the release's terms as global attributes, and its datums and nodata applied.
+
+    Variables named in ``release.nodata`` have that value masked to NaN (lazily; a store whose
+    ``_FillValue`` already did so is unchanged), and those in ``release.vertical`` get
+    ``vertical_datum`` and ``positive`` attributes.
+    """
     ds = ds.copy()
+    for name, missing in release.nodata.items():
+        if name in ds.data_vars:
+            keep = np.isfinite(ds[name]) if np.isinf(missing) else ds[name] != missing
+            ds[name] = ds[name].where(keep)
+    for name, (datum, positive) in release.vertical.items():
+        if name in ds.data_vars:
+            ds[name].attrs.update(vertical_datum=datum, positive=positive)
     ds.attrs.update(release.attrs)
     return ds
 
@@ -180,40 +216,61 @@ def open_release(
     return with_attrs(open_level(open_dataset(repo), factor), release)
 
 
+def _spacing(values: np.ndarray, name: str) -> float:
+    """The cell size of a regularly spaced coordinate (negative if it descends)."""
+    if values.size < 2:
+        raise ValueError(f"cannot sample a grid with {values.size} {name} cell(s)")
+    step = (values[-1] - values[0]) / (values.size - 1)
+    if not np.allclose(np.diff(values), step, rtol=1e-3, atol=abs(step) * 1e-3):
+        raise ValueError(f"{name} is not regularly spaced; nearest-cell sampling needs that")
+    return float(step)
+
+
 def sample_points(
     da: "xr.DataArray",
     lon: Sequence[float],
     lat: Sequence[float],
     *,
     crs: str = "EPSG:4326",
+    nodata: float | None = None,
 ) -> np.ndarray:
     """Nearest-cell values of a ``(y, x)`` array at points given in longitude and latitude.
 
-    Points outside the grid, or on a cell the grid does not fill, give NaN.
+    Points outside the grid, or on a cell the grid does not fill, give NaN. On a geographic
+    grid longitudes are wrapped into the grid's own range (``-180..180``, or ``0..360`` for a
+    grid that starts at or east of 0), so 190 and -170 are the same point.
 
     Args:
-        da: Array on regular ``y`` and ``x`` coordinates (cell centres) in ``crs``.
+        da: Array on regularly spaced ``y`` and ``x`` coordinates (cell centres) in ``crs``;
+            either may ascend or descend.
         lon: Longitudes in degrees east.
         lat: Latitudes in degrees north.
         crs: CRS of the grid; points are projected into it from EPSG:4326.
+        nodata: A stored value that means missing, returned as NaN.
+
+    Raises:
+        ValueError: If a coordinate is not regularly spaced.
     """
     lon = np.asarray(lon, dtype="f8")
     lat = np.asarray(lat, dtype="f8")
+    xs = np.asarray(da["x"].values, dtype="f8")
+    ys = np.asarray(da["y"].values, dtype="f8")
+    dx = _spacing(xs, "x")
+    dy = _spacing(ys, "y")
     if crs.upper() == "EPSG:4326":
-        px, py = lon, lat
+        low = 0.0 if xs.min() >= 0.0 and xs.max() > 180.0 else -180.0
+        px, py = np.mod(lon - low, 360.0) + low, lat
     else:
         from pyproj import Transformer
 
         px, py = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(lon, lat)
-    xs = np.asarray(da["x"].values, dtype="f8")
-    ys = np.asarray(da["y"].values, dtype="f8")
-    dx = (xs[-1] - xs[0]) / (xs.size - 1)
-    dy = (ys[-1] - ys[0]) / (ys.size - 1)
     col = np.rint((np.asarray(px) - xs[0]) / dx).astype("i8")
     row = np.rint((np.asarray(py) - ys[0]) / dy).astype("i8")
     inside = (col >= 0) & (col < xs.size) & (row >= 0) & (row < ys.size)
     out = np.full(lon.shape, np.nan, dtype="f8")
     if inside.any():
-        picked = da.isel(y=("pt", row[inside]), x=("pt", col[inside])).values
+        picked = da.isel(y=("pt", row[inside]), x=("pt", col[inside])).values.astype("f8")
+        if nodata is not None:
+            picked[picked == nodata] = np.nan
         out[inside] = picked
     return out

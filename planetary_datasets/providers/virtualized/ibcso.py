@@ -58,6 +58,11 @@ RELEASES = {
     "2026": ("ibcso-annual-2026", "", "CC-BY-4.0", "EPSG:9354", "v2"),
     "v1": ("ibcso-v1", "10.1594/PANGAEA.805734", "CC-BY-3.0", "EPSG:3031", "v1"),
 }
+VERTICAL_DATUM = (
+    "not stated in the publisher's file metadata (elevation in metres, positive up, negative "
+    "below sea level); see the IBCSO v2 paper, doi:10.1038/s41597-022-01366-7. Not "
+    "comparable to GEBCO (mean sea level) or BedMachine (EIGEN-6C4 geoid) without reconciling"
+)
 NOTE = (
     "Not for navigation or any purpose involving safety at sea. Provided as is; accuracy "
     "and completeness are not guaranteed (IBCSO release readme). Annual releases replace "
@@ -80,6 +85,15 @@ def release(name: str = "2026") -> rv.Release:
         citation=CITATIONS[cite],
         doi=doi,
         crs=crs,
+        vertical={
+            "bed": (VERTICAL_DATUM, "up"),
+            "ice_surface": (VERTICAL_DATUM, "up"),
+        },
+        nodata={
+            "bed": float("inf") if name == "v1" else -32768.0,
+            "ice_surface": float("inf") if name == "v1" else -32768.0,
+            **({"sid": -3.4028235e38} if name == "v1" else {"rid": -32768.0, "tid": -32768.0}),
+        },
     )
 
 
@@ -87,6 +101,10 @@ def open_ibcso(
     name: str = "2026", *, factor: int = 1, repo: "icechunk.Repository | None" = None
 ) -> "xr.Dataset":
     """One IBCSO release as a lazy Dataset on ``y``, ``x`` in the grid's metres.
+
+    ``bed`` and ``ice_surface`` are elevations in metres, positive up (so negative below sea
+    level), with ``vertical_datum`` saying what the publisher states: it does not state one,
+    and it differs from GEBCO's and BedMachine's, so do not difference them directly.
 
     Args:
         name: ``v2``, ``2024``, ``2025``, ``2026`` or ``v1``.
