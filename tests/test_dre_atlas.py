@@ -254,3 +254,23 @@ def test_aggregate_variables_carry_units(root):
     )
     assert grid["demand_kwh_day"].attrs["units"] == "kWh/day"
     assert grid["grid_distance_km"].attrs["units"] == "km"
+
+
+def test_error_classification_uses_words_not_digits(root, monkeypatch):
+    """A request id containing 403 or 404 stays transient and is retried, and keeps its own type."""
+    import pyarrow.dataset as pads
+
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        raise OSError("AWS Error INTERNAL_FAILURE request id 5403404abc")
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(pads, "dataset", flaky)
+    with pytest.raises(OSError, match="INTERNAL_FAILURE") as info:
+        dre.read_settlements("RWA", root=str(root), retries=3)
+    assert len(calls) == 3
+    assert info.value.__cause__ is None  # re-raised as itself, not chained to itself
+    assert isinstance(dre._classify(OSError("HTTP status 404"), "p"), FileNotFoundError)
+    assert isinstance(dre._classify(OSError("HTTP response code: 403"), "p"), PermissionError)
