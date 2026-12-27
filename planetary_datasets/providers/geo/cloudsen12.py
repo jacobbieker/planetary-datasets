@@ -1,7 +1,7 @@
 """Read CloudSEN12+ cloud and cloud-shadow labels in place from the Hugging Face TACO files.
 
-CloudSEN12+ (Aybar et al., 49,000+ expert-labelled Sentinel-2 patches of 509 x 509 or
-2000 x 2000 pixels at 10 m, padded to 512 / 2048) is published as cloud-native TACO files
+CloudSEN12+ (Aybar et al., 50,247 expert-labelled Sentinel-2 patches in the ``l2a`` mode,
+509 x 509 or 2000 x 2000 pixels at 10 m, padded to 512 / 2048) is published as cloud-native TACO files
 (``tacofoundation/cloudsen12`` on Hugging Face, ``cloudsen12-l1c``, ``cloudsen12-l2a`` and
 ``cloudsen12-extra``), with HTTP range reads into ~20 GB part files. The metadata table loads
 in seconds and each patch is then read with a ranged ``/vsisubfile`` request, so the data are
@@ -19,6 +19,7 @@ Brief, 2024, https://doi.org/10.1016/j.dib.2024.110852; https://cloudsen12.githu
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Sequence
 
 import numpy as np
@@ -26,7 +27,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.download import _with_retries
+from planetary_datasets.common.download import with_retries
 
 DATASET = "tacofoundation:cloudsen12-{mode}"
 MODES = ("l1c", "l2a", "extra")
@@ -64,12 +65,20 @@ def _retry(attempt, what: str):
         fatal.append(exc)
         return True
 
-    result = _with_retries(
+    result = with_retries(
         attempt, what, retries=ATTEMPTS, backoff=BACKOFF, is_permanent=is_permanent
     )
     if fatal:
         raise fatal[0]
     return result
+
+
+@functools.lru_cache(maxsize=4)
+def _load_table(mode: str):
+    """The TACO metadata table of one mode, loaded once per process."""
+    reader = _tacoreader()
+    name = DATASET.format(mode=mode)
+    return _retry(lambda: reader.load(name), name)
 
 
 def _centroid(text: str) -> tuple[float, float]:
@@ -107,14 +116,12 @@ def cloudsen12_index(
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, not {mode!r}")
-    table = taco
-    if table is None:
-        reader = _tacoreader()
-        table = _retry(lambda: reader.load(DATASET.format(mode=mode)), DATASET.format(mode=mode))
+    table = taco if taco is not None else _load_table(mode)
     centroids = [_centroid(text) for text in table["stac:centroid"]]
     index = pd.DataFrame(
         {
             "id": table["tortilla:id"].to_numpy(),
+            "mode": mode,
             "roi_id": table["roi_id"].to_numpy(),
             "lon": [c[0] for c in centroids],
             "lat": [c[1] for c in centroids],
@@ -156,31 +163,53 @@ def _read_tif(path: str):
 
 
 def read_patch(
-    position: int, *, mode: str = "l2a", image: bool = False, taco: Any = None
+    patch: int | pd.Series | dict,
+    *,
+    mode: str = "l2a",
+    image: bool = False,
+    taco: Any = None,
 ) -> xr.Dataset:
     """One patch: its cloud/shadow ``label`` (and optionally the Sentinel-2 ``image``).
 
     Args:
-        position: The ``position`` column of :func:`cloudsen12_index`.
-        mode: The mode the index was made with.
+        patch: A row of :func:`cloudsen12_index` (its ``mode`` and ``id`` are checked against
+            the table, so a row from another mode is refused), or just its ``position``
+            together with ``mode``.
+        mode: The mode the position belongs to; ignored when ``patch`` is a row.
         image: Also read the Sentinel-2 image (14 bands) of the patch.
-        taco: A loaded TACO table, for tests.
+        taco: A loaded TACO table, for tests; the real table is loaded once per process.
 
     Returns:
         A dataset with ``y`` and ``x`` (projected metres), ``label`` (uint8 classes in
         :data:`LABEL_CLASSES`) and, if asked, ``image`` (band, y, x) in the patch's CRS.
+
+    Raises:
+        ValueError: For an unknown mode, or a row whose id is not at its position in the
+            table of its mode.
     """
+    expected_id = None
+    if isinstance(patch, (int, np.integer)):
+        position = int(patch)
+    else:
+        position, mode, expected_id = int(patch["position"]), patch["mode"], patch["id"]
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, not {mode!r}")
     if taco is None:
-        reader = _tacoreader()
-        taco = _retry(lambda: reader.load(DATASET.format(mode=mode)), DATASET.format(mode=mode))
-    patch = _retry(lambda: taco.read(int(position)), f"patch {position}")
-    names = list(patch["tortilla:id"])
+        taco = _load_table(mode)
+    if not 0 <= position < len(taco):
+        raise ValueError(f"position {position} is outside the {mode} table of {len(taco)} patches")
+    patch_id = str(taco.iloc[position]["tortilla:id"])
+    if expected_id is not None and patch_id != expected_id:
+        raise ValueError(
+            f"row {expected_id!r} is not at position {position} of the {mode} table "
+            f"({patch_id!r}); the index was made with another mode or table version"
+        )
+    files = _retry(lambda: taco.read(position), f"patch {position}")
+    names = list(files["tortilla:id"])
     image_name = next((n for n in names if n.startswith("s2")), None)
 
     def read(name: str):
-        path = patch.read(names.index(name))
+        path = files.read(names.index(name))
         return _retry(lambda: _read_tif(path), str(path))
 
     label, transform, crs, _ = read("target")
@@ -207,7 +236,7 @@ def read_patch(
             "source": "https://huggingface.co/datasets/tacofoundation/cloudsen12",
             "license": LICENSE,
             "citation": CITATION,
-            "patch_id": str(taco.iloc[int(position)]["tortilla:id"]),
+            "patch_id": patch_id,
         }
     )
     return ds

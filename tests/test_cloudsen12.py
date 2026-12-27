@@ -89,6 +89,7 @@ def test_index_filters_on_box_time_label_type_and_split(taco):
     assert everything.attrs["license"].startswith("CC0")
     assert "Data in Brief" in everything.attrs["citation"]
     assert len(mod.cloudsen12_index(taco=taco)) == 2  # label_type defaults to "high"
+    assert set(everything["mode"]) == {"l2a"}
     europe = mod.cloudsen12_index(taco=taco, bbox=(9, 47, 12, 49), label_type=None)
     assert list(europe.roi_id) == ["ROI_1", "ROI_2"]
     late = mod.cloudsen12_index(taco=taco, start="2019-06-01", end="2020-12-31", label_type=None)
@@ -138,7 +139,7 @@ def test_read_patch_can_add_the_image(taco):
 
 
 def test_range_reads_are_retried_and_other_errors_are_not(taco, monkeypatch):
-    monkeypatch.setattr(mod._with_retries.__globals__["time"], "sleep", lambda s: None)
+    monkeypatch.setattr(mod.with_retries.__globals__["time"], "sleep", lambda s: None)
     real = mod._read_tif
     calls = {"failures": mod.ATTEMPTS - 1, "reads": 0}
 
@@ -170,3 +171,33 @@ def test_a_missing_reader_says_how_to_install_it(monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "tacoreader", None)
     with pytest.raises(ImportError, match="tacoreader<1.0"):
         mod.cloudsen12_index()
+
+
+def test_the_table_is_loaded_once_for_an_index_and_many_patches(monkeypatch, taco):
+    asked = []
+
+    class Reader:
+        @staticmethod
+        def load(name):
+            asked.append(name)
+            return taco
+
+    mod._load_table.cache_clear()
+    monkeypatch.setattr(mod, "_tacoreader", lambda: Reader)
+    index = mod.cloudsen12_index("l2a", label_type=None)
+    for _, row in index.iterrows():
+        assert mod.read_patch(row).attrs["patch_id"] == row["id"]
+    mod.read_patch(0)
+    assert asked == ["tacofoundation:cloudsen12-l2a"]
+    mod._load_table.cache_clear()
+
+
+def test_a_row_from_another_mode_or_table_is_refused(taco):
+    index = mod.cloudsen12_index(taco=taco, label_type=None)
+    row = index.iloc[1].copy()
+    assert mod.read_patch(row, taco=taco).attrs["patch_id"] == "ROI_2__b"
+    row["position"] = 2
+    with pytest.raises(ValueError, match="not at position 2"):
+        mod.read_patch(row, taco=taco)
+    with pytest.raises(ValueError, match="outside"):
+        mod.read_patch(99, taco=taco)
