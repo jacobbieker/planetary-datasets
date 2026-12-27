@@ -76,7 +76,13 @@ def test_tiles_for_box_cover_the_box_and_validate():
 
 @pytest.mark.parametrize(
     "gate",
-    [{}, {"accept_odbl": True}, {"accept_noncommercial_research": True}, {"accept_odbl": 1}],
+    [
+        {},
+        {"accept_odbl": True},
+        {"accept_noncommercial_research": True},
+        {"accept_noncommercial_research": True, "accept_odbl": 1},
+        {"accept_noncommercial_research": "yes", "accept_odbl": True},
+    ],
 )
 def test_both_terms_must_be_accepted_with_true(root, gate):
     """Neither term alone is enough; anything but True is refused."""
@@ -137,3 +143,30 @@ def test_nothing_imports_the_opt_in_module():
         "sys.exit(1 if name in sys.modules else 0)"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_a_building_in_two_tiles_is_counted_once(tmp_path):
+    """The same id in both tiles that meet the box is kept from the first tile only."""
+    side = 0.0002
+    polygon = square(14.999, 20.01, side)
+    row = {
+        "source": ["google"],
+        "id": ["shared"],
+        "height": [9.0],
+        "var": [0.0],
+        "region": ["XYZ"],
+        "bbox": [{"xmin": 14.999, "ymin": 20.01, "xmax": 14.999 + side, "ymax": 20.01 + side}],
+        "geometry": [shapely.to_wkb(polygon)],
+    }
+    for name in ("e010_n25_e015_n20", "e015_n25_e020_n20"):
+        pq.write_table(pa.table(row), tmp_path / f"{name}.parquet")
+    table = gba.read_buildings(
+        west=14.99, south=20.0, east=15.01, north=20.02, root=str(tmp_path), **GATE
+    )
+    assert table.num_rows == 1 and table.column("id").to_pylist() == ["shared"]
+
+
+def test_the_attribution_credits_the_odbl_sources():
+    """GBA.ODbLPolygon comes from OpenStreetMap and Microsoft: both are credited."""
+    assert "OpenStreetMap contributors" in gba.ATTRIBUTION
+    assert "Microsoft" in gba.ATTRIBUTION and "ODbL" in gba.LICENSE_NOTE

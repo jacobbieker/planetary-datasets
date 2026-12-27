@@ -59,19 +59,22 @@ TILE_DEG = 5
 LICENSE = "CC-BY-NC-4.0 AND ODbL-1.0"
 LICENSE_NOTE = (
     "Non-commercial research use only (CC BY-NC 4.0 parts) and share-alike (ODbL 1.0 parts); the "
-    "Parquet mirror combines both. Opt-in only."
+    "Parquet mirror combines both. Opt-in only. The ODbL part is derived from OpenStreetMap and "
+    "Microsoft Global ML Building Footprints."
 )
 ATTRIBUTION = (
     "GlobalBuildingAtlas, Zhu et al. (2025), Technical University of Munich, "
     "doi:10.14459/2025mp1782307 (CC BY-NC 4.0 and ODbL 1.0 parts); Parquet version hosted by "
-    "Source Cooperative."
+    "Source Cooperative. Contains information from (c) OpenStreetMap contributors "
+    "(openstreetmap.org/copyright) and Microsoft Global ML Building Footprints, made available "
+    "under the Open Database License (ODbL) v1.0."
 )
 CITATION = (
     "Zhu, X. X., Chen, S., Zhang, F., Shi, Y., Wang, Y. (2025). GlobalBuildingAtlas: An Open "
     "Global and Complete Dataset of Building Polygons, Heights and LoD1 3D Models. Earth System "
     "Science Data 17, 6647, https://doi.org/10.5194/essd-17-6647-2025"
 )
-MAX_ROWS = 50_000_000
+MAX_ROWS = 10_000_000
 NO_HEIGHT = -999.0
 METRES_PER_DEGREE = 6371008.8 * math.pi / 180.0
 
@@ -151,8 +154,9 @@ def read_buildings(
         retries: Attempts for each tile read.
 
     Returns:
-        A table with ``source``, ``height``, ``bbox`` and ``geometry`` (WKB). Tiles that do not
-        exist (no buildings there) are skipped.
+        A table with ``id``, ``source``, ``height``, ``bbox`` and ``geometry`` (WKB), each ``id``
+        once: a building whose bounding box meets two tiles is kept from the first. Tiles that do
+        not exist (no buildings there) are skipped.
 
     Raises:
         LicenceNotAccepted: Unless both terms are accepted with ``True``.
@@ -190,7 +194,7 @@ def read_buildings(
 
         table = with_retries(
             lambda path=path: pads.dataset(path, filesystem=fs, format="parquet").to_table(
-                columns=["source", "height", "bbox", "geometry"], filter=box
+                columns=["id", "source", "height", "bbox", "geometry"], filter=box
             ),
             path,
             retries=retries,
@@ -208,6 +212,7 @@ def read_buildings(
         logger.debug("no tile of the mirror meets the box")
         schema = pa.schema(
             [
+                ("id", pa.string()),
                 ("source", pa.string()),
                 ("height", pa.float64()),
                 ("bbox", pa.struct([(k, pa.float64()) for k in ("xmin", "ymin", "xmax", "ymax")])),
@@ -215,7 +220,13 @@ def read_buildings(
             ]
         )
         return schema.empty_table()
-    return pa.concat_tables(tables)
+    table = pa.concat_tables(tables)
+    ids = np.asarray(table.column("id").to_pylist(), dtype=object)
+    _, first = np.unique(ids, return_index=True)
+    if len(first) < table.num_rows:
+        logger.debug(f"dropped {table.num_rows - len(first)} buildings seen in two tiles")
+        table = table.take(pa.array(np.sort(first)))
+    return table
 
 
 def aggregate_box(
@@ -256,8 +267,16 @@ def aggregate_box(
     xmin, xmax = (box(k).to_numpy(zero_copy_only=False) for k in ("xmin", "xmax"))
     ymin, ymax = (box(k).to_numpy(zero_copy_only=False) for k in ("ymin", "ymax"))
     lon, lat = (xmin + xmax) / 2, (ymin + ymax) / 2
-    polygons = shapely.from_wkb(np.asarray(table.column("geometry").to_pylist(), dtype=object))
-    area = shapely.area(polygons) * METRES_PER_DEGREE**2 * np.cos(np.radians(lat))
+    # Decode one chunk at a time: a table of millions of polygons is not held as Python objects.
+    degrees2 = [
+        shapely.area(shapely.from_wkb(chunk.to_numpy(zero_copy_only=False)))
+        for chunk in table.column("geometry").chunks
+    ]
+    area = (
+        (np.concatenate(degrees2) if degrees2 else np.empty(0))
+        * METRES_PER_DEGREE**2
+        * np.cos(np.radians(lat))
+    )
     height = table.column("height").to_numpy()
     height = np.where(height <= NO_HEIGHT + 1.0, np.nan, height)
     grid = aggregate(
