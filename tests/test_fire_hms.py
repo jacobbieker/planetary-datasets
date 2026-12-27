@@ -110,19 +110,44 @@ def test_smoke_stamps_of_an_empty_day_are_empty():
     assert len(stamps) == 0
 
 
-def test_smoke_reads_invalid_polygons_with_the_fix_option(tmp_path, monkeypatch):
-    seen = {}
+def unclosed_ring_zip(tmp_path: pathlib.Path) -> bytes:
+    """The smoke zip with the last point of the first ring moved off its first point."""
+    import struct
+
+    folder = tmp_path / "s"
+    smoke_zip(tmp_path)
+    shp = folder / "hms_smoke20240101.shp"
+    data = bytearray(shp.read_bytes())
+    # 100 B header, 8 B record header, type, box (4 doubles), parts, points, one part index,
+    # then 5 points of 16 B: the last one closes the ring
+    last_point = 100 + 8 + 4 + 32 + 4 + 4 + 4 + 4 * 16
+    struct.pack_into("<2d", data, last_point, -98.5, 30.5)
+    shp.write_bytes(bytes(data))
+    path = tmp_path / "unclosed.zip"
+    with zipfile.ZipFile(path, "w") as zf:
+        for member in folder.iterdir():
+            zf.write(member, member.name)
+    return path.read_bytes()
+
+
+def test_unclosed_rings_are_repaired_and_valid_polygons_are_unchanged(tmp_path, caplog):
     import pyogrio
+    import pytest
+    from loguru import logger
 
-    real = pyogrio.read_dataframe
-
-    def spy(path, **kwargs):
-        seen.update(kwargs)
-        return real(path, **kwargs)
-
-    monkeypatch.setattr(pyogrio, "read_dataframe", spy)
     path = tmp_path / "hms_smoke20240101.zip"
-    path.write_bytes(smoke_zip(tmp_path))
-    rows, shapes = hms.parse_smoke(path, DAY)
-    assert seen.get("on_invalid") == "fix"
+    path.write_bytes(unclosed_ring_zip(tmp_path))
+    with pytest.raises(Exception, match="closed"):
+        pyogrio.read_dataframe(f"/vsizip/{path}")
+    messages = []
+    sink = logger.add(messages.append, level="WARNING")
+    try:
+        rows, shapes = hms.parse_smoke(path, DAY)
+    finally:
+        logger.remove(sink)
     assert len(rows) == len(shapes) == 2
+    repaired, untouched = shapes
+    assert repaired.is_valid and repaired.geom_type == "Polygon" and repaired.area > 0
+    assert repaired.bounds[:2] == (-100.0, 30.0)
+    assert untouched.equals(box(-120, 40, -119, 41))
+    assert any("repairing 1 polygon" in str(m) for m in messages)
