@@ -52,6 +52,9 @@ NLAT = 3600
 NLON = 7200
 EARTH_RADIUS = 6371007.181
 FILL = 255
+#: Fewest tiles a day may list: one platform covers about 290 land tiles (about 190 at the
+#: least, early in the Terra record).
+MIN_TILES = 150
 #: Land classes that say nothing about sky or snow: night (211) and detector saturated (254).
 UNOBSERVABLE = (211, 254)
 CITATION = (
@@ -277,12 +280,20 @@ class ModisSnowProvider(BaseProvider):
         self.tokens = SasTokenCache()
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        """Download every snow cover tile of the day; empty when the day has none."""
+        """Download every snow cover tile of the day.
+
+        Raises:
+            RuntimeError: When the catalogue lists fewer than :data:`MIN_TILES` tiles for the
+                day (not yet published, or a listing failure) or any listed tile is missing.
+        """
         if pd.Timestamp(it) < START:
             return []
         tiles = list_tiles(it)
-        if not tiles:
-            return []
+        if len(tiles) < MIN_TILES:
+            raise RuntimeError(
+                f"{self.name}: only {len(tiles)} tiles listed for {pd.Timestamp(it):%Y-%m-%d} "
+                f"(expected at least {MIN_TILES}); the day is not published or the listing failed"
+            )
         root = pathlib.Path(temp_dir)
 
         def one(tile):

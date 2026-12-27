@@ -27,6 +27,15 @@ def _tile(path, values, transform=EQUATOR_TRANSFORM):
         dst.write(values, 1)
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _few_tiles(request, monkeypatch):
+    if "thin_listing" not in request.node.name:
+        monkeypatch.setattr(mod, "MIN_TILES", 1)
+
+
 def test_cell_reduction_counts_classes():
     values = np.full((24, 24), 239, np.uint8)
     values[:12, :12] = [[0, 50, 100, 250] * 3] * 12
@@ -233,3 +242,34 @@ def test_sas_token_cache_refreshes_near_expiry_and_invalidates(monkeypatch):
     assert cache._token is not None
     cache.invalidate(stale)
     assert cache._token is None
+
+
+def test_thin_listing_fails_the_day(tmp_path, monkeypatch):
+    provider = ModisSnowProvider()
+    for listing in ([], [("aqua", 1, 1, "u1")]):
+        monkeypatch.setattr(mod, "list_tiles", lambda d, listing=listing: listing)
+        try:
+            provider.fetch(pd.Timestamp("2026-12-02"), temp_dir=tmp_path)
+        except RuntimeError as err:
+            assert "tiles listed" in str(err)
+        else:
+            raise AssertionError("expected RuntimeError")
+
+
+def test_sas_token_is_reused_while_it_has_time_left(monkeypatch):
+    calls = []
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            calls.append(1)
+            expiry = pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=1)
+            return {"token": "tok", "msft:expiry": expiry.isoformat()}
+
+    monkeypatch.setattr(mod.requests, "get", lambda *a, **k: Resp())
+    cache = mod.SasTokenCache()
+    for _ in range(5):
+        cache.sign("u")
+    assert len(calls) == 1
