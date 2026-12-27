@@ -20,6 +20,7 @@ import pandas as pd
 import requests
 from loguru import logger
 
+from planetary_datasets.common.download import _with_retries
 from planetary_datasets.config import Config, MissingCredential, get_config
 
 CMR_GRANULES = "https://cmr.earthdata.nasa.gov/search/granules.json"
@@ -43,6 +44,8 @@ REFRESH_MARGIN_S = 600
 PAGE_SIZE = 2000
 #: Reuse a signed download link this long (they last about an hour).
 SIGNED_LINK_S = 1200
+#: Base seconds of the exponential backoff between retries.
+RETRY_BACKOFF_S = 2.0
 
 
 def earthdata_login(config: Config | None = None) -> tuple[str, str]:
@@ -64,6 +67,18 @@ def earthdata_login(config: Config | None = None) -> tuple[str, str]:
             "entry in ~/.netrc"
         )
     return entry[0], entry[2]
+
+
+class EarthdataHTTPError(requests.HTTPError):
+    """A 4xx answer; names the path and never the (possibly signed) URL."""
+
+    def __init__(self, status: int, path: str):
+        super().__init__(f"{status} for {path}")
+        self.status = status
+
+
+class EarthdataTransientError(requests.RequestException):
+    """A failure worth retrying (connection, 5xx, expired signed link), with no URL in it."""
 
 
 class _UrsSession(requests.Session):
@@ -106,29 +121,52 @@ class EarthdataHttpStore:
         return self._local.session
 
     def _request(self, path: str, headers: dict[str, str]) -> requests.Response:
-        """GET ``path``; the signed link its first read redirects to serves the next reads."""
+        """GET ``path``; the signed link its first read redirects to serves the next reads.
+
+        Transient failures (connection errors, 5xx, an expired signed link) are retried with
+        backoff by :func:`planetary_datasets.common.download._with_retries`; a 4xx is final.
+        Errors name the path only: a signed link carries its credentials in the query string.
+
+        Raises:
+            EarthdataHTTPError: The host answered 4xx.
+            EarthdataTransientError: Every attempt hit a transient failure.
+        """
         url = f"{self.url}/{path.lstrip('/')}"
-        for attempt in range(1, self.attempts + 1):
+        final: list[EarthdataHTTPError] = []
+
+        def once() -> requests.Response:
             signed = self._signed.get(path)
             fresh = signed is not None and time.time() - signed[1] < SIGNED_LINK_S
-            target = signed[0] if fresh else url
             try:
-                response = self._session().get(target, headers=headers, timeout=120)
-                if fresh and response.status_code in (400, 401, 403):
-                    self._signed.pop(path, None)
-                    continue
-                if response.status_code < 500:
-                    response.raise_for_status()
-                    if not fresh and response.history:
-                        self._signed[path] = (response.url, time.time())
-                    return response
-                error: Exception = requests.HTTPError(f"{response.status_code} for {path}")
-            except (requests.ConnectionError, requests.Timeout) as exc:
-                error = exc
-            if attempt == self.attempts:
+                response = self._session().get(
+                    signed[0] if fresh else url, headers=headers, timeout=120
+                )
+            except requests.RequestException as exc:
+                raise EarthdataTransientError(f"{type(exc).__name__} for {path}") from None
+            status = response.status_code
+            if fresh and status in (400, 401, 403):
+                self._signed.pop(path, None)
+                raise EarthdataTransientError(f"signed link for {path} refused ({status})")
+            if status >= 500:
+                raise EarthdataTransientError(f"{status} for {path}")
+            if status >= 400:
+                error = EarthdataHTTPError(status, path)
+                final.append(error)
                 raise error
-            time.sleep(2**attempt)
-        raise AssertionError("unreachable")
+            if not fresh and response.history:
+                self._signed[path] = (response.url, time.time())
+            return response
+
+        response = _with_retries(
+            once,
+            path,
+            retries=self.attempts,
+            backoff=RETRY_BACKOFF_S,
+            is_permanent=lambda exc: isinstance(exc, EarthdataHTTPError),
+        )
+        if response is None:
+            raise final[-1]
+        return response
 
     def head(self, path: str) -> dict[str, Any]:
         """``{"size": bytes}`` of the object, from a one-byte range read."""
