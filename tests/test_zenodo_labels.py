@@ -131,17 +131,29 @@ def test_a_failed_fetch_is_an_error(tmp_path, monkeypatch):
         zl.download(entry_for(b"good"), tmp_path, "9")
 
 
-def test_a_truncated_body_is_rejected_by_the_size_and_md5_check(tmp_path, monkeypatch):
-    serving(monkeypatch, [b"go", b"go"])
+def local_entry(source, data: bytes):
+    source.write_bytes(data)
+    return {**entry_for(b"good"), "url": source.as_uri()}
+
+
+def test_a_truncated_body_is_rejected_and_leaves_no_file(tmp_path):
+    entry = local_entry(tmp_path / "source", b"go")
+    directory = tmp_path / "out"
     with pytest.raises(RuntimeError, match="record 9: x does not match"):
-        zl.download(entry_for(b"good"), tmp_path, "9")
-    assert not (tmp_path / "x").exists() or (tmp_path / "x").read_bytes() == b"go"
+        zl.download(entry, directory, "9")
+    assert not (directory / "x").exists()
+    assert not (directory / "x.part").exists()
 
 
-def test_a_stale_part_file_does_not_stand_in_for_the_file(tmp_path, monkeypatch):
-    (tmp_path / "x.part").write_bytes(b"go")
-    serving(monkeypatch, [b"good"])
-    assert zl.download(entry_for(b"good"), tmp_path, "9").read_bytes() == b"good"
+def test_a_stale_part_file_is_replaced_by_the_real_download(tmp_path):
+    entry = local_entry(tmp_path / "source", b"good")
+    directory = tmp_path / "out"
+    directory.mkdir()
+    (directory / "x.part").write_bytes(b"stale partial bytes that are longer than the file")
+    path = zl.download(entry, directory, "9")
+    assert path.read_bytes() == b"good"
+    assert hashlib.md5(path.read_bytes()).hexdigest() == entry["md5"]  # noqa: S324
+    assert not (directory / "x.part").exists()
 
 
 def test_a_404_names_the_record(monkeypatch):

@@ -180,6 +180,7 @@ def download(entry: dict, directory: Path, record: str = "?") -> Path:
         if fetched is None:
             raise RuntimeError(f"zenodo_labels: record {record}: could not download {entry['key']}")
     if not good():
+        target.unlink(missing_ok=True)
         raise RuntimeError(
             f"zenodo_labels: record {record}: {entry['key']} does not match Zenodo's size or md5"
         )
