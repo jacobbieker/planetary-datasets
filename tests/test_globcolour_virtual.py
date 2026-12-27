@@ -250,9 +250,13 @@ def test_open_repo_authorises_every_source_container(monkeypatch):
             seen.update(authorize_virtual_chunk_access)
             return "reopened"
 
-    monkeypatch.setattr(icechunk, "http_storage", lambda url: ("storage", url))
+    storages = []
+    monkeypatch.setattr(icechunk, "http_storage", lambda url: storages.append(url) or "http")
+    monkeypatch.setattr(icechunk, "s3_storage", lambda **kw: storages.append(kw["prefix"]) or "s3")
     monkeypatch.setattr(icechunk.Repository, "open", staticmethod(lambda storage: Repo()))
-    assert gc.open_repo("https://store.example/x") == "reopened"
+    assert gc.open_repo("fish-pace") == "reopened"
+    assert gc.open_repo() == "reopened"  # the default is the 202611 store in bkr
+    assert storages == [gc.STORE_URL, gc.BKR_PREFIX]
     assert set(seen) == {"https://s3.example/", "https://b.example/"}
     assert all(type(v) is type(icechunk.Credentials.HttpAccess()) for v in seen.values())
 
@@ -261,4 +265,19 @@ def test_open_repo_authorises_every_source_container(monkeypatch):
 
     monkeypatch.setattr(icechunk.Repository, "open", staticmethod(lambda storage: Bare()))
     with pytest.raises(RuntimeError, match="no virtual chunk containers"):
-        gc.open_repo("https://store.example/x", retries=1)
+        gc.open_repo("202611", retries=1)
+    with pytest.raises(ValueError, match="unknown store"):
+        gc.open_repo("202603")
+
+
+def test_probe_keys_follow_the_time_chunk_size():
+    """With two days per chunk the key's time index is the chunk's, not the day's."""
+    ds = xr.Dataset(
+        {"CHL": (("time", "lat", "lon"), np.zeros((6, 512, 512), "f4"))},
+        coords={"time": np.arange(6)},
+    )
+    ds["CHL"].encoding["chunks"] = (2, 256, 256)
+    key, (lat, lon) = gc._chunk_key(ds, 5, "CHL")
+    assert key == f"CHL/c/2/{lat.start // 256}/{lon.start // 256}"
+    assert gc._chunk_key(ds, 0, "CHL")[0].startswith("CHL/c/0/")
+    assert gc._chunk_key(ds, 1, "CHL")[0].startswith("CHL/c/0/")
