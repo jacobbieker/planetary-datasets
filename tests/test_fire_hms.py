@@ -108,3 +108,21 @@ def test_smoke_stamps_of_an_empty_day_are_empty():
 
     stamps = hms._stamp(pd.Series([], dtype=object))
     assert len(stamps) == 0
+
+
+def test_smoke_reads_invalid_polygons_with_the_fix_option(tmp_path, monkeypatch):
+    seen = {}
+    import pyogrio
+
+    real = pyogrio.read_dataframe
+
+    def spy(path, **kwargs):
+        seen.update(kwargs)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(pyogrio, "read_dataframe", spy)
+    path = tmp_path / "hms_smoke20240101.zip"
+    path.write_bytes(smoke_zip(tmp_path))
+    rows, shapes = hms.parse_smoke(path, DAY)
+    assert seen.get("on_invalid") == "fix"
+    assert len(rows) == len(shapes) == 2

@@ -158,7 +158,7 @@ def parse_smoke(path: pathlib.Path, day: dt.date) -> tuple[pd.DataFrame, list]:
     """Smoke rows (shared perimeter columns plus ``src_*``) and their polygons."""
     import pyogrio
 
-    gdf = pyogrio.read_dataframe(f"/vsizip/{path}").to_crs(4326)
+    gdf = pyogrio.read_dataframe(f"/vsizip/{path}", on_invalid="fix").to_crs(4326)
     gdf["geometry"] = shapely.make_valid(gdf.geometry.to_numpy())
     areal = gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
     gdf = gdf[areal & ~gdf.geometry.is_empty].reset_index(drop=True)
