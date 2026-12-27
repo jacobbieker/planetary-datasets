@@ -23,12 +23,14 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.download import _with_retries
+from planetary_datasets.common.download import with_retries
 
 STAC_URL = "https://earth-search.aws.element84.com/v1"
 COLLECTION = "sentinel-2-l2a"
 USER_AGENT = "planetary-datasets-sentinel2-reader"
 ATTEMPTS = 4
+#: Largest eager result, in bytes.
+MAX_EAGER_BYTES = 4 * 2**30
 BACKOFF = 2.0
 #: Earth Search asset names of the spectral bands (scaled to reflectance) by Sentinel-2 band.
 BAND_ALIASES = {
@@ -85,6 +87,24 @@ def _open_catalog(url: str = STAC_URL):
     return pystac_client.Client.open(url, headers={"User-Agent": USER_AGENT})
 
 
+def _utc(value: str | pd.Timestamp) -> pd.Timestamp:
+    """``value`` as a timezone-aware UTC timestamp (naive input is taken as UTC)."""
+    stamp = pd.Timestamp(value)
+    return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+
+
+def _interval(start: str | pd.Timestamp, end: str | pd.Timestamp) -> str:
+    """The STAC ``datetime`` interval; a date-only ``end`` includes that whole day."""
+    last = _utc(end)
+    date_only = (isinstance(end, str) and len(end.strip()) == 10) or (
+        not isinstance(end, str) and last == last.normalize() and pd.Timestamp(end).tzinfo is None
+    )
+    if date_only:
+        last = last + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    return f"{_utc(start).strftime(fmt)}/{last.strftime(fmt)}"
+
+
 def search_items(
     bbox: Sequence[float],
     start: str | pd.Timestamp,
@@ -99,7 +119,7 @@ def search_items(
     empty result.
     """
     query = {"eo:cloud_cover": {"lt": float(max_cloud)}} if max_cloud is not None else None
-    interval = f"{pd.Timestamp(start).isoformat()}Z/{pd.Timestamp(end).isoformat()}Z"
+    interval = _interval(start, end)
 
     def once():
         client = catalog if catalog is not None else _open_catalog()
@@ -109,7 +129,7 @@ def search_items(
         return list(found.items())
 
     items = _retry(once, STAC_URL)
-    return sorted(items, key=lambda item: item.datetime)
+    return sorted(items, key=lambda item: (item.datetime, item.id))
 
 
 def _retry(attempt, what: str):
@@ -129,7 +149,7 @@ def _retry(attempt, what: str):
         fatal.append(exc)
         return True
 
-    result = _with_retries(
+    result = with_retries(
         attempt, what, retries=ATTEMPTS, backoff=BACKOFF, is_permanent=is_permanent
     )
     if fatal:
@@ -144,18 +164,34 @@ def _scale_offset(item, name: str) -> tuple[float, float]:
 
 
 def _to_reflectance(ds: xr.Dataset, items: list, names: list[str]) -> xr.Dataset:
-    """Apply each scene's catalogued scale/offset to the spectral bands; nodata becomes NaN."""
-    by_time = {pd.Timestamp(item.datetime).tz_convert(None): item for item in items}
+    """Apply each scene's catalogued scale/offset to the spectral bands; nodata becomes NaN.
+
+    ``ds`` holds one time slice per item, in the order of ``items`` (odc-stac keeps the input
+    order with ``groupby="id"``), so the pairing is by position: scenes sharing a timestamp
+    or mixing processing baselines each get their own scale and offset.
+    """
+    if ds.sizes["time"] != len(items):
+        raise RuntimeError("odc-stac returned a different number of slices than scenes")
     for name in names:
         if name not in SPECTRAL:
             continue
         slices = []
-        for stamp in ds.time.values:
-            scale, offset = _scale_offset(by_time[pd.Timestamp(stamp)], name)
-            raw = ds[name].sel(time=stamp)
+        for position, item in enumerate(items):
+            scale, offset = _scale_offset(item, name)
+            raw = ds[name].isel(time=position)
             slices.append((raw.where(raw != 0) * scale + offset).astype("float32"))
         ds[name] = xr.concat(slices, dim="time")
         ds[name].attrs = {"units": "1", "long_name": f"{name} surface reflectance"}
+    return ds
+
+
+def _mask_nodata(ds: xr.Dataset, names: list[str]) -> xr.Dataset:
+    """Turn the catalogue's nodata value 0 into NaN (float32) in the bands still integer."""
+    for name in names:
+        if ds[name].dtype.kind in "iu":
+            attrs = {k: v for k, v in ds[name].attrs.items() if k != "nodata"}
+            ds[name] = ds[name].where(ds[name] != 0).astype("float32")
+            ds[name].attrs = attrs
     return ds
 
 
@@ -170,15 +206,17 @@ def load_sentinel2(
     resolution: float | None = None,
     crs: str | None = None,
     reflectance: bool = False,
+    mask_nodata: bool = True,
     lazy: bool = False,
+    max_bytes: int = MAX_EAGER_BYTES,
     catalog: Any = None,
 ) -> xr.Dataset:
     """Read Sentinel-2 L2A bands for a box and a time range.
 
     Args:
         bbox: ``(west, south, east, north)`` in degrees.
-        start: First acquisition time (inclusive).
-        end: Last acquisition time.
+        start: First acquisition time (inclusive; naive times are UTC).
+        end: Last acquisition time (inclusive); a date-only value includes that whole day.
         bands: Band names (``B04``) or Earth Search asset names (``red``, ``scl``, ...).
         level: ``"l2a"`` only; ``"l1c"`` raises (see the module docstring).
         max_cloud: Keep scenes with scene cloud cover below this percentage.
@@ -187,12 +225,20 @@ def load_sentinel2(
         crs: Output CRS; default is the scenes' UTM zone.
         reflectance: Return spectral bands as float32 reflectance (the catalogued scale and
             offset applied, nodata NaN) instead of the stored integers.
+        mask_nodata: Turn the nodata value 0 into NaN (integer bands become float32, so a
+            zero is never mistaken for data). False returns the stored integers, whose
+            ``nodata`` attribute is 0.
         lazy: Return dask arrays that read on compute (no retry around those reads).
+        max_bytes: Largest eager result (as returned, in bytes); bigger requests raise and
+            should use ``lazy=True`` or a smaller box.
         catalog: A ``pystac_client.Client``-like object, for tests.
 
     Returns:
-        A dataset with ``time``, ``y`` and ``x`` and one variable per band. ``time`` is each
-        scene's acquisition time, so overlapping scenes of one day are separate slices.
+        A dataset with ``time``, ``y`` and ``x`` and one variable per band. There is one slice
+        per scene, ordered by acquisition time then scene id, so scenes of one datatake share
+        a ``time`` value and are told apart by the ``stac_item`` coordinate. Scenes in
+        different UTM zones are resampled onto one grid (the most common zone unless
+        ``crs`` is given).
 
     Raises:
         NotImplementedError: For ``level="l1c"``.
@@ -204,34 +250,50 @@ def load_sentinel2(
             "bucket, so there is no anonymous cloud-native source"
         )
     import odc.stac
-    import rasterio
 
     names = band_names(bands)
     items = search_items(bbox, start, end, max_cloud=max_cloud, catalog=catalog)
     if not items:
         raise LookupError(f"no Sentinel-2 L2A scenes for {tuple(bbox)} from {start} to {end}")
     logger.info(f"sentinel2: {len(items)} scenes for {tuple(bbox)}")
-    kwargs = {"bands": names, "bbox": tuple(bbox), "groupby": "id", "chunks": {}}
+    kwargs = {
+        "bands": names,
+        "bbox": tuple(bbox),
+        "groupby": "id",
+        "chunks": {},
+        "preserve_original_order": True,
+    }
     if resolution is not None:
         kwargs["resolution"] = resolution
     if crs is not None:
         kwargs["crs"] = crs
+    # Process-wide GDAL settings, so lazy reads computed later (on any thread) are anonymous
+    # and retried too.
+    odc.stac.configure_rio(
+        cloud_defaults=True,
+        aws={"aws_unsigned": True},
+        GDAL_HTTP_MAX_RETRY="4",
+        GDAL_HTTP_RETRY_DELAY="1",
+        CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
+    )
 
     def build() -> xr.Dataset:
         ds = odc.stac.load(items, **kwargs)
+        ds = ds.assign_coords(stac_item=("time", [item.id for item in items]))
         if reflectance:
             ds = _to_reflectance(ds, items, names)
-        return ds if lazy else ds.load()
+        if mask_nodata or reflectance:
+            ds = _mask_nodata(ds, names)
+        if not lazy:
+            if ds.nbytes > max_bytes:
+                raise ValueError(
+                    f"the result would be {ds.nbytes / 2**30:.1f} GiB (limit "
+                    f"{max_bytes / 2**30:.1f} GiB); use lazy=True or a smaller box"
+                )
+            ds = ds.load()
+        return ds
 
-    env = {
-        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-        "GDAL_HTTP_MAX_RETRY": "4",
-        "GDAL_HTTP_RETRY_DELAY": "1",
-        "AWS_NO_SIGN_REQUEST": "YES",
-        "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif",
-    }
-    with rasterio.Env(**env):
-        ds = _retry(build, STAC_URL)
+    ds = _retry(build, STAC_URL)
     years = sorted({str(pd.Timestamp(item.datetime).year) for item in items})
     ds.attrs.update(
         {
@@ -242,6 +304,7 @@ def load_sentinel2(
             "attribution": ATTRIBUTION.format(years=", ".join(years)),
             "stac_items": [item.id for item in items],
             "reflectance": bool(reflectance),
+            "nodata_masked": bool(mask_nodata or reflectance),
         }
     )
     return ds
