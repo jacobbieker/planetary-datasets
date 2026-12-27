@@ -290,6 +290,8 @@ class NesoConstraintLimitsProvider(_NesoMonthly):
     name = "grid-neso-constraint-limits"
     store_prefix = "bkr/obs/grid/neso_constraint_limits.icechunk"
     cache_name = "neso_constraint_limits"
+    #: months written although the source lacks some days (month -> the missing days)
+    accepted_partial_months = {"2023-11": ["2023-11-30"]}
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """Download (or reuse) the limits dump."""
@@ -308,7 +310,10 @@ class NesoConstraintLimitsProvider(_NesoMonthly):
         rows = pd.concat([read_limits(pathlib.Path(p)) for p in input_files], ignore_index=True)
         rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
         last_day = rows[rows["time"] >= end - pd.Timedelta(1, "D")]
-        if rows.empty or last_day["time"].nunique() < LAST_DAY_COVERAGE * 48:
+        accepted = self.accepted_partial_months.get(f"{start:%Y-%m}")
+        if accepted:
+            logger.warning(f"{self.name}: {start:%Y-%m} written without {accepted} (absent at source)")
+        elif rows.empty or last_day["time"].nunique() < LAST_DAY_COVERAGE * 48:
             raise IncompleteMonthError(
                 f"{self.name}: source does not yet cover the end of {start:%Y-%m}"
             )

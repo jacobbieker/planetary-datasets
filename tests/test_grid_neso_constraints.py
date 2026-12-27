@@ -86,3 +86,8 @@ def test_congestion_long_rows_keep_publication_vintages(tmp_path):
 def test_unfinished_month_is_skipped(local_config, tmp_path):
     prov = n.NesoConstraintLimitsProvider()
     assert prov.fetch(pd.Timestamp.now().normalize().replace(day=1), tmp_path) == []
+
+
+def test_limits_accept_the_recorded_partial_month():
+    provider = n.NesoConstraintLimitsProvider.__new__(n.NesoConstraintLimitsProvider)
+    assert provider.accepted_partial_months == {"2023-11": ["2023-11-30"]}
