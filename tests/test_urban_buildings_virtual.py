@@ -322,3 +322,49 @@ def test_a_missing_tile_file_is_not_retried(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError):
         obt.read_bands(tile, lon=LON, lat=LAT, half_width_m=10, source=str(tmp_path / "gone.tif"))
     assert sleeps == []
+
+
+def test_a_permission_error_is_raised_as_itself_and_not_retried(tmp_path, monkeypatch):
+    """A 403 is not reported as a missing file and costs one attempt, in all three reads."""
+    import pyarrow.parquet as pq
+
+    attempts = []
+
+    def denied(*args, **kwargs):
+        attempts.append(1)
+        raise PermissionError("403 forbidden")
+
+    sleeps = []
+    monkeypatch.setattr(rasterio, "open", denied)
+    monkeypatch.setattr(pq, "read_table", denied)
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    tile = obt.Tile(2023, "t", "x", CRS, (0, 0, 1, 1))
+    calls = [
+        lambda: wsf3d.read_window("building_height", source="x.tif", **cell_box((0, 2), (0, 2))),
+        lambda: obt.read_bands(tile, lon=LON, lat=LAT, half_width_m=10, source="x.tif"),
+        lambda: obt.find_tiles(LON, LAT, 2023, root=str(tmp_path)),
+    ]
+    for call in calls:
+        attempts.clear()
+        with pytest.raises(PermissionError, match="403"):
+            call()
+        assert len(attempts) == 1
+    assert sleeps == []
+
+
+def test_a_transient_error_is_retried_and_then_a_permanent_one_stops_it(monkeypatch):
+    """ConnectionError then PermissionError: one retry sleep, then the 403 is raised as itself."""
+    attempts = []
+
+    def flaky(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise ConnectionError("reset")
+        raise PermissionError("403 forbidden")
+
+    sleeps = []
+    monkeypatch.setattr(rasterio, "open", flaky)
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    with pytest.raises(PermissionError, match="403"):
+        wsf3d.read_window("building_height", source="x.tif", **cell_box((0, 2), (0, 2)))
+    assert len(attempts) == 2 and len(sleeps) == 1
