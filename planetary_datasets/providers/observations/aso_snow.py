@@ -48,7 +48,7 @@ from planetary_datasets.providers.observations._points import (
 
 HOST = "https://data.nsidc.earthdatacloud.nasa.gov"
 FILL = -9999.0
-#: Pixel size (m) of the 50 m products; a few files in them are on the 3 m grid and are skipped.
+#: Pixel size (m) of the 50 m products; a few files in them are on the 3 m grid and are skipped (a grid of 50.0001 m is a 50 m grid).
 PIXEL_SIZE = 50.0
 LICENSE = (
     "NASA EOSDIS open data, NSIDC DAAC: freely, openly and fully available without restrictions "
@@ -76,14 +76,18 @@ def flight_pixels(paths: dict[str, pathlib.Path], basin: str, date: str) -> xr.D
     grid = None
     for kind, path in paths.items():
         with rasterio.open(path) as src:
-            if abs(src.transform.a - PIXEL_SIZE) > 1e-6:
+            if abs(src.transform.a - PIXEL_SIZE) > 0.01:
                 logger.warning(f"{basin} {date}: {path.name} is a {src.transform.a} m grid, skipped")
                 continue
             values[kind] = src.read(1).astype("float32")
             this = (src.crs.to_epsg(), src.transform, src.shape)
-            if grid is not None and this != grid:
+            if grid is not None and (
+                this[0] != grid[0]
+                or this[2] != grid[2]
+                or not np.allclose(this[1][:6], grid[1][:6], atol=0.5)
+            ):
                 raise ValueError(f"{basin} {date}: depth and SWE are on different grids")
-            grid = this
+            grid = grid or this
     if grid is None:
         return xr.Dataset(coords={"time": np.array([], "datetime64[ns]")})
     epsg, transform, (rows, cols) = grid
