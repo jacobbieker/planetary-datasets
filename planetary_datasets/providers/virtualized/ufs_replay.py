@@ -2,7 +2,7 @@
 
 ``gs://noaa-ufs-gefsv13replay/ufs-hr1/0.25-degree/03h-freq/zarr/fv3.zarr`` (anonymous) is the
 GEFSv13 replay of the coupled UFS (HR1) towards ERA5 and ORAS5: 87,020 three-hourly steps
-(1994-2023) on the 768 x 1536 Gaussian-like 0.25 degree grid, one Zarr (v2) chunk per time step
+(1993-12-31 18Z to 2023-10-13 03Z) on the 768 x 1536 Gaussian-like 0.25 degree grid, one Zarr (v2) chunk per time step
 (and per level). This module references the chunks of the two-dimensional (surface, near-surface
 and soil) fields without copying them: each variable is a set of Icechunk virtual chunk
 references into the bucket, with ``time``, ``cftime``, ``ftime``, the grid coordinates and
@@ -38,7 +38,7 @@ SOURCE_ZARR = f"gs://{BUCKET}/ufs-hr1/0.25-degree/03h-freq/zarr/fv3.zarr"
 #: Prefix the references point at (anonymous Google Cloud Storage).
 GCS_BUCKET = f"gs://{BUCKET}/"
 STORE_PREFIX = "bkr/nwp/virtualized/ufs_replay_gefsv13.icechunk"
-START = pd.Timestamp("1994-01-01")
+START = pd.Timestamp("1993-12-31")
 COMMIT_ATTEMPTS = 5
 #: Manifest split along ``time``, counted in chunks (one chunk per three-hourly step): 2,920
 #: steps is one year, giving about 30 manifests per variable.
