@@ -54,7 +54,11 @@ VARIABLES = (
     "tcdc_aveclm tcdc_avelcl tcdc_avemcl tcdc_avehcl land lfrac hgtsfc orog"
 ).split()
 #: Coordinates read into memory (small) rather than referenced.
-LOADABLE = "time cftime ftime grid_xt grid_yt pfull".split()
+LOADABLE = "grid_xt grid_yt pfull".split()
+#: Time coordinates read straight from the source and attached afterwards: the source holds a
+#: stray object one past their last chunk (``time/4`` of four chunks), which the reference
+#: parser rejects.
+TIME_COORDINATES = "time cftime ftime".split()
 CITATION = (
     "NOAA, 2024: The Global Ensemble Forecast System (version 13) Replay dataset. NOAA Open "
     "Data Dissemination Program, https://psl.noaa.gov/data/ufs_replay/."
@@ -92,9 +96,26 @@ def source_dataset(
             parser=vz.parsers.ZarrParser(skip_variables=skip),
             loadable_variables=[name for name in LOADABLE if name in names],
         )
+    ds = ds.assign_coords(_time_coordinates(registry, source, names))
     ds.attrs.update(STORE_ATTRS)
     ds.attrs["virtual_source"] = source
     return ds
+
+
+def _time_coordinates(registry, source: str, names: set[str]) -> dict[str, xr.Variable]:
+    """The time coordinates of the source, decoded, read through the registry's store."""
+    import zarr
+    from zarr.storage import ObjectStore
+
+    store, path = registry.resolve(source)
+    group = zarr.open_group(ObjectStore(store, read_only=True), path=path, mode="r", zarr_format=2)
+    raw = {}
+    for name in TIME_COORDINATES:
+        if name in names:
+            attrs = {k: v for k, v in group[name].attrs.items() if k != "_ARRAY_DIMENSIONS"}
+            raw[name] = xr.Variable(("time",), group[name][:], attrs)
+    decoded = xr.decode_cf(xr.Dataset(coords=raw))
+    return {name: decoded[name].variable for name in raw}
 
 
 def _array_names(source: str) -> set[str]:

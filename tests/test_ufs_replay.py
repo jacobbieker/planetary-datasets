@@ -32,6 +32,7 @@ def _write_source(root):
     add("tmp2m", np.full((NT, NY, NX), 280.0, "f4"), dims, units="K")
     add("snod", np.full((NT, NY, NX), 0.5, "f4"), dims, units="m")
     add("clwmr", np.zeros((NT, NY, NX), "f4"), dims)
+    (path / "time" / "1").write_bytes(b"stray")
     zarr.consolidate_metadata(str(path), zarr_format=2)
     return path
 
