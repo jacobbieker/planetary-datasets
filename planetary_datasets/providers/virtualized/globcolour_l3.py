@@ -216,6 +216,8 @@ def virtual_day(source: Source, entry: SourceFile) -> "xr.Dataset":
     The whole file (about 34 MB) is fetched in one request and parsed from memory. Parsing from
     ranged reads is serialised by the HDF5 library's global lock, so it is latency bound and does
     not speed up with threads (measured 0.3 files/s at 1 to 16 threads against 1.2 files/s here).
+    Peak memory is about ``workers`` x 34 MB of file bytes plus the parse copies (measured
+    RSS of a 48 thread run: 4.3 GB, so under 100 MB per worker).
 
     Raises:
         ValueError: If the file's own time is not the day its name says.

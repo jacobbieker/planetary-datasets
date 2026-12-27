@@ -125,7 +125,7 @@ def open_repo(
             store of the 202603 folder, most of whose references from 2026-02-01 are stale.
         retries: Attempts before the last error is raised.
         fallback: For ``"202611"``, open the ``"fish-pace"`` store instead, with a warning, when
-            the bkr store cannot be opened. Its days from 2026-02-01 are stale and raise
+            the bkr store does not exist (other errors are raised). Its days from 2026-02-01 are stale and raise
             :class:`StaleReference` when read.
 
     Raises:
@@ -137,9 +137,9 @@ def open_repo(
     if store == "202611" and fallback:
         try:
             return open_repo(store, retries=retries, fallback=False)
-        except Exception as exc:  # noqa: BLE001 - any failure to open the primary store
+        except (FileNotFoundError, icechunk.RepositoryNotFoundError) as exc:
             logger.warning(
-                f"the {store} store could not be opened ({type(exc).__name__}: {exc}); "
+                f"the {store} store was not found ({type(exc).__name__}: {exc}); "
                 "falling back to the fish-pace store, whose days from 2026-02-01 are stale"
             )
             return open_repo("fish-pace", retries=retries, fallback=False)

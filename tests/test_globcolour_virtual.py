@@ -283,27 +283,54 @@ def test_probe_keys_follow_the_time_chunk_size():
     assert gc._chunk_key(ds, 1, "CHL")[0].startswith("CHL/c/0/")
 
 
-def test_open_repo_falls_back_to_the_fish_pace_store_with_a_warning(monkeypatch):
-    """When the bkr store cannot be opened the old store is used; fallback=False refuses."""
+def fallback_setup(monkeypatch, primary_error, fish_pace_repo):
+    """Make the bkr store raise ``primary_error`` and the fish-pace store open as given."""
     import icechunk
 
-    real = gc.open_repo
-
-    class Repo:
+    class Primary:
         config = types.SimpleNamespace(virtual_chunk_containers={"https://s3.example/": object()})
 
         def reopen(self, authorize_virtual_chunk_access):
-            return "reopened"
+            return fish_pace_repo
 
     def opener(storage):
         if storage == "s3":
-            raise ConnectionError("no bkr")
-        return Repo()
+            raise primary_error
+        return Primary()
 
     monkeypatch.setattr(icechunk, "http_storage", lambda url: "http")
     monkeypatch.setattr(icechunk, "s3_storage", lambda **kw: "s3")
     monkeypatch.setattr(icechunk.Repository, "open", staticmethod(opener))
     monkeypatch.setattr("time.sleep", lambda seconds: None)
-    assert real("202611", retries=1) == "reopened"  # fish-pace, after a warning
+
+
+def test_open_repo_falls_back_to_fish_pace_with_a_warning_and_stale_days_still_raise(
+    repo, source, monkeypatch
+):
+    """A missing bkr store gives the old store and a warning; its stale days still raise."""
+    import icechunk
+    from loguru import logger
+
+    fallback_setup(monkeypatch, icechunk.RepositoryNotFoundError("gone"), repo)
+    make_stale(source, 1)
+    messages = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        ds = gc.open_globcolour()
+    finally:
+        logger.remove(sink)
+    assert any("falling back to the fish-pace store" in text for text in messages)
+    with pytest.raises(gc.StaleReference):
+        gc.read_box(ds, "CHL", "2026-01-31", "2026-02-01", west=9, south=-1, east=12, north=1)
+
+
+def test_open_repo_does_not_fall_back_on_other_errors(repo, monkeypatch):
+    """Anything but a missing store is raised; fallback=False raises the missing store as well."""
+    import icechunk
+
+    fallback_setup(monkeypatch, ConnectionError("down"), repo)
     with pytest.raises(ConnectionError):
-        real("202611", retries=1, fallback=False)
+        gc.open_repo("202611", retries=1)
+    fallback_setup(monkeypatch, icechunk.RepositoryNotFoundError("gone"), repo)
+    with pytest.raises(icechunk.RepositoryNotFoundError):
+        gc.open_repo("202611", retries=1, fallback=False)
