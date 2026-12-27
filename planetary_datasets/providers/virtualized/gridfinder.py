@@ -179,7 +179,10 @@ def read_lines(
             dataset = pads.dataset(path.removeprefix("file://"), filesystem=fs, format="parquet")
             return dataset.to_table(columns=columns, filter=flt)
         except OSError as exc:
-            raise _classify(exc, path) from exc
+            mapped = _classify(exc, path)
+            if mapped is exc:
+                raise
+            raise mapped from exc
 
     def permanent(exc: BaseException) -> bool:
         """A missing or forbidden file will not change on a retry; keep the real error."""
@@ -400,7 +403,10 @@ def _read_window(
         try:
             src = rasterio.open(url)
         except rasterio.errors.RasterioIOError as exc:
-            raise _classify(exc, url) from exc
+            mapped = _classify(exc, url)
+            if mapped is exc:
+                raise
+            raise mapped from exc
         with src:
             if src.crs is None or src.crs != CRS.from_string(crs_name):
                 raise ValueError(f"{url}: CRS {src.crs} is not {crs_name}")

@@ -276,8 +276,9 @@ def read_box(
         MissingReference: If a requested day has no reference in the box.
         StaleReference: If any requested day's source file has been replaced; nothing is
             returned for such a request.
-        FileNotFoundError: Other permanent errors of the store or a source file (for example a
-            missing file or a 403 PermissionError) are raised as themselves and not retried.
+        FileNotFoundError, PermissionError, IsADirectoryError: Permanent errors of the store or a
+            source file (a missing file, a 403, a folder where a file should be) are raised as
+            themselves and not retried.
     """
     if west > east:
         raise ValueError(

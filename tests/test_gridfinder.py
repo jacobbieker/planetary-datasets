@@ -329,3 +329,17 @@ def test_gdal_http_errors_are_classified_without_retry(monkeypatch):
         gf.target_fraction(url="https://x/t.tif", cell_deg=0.5, **BOX)
     assert len(calls) == 1
     assert isinstance(gf._classify(OSError("HTTP response code: 404"), "u"), FileNotFoundError)
+
+
+def test_an_unmapped_error_is_raised_as_itself(tmp_path, monkeypatch):
+    """A transient error is re-raised unchanged, not chained to itself, after the retries."""
+    import pyarrow.dataset as pads
+
+    def flaky(*args, **kwargs):
+        raise OSError("AWS Error INTERNAL_FAILURE request id 5403404abc")
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(pads, "dataset", flaky)
+    with pytest.raises(OSError, match="INTERNAL_FAILURE") as info:
+        gf.read_lines(path=str(tmp_path / "g.parquet"), retries=2, **BOX)
+    assert info.value.__cause__ is None

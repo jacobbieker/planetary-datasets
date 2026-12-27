@@ -41,6 +41,7 @@ Usage::
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
@@ -148,8 +149,9 @@ def _check_columns(
         )
 
 
-_MISSING = ("does not exist", "NoSuchKey", "Not Found", "404")
-_DENIED = ("ACCESS_DENIED", "AccessDenied", "Access Denied", "Forbidden", "403")
+_STATUS = r"\bHTTP (?:status |code |response code:? ?)?"
+_MISSING = re.compile(rf"does not exist|NoSuchKey|No such file|{_STATUS}404\b")
+_DENIED = re.compile(rf"ACCESS_DENIED|AccessDenied|Access Denied|Forbidden|{_STATUS}403\b")
 
 
 def _classify(exc: OSError, path: str) -> OSError:
@@ -161,9 +163,9 @@ def _classify(exc: OSError, path: str) -> OSError:
     if isinstance(exc, PERMANENT_ERRORS):
         return exc
     text = str(exc)
-    if any(t in text for t in _MISSING):
+    if _MISSING.search(text):
         return FileNotFoundError(path)
-    if any(t in text for t in _DENIED):
+    if _DENIED.search(text):
         return PermissionError(f"access refused for {path} (or the country has no file): {text}")
     return exc
 
@@ -267,7 +269,10 @@ def read_settlements(
         try:
             return read_once()
         except OSError as exc:
-            raise _classify(exc, path) from exc
+            mapped = _classify(exc, path)
+            if mapped is exc:
+                raise
+            raise mapped from exc
 
     def read_once() -> "pa.Table":
         dataset = pads.dataset(path, filesystem=fs, format="parquet")
