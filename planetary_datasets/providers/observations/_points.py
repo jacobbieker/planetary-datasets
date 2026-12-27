@@ -302,8 +302,12 @@ def append_point_observations(
 
     session = repo.writable_session("main")
     try:
-        existing = xr.open_zarr(session.store, consolidated=False, decode_timedelta=True)
-        first_write = append_dim not in existing.coords
+        # The append coordinate is dropped: opening it builds an in-memory index of every
+        # stored row (several GB for a mature archive) and only its presence is needed.
+        first_write = append_dim not in zarr.open_group(session.store, mode="r")
+        existing = xr.open_zarr(
+            session.store, consolidated=False, decode_timedelta=True, drop_variables=[append_dim]
+        )
     except STORE_READ_ERRORS as exc:
         # A read failure against a store that already holds data must not fall through
         # to the create-fresh path: that would replace the whole archive with one window.

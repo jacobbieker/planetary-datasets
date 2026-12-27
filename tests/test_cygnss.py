@@ -69,3 +69,22 @@ def test_second_day_appends_after_the_first(tmp_path, local_config):
     )
     assert stored.sizes["time"] == 2 * N
     assert (np.diff(stored["time"].values.astype("int64")) >= 0).all()
+
+
+def test_append_does_not_build_the_time_index(tmp_path, local_config, monkeypatch):
+    """Opening the stored time coordinate costs memory in proportion to the archive."""
+    provider = cygnss.CygnssL2Provider()
+    opened = []
+    real = xr.open_zarr
+
+    def spy(*args, **kwargs):
+        opened.append(kwargs.get("drop_variables"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(xr, "open_zarr", spy)
+    for day in ("2024-03-01", "2024-03-02"):
+        path = tmp_path / f"{day}.nc"
+        write_day(path, day)
+        ds = provider.process([str(path)], pd.Timestamp(day))
+        assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+    assert opened and all(drop == ["time"] for drop in opened)
