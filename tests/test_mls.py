@@ -116,4 +116,21 @@ def test_l3_provider_year_partition(local_config, tmp_path, monkeypatch):
     assert not p.run_partition(pd.Timestamp("2005-01-01"))
     ds = xr.open_zarr(p.get_icechunk_repo().readonly_session("main").store, consolidated=False)
     assert ds.sizes["time"] == 4
-    pytest.approx(float(ds.pressure_zm_value.mean()), 7.0)
+    assert float(ds.pressure_zm_value.mean()) == pytest.approx(7.0)
+
+
+def test_download_removes_a_short_file(tmp_path, monkeypatch):
+    class Short:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def head(self, key):
+            return {"size": 10}
+
+        def get_range(self, key, start, end):
+            return b"abc"
+
+    monkeypatch.setattr(mls, "EarthdataHttpStore", Short)
+    with pytest.raises(OSError):
+        mls.download(f"{mls.HOST}/dir/file.he5", tmp_path)
+    assert list(tmp_path.iterdir()) == []

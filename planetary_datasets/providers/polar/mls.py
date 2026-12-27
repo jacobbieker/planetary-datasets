@@ -48,7 +48,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
+from planetary_datasets.common.earthdata import EarthdataHttpStore, download_object, granules
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
 )
@@ -144,14 +144,7 @@ def read_swaths(path: pathlib.Path, swaths: dict[str, str]) -> xr.Dataset:
 
 def download(url: str, directory: pathlib.Path, config=None) -> pathlib.Path:
     """Fetch one GES DISC file by byte range with the Earthdata login."""
-    key = url[len(HOST) + 1 :]
-    store = EarthdataHttpStore(HOST, config)
-    dest = directory / key.rsplit("/", 1)[1]
-    size = store.head(key)["size"]
-    with open(dest, "wb") as out:
-        for start in range(0, size, 64 << 20):
-            out.write(store.get_range(key, start=start, end=min(size, start + (64 << 20))))
-    return dest
+    return download_object(EarthdataHttpStore(HOST, config), url[len(HOST) + 1 :], directory)
 
 
 def data_link(entry: dict[str, Any]) -> str:
@@ -174,7 +167,11 @@ class MlsProvider(PointObservationProvider):
     source: str
 
     def list_files(self, start: pd.Timestamp, end: pd.Timestamp) -> list[dict[str, Any]]:
-        """CMR entries of the files starting in ``[start, end)``."""
+        """CMR entries of the files starting in ``[start, end)``.
+
+        GES DISC lists each ML2 day file from exactly 00:00:00.000Z (checked against CMR for
+        both ML2 products and ML3DZRHI), so no granule starts just before the window.
+        """
         return list(granules(self.short_name, self.version, start, end))
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
@@ -300,8 +297,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Ingest ``--product`` (rhi, h2o or l3) from ``--start`` to ``--end`` (days; years for l3)."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--product", choices=("rhi", "h2o", "l3"), default="rhi")
-    parser.add_argument("--start", required=True)
-    parser.add_argument("--end", required=True)
+    parser.add_argument("--start", required=True, help="first day (first year for --product l3)")
+    parser.add_argument("--end", required=True, help="last day (last year for --product l3)")
     args = parser.parse_args(argv)
     provider = {"rhi": MlsL2RhiProvider, "h2o": MlsL2H2oProvider, "l3": MlsL3ZmRhiProvider}[
         args.product
