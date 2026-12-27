@@ -111,7 +111,11 @@ def test_smoke_stamps_of_an_empty_day_are_empty():
 
 
 def unclosed_ring_zip(tmp_path: pathlib.Path) -> bytes:
-    """The smoke zip with the last point of the first ring moved off its first point."""
+    """The smoke zip with the first ring's last vertex moved to the middle of its last edge.
+
+    The ring stays simple (the missing half edge is the closing segment) and only fails to
+    close.
+    """
     import struct
 
     folder = tmp_path / "s"
@@ -120,8 +124,10 @@ def unclosed_ring_zip(tmp_path: pathlib.Path) -> bytes:
     data = bytearray(shp.read_bytes())
     # 100 B header, 8 B record header, type, box (4 doubles), parts, points, one part index,
     # then 5 points of 16 B: the last one closes the ring
-    last_point = 100 + 8 + 4 + 32 + 4 + 4 + 4 + 4 * 16
-    struct.pack_into("<2d", data, last_point, -98.5, 30.5)
+    first = 100 + 8 + 4 + 32 + 4 + 4 + 4
+    x3, y3 = struct.unpack_from("<2d", data, first + 3 * 16)
+    x0, y0 = struct.unpack_from("<2d", data, first)
+    struct.pack_into("<2d", data, first + 4 * 16, (x3 + x0) / 2, (y3 + y0) / 2)
     shp.write_bytes(bytes(data))
     path = tmp_path / "unclosed.zip"
     with zipfile.ZipFile(path, "w") as zf:
@@ -137,8 +143,9 @@ def test_unclosed_rings_are_repaired_and_valid_polygons_are_unchanged(tmp_path):
 
     path = tmp_path / "hms_smoke20240101.zip"
     path.write_bytes(unclosed_ring_zip(tmp_path))
-    with pytest.raises(Exception, match="closed"):
+    with pytest.raises(Exception) as raised:
         pyogrio.read_dataframe(f"/vsizip/{path}")
+    assert "Points of LinearRing do not form a closed linestring" in str(raised.value)
     messages = []
     sink = logger.add(messages.append, level="WARNING")
     try:
@@ -147,7 +154,22 @@ def test_unclosed_rings_are_repaired_and_valid_polygons_are_unchanged(tmp_path):
         logger.remove(sink)
     assert len(rows) == len(shapes) == 2
     repaired, untouched = shapes
-    assert repaired.is_valid and repaired.geom_type == "Polygon" and repaired.area > 0
-    assert repaired.bounds[:2] == (-100.0, 30.0)
+    assert repaired.is_valid and repaired.geom_type == "Polygon"
+    assert repaired.bounds == (-100.0, 30.0, -99.0, 31.0)
+    assert repaired.area == pytest.approx(1.0)
     assert untouched.equals(box(-120, 40, -119, 41))
-    assert any("repairing 1 polygon" in str(m) for m in messages)
+    assert any("1 geometries unreadable before repair" in str(m) for m in messages)
+
+
+def test_a_clean_smoke_day_is_read_once_without_a_warning(tmp_path):
+    from loguru import logger
+
+    path = tmp_path / "hms_smoke20240101.zip"
+    path.write_bytes(smoke_zip(tmp_path))
+    messages = []
+    sink = logger.add(messages.append, level="WARNING")
+    try:
+        hms.parse_smoke(path, DAY)
+    finally:
+        logger.remove(sink)
+    assert not [m for m in messages if "unreadable" in str(m)]

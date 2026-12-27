@@ -159,12 +159,14 @@ def parse_smoke(path: pathlib.Path, day: dt.date) -> tuple[pd.DataFrame, list]:
     import pyogrio
 
     source = f"/vsizip/{path}"
-    # on_invalid="fix" (pyogrio >= 0.13) closes unclosed rings but reports nothing, so count the
-    # geometries it has to repair with a first read that turns them into None.
-    unreadable = int(pyogrio.read_dataframe(source, on_invalid="ignore").geometry.isna().sum())
+    # on_invalid="fix" (pyogrio >= 0.13) closes unclosed rings but reports nothing. Read once
+    # with invalid geometries as None and re-read with the repair only if any were found.
+    gdf = pyogrio.read_dataframe(source, on_invalid="ignore")
+    unreadable = int(gdf.geometry.isna().sum())
     if unreadable:
-        logger.warning(f"hms_smoke {day}: repairing {unreadable} polygon(s) with unclosed rings")
-    gdf = pyogrio.read_dataframe(source, on_invalid="fix").to_crs(4326)
+        logger.warning(f"hms_smoke {day}: {unreadable} geometries unreadable before repair")
+        gdf = pyogrio.read_dataframe(source, on_invalid="fix")
+    gdf = gdf.to_crs(4326)
     gdf["geometry"] = shapely.make_valid(gdf.geometry.to_numpy())
     areal = gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
     gdf = gdf[areal & ~gdf.geometry.is_empty].reset_index(drop=True)
