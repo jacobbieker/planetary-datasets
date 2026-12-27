@@ -20,7 +20,13 @@ Stores (all CC BY 4.0 except the opt-in share-alike one):
 * ``regimes/grams_era5`` (17080146), ``ar/artracks`` (7018725),
   ``cyclones/flaounas_med`` (7378600), ``blocking/pv_heatwave`` (23714803),
   ``blocking/lohmann_hybrid`` (20804194);
+* ``regimes/lee2023_na`` (8165165) and ``regimes/lee2023_na_ext`` (18174361): Lee, Tippett and
+  Polvani (2023) North American regimes; the first is the whole record (about 2.7 GB, a
+  user-approved exception to the size budget), the second only its two CSVs;
 * ``optin_sharealike/csb`` (2651361, CC BY-SA 4.0).
+
+A ``DATASETS`` entry may carry a third element, the file keys to copy; a key Zenodo does not
+list is an error.
 
 The Antarctic blocking set (21115102, 7.7 GB) is left out of the default list for size; it
 can be added with ``--only blocking/antarctic``.
@@ -69,7 +75,7 @@ WRITE_CHUNK = 64 << 20
 ARRAY_CHUNK = 8 << 20
 LEDGER = "records_written"
 
-# path -> (record id, expected Zenodo licence id)
+# path -> (record id, expected Zenodo licence id[, only these file keys])
 DATASETS: Dict[str, tuple] = {
     "fronts/noaa_usa": ("7505022", CC_BY),
     "fronts/dwd": ("5785817", CC_BY),
@@ -79,6 +85,16 @@ DATASETS: Dict[str, tuple] = {
     "blocking/pv_heatwave": ("23714803", CC_BY),
     "blocking/lohmann_hybrid": ("20804194", CC_BY),
     "optin_sharealike/csb": ("2651361", CC_BY_SA),
+    # Lee, Tippett and Polvani (2023) regimes
+    "regimes/lee2023_na": ("8165165", CC_BY),
+    "regimes/lee2023_na_ext": (
+        "18174361",
+        CC_BY,
+        (
+            "year_round_north_america_regimes_1979_2025.csv",
+            "year_round_north_america_regimes_WRI_1979_2025.csv",
+        ),
+    ),
 }
 EXTRA: Dict[str, tuple] = {"blocking/antarctic": ("21115102", CC_BY)}
 
@@ -254,9 +270,18 @@ def precheck(meta: dict, paths: Dict[str, Path]) -> None:
                 raise RuntimeError(f"zenodo_labels: cannot read {key}: {exc}") from exc
             _check_names(key, [str(c) for c in header.columns], "CSV columns")
         elif key.lower().endswith((".nc", ".nc4")):
-            with xr.open_datatree(path) as tree:
+            with xr.open_datatree(path, decode_times=False, decode_timedelta=False) as tree:
                 if tree.children:
                     raise RuntimeError(f"zenodo_labels: {key} has netCDF groups; not supported")
+
+
+def _open_grid(path: Path) -> xr.Dataset:
+    """A netCDF file opened lazily; times with non-CF units are kept as stored numbers."""
+    try:
+        return xr.open_dataset(path, chunks={})
+    except ValueError as exc:
+        logger.warning(f"zenodo_labels: {path.name}: times kept undecoded ({exc})")
+        return xr.open_dataset(path, chunks={}, decode_times=False, decode_timedelta=False)
 
 
 def write_record(session, path_name: str, record: str, meta: dict, paths: Dict[str, Path]) -> None:
@@ -271,7 +296,7 @@ def write_record(session, path_name: str, record: str, meta: dict, paths: Dict[s
         if key.lower().endswith(".csv"):
             csv_dataset(path).to_zarr(store, group=f"tables/{name}", mode="w", consolidated=False)
         elif key.lower().endswith((".nc", ".nc4")):
-            with xr.open_dataset(path, chunks={}) as ds:
+            with _open_grid(path) as ds:
                 ds.to_zarr(store, group=f"grids/{name}", mode="w", consolidated=False)
 
 
@@ -283,7 +308,7 @@ def ingest(
     Raises:
         RuntimeError: The Zenodo licence is not the expected one, or a file fails its md5.
     """
-    record, expected = (datasets or {**DATASETS, **EXTRA})[path_name]
+    record, expected, *subset = (datasets or {**DATASETS, **EXTRA})[path_name]
     written = _ledger(repo)
     if written == [record]:
         return False
@@ -296,6 +321,14 @@ def ingest(
         raise RuntimeError(
             f"zenodo_labels: {path_name} licence is {meta['license']}, expected {expected}"
         )
+    skipped: List[str] = []
+    if subset and subset[0]:
+        wanted = set(subset[0])
+        missing = wanted - {e["key"] for e in meta["files"]}
+        if missing:
+            raise RuntimeError(f"zenodo_labels: record {record} has no file(s) {sorted(missing)}")
+        skipped = [e["key"] for e in meta["files"] if e["key"] not in wanted]
+        meta = {**meta, "files": [e for e in meta["files"] if e["key"] in wanted]}
     directory = workdir / record
     directory.mkdir(parents=True, exist_ok=True)
     paths = {e["key"]: download(e, directory, record) for e in meta["files"]}
@@ -320,6 +353,7 @@ def ingest(
             "source_url": f"https://zenodo.org/records/{record}",
             "zenodo_record": record,
             "files": [{k: e[k] for k in ("key", "size", "md5")} for e in meta["files"]],
+            "files_not_copied": skipped,
             LEDGER: [record],
         }
     )

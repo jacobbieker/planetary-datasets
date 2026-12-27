@@ -268,3 +268,35 @@ def test_netcdf_with_groups_is_refused_and_flat_one_is_read(local_config, monkey
         else:
             with pytest.raises(RuntimeError, match="groups"):
                 zl.ingest(repo, "fronts/dwd", tmp_path)
+
+
+def test_a_file_subset_copies_only_the_named_files(local_config, monkeypatch, tmp_path):
+    fake(monkeypatch)
+    repo = local_config.icechunk_repo(zl.store_prefix("regimes/test_subset"))
+    datasets = {"regimes/x": ("1", zl.CC_BY, ("t.csv",))}
+    assert zl.ingest(repo, "regimes/x", tmp_path, datasets) is True
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert list(root["raw"].array_keys()) == ["t_csv"]
+    assert root.attrs["files_not_copied"] == ["a.zip"]
+    assert [f["key"] for f in root.attrs["files"]] == ["t.csv"]
+
+
+def test_a_subset_naming_an_unknown_file_is_an_error(local_config, monkeypatch, tmp_path):
+    fake(monkeypatch)
+    repo = local_config.icechunk_repo(zl.store_prefix("regimes/test_subset2"))
+    datasets = {"regimes/x": ("1", zl.CC_BY, ("nope.csv",))}
+    with pytest.raises(RuntimeError, match="nope.csv"):
+        zl.ingest(repo, "regimes/x", tmp_path, datasets)
+    assert zl._ledger(repo) == []
+
+
+def test_a_netcdf_with_non_cf_time_units_is_kept_as_stored(tmp_path):
+    import xarray as xr
+
+    path = tmp_path / "odd.nc"
+    ds = xr.Dataset({"v": ("t", [1.0, 2.0])}, coords={"t": [0, 1]})
+    ds["t"].attrs["units"] = "slope is in m per day since 1979-01-01"
+    ds.to_netcdf(path)
+    with zl._open_grid(path) as opened:
+        assert opened["t"].values.tolist() == [0, 1]
+        assert opened["v"].values.tolist() == [1.0, 2.0]
