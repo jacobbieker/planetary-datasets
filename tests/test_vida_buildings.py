@@ -186,3 +186,31 @@ def test_a_permission_error_is_raised_as_itself(root, monkeypatch):
     monkeypatch.setattr("time.sleep", lambda s: None)
     with pytest.raises(PermissionError, match="403"):
         vida.read_footprints("XYZ", accept_odbl=True, root=root, retries=3, **BOX)
+
+
+def test_a_missing_country_is_one_attempt_and_a_file_not_found_error(root, monkeypatch):
+    """The OSError of pyarrow for a missing S3 object becomes FileNotFoundError without retries."""
+    import pyarrow.dataset as pads
+
+    attempts, sleeps = [], []
+
+    def missing(*args, **kwargs):
+        attempts.append(1)
+        raise OSError("Path does not exist 'bucket/country_iso=QQQ/QQQ.parquet'")
+
+    monkeypatch.setattr(pads, "dataset", missing)
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    with pytest.raises(FileNotFoundError, match="QQQ"):
+        vida.read_footprints("QQQ", accept_odbl=True, root=root, retries=4, **BOX)
+    assert len(attempts) == 1 and sleeps == []
+    # Other OSErrors are still transient: retried, then raised as themselves.
+    attempts.clear()
+
+    def reset(*args, **kwargs):
+        attempts.append(1)
+        raise OSError("connection reset")
+
+    monkeypatch.setattr(pads, "dataset", reset)
+    with pytest.raises(OSError, match="connection reset"):
+        vida.read_footprints("QQQ", accept_odbl=True, root=root, retries=3, **BOX)
+    assert len(attempts) == 3
