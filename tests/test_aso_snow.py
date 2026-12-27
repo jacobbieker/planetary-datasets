@@ -128,3 +128,24 @@ def test_year_with_no_usable_files_writes_nothing(tmp_path, local_config):
     assert ds.sizes["time"] == 0
     assert provider.process([], pd.Timestamp("2015-01-01")).sizes["time"] == 0
     assert not provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
+
+
+def test_a_nad83_utm_flight_is_stored_with_its_zone_code_and_located(tmp_path):
+    path = tmp_path / "ASO_50M_SD_USCATB_20130403.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype="float32",
+        crs="EPSG:26911",
+        transform=from_origin(254247.0, 4229667.0, 50.0, 50.0),
+        nodata=-9999.0,
+    ) as dst:
+        dst.write(np.ones((2, 2), "float32"), 1)
+    ds = aso_snow.flight_pixels({"SD": path}, "USCATB", "20130403")
+    assert (ds["utm_epsg"] == 32611).all()
+    assert abs(float(ds["latitude"].mean()) - 38.2) < 0.5
+    assert abs(float(ds["longitude"].mean()) + 119.7) < 0.5
