@@ -228,7 +228,7 @@ class AirsL2Provider(PointObservationProvider):
                 "license": LICENSE,
             }
         )
-        return ds.chunk({"time": min(65536, max(1, ds.sizes["time"]))})
+        return ds.chunk({"time": max(1, ds.sizes["time"])})
 
 
 def main(argv: Sequence[str] | None = None) -> None:
