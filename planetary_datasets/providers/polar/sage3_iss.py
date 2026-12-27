@@ -48,7 +48,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
+from planetary_datasets.common.earthdata import EarthdataHttpStore, download_object, granules
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     widen_string_vars,
@@ -140,13 +140,7 @@ class Sage3IssProvider(PointObservationProvider):
                 if link.get("href", "").startswith(f"{HOST}/") and link["href"].endswith(".nc")
             )
             key = link[len(HOST) + 1 :]
-            dest = directory / key.rsplit("/", 1)[1]
-            size = store.head(key)["size"]
-            with open(dest, "wb") as handle:
-                for offset in range(0, size, 64 << 20):
-                    handle.write(
-                        store.get_range(key, start=offset, end=min(size, offset + (64 << 20)))
-                    )
+            dest = download_object(store, key, directory)
             out.append(str(dest))
         return out
 
