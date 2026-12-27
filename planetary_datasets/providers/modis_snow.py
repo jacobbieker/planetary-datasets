@@ -99,8 +99,7 @@ class SasTokenCache:
         """Return ``url`` with a valid token appended.
 
         A new token is fetched when less than ten minutes of the current one remain.
-        """``url`` with a valid token appended, fetching a new token when less than ten
-        minutes of the current one remain."""
+        """
         with self._lock:
             if self._token is None or time.time() > self._expires - 600:
                 self._fetch()
