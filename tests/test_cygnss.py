@@ -88,3 +88,19 @@ def test_append_does_not_build_the_time_index(tmp_path, local_config, monkeypatc
         ds = provider.process([str(path)], pd.Timestamp(day))
         assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
     assert opened and all(drop == ["time"] for drop in opened)
+
+
+def test_append_with_different_variables_is_refused(tmp_path, local_config):
+    provider = cygnss.CygnssL2Provider()
+    path = tmp_path / "d1.nc"
+    write_day(path, "2024-03-01")
+    first = provider.process([str(path)], pd.Timestamp("2024-03-01"))
+    assert provider.write_to_icechunk(provider.get_icechunk_repo(), first)
+    path = tmp_path / "d2.nc"
+    write_day(path, "2024-03-02")
+    second = provider.process([str(path)], pd.Timestamp("2024-03-02")).drop_vars("wind_speed")
+    assert not provider.write_to_icechunk(provider.get_icechunk_repo(), second)
+
+
+def test_default_start_is_the_recent_only_backfill():
+    assert cygnss.CygnssL2Provider.start == "2023-01-01"

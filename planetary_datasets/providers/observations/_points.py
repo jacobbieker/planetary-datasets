@@ -309,7 +309,7 @@ def append_point_observations(
         existing = xr.open_zarr(
             session.store, consolidated=False, decode_timedelta=True, drop_variables=[append_dim]
         )
-    except STORE_READ_ERRORS as exc:
+    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError) as exc:
         # A read failure against a store that already holds data must not fall through
         # to the create-fresh path: that would replace the whole archive with one window.
         if has_committed_data(repo):

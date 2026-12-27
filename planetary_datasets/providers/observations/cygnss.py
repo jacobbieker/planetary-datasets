@@ -119,7 +119,7 @@ class CygnssL2Provider(PointObservationProvider):
     append_dim = "time"
     partition_freq = "D"
     clevel = 3
-    start = "2018-08-01"
+    start = "2023-01-01"
     short_name = "CYGNSS_L2_V3.2"
     version = "3.2"
     doi = "10.5067/CYGNS-L2X32"
