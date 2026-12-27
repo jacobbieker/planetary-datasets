@@ -130,7 +130,7 @@ def unclosed_ring_zip(tmp_path: pathlib.Path) -> bytes:
     return path.read_bytes()
 
 
-def test_unclosed_rings_are_repaired_and_valid_polygons_are_unchanged(tmp_path, caplog):
+def test_unclosed_rings_are_repaired_and_valid_polygons_are_unchanged(tmp_path):
     import pyogrio
     import pytest
     from loguru import logger
