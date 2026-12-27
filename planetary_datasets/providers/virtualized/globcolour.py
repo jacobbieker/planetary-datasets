@@ -57,7 +57,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 import numpy as np
 from loguru import logger
 
-from planetary_datasets.common.download import with_retries
+from planetary_datasets.common.download import PERMANENT_ERRORS, with_retries
 
 if TYPE_CHECKING:
     import icechunk
@@ -291,11 +291,15 @@ def read_box(
     )
     _require_references(ds, block, variable)
     stale: list[BaseException] = []
+    gone: list[BaseException] = []
 
     def permanent(exc: BaseException) -> bool:
-        """A replaced source file is not going to come back on a retry."""
+        """A replaced or missing source file is not going to come back on a retry."""
         if _is_stale(exc):
             stale.append(exc)
+            return True
+        if isinstance(exc, PERMANENT_ERRORS):
+            gone.append(exc)
             return True
         return False
 
@@ -313,4 +317,6 @@ def read_box(
             f"{variable} {start}..{end}: the source NetCDF of a requested day has been replaced "
             f"since the references were written ({stale[0]})"
         ) from stale[0]
+    if gone:
+        raise gone[0]
     return result
