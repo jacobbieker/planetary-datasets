@@ -98,10 +98,12 @@ def test_line_km_keeps_the_published_length_and_splits_by_cell(lines):
     """A line inside the box adds up to its length_km and is spread over the cells it crosses."""
     grid = gf.line_km(path=lines, cell_deg=0.5, **BOX)
     assert float(grid.line_km.sum()) == pytest.approx(88.0, rel=1e-9)
-    row = grid.line_km.sel(lat=-0.25)  # the parallel at 0.5 S belongs to the cell south of it
-    assert float(row.sum()) == pytest.approx(0.0) or float(grid.line_km.sel(lat=-0.75).sum()) > 0
-    cells = grid.line_km.values
-    assert (cells > 0).sum() >= 2  # 0.8 degrees of line over 0.5 degree cells
+    cells = grid.line_km
+    # 36.1 to 36.9 on the parallel 0.5 S: four 0.2 degree pieces, two per 0.5 degree cell, and a
+    # line on a parallel belongs to the cell south of it (lat -0.75).
+    assert float(cells.sel(lat=-0.75, lon=36.25)) == pytest.approx(44.0)
+    assert float(cells.sel(lat=-0.75, lon=36.75)) == pytest.approx(44.0)
+    assert int((cells > 0).sum()) == 2
     assert grid.line_km_per_km2.attrs["units"] == "km/km2" and grid.line_km.attrs["units"] == "km"
     both = gf.line_km(
         path=lines, cell_deg=0.5, sources=("gridfinder", "openstreetmap"), accept_odbl=True, **BOX
@@ -145,6 +147,7 @@ def test_targets_are_counted_per_cell(tmp_path):
     assert float(grid.target_pixels.isel(lat=0, lon=0)) == 120 * 120
     assert float(grid.target_fraction.isel(lat=0, lon=0)) == pytest.approx(1.0)
     assert float(grid.target_fraction.isel(lat=1, lon=1)) == 0.0
+    assert float(grid.valid_pixels.isel(lat=0, lon=0)) == 120 * 120
     assert grid.attrs["license"] == "CC-BY-4.0"
 
 
@@ -213,3 +216,116 @@ def test_a_box_outside_the_raster_is_empty(tmp_path):
     )
     grid = gf.target_fraction(url=str(path), cell_deg=0.5, **BOX)
     assert float(grid.target_pixels.sum()) == 0.0
+
+
+def test_target_share_counts_only_pixels_inside_the_raster(tmp_path):
+    """A cell the raster only half covers has a share over its in-extent pixels; none is NaN."""
+    step = gf.TARGETS_STEP
+    data = np.ones((120, 300), dtype="uint8")  # 36.0 to 37.25 E, 0.5 degree tall
+    path = tmp_path / "targets.tif"
+    write_raster(path, data, "EPSG:4326", from_origin(36.0, 0.0, step, step), "uint8")
+    grid = gf.target_fraction(url=str(path), cell_deg=0.5, **BOX)
+    edge = grid.isel(lat=0, lon=2)  # 37.0 to 37.5 E: half inside the raster
+    assert float(edge.valid_pixels) == 120 * 60
+    assert float(edge.target_fraction) == pytest.approx(1.0)
+    empty = grid.isel(lat=3, lon=3)
+    assert float(empty.valid_pixels) == 0.0 and np.isnan(float(empty.target_fraction))
+    with pytest.raises(ValueError, match="below one pixel"):
+        gf.target_fraction(url=str(path), cell_deg=0.001, west=36.0, south=-0.5, east=36.5, north=0)
+
+
+def test_a_segment_over_the_antimeridian_goes_the_short_way(tmp_path):
+    """A line from 179.9 to -179.9 puts its km at 180, not spread over the globe."""
+    geom = shapely.LineString([(179.9, 0.0), (-179.9, 0.0)])
+    path = tmp_path / "grid.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "fid": [1],
+                "source": ["gridfinder"],
+                "length_km": [22.0],
+                "geometry": [shapely.to_wkb(geom)],
+                "bbox": [{"xmin": -179.9, "ymin": 0.0, "xmax": 179.9, "ymax": 0.0}],
+            }
+        ),
+        path,
+    )
+    east = gf.line_km(path=str(path), west=179.0, south=-1.0, east=180.0, north=1.0, cell_deg=0.1)
+    west = gf.line_km(path=str(path), west=-180.0, south=-1.0, east=-179.0, north=1.0, cell_deg=0.1)
+    assert float(east.line_km.sum()) == pytest.approx(11.0, rel=1e-6)
+    assert float(west.line_km.sum()) == pytest.approx(11.0, rel=1e-6)
+    middle = gf.line_km(path=str(path), west=0.0, south=-1.0, east=1.0, north=1.0, cell_deg=0.1)
+    assert float(middle.line_km.sum()) == 0.0
+
+
+def test_the_parts_of_a_multilinestring_are_not_joined(tmp_path):
+    """Two far-apart parts share the length by their own lengths; no connector is counted."""
+    geom = shapely.MultiLineString([[(36.1, -0.5), (36.3, -0.5)], [(37.7, -1.5), (37.9, -1.5)]])
+    path = tmp_path / "grid.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "fid": [1],
+                "source": ["gridfinder"],
+                "length_km": [40.0],
+                "geometry": [shapely.to_wkb(geom)],
+                "bbox": [bbox_of(geom)],
+            }
+        ),
+        path,
+    )
+    grid = gf.line_km(path=str(path), cell_deg=0.5, **BOX)
+    assert float(grid.line_km.sel(lat=-0.75, lon=36.25)) == pytest.approx(20.0, rel=1e-3)
+    assert float(grid.line_km.sel(lat=-1.75, lon=37.75)) == pytest.approx(20.0, rel=1e-3)
+    assert float(grid.line_km.sum()) == pytest.approx(40.0)
+
+
+def test_a_geometry_that_is_not_a_line_is_refused(tmp_path):
+    """A polygon in the lines file is an error, not silently measured."""
+    geom = shapely.box(36.1, -0.5, 36.3, -0.3)
+    path = tmp_path / "grid.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "fid": [1],
+                "source": ["gridfinder"],
+                "length_km": [1.0],
+                "geometry": [shapely.to_wkb(geom)],
+                "bbox": [bbox_of(geom)],
+            }
+        ),
+        path,
+    )
+    with pytest.raises(ValueError, match="not a"):
+        gf.line_km(path=str(path), cell_deg=0.5, **BOX)
+
+
+def test_low_voltage_cells_must_be_larger_than_pixels(tmp_path):
+    """A cell smaller than the 250 m pixels is refused."""
+    with pytest.raises(ValueError, match="below 0.0025"):
+        gf.low_voltage_km(
+            url=str(tmp_path / "x.tif"),
+            west=36.0,
+            south=-1.0,
+            east=36.1,
+            north=-0.9,
+            cell_deg=0.001,
+        )
+
+
+def test_gdal_http_errors_are_classified_without_retry(monkeypatch):
+    """A GDAL 403 becomes PermissionError and a 404 FileNotFoundError, each tried once."""
+    import rasterio
+
+    calls = []
+
+    def refuse(url):
+        calls.append(url)
+        raise rasterio.errors.RasterioIOError("HTTP response code: 403")
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(rasterio, "open", refuse)
+    with pytest.raises(PermissionError):
+        gf.target_fraction(url="https://x/t.tif", cell_deg=0.5, **BOX)
+    assert len(calls) == 1
+    assert isinstance(gf._classify(OSError("HTTP response code: 404"), "u"), FileNotFoundError)

@@ -63,6 +63,7 @@ TARGETS_STEP = 1.0 / 240.0
 SOURCES = ("gridfinder", "openstreetmap")
 EARTH_RADIUS_KM = 6371.0088
 MAX_ROWS = 5_000_000
+MIN_LV_CELL_DEG = 0.0025
 MAX_CELLS = 64 * 2**20
 
 LICENSE = "CC-BY-4.0"
@@ -199,8 +200,9 @@ def read_lines(
     return table.replace_schema_metadata({**(table.schema.metadata or {}), **meta})
 
 
-_MISSING = re.compile(r"does not exist|NoSuchKey|Not Found|\bHTTP (?:status |code )?404\b")
-_DENIED = re.compile(r"ACCESS_DENIED|AccessDenied|Forbidden|\bHTTP (?:status |code )?403\b")
+_STATUS = r"\bHTTP (?:status |code |response code:? ?)?"
+_MISSING = re.compile(rf"does not exist|NoSuchKey|No such file|{_STATUS}404\b")
+_DENIED = re.compile(rf"ACCESS_DENIED|AccessDenied|Forbidden|{_STATUS}403\b")
 
 
 def _classify(exc: OSError, path: str) -> OSError:
@@ -292,8 +294,12 @@ def line_km(
 
     Each line is cut into pieces no longer than half a cell and each piece goes to the cell
     holding its midpoint; the pieces are scaled so a line inside the box adds up to its published
-    ``length_km``. A line that leaves the box only counts the part inside. Cells are half-open
-    like :func:`~planetary_datasets.providers.virtualized.footprint_grid.aggregate`.
+    ``length_km``. A line that leaves the box only counts the part inside, a segment across the
+    antimeridian takes the short way round, and the parts of a multilinestring are not joined.
+    Cells are half-open like
+    :func:`~planetary_datasets.providers.virtualized.footprint_grid.aggregate`: a line on a
+    parallel belongs to the cell south of it. With both sources the predicted lines may follow
+    OpenStreetMap lines, so their km can double count the same wire.
 
     Returns:
         A Dataset on ``lat`` (descending) and ``lon`` cell centres with ``line_km`` and
@@ -325,23 +331,32 @@ def line_km(
     if table.num_rows:
         geoms = shapely.from_wkb(table.column("geometry").to_numpy(zero_copy_only=False))
         length = table.column("length_km").to_numpy(zero_copy_only=False).astype("f8")
-        xy, owner = shapely.get_coordinates(geoms, return_index=True)
-        same = owner[1:] == owner[:-1]
-        a, b, line = xy[:-1][same], xy[1:][same], owner[:-1][same]
+        parts, parent = shapely.get_parts(geoms, return_index=True)
+        if not np.all(shapely.get_type_id(parts) == 1):
+            raise ValueError("the lines file holds a geometry that is not a (multi)linestring")
+        xy, owner = shapely.get_coordinates(parts, return_index=True)
+        same = owner[1:] == owner[:-1]  # no connector between the parts of a multilinestring
+        a, b, line = xy[:-1][same], xy[1:][same], parent[owner[:-1][same]]
+        d_lon = (b[:, 0] - a[:, 0] + 180.0) % 360.0 - 180.0  # a segment never spans over 180
         phi_a, phi_b = np.radians(a[:, 1]), np.radians(b[:, 1])
         hav = (
             np.sin((phi_b - phi_a) / 2) ** 2
-            + np.cos(phi_a) * np.cos(phi_b) * np.sin(np.radians(b[:, 0] - a[:, 0]) / 2) ** 2
+            + np.cos(phi_a) * np.cos(phi_b) * np.sin(np.radians(d_lon) / 2) ** 2
         )
         seg_km = 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(hav, 0, 1)))
         per_line = np.bincount(line, weights=seg_km, minlength=len(length))
         scale = np.divide(length, per_line, out=np.zeros(len(length)), where=per_line > 0)
-        span = np.maximum(np.abs(b - a).max(axis=1), 1e-12)
+        span = np.maximum(np.maximum(np.abs(d_lon), np.abs(b[:, 1] - a[:, 1])), 1e-12)
         pieces = np.maximum(np.ceil(span / (cell_deg / 2)).astype("i8"), 1)
         seg = np.repeat(np.arange(len(a)), pieces)
         first = np.repeat(np.cumsum(pieces) - pieces, pieces)
         frac = (np.arange(len(seg)) - first + 0.5) / pieces[seg]
-        mid = a[seg] + (b[seg] - a[seg]) * frac[:, None]
+        mid = np.column_stack(
+            [
+                (a[seg, 0] + d_lon[seg] * frac + 180.0) % 360.0 - 180.0,
+                a[seg, 1] + (b[seg, 1] - a[seg, 1]) * frac,
+            ]
+        )
         km = seg_km[seg] / pieces[seg] * scale[line[seg]]
         col, row = _cells(mid[:, 0], mid[:, 1], west, north, cell_deg)
         keep = (col >= 0) & (col < n_cols) & (row >= 0) & (row < n_rows)
@@ -376,6 +391,7 @@ def _read_window(
     gives an empty array.
     """
     import rasterio
+    from rasterio.crs import CRS
     from rasterio.windows import from_bounds
 
     errors: list[BaseException] = []
@@ -384,12 +400,9 @@ def _read_window(
         try:
             src = rasterio.open(url)
         except rasterio.errors.RasterioIOError as exc:
-            text = str(exc)
-            if "No such file" in text or "HTTP response code: 404" in text:
-                raise FileNotFoundError(url) from exc
-            raise
+            raise _classify(exc, url) from exc
         with src:
-            if src.crs is None or crs_name.split(":")[1] not in src.crs.to_string():
+            if src.crs is None or src.crs != CRS.from_string(crs_name):
                 raise ValueError(f"{url}: CRS {src.crs} is not {crs_name}")
             window = from_bounds(*bounds, transform=src.transform).round_offsets().round_lengths()
             try:
@@ -462,6 +475,8 @@ def low_voltage_km(
     from rasterio.warp import transform
 
     _check_box(west, south, east, north)
+    if cell_deg < MIN_LV_CELL_DEG:
+        raise ValueError(f"cell_deg={cell_deg} is below {MIN_LV_CELL_DEG} (about 250 m pixels)")
     shape = _grid_shape(west, south, east, north, cell_deg)
     data, affine, crs = _read_window(
         url, _mollweide_bounds(west, south, east, north), retries, max_cells, "ESRI:54009"
@@ -510,35 +525,48 @@ def target_fraction(
     """Electrification-target pixels per ``cell_deg`` cell of a box, and their share.
 
     A target is a 1/240 degree pixel predicted to be connected to the distribution grid from
-    night-time lights; each pixel goes to the cell holding its centre.
+    night-time lights; each pixel goes to the cell holding its centre. The file uses 0 both for
+    "not a target" and for "no data", so the share is over the pixels of the raster that fall in
+    the cell (cells partly or wholly outside the raster's extent count only what is inside, and
+    a cell with no pixel is NaN), not over every pixel the cell could hold.
 
     Returns:
-        A Dataset with ``target_pixels`` (count) and ``target_fraction`` (pixels over the
-        number of pixels a cell holds, ``(cell_deg * 240) ** 2``) on ``lat`` and ``lon``.
+        A Dataset with ``target_pixels`` (count), ``valid_pixels`` (raster pixels in the cell)
+        and ``target_fraction`` (their ratio) on ``lat`` and ``lon``.
 
     Raises:
-        ValueError: For a bad box or cell size or a window above ``max_cells``.
+        ValueError: For a bad box, a cell size below one pixel (1/240 degree) or a window above
+            ``max_cells``.
         FileNotFoundError: If the file is missing.
     """
     _check_box(west, south, east, north)
+    if cell_deg < TARGETS_STEP * (1 - 1e-9):
+        raise ValueError(f"cell_deg={cell_deg} is below one pixel ({TARGETS_STEP})")
     shape = _grid_shape(west, south, east, north, cell_deg)
     data, affine, crs = _read_window(
         url, (west, south, east, north), retries, max_cells, "EPSG:4326"
     )
     n_rows, n_cols = shape
-    total = np.zeros(n_rows * n_cols)
     rows, cols = np.nonzero(data == 1)
-    if rows.size:
-        xs = affine.c + affine.a * (cols + 0.5)
-        ys = affine.f + affine.e * (rows + 0.5)
-        col, row = _cells(np.asarray(xs), np.asarray(ys), west, north, cell_deg)
-        keep = (col >= 0) & (col < n_cols) & (row >= 0) & (row < n_rows)
-        total = np.bincount(row[keep] * n_cols + col[keep], minlength=total.size).astype("f8")
-    grid = total.reshape(shape)
+    xs = affine.c + affine.a * (np.arange(data.shape[1]) + 0.5)
+    ys = affine.f + affine.e * (np.arange(data.shape[0]) + 0.5)
+    col_of, _ = _cells(xs, np.zeros_like(xs), west, north, cell_deg)
+    _, row_of = _cells(np.zeros_like(ys), ys, west, north, cell_deg)
+    in_col = (col_of >= 0) & (col_of < n_cols)
+    in_row = (row_of >= 0) & (row_of < n_rows)
+    per_col = np.bincount(col_of[in_col], minlength=n_cols)
+    per_row = np.bincount(row_of[in_row], minlength=n_rows)
+    valid = np.outer(per_row, per_col).astype("f8")
+    hit = in_col[cols] & in_row[rows]
+    flat = row_of[rows[hit]] * n_cols + col_of[cols[hit]]
+    grid = np.bincount(flat, minlength=n_rows * n_cols).astype("f8").reshape(shape)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fraction = np.where(valid > 0, grid / np.maximum(valid, 1), np.nan)
     return _dataset(
         {
             "target_pixels": (grid, "1"),
-            "target_fraction": (grid / (cell_deg / TARGETS_STEP) ** 2, "1"),
+            "valid_pixels": (valid, "1"),
+            "target_fraction": (fraction, "1"),
         },
         west,
         north,
