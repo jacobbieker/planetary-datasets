@@ -26,6 +26,7 @@ each profile's ``processing_center`` and ``data_use_license``. Cite :data:`CITAT
 from __future__ import annotations
 
 import pathlib
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import List
 
@@ -34,10 +35,8 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.providers.observations._points import (
-    PointObservationProvider,
-    clip_to_window,
-)
+from planetary_datasets.common.download import _with_retries, read_bytes
+from planetary_datasets.providers.observations._points import PointObservationProvider
 
 BUCKET = "gnss-ro-data"
 ROOT = f"{BUCKET}/contributed/v2.0"
@@ -45,6 +44,23 @@ LEVEL = "l2a"
 #: Mission/centre products read by default, newest archive first within a day.
 DEFAULT_PRODUCTS = ("cosmic2_ucar", "metop_romsaf")
 START = pd.Timestamp("2019-10-01")
+#: Last day each product has in the AWS archive (checked 2026-12-27; it is not updated any more).
+PRODUCT_END = {
+    "cosmic2_ucar": pd.Timestamp("2025-07-29"),
+    "metop_romsaf": pd.Timestamp("2025-06-30"),
+    "metop_ucar": pd.Timestamp("2025-05-31"),
+}
+END = max(PRODUCT_END.values())
+#: A profile's own time differs from the stamp in its file name by up to a few minutes
+#: (measured: COSMIC-2 files stamped 00:00-00:02 hold profiles from 23:56-23:59 of the day
+#: before, Metop files stamped 23:59 hold profiles up to 00:02 of the day after; about 0.1 %
+#: of the files). Files within this margin of midnight in a neighbouring day's directory are
+#: read too, so every profile lands in the partition of its own time.
+EDGE_MARGIN = pd.Timedelta(minutes=10)
+_STAMP = re.compile(r"-(\d{12})\.nc4$")
+S3_OPTIONS = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
+LIST_ATTEMPTS = 4
+READ_ATTEMPTS = 5
 STRING_WIDTH = 24
 CITATION = (
     "COSMIC-2 and Metop GNSS radio occultation level 2A bending angle and refractivity "
@@ -209,7 +225,7 @@ class GnssRoProvider(PointObservationProvider):
 
     name = "gnss-ro"
     append_dim = "time"
-    store_prefix = "bkr/obs/gnss_ro.icechunk"
+    store_prefix = "bkr/obs/gnss_ro_v2.icechunk"
     partition_freq = "D"
     #: Mission/centre products to read, ``<mission>_<centre>``.
     products: tuple[str, ...] = DEFAULT_PRODUCTS
@@ -221,33 +237,56 @@ class GnssRoProvider(PointObservationProvider):
     def _fs(self):
         import s3fs
 
-        return s3fs.S3FileSystem(anon=True, client_kwargs={"region_name": "us-east-1"})
+        return s3fs.S3FileSystem(**S3_OPTIONS)
+
+    def _list(self, fs, product: str, day: pd.Timestamp) -> list[str]:
+        """The ``.nc4`` keys of one product's day directory (empty if it does not exist)."""
+        prefix = f"{ROOT}/gnssro_{product}_{LEVEL}/{day:%Y/%m/%d}/"
+        found = _with_retries(
+            lambda: fs.ls(prefix, detail=False), prefix, retries=LIST_ATTEMPTS, backoff=2.0
+        )
+        return [key for key in found or [] if key.endswith(".nc4")]
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        """List the day's profile files (as ``s3://`` URIs) of every selected product."""
+        """List the files holding the day's profiles (as ``s3://`` URIs).
+
+        The day's own directory plus the files of the neighbouring directories that are
+        stamped within :data:`EDGE_MARGIN` of midnight, since their profiles may belong to
+        this day. Nothing is returned beyond the archive's last day (:data:`END`).
+        """
         start, _ = self.partition_bounds(it)
-        if start < START:
+        if start < START or start > END:
             return []
         fs = self._fs()
         files: list[str] = []
         for product in self.products:
-            prefix = f"{ROOT}/gnssro_{product}_{LEVEL}/{start:%Y/%m/%d}/"
-            try:
-                found = fs.ls(prefix, detail=False)
-            except FileNotFoundError:
-                continue
-            files.extend(f"s3://{key}" for key in found if key.endswith(".nc4"))
+            last = PRODUCT_END.get(product, END)
+            for offset in (-1, 0, 1):
+                day = start + pd.Timedelta(days=offset)
+                if day > last:
+                    continue
+                for key in self._list(fs, product, day):
+                    stamp = _STAMP.search(key)
+                    if offset and not (stamp and self._near_midnight(stamp.group(1), start)):
+                        continue
+                    files.append(f"s3://{key}")
         return sorted(files)
 
-    def _download(self, fs, uri: str) -> tuple[str, bytes] | None:
-        """Read one profile file's bytes, or None when the object cannot be read."""
-        key = uri.removeprefix("s3://")
-        try:
-            with fs.open(key, "rb") as handle:
-                return key, handle.read()
-        except OSError as exc:
-            logger.warning(f"{self.name}: skipping unreadable profile {key}: {exc}")
-            return None
+    @staticmethod
+    def _near_midnight(stamp: str, day: pd.Timestamp) -> bool:
+        """True when a ``YYYYMMDDhhmm`` file stamp is within the margin of ``day``'s ends."""
+        moment = pd.Timestamp(
+            year=int(stamp[:4]),
+            month=int(stamp[4:6]),
+            day=int(stamp[6:8]),
+            hour=int(stamp[8:10]),
+            minute=int(stamp[10:12]),
+        )
+        return day - EDGE_MARGIN <= moment < day + pd.Timedelta(days=1) + EDGE_MARGIN
+
+    def _read_bytes(self, uri: str) -> bytes | None:
+        """The object's bytes, retried; None only when it is gone (404)."""
+        return read_bytes(uri, retries=READ_ATTEMPTS, backoff=2.0, storage_options=S3_OPTIONS)
 
     def process(
         self,
@@ -256,28 +295,33 @@ class GnssRoProvider(PointObservationProvider):
         temp_dir: pathlib.Path | None = None,
         **kwargs,
     ) -> xr.Dataset:
-        """Decode the day's profiles into the level table, clipped to the day."""
-        fs = self._fs()
-        profiles = []
+        """Decode the profiles into the level table, clipped to the day.
+
+        A listed file that is gone (404) is skipped and counted; any other failure to read
+        or decode a file fails the partition, so a short day is never marked done.
+        """
+        profiles, gone = [], []
         # netCDF4/HDF5 is not thread-safe: only the S3 reads overlap, decoding stays on
         # the calling thread.
         with ThreadPoolExecutor(self.read_threads) as pool:
-            for item in pool.map(lambda uri: self._download(fs, uri), input_files):
-                if item is None:
+            for uri, raw in zip(input_files, pool.map(self._read_bytes, input_files)):
+                if raw is None:
+                    gone.append(uri)
                     continue
-                key, raw = item
-                profile_id = pathlib.PurePosixPath(key).name.removesuffix(".nc4")
+                profile_id = pathlib.PurePosixPath(uri).name.removesuffix(".nc4")
                 try:
                     decoded = read_profile(raw, self.level_spacing_m, profile_id)
                 except (OSError, KeyError, ValueError, AttributeError) as exc:
-                    logger.warning(f"{self.name}: skipping undecodable profile {key}: {exc}")
-                    continue
+                    raise RuntimeError(f"{self.name}: cannot decode {uri}: {exc}") from exc
                 if decoded:
                     profiles.append(decoded)
+        if gone:
+            logger.warning(f"{self.name}: {len(gone)} listed files returned 404, e.g. {gone[0]}")
         start, end = self.partition_bounds(it)
-        ds = clip_to_window(profiles_to_dataset(profiles), start, end)
-        if ds.sizes["time"] == 0:
-            raise ValueError(f"no radio-occultation levels in {start} .. {end}")
+        in_window = [p for p in profiles if start <= p["time"] < end]
+        if not in_window:
+            raise ValueError(f"no radio-occultation profiles in {start} .. {end}")
+        ds = profiles_to_dataset(in_window)
         return ds.chunk({"time": ds.sizes["time"]})
 
 
