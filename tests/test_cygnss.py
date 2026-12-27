@@ -1,0 +1,55 @@
+"""CYGNSS L2 day files: synthetic NetCDF, no network."""
+
+from __future__ import annotations
+
+import pathlib
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from planetary_datasets.providers.observations import cygnss
+
+N = 6
+
+
+def write_day(path: pathlib.Path) -> None:
+    """A file shaped like a CYGNSS L2 day, with a descending sample and a fill value."""
+    seconds = np.array([5.0, 3.0, 1.0, 2.0, 4.0, 0.0])
+    ds = xr.Dataset(
+        {
+            "lat": ("sample", np.linspace(-30, 30, N, dtype="float32")),
+            "lon": ("sample", np.array([0, 90, 180, 270, 359.5, 10], "float32")),
+            "wind_speed": ("sample", np.array([5, 6, -9999, 8, 9, 10], "float32")),
+            "fds_sample_flags": ("sample", np.array([0, 1, 0, 0, 0, 0], "int32")),
+            "spacecraft_num": ("sample", np.arange(N, dtype="int8")),
+        },
+        coords={"sample_time": ("sample", seconds)},
+    )
+    ds["sample_time"].attrs["units"] = "seconds since 2024-03-01 00:00:00.5"
+    ds["wind_speed"].attrs["_FillValue"] = np.float32(-9999)
+    ds.to_netcdf(path)
+    with xr.open_dataset(path) as _:
+        pass
+
+
+def test_read_day_is_sorted_utc_with_wrapped_longitude(tmp_path):
+    path = tmp_path / "day.nc"
+    write_day(path)
+    ds = cygnss.read_day(path)
+    assert ds.sizes["time"] == N
+    assert ds["time"].values[0] == np.datetime64("2024-03-01T00:00:00.5", "ns")
+    assert (np.diff(ds["time"].values.astype("int64")) > 0).all()
+    assert ds["longitude"].min() >= -180 and ds["longitude"].max() < 180
+    assert np.isnan(ds["wind_speed"].values).sum() == 1
+    assert ds["fds_sample_flags"].dtype == np.dtype("int32")
+
+
+def test_provider_processes_and_writes_a_day(tmp_path, local_config):
+    path = tmp_path / "day.nc"
+    write_day(path)
+    provider = cygnss.CygnssL2Provider()
+    ds = provider.process([str(path)], pd.Timestamp("2024-03-01"))
+    assert ds.attrs["doi"] == "10.5067/CYGNS-L2X32"
+    assert "CC BY 4.0" in ds.attrs["license"]
+    assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
