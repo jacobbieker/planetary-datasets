@@ -148,6 +148,26 @@ def _check_columns(
         )
 
 
+_MISSING = ("does not exist", "NoSuchKey", "Not Found", "404")
+_DENIED = ("ACCESS_DENIED", "AccessDenied", "Access Denied", "Forbidden", "403")
+
+
+def _classify(exc: OSError, path: str) -> OSError:
+    """Map pyarrow's plain OSError for a missing or refused S3 object to a permanent error.
+
+    Anonymous S3 can answer 403 for a key that does not exist, so a refusal may also mean the
+    country has no file; the message says both.
+    """
+    if isinstance(exc, PERMANENT_ERRORS):
+        return exc
+    text = str(exc)
+    if any(t in text for t in _MISSING):
+        return FileNotFoundError(path)
+    if any(t in text for t in _DENIED):
+        return PermissionError(f"access refused for {path} (or the country has no file): {text}")
+    return exc
+
+
 def _filesystem(root: str) -> "tuple[Any, str]":
     """A pyarrow filesystem and path: anonymous S3 for s3:// or the mirror bucket, else local."""
     import pyarrow.fs as pafs
@@ -189,6 +209,11 @@ def read_settlements(
         max_rows: The most settlements to return; a larger result is refused.
         retries: Attempts for the read.
 
+    A box covers only the country whose file is read: a box that spans a border returns that
+    country's settlements and nothing from its neighbours. Some default columns may be partly
+    OpenStreetMap-derived in a few countries, because the building counts behind them add
+    OpenStreetMap and WorldPop buildings where Google and Microsoft coverage is thin.
+
     Returns:
         The table, with the licence, attribution, citation and the units in the schema metadata.
 
@@ -201,13 +226,20 @@ def read_settlements(
     """
     import pyarrow.dataset as pads
 
-    if not (len(country_iso) == 3 and country_iso.isalpha() and country_iso.isupper()):
+    if not (
+        len(country_iso) == 3
+        and country_iso.isascii()
+        and country_iso.isalpha()
+        and country_iso.isupper()
+    ):
         raise ValueError(f"country_iso {country_iso!r} is not an upper-case ISO 3166 alpha-3 code")
     edges = (west, south, east, north)
     if any(e is None for e in edges) and any(e is not None for e in edges):
         raise ValueError("give all four of west, south, east and north, or none")
     flt = None
     if west is not None:
+        if not all(np.isfinite(e) for e in edges):
+            raise ValueError("box edges must be finite numbers")
         if west > east:
             raise ValueError(
                 f"west={west} is east of east={east}: a box across the antimeridian is two reads"
@@ -233,11 +265,12 @@ def read_settlements(
 
     def read() -> "pa.Table":
         try:
-            dataset = pads.dataset(path, filesystem=fs, format="parquet")
+            return read_once()
         except OSError as exc:
-            if any(t in str(exc) for t in ("does not exist", "NoSuchKey", "Not Found")):
-                raise FileNotFoundError(path) from exc
-            raise
+            raise _classify(exc, path) from exc
+
+    def read_once() -> "pa.Table":
+        dataset = pads.dataset(path, filesystem=fs, format="parquet")
         names = dataset.schema.names
         if columns is None:
             wanted = [
@@ -312,8 +345,8 @@ def aggregate_box(
         ``settled_fraction`` (settlement hull area over cell area), ``population``,
         ``connections`` (potential connections), ``demand_kwh_day`` (sums),
         ``population_with_nightlight`` and ``nightlight_share`` (population in settlements where
-        VIIRS saw light, over the population; NaN with no population), and the
-        population-weighted mean ``grid_distance_km`` (to the closest existing or planned
+        VIIRS saw light, over the population of settlements that have the flag; NaN with none),
+        and the population-weighted mean ``grid_distance_km`` (to the closest existing or planned
         transmission line) and ``substation_distance_km``, NaN where no settlement in the cell
         has a value, which is every cell of a country without national grid data.
 
@@ -364,15 +397,18 @@ def aggregate_box(
     keep = (c >= 0) & (c < n_cols) & (r >= 0) & (r < n_rows)
     flat = (r * n_cols + c)[keep]
     population = np.nan_to_num(col("population"))[keep]
-    nightlight = np.nan_to_num(col("has_nightlight"))[keep]
+    lit_flag = col("has_nightlight")[keep]
+    known = np.isfinite(lit_flag)
+    nightlight = np.where(known, lit_flag, 0.0)
 
     def total(values: np.ndarray) -> np.ndarray:
         return np.bincount(flat, weights=values, minlength=size).reshape(n_rows, n_cols)
 
     pop = total(population)
     lit = total(population * nightlight)
+    pop_known = total(population * known)  # settlements with no nightlight flag are left out
     with np.errstate(invalid="ignore", divide="ignore"):
-        share = np.where(pop > 0, lit / np.maximum(pop, 1e-300), np.nan)
+        share = np.where(pop_known > 0, lit / np.maximum(pop_known, 1e-300), np.nan)
 
     def mean_distance(name: str) -> np.ndarray:
         values = col(name)[keep]
@@ -393,6 +429,14 @@ def aggregate_box(
         },
         coords=base.coords,
     )
+    out["settled_fraction"].attrs["units"] = "1"
+    out["population"].attrs["units"] = "people"
+    out["population_with_nightlight"].attrs["units"] = "people"
+    out["connections"].attrs["units"] = "1"
+    out["demand_kwh_day"].attrs["units"] = "kWh/day"
+    out["nightlight_share"].attrs["units"] = "1"
+    out["grid_distance_km"].attrs["units"] = "km"
+    out["substation_distance_km"].attrs["units"] = "km"
     out.attrs.update(
         license=LICENSE,
         attribution=ATTRIBUTION,
@@ -400,6 +444,8 @@ def aggregate_box(
         country_iso=country_iso,
         settlements_read=int(table.num_rows),
         comment=(
+            "Default columns may be partly OpenStreetMap-derived in a few countries, through the "
+            "building counts behind them; the opt-ins here are stricter than the CC BY label. "
             "Potential connections are buildings of at least 15 m2, not existing connections. "
             "Nightlight is VIIRS Sep 2022 to Aug 2023 and does not say a settlement has "
             "electricity. Grid distances come from national sources and are null for countries "

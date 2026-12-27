@@ -137,7 +137,7 @@ def test_aggregate_box_sums_and_weighted_means(root):
     assert float(a["settled_fraction"]) > 0
     c = grid.sel(lat=-2.5, lon=30.5)
     assert float(c["population_with_nightlight"]) == 0.0
-    assert float(c["nightlight_share"]) == 0.0
+    assert float(c["nightlight_share"]) != float(c["nightlight_share"])  # flag is null: NaN, not 0
     assert float(c["grid_distance_km"]) != float(c["grid_distance_km"])  # NaN: no value
     empty = grid.sel(lat=-1.5, lon=30.5)
     assert float(empty["nightlight_share"]) != float(empty["nightlight_share"])
@@ -179,3 +179,78 @@ def test_opt_in_modules_are_not_imported_by_the_package():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert out.stdout.strip() == "False", out.stderr
+
+
+def test_s3_errors_become_permanent_errors(root, monkeypatch):
+    """A plain OSError for a refused or missing key is not retried and keeps a useful type."""
+    import pyarrow.dataset as pads
+
+    calls = []
+
+    def refused(*args, **kwargs):
+        calls.append(1)
+        raise OSError("AWS Error ACCESS_DENIED during GetObject: AccessDenied")
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(pads, "dataset", refused)
+    with pytest.raises(PermissionError, match="or the country has no file"):
+        dre.read_settlements("RWA", root=str(root))
+    assert calls == [1]
+
+    def missing(*args, **kwargs):
+        raise OSError("Path does not exist 'x'")
+
+    monkeypatch.setattr(pads, "dataset", missing)
+    with pytest.raises(FileNotFoundError):
+        dre.read_settlements("RWA", root=str(root))
+
+
+def test_errors_while_reading_rows_are_classified_too(root, monkeypatch):
+    """The same mapping applies to errors raised by to_table, not only by dataset()."""
+    import types
+
+    import pyarrow.dataset as pads
+
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append(1)
+        raise OSError("AWS Error ACCESS_DENIED during GetObject")
+
+    fake = types.SimpleNamespace(schema=types.SimpleNamespace(names=["population"]), to_table=boom)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(pads, "dataset", lambda *a, **k: fake)
+    with pytest.raises(PermissionError):
+        dre.read_settlements("RWA", root=str(root))
+    assert calls == [1]
+
+
+def test_geometry_does_not_bypass_the_gates(root):
+    """geometry=True adds the polygon only; held-back columns still need their flags."""
+    with pytest.raises(dre.LicenceNotAccepted):
+        dre.read_settlements("RWA", columns=["mean_rwi"], geometry=True, root=str(root))
+    plain = dre.read_settlements("RWA", geometry=True, root=str(root))
+    assert "geometry" in plain.column_names and "mean_rwi" not in plain.column_names
+
+
+def test_null_population_counts_as_zero_and_bad_boxes_are_refused(tmp_path):
+    """A settlement with no population adds nothing; non-finite edges and non-ASCII codes fail."""
+    rows = [dict(ROWS[0], population=None), dict(ROWS[1])]
+    write_country(tmp_path, "RWA", rows)
+    grid = dre.aggregate_box(
+        "RWA", west=29.0, south=-3.0, east=31.0, north=-1.0, cell_deg=1.0, root=str(tmp_path)
+    )
+    assert float(grid["population"].sum()) == 3000.0
+    with pytest.raises(ValueError, match="finite"):
+        dre.read_settlements("RWA", west=float("nan"), south=0, east=1, north=1, root=str(tmp_path))
+    with pytest.raises(ValueError, match="alpha-3"):
+        dre.read_settlements("R\u00c4A", root=str(tmp_path))
+
+
+def test_aggregate_variables_carry_units(root):
+    """Each aggregate variable names its unit."""
+    grid = dre.aggregate_box(
+        "RWA", west=29.0, south=-3.0, east=31.0, north=-1.0, cell_deg=1.0, root=str(root)
+    )
+    assert grid["demand_kwh_day"].attrs["units"] == "kWh/day"
+    assert grid["grid_distance_km"].attrs["units"] == "km"
