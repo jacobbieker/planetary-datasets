@@ -49,15 +49,25 @@ def main() -> None:
     provider = getattr(importlib.import_module(module), name)()
     repo = provider.get_icechunk_repo()
     dim = provider.append_dim
-    times = read_time(zarr.open_group(repo.readonly_session("main").store, mode="r")[dim])
+    try:
+        array = zarr.open_group(repo.readonly_session("main").store, mode="r")[dim]
+    except (KeyError, zarr.errors.GroupNotFoundError):
+        logger.info(f"{provider.name}: store is empty, nothing to stamp")
+        return
+    rows = int(array.shape[0])
+    times = read_time(array) if rows else np.array([], "datetime64[ns]")
+    times = times[~np.isnat(times)]
+    if times.size == 0:
+        logger.info(f"{provider.name}: no stored times, nothing to stamp")
+        return
     ascending = bool((np.diff(times.astype("int64")) >= 0).all())
     logger.info(
-        f"{provider.name}: {times.size} rows, {times[0]} .. {times[-1]}, "
+        f"{provider.name}: {rows} rows, {times[0]} .. {times[-1]}, "
         f"ascending={ascending}, unique times={np.unique(times).size}"
     )
     if not ascending and not args.allow_unsorted:
         raise SystemExit("time is not ascending; refusing to stamp (use --allow-unsorted)")
-    marker = {"first": str(times.min()), "last": str(times.max()), "rows": int(times.size)}
+    marker = {"first": str(times.min()), "last": str(times.max()), "rows": rows}
     if args.dry_run:
         logger.info(f"would write {marker}")
         return
