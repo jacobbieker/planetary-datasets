@@ -70,7 +70,8 @@ DEFAULT_CHUNKS: dict[str, int] = {
 
 ATTRS = {
     "license": "CEMS-FLOODS datasets licence (open, attribution required; "
-    "https://ewds.climate.copernicus.eu/datasets/cems-glofas-forecast?tab=download#manage-licences)",
+    "https://ewds.climate.copernicus.eu/datasets/cems-glofas-forecast"
+    "?tab=download#manage-licences)",
     "attribution": "Contains modified Copernicus Emergency Management Service information "
     "(GloFAS, LISFLOOD); Harrigan, S. et al. (2023) GloFAS-ERA5 operational global river "
     "discharge reanalysis 1979-present, Earth Syst. Sci. Data 12, 2043-2060; "

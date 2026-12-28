@@ -2,12 +2,13 @@
 
 One UTC day per partition into ``bkr/ifs/era5_land/hourly.icechunk``; see
 :mod:`planetary_datasets.providers.era5_land`. Days newer than the dataset's latency are
-skipped by the provider, so the schedule may run ahead of availability.
+skipped by the provider. The asset is kept off the schedules: the history starts in 1950.
 """
 
 import dagster as dg
 import pandas as pd
 
+from dags.factory import SCHEDULE_TAG
 from planetary_datasets.providers.era5_land import LATENCY_DAYS, ERA5LandProvider
 
 era5_land_partitions = dg.DailyPartitionsDefinition(
@@ -22,7 +23,11 @@ era5_land_partitions = dg.DailyPartitionsDefinition(
     partitions_def=era5_land_partitions,
     compute_kind="python",
     metadata={"source": dg.MetadataValue.text("copernicus-cds")},
-    tags={"dagster/concurrency_key": "copernicus-cds", "dagster/max_runtime": str(60 * 60 * 6)},
+    tags={
+        SCHEDULE_TAG: "manual",
+        "dagster/concurrency_key": "copernicus-cds",
+        "dagster/max_runtime": str(60 * 60 * 6),
+    },
 )
 def era5_land_hourly(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
     """One day of ERA5-Land hydrology variables."""

@@ -136,7 +136,9 @@ def test_the_variables_token_ignores_ordering():
 
 
 def test_providers_write_to_separate_stores(local_config):
-    paths = {cls(config=local_config).store_path for cls in glofas.PROVIDERS.values()}
+    paths = {
+        cls(config=local_config).store_path for cls in glofas.PROVIDERS.values()
+    }
     assert len(paths) == len(glofas.PROVIDERS)
 
 
@@ -248,14 +250,15 @@ def test_extract_netcdfs_passes_plain_netcdf_through(tmp_path):
 
 def test_open_members_concatenates_files_with_a_scalar_step(tmp_path):
     """The reforecast asks one lead time per request, so step arrives as a scalar."""
-    paths = [str(make_scalar_step_nc(tmp_path / f"s{h}.nc", h)) for h in (24, 48, 72)]
+    paths = [
+        str(make_scalar_step_nc(tmp_path / f"s{h}.nc", h)) for h in (24, 48, 72)
+    ]
     ds = glofas.open_members(paths)
 
     assert ds.sizes["step"] == 3
-    assert (
-        pd.TimedeltaIndex(ds.step.values).tolist()
-        == pd.to_timedelta([24, 48, 72], unit="h").tolist()
-    )
+    assert pd.TimedeltaIndex(ds.step.values).tolist() == pd.to_timedelta(
+        [24, 48, 72], unit="h"
+    ).tolist()
     assert float(ds.dis24.sel(step=pd.Timedelta(48, "h")).max()) == 48.0
 
 
