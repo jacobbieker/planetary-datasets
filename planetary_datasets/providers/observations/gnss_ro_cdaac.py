@@ -315,6 +315,16 @@ class GnssRoCdaacMetopProvider(GnssRoCdaacProvider):
         have = [url_status(self.tarball_url(p, day)) == 200 for p in self.products]
         return all(have) or (any(have) and (today - day).days > STALE_DAYS)
 
+    def never_published(self, day: pd.Timestamp, today: pd.Timestamp | None = None) -> bool:
+        """Whether no Metop product exists for a day old enough that none is coming.
+
+        CDAAC has gaps (for example 2025-09-30); those days are passed over, not waited for.
+        """
+        today = today or pd.Timestamp.now().normalize()
+        if (today - day).days <= STALE_DAYS:
+            return False
+        return not any(url_status(self.tarball_url(p, day)) == 200 for p in self.products)
+
 
 def refresh_metop(end: pd.Timestamp, provider: GnssRoCdaacMetopProvider | None = None) -> list:
     """Append Metop days in order up to ``end``; stop at the first day not published yet.
@@ -327,6 +337,10 @@ def refresh_metop(end: pd.Timestamp, provider: GnssRoCdaacMetopProvider | None =
     last = _last_day(provider)
     day = START if last is None else last + pd.Timedelta(days=1)
     while day <= pd.Timestamp(end).normalize():
+        if provider.never_published(day):
+            logger.warning(f"{provider.name}: {day:%Y-%m-%d} has no Metop tarball; skipped")
+            day += pd.Timedelta(days=1)
+            continue
         if not provider.complete(day):
             logger.info(f"{provider.name}: {day:%Y-%m-%d} not complete yet; stopping")
             break

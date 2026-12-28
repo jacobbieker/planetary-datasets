@@ -178,3 +178,11 @@ def test_metop_refresh_appends_in_order_dedups_and_stops_at_a_gap(tmp_path, monk
 
     root = zarr.open_group(ledger.readonly_session("main").store, mode="r")
     assert set(root.attrs[mod.LEDGER_ATTR]) == {"2026-12-26", "2026-12-27"}
+
+
+def test_metop_gap_days_are_passed_over_when_old(monkeypatch):
+    provider = mod.GnssRoCdaacMetopProvider()
+    monkeypatch.setattr(mod, "url_status", lambda url: 404)
+    today = pd.Timestamp("2026-12-28")
+    assert provider.never_published(pd.Timestamp("2025-09-30"), today)
+    assert not provider.never_published(pd.Timestamp("2026-12-20"), today)
