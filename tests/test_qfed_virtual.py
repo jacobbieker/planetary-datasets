@@ -256,6 +256,7 @@ def test_a_rolling_day_is_identical_to_a_reference_day(provider, tmp_path, monke
     """Same variables, dtype, fill, attributes, encoding, chunks and coordinates; same values."""
     serve_locally(monkeypatch, tmp_path)
     provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.copy_rolling(tmp_path / "raw", TODAY)
     provider.run_rolling(tmp_path / "raw", today=TODAY)
     ds = stored(provider)
     assert ds.sizes["time"] == 6  # two archive, two filled gap days, two rolling
@@ -295,6 +296,7 @@ def test_rolling_days_are_bytes_with_raw_copies_and_a_dense_axis(provider, tmp_p
     serve_locally(monkeypatch, tmp_path)
     raw = tmp_path / "raw"
     provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.copy_rolling(raw, TODAY)
     assert provider.run_rolling(raw, today=TODAY) == 2
     assert provider.run_rolling(raw, today=TODAY) == 0  # idempotent
     rows = [json.loads(line) for line in (raw / "manifest.jsonl").read_text().splitlines()]
@@ -323,6 +325,7 @@ def test_attributes_survive_every_commit(provider, tmp_path, monkeypatch):
     """unpublished_ranges and the provider's attributes are still there after more commits."""
     serve_locally(monkeypatch, tmp_path)
     provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.copy_rolling(tmp_path / "raw", TODAY)
     provider.run_rolling(tmp_path / "raw", today=TODAY)
     before = json.loads(provider.group_attrs()[qfed.UNPUBLISHED_ATTR])
     day = dt.date(2026, 1, 5)
@@ -341,8 +344,10 @@ def test_attributes_survive_every_commit(provider, tmp_path, monkeypatch):
     assert attrs["title"] == qfed.QfedProvider.attrs["title"]
 
 
-def test_a_tampered_raw_file_is_refetched_before_it_is_written(provider, tmp_path, monkeypatch):
-    """A file that no longer matches the manifest is fetched again; if it cannot be, raise."""
+def test_a_tampered_raw_file_is_quarantined_then_deleted_after_a_good_refetch(
+    provider, tmp_path, monkeypatch
+):
+    """A mismatch renames the file, refetches, and drops the quarantined copy once verified."""
     serve_locally(monkeypatch, tmp_path)
     raw = tmp_path / "raw"
     provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
@@ -351,11 +356,160 @@ def test_a_tampered_raw_file_is_refetched_before_it_is_written(provider, tmp_pat
     victim.write_bytes(victim.read_bytes()[:-1] + b"X")  # same size, other bytes
     assert provider.run_rolling(raw, today=TODAY) == 2
     assert victim.read_bytes() == (tmp_path / victim.name).read_bytes()
-    victim = raw / "qfed2.emis_bc.061.20260104.nc4"
-    victim.write_bytes(b"junk")
-    (tmp_path / victim.name).unlink()
+    assert not list(raw.glob("*.corrupt-*"))
+    assert not (raw / "upstream_changed.jsonl").exists()
+
+
+def test_a_changed_upstream_file_keeps_the_quarantined_copy_and_is_logged(
+    provider, tmp_path, monkeypatch
+):
+    """If the refetched SHA differs from the manifest's, both are kept and the change is noted."""
+    serve_locally(monkeypatch, tmp_path)
+    raw = tmp_path / "raw"
+    provider.copy_rolling(raw, TODAY)
+    name = "qfed2.emis_bc.061.20260103.nc4"
+    write_file(tmp_path / name, dt.date(2026, 1, 3), 99.0)  # NCCS now serves a different file
+    (raw / name).write_bytes(b"corrupt")
+    provider.verified_paths(dt.date(2026, 1, 3), raw)
+    kept = list(raw.glob(f"{name}.corrupt-*"))
+    assert len(kept) == 1 and kept[0].read_bytes() == b"corrupt"
+    entry = json.loads((raw / "upstream_changed.jsonl").read_text().splitlines()[0])
+    assert entry["name"] == name and entry["old_sha256"] != entry["new_sha256"]
+
+
+def test_a_file_nccs_no_longer_has_raises_and_the_quarantined_copy_stays(
+    provider, tmp_path, monkeypatch
+):
+    """Nothing is lost when the refetch is impossible."""
+    serve_locally(monkeypatch, tmp_path)
+    provider._sleep = lambda seconds: None
+    raw = tmp_path / "raw"
+    provider.copy_rolling(raw, TODAY)
+    name = "qfed2.emis_bc.061.20260104.nc4"
+    (raw / name).write_bytes(b"junk")
+    (tmp_path / name).unlink()
     with pytest.raises(FileNotFoundError):
         provider.verified_paths(dt.date(2026, 1, 4), raw)
+    assert [p.read_bytes() for p in raw.glob(f"{name}.corrupt-*")] == [b"junk"]
+
+
+def test_a_missing_content_length_is_retried_then_raises(provider, tmp_path, monkeypatch):
+    """No Content-Length means the copy cannot be checked: retry, then a clear error."""
+    import requests
+
+    serve_locally(monkeypatch, tmp_path)
+    inner = requests.get
+
+    def no_length(url, **kw):
+        reply = inner(url, **kw)
+        reply.headers = {}
+        return reply
+
+    monkeypatch.setattr(requests, "get", no_length)
+    provider._sleep = lambda seconds: None
+    with pytest.raises(OSError, match="no Content-Length"):
+        provider.fetch_raw(dt.date(2026, 1, 3), tmp_path / "raw")
+
+
+def test_a_non_identity_scale_or_offset_is_refused(provider, tmp_path):
+    """Appends cannot rescale, so a file with a real scale_factor is refused."""
+    day = dt.date(2026, 1, 3)
+    paths = []
+    for i, species in enumerate(qfed.SPECIES):
+        path = tmp_path / f"qfed2.emis_{species}.061.{day:%Y%m%d}.nc4"
+        write_file(path, day, float(i))
+        paths.append(path)
+    with h5py.File(paths[0], "r+") as f:
+        f["biomass"].attrs["scale_factor"] = np.float32(2.0)
+    with pytest.raises(RuntimeError, match="scale_factor is not 1.0"):
+        provider.local_dataset(paths)
+
+
+def test_gap_days_must_follow_the_last_day(provider):
+    """commit_gap checks the day after the store's last itself."""
+    provider.run_days([pd.Timestamp("2025-12-30")])
+    with pytest.raises(ev.GranuleRefused, match="start the day after"):
+        provider.commit_gap([dt.date(2026, 1, 2)], "why")
+
+
+def test_a_gap_day_that_is_published_later_is_rewritten_in_a_new_commit(
+    provider, tmp_path, monkeypatch
+):
+    """The fill is replaced by the real day; ranges split and the revision is noted."""
+    serve_locally(monkeypatch, tmp_path)
+    raw = tmp_path / "raw"
+    provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.copy_rolling(raw, TODAY)
+    provider.run_rolling(raw, today=TODAY)
+    day = dt.date(2026, 1, 1)
+    source_files = []
+    for i, species in enumerate(qfed.SPECIES):
+        path = tmp_path / f"qfed2.emis_{species}.061.{day:%Y%m%d}.nc4"
+        write_file(path, day, float(i) + 0.5)
+        source_files.append(path)
+    provider._listings.clear()
+    provider._lister = listing(
+        {
+            qfed.ARCHIVE: [dt.date(2025, 12, 30), dt.date(2025, 12, 31)],
+            qfed.ROLLING: [day, *ROLLING_DAYS],
+        }
+    )
+    commits = len(list(provider.get_icechunk_repo().ancestry(branch="main")))
+    provider.run_rolling(raw, today=TODAY)
+    assert len(list(provider.get_icechunk_repo().ancestry(branch="main"))) == commits + 1
+    ds = stored(provider)
+    assert ds["available"].values.tolist() == [True, True, True, False, True, True]
+    assert float(ds["bc_biomass"].isel(time=2).values.ravel()[1]) == qfed.SPECIES.index("bc") + 0.5
+    assert list(json.loads(ds.attrs[qfed.UNPUBLISHED_ATTR])) == ["2026-01-02..2026-01-02"]
+    assert "2026-01-01" in json.loads(ds.attrs[qfed.REVISIONS_ATTR])[0]
+
+
+def test_a_gap_day_now_in_the_archive_raises(provider, tmp_path, monkeypatch):
+    """Archive references cannot be rewritten here: raise loudly, never skip."""
+    serve_locally(monkeypatch, tmp_path)
+    raw = tmp_path / "raw"
+    provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.copy_rolling(raw, TODAY)
+    provider.run_rolling(raw, today=TODAY)
+    provider._listings[(qfed.ARCHIVE, 2026, 1)] = {dt.date(2026, 1, 1): set(qfed.SPECIES)}
+    with pytest.raises(RuntimeError, match="now published in the archive"):
+        provider.run_rolling(raw, today=TODAY)
+
+
+def test_gaps_are_not_filled_when_the_raw_manifest_was_missing(provider, tmp_path, monkeypatch):
+    """Without the raw history the store is never filled up to the first retained day."""
+    serve_locally(monkeypatch, tmp_path)
+    provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    with pytest.raises(RuntimeError, match="raw manifest was missing"):
+        provider.run_rolling(tmp_path / "raw", today=TODAY)
+    assert provider.last_day() == dt.date(2025, 12, 31)
+
+
+def test_a_partial_day_escalates_after_three_days_and_when_it_rolls_off(
+    local_config, source, tmp_path, monkeypatch
+):
+    """Waiting is logged twice, then raises naming the day; a rolled-off partial day raises."""
+    serve_locally(monkeypatch, tmp_path)
+    source["make"](dt.date(2025, 12, 31), dt.date(2026, 1, 1), dt.date(2026, 1, 2))
+    partial = {dt.date(2026, 1, 1): qfed.SPECIES[:5]}
+    rolling = [dt.date(2026, 1, 1), dt.date(2026, 1, 2)]
+    lister = listing({qfed.ARCHIVE: [dt.date(2025, 12, 31)], qfed.ROLLING: rolling}, partial)
+    p = qfed.QfedProvider(config=local_config, opener=source["opener"], lister=lister)
+    p.run_days([pd.Timestamp("2025-12-31")])
+    raw = tmp_path / "raw"
+    for offset in range(2):
+        p._listings.clear()
+        assert p.run_rolling(raw, today=TODAY + dt.timedelta(days=offset)) == 0
+    p._listings.clear()
+    with pytest.raises(RuntimeError, match="2026-01-01 has been incomplete on 3"):
+        p.run_rolling(raw, today=TODAY + dt.timedelta(days=2))
+    # the partial day rolls off: the listing now starts later
+    p._listings.clear()
+    p._lister = listing(
+        {qfed.ARCHIVE: [dt.date(2025, 12, 31)], qfed.ROLLING: [dt.date(2026, 1, 2)]}
+    )
+    with pytest.raises(RuntimeError, match="rolled off"):
+        p.run_rolling(raw, today=TODAY)
 
 
 def test_a_partial_rolling_day_stops_the_run(local_config, source, tmp_path, monkeypatch):

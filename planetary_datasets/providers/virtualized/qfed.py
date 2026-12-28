@@ -97,6 +97,9 @@ CONNECTIONS = 12
 LOOKAHEAD = 2
 RETRIES = 4
 UNPUBLISHED_ATTR = "unpublished_ranges"
+REVISIONS_ATTR = "revisions"
+#: Different days a partial rolling day may be seen before the run raises.
+WAIT_DAYS = 3
 TIME_ENCODING = {
     "units": "seconds since 1970-01-01",
     "calendar": "proleptic_gregorian",
@@ -389,12 +392,14 @@ class QfedProvider(EarthdataVirtualProvider):
                 found.setdefault(day, set()).add(match["species"])
         return found
 
-    def fetch_raw(self, day: dt.date, raw_dir: pathlib.Path) -> list[pathlib.Path]:
+    def fetch_raw(
+        self, day: dt.date, raw_dir: pathlib.Path, force: Sequence[str] = ()
+    ) -> list[pathlib.Path]:
         """Copy the day's 17 rolling-directory files unchanged into ``raw_dir``.
 
-        Files already there with the manifest's size are kept. Every copy is recorded in
-        ``raw_dir/manifest.jsonl`` (name, bytes, SHA-256, source URL). At most ``CONNECTIONS``
-        transfers run at once, each retried with jittered backoff (``Retry-After`` honoured).
+        Files already there with the manifest's size are kept, except those named in ``force``.
+        Every copy is recorded in ``raw_dir/manifest.jsonl`` (name, bytes, SHA-256, source URL).
+        At most ``CONNECTIONS`` transfers run at once, each retried with jittered backoff (``Retry-After`` honoured).
         """
         import requests
 
@@ -406,7 +411,8 @@ class QfedProvider(EarthdataVirtualProvider):
             url = file_url(species, day, ROLLING)
             dest = raw_dir / url.rsplit("/", 1)[1]
             if (
-                dest.exists()
+                dest.name not in force
+                and dest.exists()
                 and dest.name in known
                 and dest.stat().st_size == known[dest.name]["bytes"]
             ):
@@ -418,6 +424,8 @@ class QfedProvider(EarthdataVirtualProvider):
                         if getattr(reply, "status_code", 200) in (429, 503) and attempt < RETRIES:
                             raise OSError(f"HTTP {reply.status_code}")
                         reply.raise_for_status()
+                        if "Content-Length" not in reply.headers:
+                            raise OSError(f"{url}: no Content-Length, cannot check the copy")
                         expected = int(reply.headers["Content-Length"])
                         digest, size = hashlib.sha256(), 0
                         part = dest.with_suffix(".part")
@@ -448,16 +456,21 @@ class QfedProvider(EarthdataVirtualProvider):
     def verified_paths(self, day: dt.date, raw_dir: pathlib.Path) -> list[pathlib.Path]:
         """The day's 17 raw files, each re-checked against the manifest's size and SHA-256.
 
-        A file that does not match is deleted and fetched again while NCCS still has it.
+        A file that does not match is renamed ``<name>.corrupt-<time>`` (never deleted first),
+        and fetched again. The quarantined copy is deleted only once the fresh one verifies and
+        has the same SHA-256 as the old manifest row. If the new SHA-256 differs the source
+        changed upstream: both are logged, the quarantined file is kept, and an entry is added
+        to ``upstream_changed.jsonl``. If NCCS no longer has the file the error propagates and
+        the quarantined copy stays.
 
         Raises:
             RuntimeError: A file is missing or still does not match after the refetch.
         """
+        names = [file_url(s, day, ROLLING).rsplit("/", 1)[1] for s in SPECIES]
 
         def check() -> list[str]:
             rows, bad = self.manifest_rows(raw_dir), []
-            for species in SPECIES:
-                name = file_url(species, day, ROLLING).rsplit("/", 1)[1]
+            for name in names:
                 path, row = raw_dir / name, rows.get(name)
                 ok = row is not None and path.exists() and path.stat().st_size == row["bytes"]
                 if ok:
@@ -473,13 +486,32 @@ class QfedProvider(EarthdataVirtualProvider):
         bad = check()
         if bad:
             logger.warning(f"qfed {day}: {len(bad)} raw file(s) fail the manifest; fetching again")
+            old_rows = self.manifest_rows(raw_dir)
+            stamp = f"{pd.Timestamp.now('UTC'):%Y%m%dT%H%M%S}"
+            quarantined = {}
             for name in bad:
-                (raw_dir / name).unlink(missing_ok=True)
-            self.fetch_raw(day, raw_dir)
+                path = raw_dir / name
+                if path.exists():
+                    quarantined[name] = path.rename(path.with_name(f"{name}.corrupt-{stamp}"))
+            self.fetch_raw(day, raw_dir, force=bad)  # an error leaves the quarantined copies
             bad = check()
             if bad:
                 raise RuntimeError(f"{day}: raw files do not match the manifest: {bad}")
-        return [raw_dir / file_url(s, day, ROLLING).rsplit("/", 1)[1] for s in SPECIES]
+            new_rows = self.manifest_rows(raw_dir)
+            for name, held in quarantined.items():
+                old, new = old_rows.get(name), new_rows[name]
+                if old is not None and old["sha256"] != new["sha256"]:
+                    logger.warning(
+                        f"qfed {name}: upstream changed (manifest {old['sha256']}, now "
+                        f"{new['sha256']}); keeping {held.name}"
+                    )
+                    with open(raw_dir / "upstream_changed.jsonl", "a") as out:
+                        entry = {"name": name, "old_sha256": old["sha256"]}
+                        entry |= {"new_sha256": new["sha256"], "kept": held.name, "noted": stamp}
+                        out.write(json.dumps(entry) + "\n")
+                else:
+                    held.unlink()
+        return [raw_dir / name for name in names]
 
     # ---------------------------------------------------------------- bytes
 
@@ -553,6 +585,11 @@ class QfedProvider(EarthdataVirtualProvider):
         """
         import dask.array as da
 
+        last = self.last_day()
+        if last is None or days[0] != last + dt.timedelta(days=1):
+            raise GranuleRefused(f"{days[0]}", f"gap days must start the day after {last}")
+        if any(b - a != dt.timedelta(days=1) for a, b in zip(days, days[1:])):
+            raise GranuleRefused(f"{days[0]}", "gap days must be consecutive")
         template = xr.open_zarr(
             self.get_icechunk_repo().readonly_session("main").store,
             consolidated=False,
@@ -642,6 +679,7 @@ class QfedProvider(EarthdataVirtualProvider):
                 file fails the manifest, or the archive holds a day the store lacks.
         """
         today = today or pd.Timestamp.now("UTC").date()
+        had_manifest = (raw_dir / "manifest.jsonl").exists()
         self.copy_rolling(raw_dir, today)
         last = self.last_day()
         archive_last = self.archive_last_day()
@@ -651,6 +689,7 @@ class QfedProvider(EarthdataVirtualProvider):
                 "days are copied but not committed"
             )
             return 0
+        self.revise_gaps(raw_dir, today)
         listed, first_listed = self.rolling_days(today)
         raw = self.raw_days(raw_dir)
         complete = {d for d in set(listed) | set(raw) if (raw.get(d, set()) >= set(SPECIES))}
@@ -667,11 +706,22 @@ class QfedProvider(EarthdataVirtualProvider):
                 paths = self.verified_paths(day, raw_dir)
                 written += self.commit_local(self.local_dataset(paths), day)
             elif day in partial:
-                logger.warning(
-                    f"qfed {day}: not all files yet; waiting, nothing after it is written"
-                )
+                self._wait_for(day, raw_dir, today, first_listed)
                 return written
             elif day < first_retained:
+                waiting = raw_dir / "waiting.json"
+                if waiting.exists() and f"{day}" in json.loads(waiting.read_text()):
+                    raise RuntimeError(
+                        f"{day} was only partly published when last seen and has rolled off the "
+                        f"rolling directory (first retained day {first_retained}): its missing "
+                        "files are lost; not filling it as unpublished"
+                    )
+                if not had_manifest:
+                    raise RuntimeError(
+                        f"{day}: the raw manifest was missing before this run and the store is "
+                        f"behind the first retained day {first_retained}; not filling gaps "
+                        "without the raw history (copy first with --copy-only, check the raw dir)"
+                    )
                 gap.append(day)
             else:
                 raise RuntimeError(
@@ -680,6 +730,94 @@ class QfedProvider(EarthdataVirtualProvider):
                 )
             day += dt.timedelta(days=1)
         return written
+
+    def _wait_for(
+        self, day: dt.date, raw_dir: pathlib.Path, today: dt.date, first_listed: dt.date
+    ) -> None:
+        """Log that a partial ``day`` waits; raise once it has rolled off or waited 3 days.
+
+        Raises:
+            RuntimeError: The day is older than the rolling directory's first listed day (its
+                missing files are gone), or has been seen partial on 3 different days.
+        """
+        if day < first_listed:
+            raise RuntimeError(
+                f"{day} is only partly copied and has rolled off the rolling directory "
+                f"(first listed day {first_listed}): its missing files are lost; the store "
+                "stops here until someone decides"
+            )
+        path = raw_dir / "waiting.json"
+        state = json.loads(path.read_text()) if path.exists() else {}
+        seen = set(state.get(f"{day}", [])) | {f"{today}"}
+        path.write_text(json.dumps({**state, f"{day}": sorted(seen)}))
+        if len(seen) >= WAIT_DAYS:
+            raise RuntimeError(
+                f"{day} has been incomplete on {len(seen)} different days "
+                f"({', '.join(sorted(seen))}); nothing after it can be written until it is "
+                "complete or someone decides"
+            )
+        logger.warning(f"qfed {day}: not all files yet; waiting, nothing after it is written")
+
+    def revise_gaps(self, raw_dir: pathlib.Path, today: dt.date) -> int:
+        """Rewrite gap days that have since been published, in a new commit each time.
+
+        Days with ``available`` False are compared with the archive and rolling listings.
+        A day now in the rolling directory is rewritten from its verified raw copy
+        (``available`` True, the range removed from ``unpublished_ranges`` and a note added
+        to ``revisions``). A day now in the archive cannot be rewritten as references here,
+        so it raises.
+
+        Returns:
+            Days rewritten.
+
+        Raises:
+            RuntimeError: A gap day is now in the archive.
+        """
+        store = self.get_icechunk_repo().readonly_session("main").store
+        flags = xr.open_zarr(store, consolidated=False)["available"].load()
+        gaps = [pd.Timestamp(t).date() for t, ok in zip(flags.time.values, flags.values) if not ok]
+        rewritten = 0
+        for day in gaps:
+            if self.species_on(day, ARCHIVE, missing_ok=True):
+                raise RuntimeError(
+                    f"gap day {day} is now published in the archive; its references must be "
+                    "written as a revision (not supported here)"
+                )
+            if self.species_on(day, ROLLING, missing_ok=True) >= set(SPECIES):
+                self.fetch_raw(day, raw_dir)
+                ds = self.local_dataset(self.verified_paths(day, raw_dir))
+                self._rewrite_day(ds, day, today)
+                rewritten += 1
+        return rewritten
+
+    def _rewrite_day(self, ds: xr.Dataset, day: dt.date, today: dt.date) -> None:
+        """Replace one filled day by real data in a new commit, updating the attributes."""
+        import zarr
+
+        index = int(
+            np.flatnonzero(self.stored_times() == np.datetime64(f"{day}T12:00:00", "ns"))[0]
+        )
+        known = json.loads(self.group_attrs().get(UNPUBLISHED_ATTR, "{}"))
+        revised = {}
+        for label, why in known.items():
+            first, last = (dt.date.fromisoformat(x) for x in label.split(".."))
+            if first <= day <= last:
+                if first < day:
+                    revised[f"{first}..{day - dt.timedelta(days=1)}"] = why
+                if day < last:
+                    revised[f"{day + dt.timedelta(days=1)}..{last}"] = why
+            else:
+                revised[label] = why
+        notes = json.loads(self.group_attrs().get(REVISIONS_ATTR, "[]"))
+        notes.append(f"{day}: published after it was filled; rewritten as available on {today}")
+        session = self.get_icechunk_repo().writable_session("main")
+        ds.drop_vars(["lat", "lon"]).to_zarr(
+            session.store, region={"time": slice(index, index + 1)}, mode="r+", consolidated=False
+        )
+        root = zarr.open_group(session.store, mode="r+")
+        root.attrs[UNPUBLISHED_ATTR] = json.dumps(revised, sort_keys=True)
+        root.attrs[REVISIONS_ATTR] = json.dumps(notes)
+        session.commit(f"{self.name} {day} rewritten as available (published after the fill)")
 
     def _commit_gap_run(self, days: list[dt.date], today: dt.date, first_retained: dt.date) -> None:
         """Write a run of unpublished days, after checking neither source holds them."""
@@ -706,11 +844,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--end")
     parser.add_argument("--rolling", action="store_true", help="copy rolling days, then commit")
     parser.add_argument("--raw-dir", type=pathlib.Path, help="where rolling files are copied")
+    parser.add_argument("--copy-only", action="store_true", help="with --rolling: copy, no commit")
     args = parser.parse_args(argv)
     provider = QfedProvider()
     if args.rolling:
         if args.raw_dir is None:
             parser.error("--rolling needs --raw-dir")
+        if args.copy_only:
+            logger.info(f"qfed rolling: {len(provider.copy_rolling(args.raw_dir))} day(s) copied")
+            return
         logger.info(f"qfed rolling: {provider.run_rolling(args.raw_dir)} day(s) written")
         return
     if not (args.start and args.end):
