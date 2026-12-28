@@ -12,9 +12,9 @@ acquired 1 December 2019 to 30 November 2020, on 1 degree by 1 degree tiles of 1
 Tiles are named by their upper-left corner (``N49E002`` covers 48 to 49 N and 2 to 3 E) and files
 ``<TILE>_<season>_<pol>_<metric>.tif`` with seasons winter, spring, summer and fall (Northern
 Hemisphere names). Tiles over open ocean do not exist. The decay model is
-gamma(t) = (1 - rho_inf) exp(-t / tau) + rho_inf with t the repeat interval in days, so tau is in days; rho, tau and rmse exist for the
-co-polarisations (vv, hh) only. Digital numbers are converted with the
-publication's Table 3; zero is nodata everywhere:
+gamma(t) = (1 - rho_inf) exp(-t / tau) + rho_inf with t the repeat interval in days, so tau is in
+days; rho, tau and rmse exist for the co-polarisations (vv, hh) only. Digital numbers are
+converted with the publication's Table 3; zero is nodata everywhere:
 
 =========  ======  =============================================================
 metric     dtype   physical value
