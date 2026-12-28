@@ -24,6 +24,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.common import naming
+from planetary_datasets.common.densify import axis_problems as _axis_problems
 from planetary_datasets.common.store import ALIGNMENT_COORDS, axis_is_sorted
 from planetary_datasets.common.store import (
     bitround_dataset as _bitround_dataset,
@@ -158,6 +159,14 @@ class BaseProvider(ABC):
         ``.sel`` over a *slice* of the store is unreliable.
         """
         return axis_is_sorted(self.get_icechunk_repo(), append_dim=self.append_dim)
+
+    def axis_problems(self) -> List[str]:
+        """What is wrong with the store's append axis; empty when it is sound.
+
+        Run after every backfill: the axis must ascend without duplicates and every array
+        must span all of it (see :func:`planetary_datasets.common.densify.axis_problems`).
+        """
+        return _axis_problems(self.get_icechunk_repo(), append_dim=self.append_dim)
 
     def sort_axis(self) -> bool:
         """Put the store's append axis back in order. Returns True if it changed.
