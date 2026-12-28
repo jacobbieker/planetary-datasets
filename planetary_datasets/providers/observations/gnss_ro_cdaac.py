@@ -19,6 +19,9 @@ Rows are written in the column layout of :class:`GnssRoProvider`, so they append
 store. Columns the CDAAC file does not carry (geopotential, optimized bending angle) are NaN,
 as they already are for the AWS COSMIC-2 rows. ``setting`` comes from the file's ``irs`` flag
 (1 setting, -1 rising; checked against 4,575 AWS profiles of 2025-05-02, no mismatch).
+Times are whole seconds (the file's second is floored), the precision of the AWS rows and of
+the store's seconds-since-1970 time array; a fractional time would be re-encoded as
+nanoseconds into that array.
 As in the AWS layout the bending-angle arrays are stored in the file's top-down order against
 the bottom-up altitude, so the pair at one ``level_index`` is not at the same height;
 ``impact_parameter - radius_of_curvature - geoid_undulation`` is the bending angle's height.
@@ -139,7 +142,7 @@ def read_cdaac_profile(raw: bytes, spacing_m: float, tag: str, mission: str) -> 
             day=int(nc.getncattr("day")),
             hour=int(nc.getncattr("hour")),
             minute=int(nc.getncattr("minute")),
-        ) + pd.Timedelta(float(nc.getncattr("second")), unit="s")
+        ) + pd.Timedelta(np.floor(float(nc.getncattr("second"))), unit="s")
         meta = {
             "mission": mission,
             "receiver": receiver,

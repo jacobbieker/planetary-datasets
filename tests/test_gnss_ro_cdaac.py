@@ -64,7 +64,7 @@ def test_receiver_names():
 def test_profile_columns_follow_aws_layout():
     out = mod.read_cdaac_profile(_atm_prf("C2E1.2026.361.03.07.G05", irs=-1), 0, "nrt", "cosmic2")
     cols, meta = out["columns"], out["meta"]
-    assert out["time"] == pd.Timestamp("2026-12-27 03:07:20.5")
+    assert out["time"] == pd.Timestamp("2026-12-27 03:07:20")
     # post-Abel columns run bottom-up, bending angle top-down against them
     assert cols["altitude"][0] == pytest.approx(500.0) and cols["altitude"][-1] == pytest.approx(
         80000.0
@@ -107,4 +107,8 @@ def test_provider_appends_day_and_clips(tmp_path, monkeypatch):
     assert set(ds.mission.values) == {"cosmic2"}
     assert len(set(ds.profile_id.values)) == 2  # the 12-28 profile is clipped away
     assert (np.diff(ds.time.values.astype("int64")) >= 0).all()
+    assert provider.run_partition(pd.Timestamp("2026-12-28"))  # second append keeps the encoding
+    ds = read_store(provider)
+    assert ds.sizes["time"] == 180 and (np.diff(ds.time.values.astype("int64")) >= 0).all()
+    assert ds.time.values[-1] == np.datetime64("2026-12-28T00:01:20")
     assert provider.fetch(pd.Timestamp("2025-07-29")) == []
