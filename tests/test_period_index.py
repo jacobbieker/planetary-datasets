@@ -115,3 +115,13 @@ def test_empty_periods_are_recorded(repo):
     pi.record_empty(repo, "2026-12-01", end, now=pd.Timestamp("2026-12-20"))
     assert pi.read_ledger(repo)["2026-12-01"]["complete"] is True
     assert pi.append_period(repo, _rows(["a"], [10]), "2026-12-01", end, "scene", "m") == 0
+
+
+def test_first_rows_after_empty_periods(repo):
+    pi.record_empty(repo, "2026-11-30", pd.Timestamp("2026-12-01"), now=pd.Timestamp("2026-12-20"))
+    added = pi.append_period(
+        repo, _rows(["a", "b"], [10, 20]), "2026-12-01", pd.Timestamp("2026-12-02"), "scene", "m",
+        period_start=pd.Timestamp("2026-12-01"), now=pd.Timestamp("2026-12-20"),
+    )
+    assert added == 2
+    assert set(pi.read_ledger(repo)) == {"2026-11-30", "2026-12-01"}

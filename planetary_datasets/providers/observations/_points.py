@@ -334,7 +334,11 @@ def append_point_observations(
                 if variable.dims == (append_dim,):
                     encoding.setdefault(name, {})["chunks"] = (chunk_rows,)
         with quiet_timedelta_decoding():
-            to_icechunk(ds, session, encoding=encoding)
+            # A store holding only attributes (a ledger committed before any rows) has a
+            # root group already, which the default create-only mode would refuse.
+            to_icechunk(
+                ds, session, encoding=encoding, mode="a" if has_committed_data(repo) else "w-"
+            )
         write_time_markers(session, ds, append_dim)
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
