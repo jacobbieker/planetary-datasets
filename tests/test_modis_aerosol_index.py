@@ -1,0 +1,288 @@
+"""MODIS aerosol granule indexes: synthetic CMR entries and a tiny local HDF4 file."""
+
+from __future__ import annotations
+
+import pathlib
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+import zarr
+from obstore.store import LocalStore
+
+from planetary_datasets.common import earthdata
+from planetary_datasets.providers.polar import modis_aerosol_index as m
+
+DATA = pathlib.Path(__file__).parent / "data" / "hdf4"
+HOST = "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads"
+NOW = pd.Timestamp("2024-07-01")
+
+
+def entry(stamp: str, tile: str = "", polygons=None, name: str | None = None) -> dict:
+    """A CMR entry as the collection's granules look."""
+    t = pd.Timestamp(stamp)
+    stem = name or f"MOD04_L2.A{t:%Y}{t.dayofyear:03d}.{t:%H%M}.061.2024154011610"
+    if tile:
+        stem = f"MCD19A2.A{t:%Y}{t.dayofyear:03d}.{tile}.061.2024156080737"
+    end = pd.Timestamp(stamp) + pd.Timedelta(minutes=5)
+    return {
+        "producer_granule_id": stem if tile else f"{stem}.hdf",
+        "time_start": f"{stamp}:00.000Z",
+        "time_end": f"{end:%Y-%m-%dT%H:%M}:00.000Z",
+        "granule_size": "1.2",
+        "polygons": [["10 20 10 30 20 30 20 20 10 20"]] if polygons is None else polygons,
+        "links": [
+            {
+                "href": f"{HOST}/MOD04_L2/{stem}.hdf",
+                "rel": "http://esipfed.org/ns/fedsearch/1.1/data#",
+            },
+            {"href": f"s3://prod-lads/MOD04_L2/{stem}.hdf", "rel": "s3#"},
+        ],
+    }
+
+
+@pytest.fixture
+def fake_shapes(monkeypatch):
+    """Reading a shape returns a fixed one and counts the reads."""
+    calls = []
+
+    def read(href, collection, store=None):
+        calls.append(href)
+        return (203, 135, -1)
+
+    monkeypatch.setattr(m, "reference_shape", read)
+    return calls
+
+
+@pytest.fixture
+def cmr(monkeypatch):
+    """CMR as the second look sees it: no granules, zero hits, no pause."""
+    state = {"granules": [], "hits": 0}
+    monkeypatch.setattr(m, "RETRY_DELAY", 0.0)
+    monkeypatch.setattr(m, "granules", lambda *args, **kwargs: iter(state["granules"]))
+    monkeypatch.setattr(m, "_cmr_hits", lambda collection, day: state["hits"])
+    return state
+
+
+def test_index_rows_carry_name_box_link_and_unread_shapes():
+    """One row per granule, ascending, footprint box, link, shapes -1 until read."""
+    ds = m.index_day(
+        "2024-06-01", "mod04", entries=[entry("2024-06-01T00:05"), entry("2024-06-01T00:00")]
+    )
+    assert list(ds.granule.values) == [
+        "MOD04_L2.A2024153.0000.061.2024154011610",
+        "MOD04_L2.A2024153.0005.061.2024154011610",
+    ]
+    assert ds.time.values[0] < ds.time.values[1]
+    assert float(ds.west[0]) == 20.0 and float(ds.north[0]) == 20.0
+    assert ds.href.values[0].startswith(HOST) and ds.href.values[0].endswith(".hdf")
+    assert (ds.shape0.values == -1).all()
+    assert ds.attrs["doi"] == "10.5067/MODIS/MOD04_L2.061"
+    assert "6.1" in ds.attrs["collection_version"]
+
+
+def test_cmr_query_uses_the_published_version_strings(monkeypatch):
+    """CMR knows MOD04/MYD04 as version 6.1 and MCD19A2 as 061 (other spellings find nothing)."""
+    seen = []
+
+    class Reply:
+        headers: dict = {}
+
+        def json(self):
+            return {"feed": {"entry": []}}
+
+    def fake(http, params, headers, **kwargs):
+        seen.append((params["short_name"], params["version"]))
+        return Reply()
+
+    monkeypatch.setattr(earthdata, "_get_with_retries", fake)
+    for collection in ("mod04", "myd04", "mcd19a2"):
+        with pytest.raises(m.NoGranules):
+            m.index_day("2024-06-01", collection)
+    assert seen == [("MOD04_L2", "6.1"), ("MYD04_L2", "6.1"), ("MCD19A2", "061")]
+
+
+def test_tiles_share_a_start_and_are_keyed_by_time_and_granule(local_config, fake_shapes):
+    """MCD19A2 tiles of one day have equal times; append, rerun and ordering all hold."""
+    repo = local_config.icechunk_repo("test/mcd_index.icechunk")
+    rows = [entry("2024-06-01T00:00", "h31v13"), entry("2024-06-01T00:00", "h01v11")]
+    ds = m.index_day("2024-06-01", "mcd19a2", entries=rows)
+    assert sorted(zip(ds.tile_h.values, ds.tile_v.values)) == [(1, 11), (31, 13)]
+    assert "(time, granule)" in ds.attrs["time_axis"] and "non-decreasing" in ds.attrs["time_axis"]
+    assert m.append_day(repo, "2024-06-01", "mcd19a2", entries=rows, now=NOW) == 2
+    assert m.append_day(repo, "2024-06-01", "mcd19a2", entries=rows, now=NOW) == 0
+    nxt = [entry("2024-06-02T00:00", "h01v11"), entry("2024-06-02T00:00", "h31v13")]
+    assert m.append_day(repo, "2024-06-02", "mcd19a2", entries=nxt, now=NOW) == 2
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    times = stored.time.values
+    assert len(times) == 4 and bool((np.diff(times) >= np.timedelta64(0, "ns")).all())
+    assert list(stored.granule.values[:2]) == sorted(stored.granule.values[:2])
+
+
+def test_empty_day_is_recorded_once_both_looks_agree(local_config, fake_shapes, cmr):
+    """A day with no granules is written to the ledger once and not asked about again."""
+    repo = local_config.icechunk_repo("test/modis_empty.icechunk")
+    assert m.append_day(repo, "2024-06-01", "mod04", entries=[], now=NOW) == 0
+    assert m.read_ledger(repo)["2024-06-01"] == {"rows": 0, "complete": True, "late": 0}
+
+
+def test_a_transient_empty_reply_is_not_recorded(local_config, fake_shapes, cmr):
+    """If the second look lists granules, or the hits count is above zero, nothing is recorded."""
+    repo = local_config.icechunk_repo("test/modis_transient.icechunk")
+    cmr["granules"] = [entry("2024-06-01T00:00")]
+    with pytest.raises(RuntimeError, match="not recording the day as empty"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=[], now=NOW)
+    cmr["granules"], cmr["hits"] = [], 12
+    with pytest.raises(RuntimeError, match="not recording the day as empty"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=[], now=NOW)
+    assert m.read_ledger(repo) == {}
+
+
+def test_other_errors_are_not_taken_for_an_empty_day(local_config, monkeypatch):
+    """A parser failure (such as unsupported compression) propagates; nothing is recorded."""
+
+    def boom(href, collection, store=None):
+        raise ValueError("Cannot virtualize 'x': szip compression is not supported")
+
+    monkeypatch.setattr(m, "reference_shape", boom)
+    repo = local_config.icechunk_repo("test/modis_boom.icechunk")
+    with pytest.raises(ValueError, match="szip"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00")], now=NOW)
+    assert m.read_ledger(repo) == {}
+
+
+def test_a_day_that_has_not_settled_is_not_written(local_config, fake_shapes):
+    """Days are indexed once the source has listed everything, so no row is ever late."""
+    repo = local_config.icechunk_repo("test/modis_early.icechunk")
+    rows = [entry("2024-06-01T00:00")]
+    assert (
+        m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=pd.Timestamp("2024-06-02")) == 0
+    )
+    assert fake_shapes == [] and m.read_ledger(repo) == {}
+
+
+def test_shapes_are_read_only_for_new_granules(local_config, fake_shapes):
+    """A resume does not read headers of granules already stored; a complete day reads nothing."""
+    repo = local_config.icechunk_repo("test/modis_resume.icechunk")
+    first = [entry("2024-06-01T00:00")]
+    assert m.append_day(repo, "2024-06-01", "mod04", entries=first, now=NOW) == 1
+    assert len(fake_shapes) == 1
+    assert m.append_day(repo, "2024-06-01", "mod04", entries=first, now=NOW) == 0
+    assert len(fake_shapes) == 1
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert int(stored.shape0[0]) == 203 and int(stored.shape1[0]) == 135
+
+
+def test_late_granules_are_refused_before_anything_is_written(local_config, fake_shapes):
+    """A granule older than the store's last row stops the day: no write, no ledger entry."""
+    repo = local_config.icechunk_repo("test/modis_late.icechunk")
+    late = [entry("2024-06-01T12:00"), entry("2024-06-01T06:00")]
+    m.append_day(repo, "2024-06-01", "mod04", entries=late[:1], now=NOW)
+    assert m.verify_day(repo, "2024-06-01", "mod04", late, now=NOW) == [
+        "MOD04_L2.A2024153.0600.061.2024154011610"
+    ]
+    # a lost ledger (crash between the data and ledger commits) makes the day look unfinished
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs["periods"] = {}
+    session.commit("simulate a lost ledger")
+    with pytest.raises(RuntimeError, match="cannot be appended in order"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=late, now=NOW)
+    assert m.read_ledger(repo) == {}
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert stored.sizes["time"] == 1
+
+
+def test_an_older_day_after_a_newer_one_is_refused(local_config, fake_shapes):
+    """Days go in oldest first; an older day cannot join once a later one is indexed."""
+    repo = local_config.icechunk_repo("test/modis_order.icechunk")
+    m.append_day(repo, "2024-06-02", "mod04", entries=[entry("2024-06-02T00:00")], now=NOW)
+    with pytest.raises(RuntimeError, match="oldest first"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00")], now=NOW)
+
+
+def test_duplicate_cmr_entries_become_one_row(local_config, fake_shapes):
+    """The same granule listed twice is stored once."""
+    ds = m.index_day(
+        "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00"), entry("2024-06-01T00:00")]
+    )
+    assert ds.sizes["time"] == 1
+
+
+def test_verify_refuses_an_unsettled_day(local_config):
+    """A missing granule on a day that has not settled may just not be listed yet."""
+    repo = local_config.icechunk_repo("test/modis_verify.icechunk")
+    with pytest.raises(ValueError, match="has not settled"):
+        m.verify_day(repo, "2024-06-01", "mod04", [], now=pd.Timestamp("2024-06-02"))
+
+
+def test_long_names_are_refused_not_truncated():
+    """Fixed-width columns never cut a name or link."""
+    long = "MOD04_L2." + "x" * 90
+    with pytest.raises(ValueError, match="longer than"):
+        m.index_day("2024-06-01", "mod04", entries=[entry("2024-06-01T00:00", name=long)])
+
+
+@pytest.mark.parametrize(
+    "polygons,expected",
+    [
+        ([["10 20 10 30 20 30 20 20 10 20"]], (20.0, 10.0, 30.0, 20.0)),
+        # across the antimeridian: western longitudes gain 360
+        ([["0 170 0 -170 10 -170 10 170 0 170"]], (170.0, 0.0, 190.0, 10.0)),
+        # a ring around the north pole, 181-350 degrees wide in longitude
+        (
+            [["70 0 70 90 70 180 70 -90 70 0"]],
+            (-180.0, 70.0, 180.0, 90.0),
+        ),
+        # a ring around the south pole: counter-clockwise from outside, longitude decreasing
+        ([["-70 0 -70 -100 -70 160 -70 60 -70 0"]], (-180.0, -90.0, 180.0, -70.0)),
+        # the same ring order near the equator decides the pole by its turn, not its latitude
+        ([["10 0 10 -100 10 160 10 60 10 0"]], (-180.0, -90.0, 180.0, 10.0)),
+        # opposite rings keep both poles
+        (
+            [["70 0 70 90 70 180 70 -90 70 0"], ["-70 0 -70 -100 -70 160 -70 60 -70 0"]],
+            (-180.0, -90.0, 180.0, 90.0),
+        ),
+        # several rings: the union, in one frame
+        (
+            [["0 170 0 -170 10 -170 10 170 0 170"], ["20 -175 20 -165 30 -165 30 -175 20 -175"]],
+            (170.0, 0.0, 195.0, 30.0),
+        ),
+    ],
+)
+def test_footprint_box(polygons, expected):
+    """Antimeridian, polar and multi-ring footprints get boxes that cover them."""
+    assert m.footprint_box(polygons) == pytest.approx(expected)
+
+
+def test_no_polygon_keeps_nan():
+    """A granule without a footprint has NaN, not a made-up box."""
+    assert np.isnan(m.footprint_box(None)).all() and np.isnan(m.footprint_box([])).all()
+
+
+def test_open_granule_returns_arrays_and_attrs_as_published():
+    """Every array and attribute equals the manifest's; nothing decoded; link kept aside."""
+    href = "https://example.test/hdf4/tiny.hdf"
+    store = LocalStore(str(DATA.parent))
+    ds = m.open_granule(href, store=store)
+    _, group = m._manifest_group(href, store)
+    assert set(ds.data_vars) == set(group.array_keys())
+    for name, array in group.arrays():
+        np.testing.assert_array_equal(ds[name].values, array[...])
+        assert ds[name].attrs == dict(array.attrs)
+    assert ds.encoding["source"] == href and "source" not in ds.attrs
+    np.testing.assert_array_equal(
+        ds["Longitude"].values, np.arange(48, dtype="float32").reshape(6, 8) * 0.25 + 100
+    )
+
+
+def test_reference_shape_reads_the_first_axes():
+    """Shapes come from the file; unused axes are -1."""
+    href = "https://example.test/hdf4/tiny.hdf"
+    assert m.reference_shape(href, "mod04", LocalStore(str(DATA.parent))) == (6, 8, -1)
+
+
+def test_zarr_group_api_is_public():
+    """The reader uses zarr's own opening of the manifest store (no private attributes)."""
+    _, group = m._manifest_group("https://example.test/hdf4/tiny.hdf", LocalStore(str(DATA.parent)))
+    assert isinstance(group, zarr.Group)
