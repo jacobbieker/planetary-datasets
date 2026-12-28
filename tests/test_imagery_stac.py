@@ -173,3 +173,42 @@ def test_a_final_day_that_ends_mid_day_loses_and_repeats_nothing():
     listing = _stac.confirmed_items(Service(items), "c", start, end)
     assert sorted(i.id for i in listing.items) == ["in", "seam"]
     assert listing.pass_counts == [2, 2]
+
+
+def test_a_dropped_listing_restarts_whole_and_a_persistent_failure_raises(monkeypatch):
+    from pystac_client.exceptions import APIError
+
+    monkeypatch.setattr(_stac.time, "sleep", lambda seconds: None)
+    items = [item("a", at(5)), item("b", at(6))]
+
+    class Flaky(Service):
+        def __init__(self, *args, fail=1, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.fail = fail
+
+        def search(self, collections, datetime, limit):
+            found = super().search(collections, datetime, limit)
+            real = found.items
+
+            def broken():
+                if self.fail:
+                    self.fail -= 1
+                    yield from list(real())[:1]
+                    raise APIError("Connection broken: IncompleteRead")
+                yield from real()
+
+            found.items = broken
+            return found
+
+    listing = _stac.confirmed_items(Flaky(items), "c", *MONTH)
+    assert sorted(i.id for i in listing.items) == ["a", "b"] and listing.pass_counts == [2, 2]
+    with pytest.raises(RuntimeError, match="failed 4 times") as caught:
+        _stac.confirmed_items(Flaky(items, fail=99), "c", *MONTH)
+    assert isinstance(caught.value.__cause__, APIError)
+
+    class Buggy(Service):
+        def search(self, collections, datetime, limit):
+            raise KeyError("a bug")
+
+    with pytest.raises(KeyError):
+        _stac.confirmed_items(Buggy([]), "c", *MONTH)

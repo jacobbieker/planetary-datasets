@@ -9,6 +9,7 @@ union of one fully paged query per UTC day. The two must agree exactly.
 
 from __future__ import annotations
 
+import time
 import warnings
 from dataclasses import dataclass
 
@@ -58,16 +59,38 @@ def collection_ids(collection: str) -> list[str]:
     return [collection]
 
 
+RETRY_ATTEMPTS = 4
+
+
 def _page(client, collection: str, start, end, page: int):
-    """The items of ``[start, end)`` (fully paged) and the service's count if it gives one."""
-    found = client.search(
-        collections=collection_ids(collection), datetime=_interval(start, end), limit=page
-    )
-    items = [i for i in found.items() if start <= _utc(i) < end]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        matched = found.matched()
-    return items, matched
+    """The items of ``[start, end)`` (fully paged) and the service's count if it gives one.
+
+    A dropped connection or API error while paging restarts the whole listing (a partial one is
+    never used), up to ``RETRY_ATTEMPTS`` times; only API and network errors are retried and the
+    last one is raised from. Anything else (a bug, an item with no time) raises at once.
+    """
+    from pystac_client.exceptions import APIError
+    from requests import RequestException
+
+    last: Exception | None = None
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            found = client.search(
+                collections=collection_ids(collection),
+                datetime=_interval(start, end),
+                limit=page,
+            )
+            items = [i for i in found.items() if start <= _utc(i) < end]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                matched = found.matched()
+            return items, matched
+        except (APIError, RequestException, OSError) as exc:
+            last = exc
+            time.sleep(5.0 * (attempt + 1))
+    raise RuntimeError(
+        f"{collection} {start:%Y-%m-%d}..{end:%Y-%m-%d}: listing failed {RETRY_ATTEMPTS} times"
+    ) from last
 
 
 def _ids(items: list, what: str) -> list[str]:
