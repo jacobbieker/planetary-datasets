@@ -262,16 +262,17 @@ def listing(portal: Portal, path: str, session=None, sleep=time.sleep) -> tuple[
     """Entries of a portal directory, and whether the page can be trusted.
 
     Returns:
-        ``("ok", names)`` for a page that listed entries; ``("unknown", [])`` for a 404, an
-        empty page or an error: none of those shows that anything is absent.
+        ``("ok", names)`` for a page that listed entries. Otherwise ``("missing", [])`` for a
+        real 404, ``("empty", [])`` for a page without entries and ``("error", [])`` for
+        anything else. Only "ok" shows what is there; the copier counts the rest as unknown.
     """
     url = f"{portal.root}/{path.strip('/')}/"
     if url.startswith("file://"):
         local = pathlib.Path(url.removeprefix("file://"))
         if not local.is_dir():
-            return "unknown", []
+            return "missing", []
         names = sorted(e.name + ("/" if e.is_dir() else "") for e in local.iterdir())
-        return ("ok", names) if names else ("unknown", [])
+        return ("ok", names) if names else ("empty", [])
     import requests
 
     session = session or requests.Session()
@@ -288,16 +289,18 @@ def listing(portal: Portal, path: str, session=None, sleep=time.sleep) -> tuple[
     try:
         response = with_retries(url, call, sleep)
     except OSError:
-        return "unknown", []
+        return "error", []
+    if response.status_code == 404:
+        return "missing", []
     if response.status_code != 200:
-        return "unknown", []
+        return "error", []
     names = []
     for href in _HREF.findall(response.text):
         href = html.unescape(href)
         if href.startswith(("/", "..", "mailto:")) or "://" in href:
             continue
         names.append(href)
-    return ("ok", names) if names else ("unknown", [])
+    return ("ok", names) if names else ("empty", [])
 
 
 def observe(portal: Portal, since: dt.date, today: dt.date, **kwargs):
