@@ -61,7 +61,24 @@ def test_invalid_geometry_repaired_and_licence_in_metadata(tmp_path):
             handle.write(path, path.name)
     land = ne.land_to_geoparquet(archive, tmp_path / "out.parquet")
     assert land.geometry.is_valid.all()
+    assert set(land.geometry.geom_type) <= {"Polygon", "MultiPolygon"}
     metadata = pq.read_schema(tmp_path / "out.parquet").metadata
     assert b"public domain" in metadata[b"license"].lower()
-    assert b"geo" in metadata
+    assert b"geo" in metadata and metadata[b"source"] == ne.LAND_URL.encode()
     assert gpd.read_parquet(tmp_path / "out.parquet").geometry.is_valid.all()
+
+
+def test_repair_drops_non_polygonal_parts_and_never_a_feature():
+    """A polygon pinched to a line gives a collection; polygons are kept, a lone line is not."""
+    from shapely.geometry import LineString, Polygon
+
+    pinched = Polygon([(0, 0), (2, 0), (2, 2), (1, 1), (1, 0.5), (1, 1), (0, 2)])
+    from shapely import make_valid
+
+    assert make_valid(pinched).geom_type == "GeometryCollection"
+    repaired = ne._repair(0, pinched)
+    assert repaired.geom_type in {"Polygon", "MultiPolygon"} and repaired.is_valid
+    flat = Polygon([(0, 0), (1, 1), (2, 2)])
+    assert make_valid(flat).geom_type == "MultiLineString"
+    assert ne._repair(1, flat).equals(flat)
+    assert ne._polygons(LineString([(0, 0), (1, 1)])) == []
