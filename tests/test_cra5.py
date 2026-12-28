@@ -212,10 +212,16 @@ def test_repeated_misses_reopen_the_mirror_at_most_once_per_window(
     provider.run_partition(START)
     reader = Cra5Reader(config=local_config, hf_fallback=False)
     opens = counting_loader(reader, monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(cra5.time, "monotonic", lambda: clock[0])
     absent = START + pd.Timedelta(hours=500)
     for _ in range(5):
         assert not reader.has(absent)
     assert len(opens) == 1
+    clock[0] += cra5.FAILED_OPEN_BACKOFF_S + 1
+    for _ in range(5):
+        assert not reader.has(absent)
+    assert len(opens) == 2
 
 
 def test_out_of_range_stamps_never_reopen(provider, local_config, monkeypatch):
@@ -258,3 +264,28 @@ def test_failed_open_backoff_expires_with_the_clock(local_config, monkeypatch):
     clock[0] += cra5.FAILED_OPEN_BACKOFF_S + 1
     reader.read_bytes(START)
     assert len(opens) == 2
+
+
+def test_failed_reopen_is_rate_limited_and_keeps_the_old_snapshot(
+    provider, local_config, monkeypatch
+):
+    provider.run_partition(START)
+    reader = Cra5Reader(config=local_config, hf_fallback=False)
+    clock = [1000.0]
+    monkeypatch.setattr(cra5.time, "monotonic", lambda: clock[0])
+    assert reader.has(START)
+    calls = []
+
+    def failing_load():
+        calls.append(1)
+
+    monkeypatch.setattr(reader, "_load", failing_load)
+    absent = START + pd.Timedelta(hours=500)
+    clock[0] += cra5.FAILED_OPEN_BACKOFF_S + 1
+    for _ in range(5):
+        assert not reader.has(absent)
+    assert len(calls) == 1
+    assert reader.has(START)
+    clock[0] += cra5.FAILED_OPEN_BACKOFF_S + 1
+    reader.has(absent)
+    assert len(calls) == 2

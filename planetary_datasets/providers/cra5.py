@@ -319,8 +319,8 @@ class Cra5Reader:
         """The current snapshot, opening it if there is none.
 
         With ``reopen_if_older_than``, a snapshot older than that many seconds is replaced
-        by a fresh one (the old one is kept if the reopen fails). An open that finds nothing
-        is not retried for :data:`FAILED_OPEN_BACKOFF_S` seconds.
+        by a fresh one (the old one is kept if the reopen fails). Any open that fails or
+        finds nothing is not retried for :data:`FAILED_OPEN_BACKOFF_S` seconds.
         """
         snap = self._snap
         if snap is not None and (
@@ -335,13 +335,11 @@ class Cra5Reader:
                 reopen_if_older_than is None or now - snap.opened_at <= reopen_if_older_than
             ):
                 return snap
-            if snap is None and self._failed_at is not None:
-                if now - self._failed_at < FAILED_OPEN_BACKOFF_S:
-                    return None
+            if self._failed_at is not None and now - self._failed_at < FAILED_OPEN_BACKOFF_S:
+                return snap
             fresh = self._load()
             if fresh is None:
-                if snap is None:
-                    self._failed_at = now
+                self._failed_at = now
                 return snap
             self._snap = fresh
             self._failed_at = None
