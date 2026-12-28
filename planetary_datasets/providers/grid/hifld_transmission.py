@@ -2,7 +2,7 @@
 
 The HIFLD Open portal was retired on 2025-08-26. The ready store is SeerAI's GeoParquet
 archive on Source Cooperative (``seerai/hifld/transmission-lines``, 94,619 features). This
-module copies that one 44 MB file under ``bkr/grid`` so the layer does not depend on a
+module copies that one 44 MB file under ``bkr/obs/grid`` so the layer does not depend on a
 third party's prefix, and reads it back.
 
 Known defect inherited from the archive: ``SOURCEDATE`` and ``VAL_DATE`` were epoch
