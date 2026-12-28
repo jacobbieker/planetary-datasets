@@ -72,6 +72,26 @@ VALUES = {
     "total_consumption_reactive_import": ("total_reactive_import_varh", "VArh"),
 }
 NA_VALUES = ["NA", ""]
+MIN_METERS = 5
+#: value variables hidden when the meter count behind them is below :data:`MIN_METERS`
+MASKED_BY = {
+    "device_count_active": (
+        "primary_active_import_wh",
+        "secondary_active_import_wh",
+        "total_active_import_wh",
+    ),
+    "device_count_reactive": ("total_reactive_import_varh",),
+}
+
+
+VALUE_NAMES = tuple(name for name, _ in VALUES.values())
+
+
+def filled_steps(ds: xr.Dataset) -> np.ndarray:
+    """Boolean per half-hour: True when any unit holds any value at that step."""
+    return np.logical_or.reduce(
+        [ds[name].notnull().any(dim=ds[name].dims[1]).values for name in VALUE_NAMES]
+    )
 
 
 def export_url(level: str, month: pd.Timestamp) -> str:
@@ -177,6 +197,13 @@ def to_dataset(frame: pd.DataFrame, level: str, month: pd.Timestamp) -> xr.Datas
         array = np.full((len(times), len(units)), np.nan)
         array[row_time, row_unit] = frame[column].to_numpy(dtype="float64", na_value=np.nan)
         data[name] = (("time", axis), array, {"units": units_label})
+    masked = 0
+    for count_name, value_names in MASKED_BY.items():
+        few = data[count_name][1] < MIN_METERS
+        for name in value_names:
+            values = data[name][1]
+            masked += int((few & ~np.isnan(values)).sum())
+            values[few] = np.nan
     coords = {"time": times.to_numpy(dtype="datetime64[ns]")}
     attrs_cols = {
         "substation_id": units["secondary_substation_id"].to_numpy(dtype=str),
@@ -207,7 +234,12 @@ def to_dataset(frame: pd.DataFrame, level: str, month: pd.Timestamp) -> xr.Datas
         ),
         "level": level,
         "month": f"{month:%Y-%m}",
-        "time_convention": "UTC half-hours, as stamped in the dataset timestamp field",
+        "time_convention": (
+            "UTC; the stamp labels the START of the half-hour (a month runs 00:00 to 23:30 and a "
+            "day holds 48 stamps from 00:00). The methodology says only 'half-hourly timestamp "
+            "for which the aggregated consumption data collection represents'; start-of-period "
+            "is inferred from that range"
+        ),
         "registers": "active import (Wh) and reactive import (VArh) only",
         "generation_netting": (
             "not netted: import register only, no export register is published; "
@@ -215,8 +247,14 @@ def to_dataset(frame: pd.DataFrame, level: str, month: pd.Timestamp) -> xr.Datas
         ),
         "ambiguous_rows_dropped": ambiguous,
         "ambiguous_rows_note": (
-            "rows whose unit id and time occur more than once with different values "
-            "(two units sharing an id) cannot be attributed and are left out"
+            "rows whose unit id and time occur more than once, whether the repeated values are "
+            "identical or differ (for example two units sharing an id), cannot be attributed and "
+            "are all left out"
+        ),
+        "masked_below_five_meters": masked,
+        "masked_note": (
+            "values are set to NaN where the meter count behind them is below 5, as a "
+            "disclosure guard; the counts themselves are kept"
         ),
         "minimum_meters": "values are published only where at least five meters responded",
     }
@@ -247,10 +285,19 @@ class NpgSmartMeterProvider(BaseProvider):
         return f"{self.level}/{pd.Timestamp(it):%Y%m}"
 
     def missing_timesteps(self, desired):
-        """Months of ``desired`` not yet in the store."""
+        """Months of ``desired`` absent from the store or holding half-hours with no data."""
         repo = self.get_icechunk_repo()
         session = repo.readonly_session("main")
-        return [t for t in desired if not holds_data(repo, self.group_for(t), session=session)]
+        missing = []
+        for t in desired:
+            group = self.group_for(t)
+            if not holds_data(repo, group, session=session):
+                missing.append(t)
+                continue
+            stored = xr.open_zarr(session.store, group=group, consolidated=False)
+            if not filled_steps(stored).all():
+                missing.append(t)
+        return missing
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """Download the month's export; [] when Northern Powergrid has not published it."""
@@ -272,9 +319,11 @@ class NpgSmartMeterProvider(BaseProvider):
         return to_dataset(read_csv(input_files[0], self.level), self.level, pd.Timestamp(it))
 
     def write_to_icechunk(self, repo, processed):
-        """Write the month into its group (set by :meth:`process`)."""
+        """Write the month into its group (set by :meth:`process`), or repair its empty steps."""
         from planetary_datasets.common.store import write_to_icechunk
 
+        if holds_data(repo, self.group):
+            return self.fill_empty_steps(repo, processed)
         return write_to_icechunk(
             repo,
             processed,
@@ -283,3 +332,41 @@ class NpgSmartMeterProvider(BaseProvider):
             alignment_coords=self.alignment_coords,
             group=self.group,
         )
+
+    def fill_empty_steps(self, repo, processed) -> bool:
+        """Region-write half-hours empty in the stored month and filled in ``processed``.
+
+        The stored month keeps its dense half-hour axis, so ``time`` never changes and stored
+        values are never touched. Units absent from the stored month are left out. Returns
+        False when nothing is new.
+        """
+        session = repo.writable_session("main")
+        old = xr.open_zarr(session.store, group=self.group, consolidated=False)
+        if not np.array_equal(old["time"].values, processed["time"].values):
+            raise ValueError(f"{self.group}: stored time axis is not the month's half-hour grid")
+        todo = ~filled_steps(old) & filled_steps(processed)
+        if not todo.any():
+            return False
+        keys = ["substation_id"] + (["feeder_id"] if self.level == "feeder" else [])
+        index = pd.MultiIndex.from_arrays([processed[k].values for k in keys])
+        position = index.get_indexer(pd.MultiIndex.from_arrays([old[k].values for k in keys]))
+        if (position < 0).any() or len(index) > len(old[self.level]):
+            logger.warning(
+                f"{self.group}: units differ from the stored month; only stored units are filled"
+            )
+        known = position >= 0
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], todo.astype(int), [0]])))
+        for start, stop in zip(edges[::2], edges[1::2]):
+            part = {}
+            for name in VALUE_NAMES:
+                values = processed[name].values[start:stop][:, position.clip(0)]
+                values[:, ~known] = np.nan
+                part[name] = (("time", self.level), values)
+            xr.Dataset(part).to_zarr(
+                session.store,
+                group=self.group,
+                region={"time": slice(int(start), int(stop)), self.level: slice(None)},
+                consolidated=False,
+            )
+        session.commit(f"{self.name}: fill {int(todo.sum())} half-hours of {self.group}")
+        return True

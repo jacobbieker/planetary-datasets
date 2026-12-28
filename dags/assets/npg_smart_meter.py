@@ -11,7 +11,8 @@ import pandas as pd
 from dags.factory import SCHEDULE_TAG, make_provider_asset
 from planetary_datasets.providers.grid.npg_smart_meter import FIRST_MONTH, NpgSmartMeterProvider
 
-MONTHS = [f"{d:%Y-%m-%d}" for d in pd.date_range(FIRST_MONTH, "2026-12-01", freq="MS")]
+LAST_MONTH = pd.Timestamp.now(tz="UTC").tz_localize(None).to_period("M").to_timestamp()
+MONTHS = [f"{d:%Y-%m-%d}" for d in pd.date_range(FIRST_MONTH, LAST_MONTH, freq="MS")]
 
 npg_smart_meter_assets = [
     make_provider_asset(

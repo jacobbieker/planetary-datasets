@@ -134,9 +134,7 @@ def test_month_groups_round_trip_and_unpublished(local_config, monkeypatch):
         consolidated=False,
     )
     assert ds.sizes["time"] == 1488 and ds.attrs["level"] == "feeder"
-    assert provider.missing_timesteps([pd.Timestamp("2025-07-01"), pd.Timestamp("2025-08-01")]) == [
-        pd.Timestamp("2025-08-01")
-    ]
+    assert pd.Timestamp("2025-08-01") in provider.missing_timesteps([pd.Timestamp("2025-08-01")])
     with pytest.raises(ValueError):
         npg.NpgSmartMeterProvider(level="gsp")
 
@@ -149,3 +147,56 @@ def test_header_case_differs_between_months(tmp_path):
     )
     ds = npg.to_dataset(npg.read_csv(path, "feeder"), "feeder", pd.Timestamp("2025-07-01"))
     assert float(ds["total_active_import_wh"].isel(time=0, feeder=0)) == 4168.0
+
+
+def month_zip(stamps, count="12", total="4168"):
+    rows = [feeder_row("1", "A", stamp, count=count, total=total) for stamp in stamps]
+    return make_zip(FEEDER_HEADER + "".join(rows))
+
+
+def stored_month(provider):
+    return xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store,
+        group="feeder/202507",
+        consolidated=False,
+    ).load()
+
+
+def run_with(provider, monkeypatch, payload):
+    def get_file(url, dest, timeout=0):
+        dest.write_bytes(payload)
+        return dest
+
+    monkeypatch.setattr(npg, "get_file", get_file)
+    return provider.run_partition(pd.Timestamp("2025-07-01"))
+
+
+def test_masks_values_below_five_meters(tmp_path):
+    path = tmp_path / "m.zip"
+    path.write_bytes(make_zip(FEEDER_HEADER + feeder_row("1", "A", "01/07/2025", count="4")))
+    ds = npg.to_dataset(npg.read_csv(path, "feeder"), "feeder", pd.Timestamp("2025-07-01"))
+    assert float(ds["device_count_active"].isel(time=0, feeder=0)) == 4.0
+    assert np.isnan(float(ds["total_active_import_wh"].isel(time=0, feeder=0)))
+    assert ds.attrs["masked_below_five_meters"] == 2
+
+
+def test_gaps_are_filled_in_place_with_time_unchanged(local_config, monkeypatch):
+    start = "01/07/2025"
+    provider = npg.NpgSmartMeterProvider(level="feeder")
+    first = ["01/07/2025 00:30:00", "01/07/2025 01:00:00", "31/07/2025 23:30:00"]
+    assert run_with(provider, monkeypatch, month_zip(first, total="100")) is True
+    before = stored_month(provider)
+    times = before["time"].values
+    assert len(times) == 1488
+    assert provider.missing_timesteps([pd.Timestamp("2025-07-01")]) != []
+    # the start gap (step 0) and a mid gap (step 10) arrive; stored steps now carry other values
+    later = [start, "01/07/2025 05:00:00", *first]
+    assert run_with(provider, monkeypatch, month_zip(later, total="999")) is True
+    after = stored_month(provider)
+    assert np.array_equal(after["time"].values, times)
+    assert (np.diff(after["time"].values.astype("int64")) > 0).all()
+    total = after["total_active_import_wh"].isel(feeder=0).values
+    assert total[0] == 999.0 and total[10] == 999.0
+    assert total[1] == 100.0 and total[2] == 100.0 and total[-1] == 100.0
+    assert int(np.isfinite(total).sum()) == 5
+    assert run_with(provider, monkeypatch, month_zip(later, total="999")) is False
