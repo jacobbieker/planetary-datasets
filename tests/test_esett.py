@@ -150,7 +150,7 @@ def test_closed_group_is_never_refreshed():
     assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == 0
 
 
-def test_empty_upstream_month_is_recorded(local_config, monkeypatch):
+def test_empty_old_month_is_recorded_and_unlisted_when_data_arrives(local_config, monkeypatch):
     p = m.EsettProvider("consumption")
     month = JAN[0]
     _stub(monkeypatch, _rows())
@@ -159,3 +159,28 @@ def test_empty_upstream_month_is_recorded(local_config, monkeypatch):
     assert not p.run_partition(pd.Timestamp("2025-12-01"))
     assert not p.run_partition(pd.Timestamp("2025-12-01"))
     assert json.loads(_open(p).attrs["upstream_empty_months"]) == ["2025-12"]
+    december = [
+        {**r, "timestampUTC": r["timestampUTC"].replace("2026-01", "2025-12")} for r in _rows()
+    ]
+    _stub(monkeypatch, december)
+    assert p.run_partition(pd.Timestamp("2025-12-01"))
+    assert json.loads(_open(p).attrs["upstream_empty_months"]) == []
+
+
+def test_recent_empty_month_of_an_open_group_is_not_recorded(local_config, monkeypatch):
+    p = m.EsettProvider("consumption")
+    _stub(monkeypatch, _rows())
+    assert p.run_partition(JAN[0])
+    recent = pd.Timestamp.now("UTC").tz_localize(None).normalize().replace(day=1)
+    recent -= pd.offsets.MonthBegin(1)
+    _stub(monkeypatch, [])
+    assert not p.run_partition(recent)
+    assert "upstream_empty_months" not in _open(p).attrs
+    assert not p._is_settled_empty(recent)
+    assert p._is_settled_empty(pd.Timestamp("2025-01-01"), now=pd.Timestamp("2026-12-28"))
+
+
+def test_empty_month_of_a_closed_group_is_recorded():
+    p = m.EsettProvider.__new__(m.EsettProvider)
+    p.spec = m.DATASETS["prices_two_price"]
+    assert p._is_settled_empty(pd.Timestamp("2021-12-01"), now=pd.Timestamp("2021-12-15"))

@@ -496,6 +496,7 @@ def write_dense_region(
     message: str,
     revise: bool = False,
     attempts: int = COMMIT_ATTEMPTS,
+    unlist: tuple[str, str] | None = None,
 ) -> int:
     """Write ``ds`` into its slots of a group whose time axis is the whole preallocated ``grid``.
 
@@ -521,6 +522,8 @@ def write_dense_region(
         message: Commit message.
         revise: Apply upstream revisions of already ingested steps.
         attempts: Retries for a commit that races another writer.
+        unlist: ``(attribute, item)``: remove ``item`` from that JSON list group attribute in
+            the same commit as the data (for example a month once recorded as empty upstream).
 
     Returns:
         The number of steps written (new steps plus revised ones; 0 when nothing changed).
@@ -599,6 +602,12 @@ def write_dense_region(
                         safe_chunks=False,
                     )
             commit_message = message
+            if unlist is not None:
+                zgroup = zarr.open_group(session.store, path=group, mode="r+")
+                listed = json.loads(zgroup.attrs.get(unlist[0], "[]"))
+                if unlist[1] in listed:
+                    listed.remove(unlist[1])
+                    zgroup.attrs[unlist[0]] = json.dumps(listed)
             if log:
                 zgroup = zarr.open_group(session.store, path=group, mode="r+")
                 previous = json.loads(zgroup.attrs.get("revisions", "[]"))
