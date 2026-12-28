@@ -392,7 +392,7 @@ class OpenSkyStatesProvider(PointObservationProvider):
 
     name = "opensky_states"
     append_dim = "time"
-    store_prefix = "bkr/opensky/opensky_states.icechunk"
+    store_prefix = "bkr/obs/opensky_states.icechunk"
     partition_freq = "h"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
