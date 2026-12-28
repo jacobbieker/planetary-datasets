@@ -293,12 +293,20 @@ def _get(url: str, retries: int = 3) -> requests.Response:
     raise RuntimeError("unreachable")
 
 
-def list_files(url: str, deck: str, year: int) -> List[str]:
-    """Names of a directory's ``deck`` files filed for ``year`` (not training storms 80-89)."""
-    response = _get(f"{url}/")
-    if response.status_code == 404:
-        return []
-    names = set(re.findall(r'href="([ab][a-z]{2}\d{6}\.dat(?:\.gz)?)"', response.text))
+def list_files(url: str, deck: str, year: int, cache: Dict[str, str] | None = None) -> List[str]:
+    """Names of a directory's ``deck`` files filed for ``year`` (not training storms 80-89).
+
+    ``cache`` maps directory URLs to their listing text, so a run over many months lists
+    each directory once.
+    """
+    if cache is not None and url in cache:
+        text = cache[url]
+    else:
+        response = _get(f"{url}/")
+        text = "" if response.status_code == 404 else response.text
+        if cache is not None:
+            cache[url] = text
+    names = set(re.findall(r'href="([ab][a-z]{2}\d{6}\.dat(?:\.gz)?)"', text))
     keep = []
     for name in sorted(names):
         match = _FILE.match(name)
@@ -327,12 +335,13 @@ class _ATCFDeckProvider(PointObservationProvider):
         super().__init__(config=config)
         self.base = base
         self.current = current or CURRENT_URLS
+        self._listings: Dict[str, str] = {}
 
     def _year_files(self, year: int, directory: pathlib.Path) -> List[pathlib.Path]:
         """Download one year's files of this deck, from the archive else the live directory."""
         paths = []
         for url in (f"{self.base}/{year}", self.current[self.deck]):
-            names = list_files(url, self.deck, year)
+            names = list_files(url, self.deck, year, self._listings)
             if not names:
                 continue
             for name in names:
