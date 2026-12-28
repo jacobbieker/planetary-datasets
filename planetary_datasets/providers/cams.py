@@ -515,29 +515,34 @@ def open_cams_zip(
 
 #: Smallest normal float16 (2**-14). Non-zero magnitudes below it lose precision or flush to zero.
 FLOAT16_NORMAL_MIN = float(np.finfo(np.float16).tiny)
+#: Largest finite float16; anything above becomes infinity.
+FLOAT16_MAX = float(np.finfo(np.float16).max)
 
 
 class Float16Underflow(ValueError):
-    """A variable has non-zero values below float16's normal range, so float16 would corrupt it."""
+    """A variable has values outside float16's normal range, so float16 would corrupt it."""
 
 
-def float16_unsafe(ds: xr.Dataset) -> dict[str, float]:
-    """Variables with non-zero magnitudes below the float16 normal range, and their smallest.
+def float16_unsafe(ds: xr.Dataset) -> dict[str, tuple[float, float]]:
+    """Variables a float16 cast would corrupt: underflow below 2**-14 or overflow above 65504.
 
     Args:
         ds: Dataset about to be cast to float16.
 
     Returns:
-        ``{variable: smallest non-zero magnitude}`` for each floating variable whose smallest
-        non-zero magnitude is under :data:`FLOAT16_NORMAL_MIN`.
+        ``{variable: (smallest non-zero magnitude, largest magnitude)}`` for each floating
+        variable whose smallest non-zero magnitude is under :data:`FLOAT16_NORMAL_MIN` or
+        whose largest finite magnitude is over :data:`FLOAT16_MAX`.
     """
     unsafe = {}
     for name, variable in ds.data_vars.items():
         if not np.issubdtype(variable.dtype, np.floating):
             continue
-        smallest = float(abs(variable).where(variable != 0).min(skipna=True))
-        if smallest < FLOAT16_NORMAL_MIN:
-            unsafe[str(name)] = smallest
+        magnitude = abs(variable).where(np.isfinite(variable))
+        smallest = float(magnitude.where(magnitude != 0).min(skipna=True))
+        largest = float(magnitude.max(skipna=True))
+        if smallest < FLOAT16_NORMAL_MIN or largest > FLOAT16_MAX:
+            unsafe[str(name)] = (smallest, largest)
     return unsafe
 
 
@@ -555,8 +560,8 @@ def finalise(ds: xr.Dataset, append_dim: str = "time", float16: bool = False) ->
         if unsafe:
             raise Float16Underflow(
                 f"{len(unsafe)} variable(s) hold non-zero values below the float16 normal "
-                f"minimum {FLOAT16_NORMAL_MIN:.1e}, which float16 would flush to zero: "
-                f"{dict(list(unsafe.items())[:4])}. Write float32."
+                f"minimum {FLOAT16_NORMAL_MIN:.1e} (flushed to zero) or above {FLOAT16_MAX:.0f} "
+                f"(infinite); (smallest, largest) {dict(list(unsafe.items())[:4])}. Write float32."
             )
         ds = ds.astype(np.float16)
     ds = make_lat_lon_coords_consistent(ds)
