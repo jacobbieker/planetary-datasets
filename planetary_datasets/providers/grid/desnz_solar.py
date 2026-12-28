@@ -15,6 +15,10 @@ Licence: Open Government Licence v3.0 (the GOV.UK page footer); contains public 
 information licensed under the OGL v3.0. Source:
 https://www.gov.uk/government/statistics/energy-trends-section-6-renewables
 
+Only the current vintage can be fetched: the GOV.UK page links one workbook and older ones are
+not listed, so earlier vintages exist in the store only if they were ingested while current (the
+workbook also embeds the three previous versions of Table 1, which are not read).
+
 Environment: none. The workbook is read with the standard library only.
 """
 
@@ -24,6 +28,7 @@ import io
 import json
 import pathlib
 import re
+import urllib.error
 import urllib.request
 import zipfile
 from xml.etree import ElementTree as ET
@@ -168,7 +173,8 @@ def release_month(sheets: dict[str, list[list]]) -> pd.Timestamp:
 
 def month_header(cell) -> pd.Timestamp:
     """A header such as "Jan 2010" (month, newline, year) as 2010-01-01."""
-    return pd.Timestamp(pd.to_datetime(" ".join(str(cell).split()), format="%b %Y"))
+    text = " ".join(str(cell).split()).replace("Sept ", "Sep ")
+    return pd.Timestamp(pd.to_datetime(text, format="%b %Y"))
 
 
 def _blocks(rows: list[list]) -> dict[str, tuple[list[pd.Timestamp], list[list]]]:
@@ -269,6 +275,18 @@ def build_constituency(rows: list[list]) -> xr.Dataset:
     )
 
 
+def constituency_boundaries(sheets: dict[str, list[list]]) -> str:
+    """The boundary set the vintage's constituency codes follow, from Note 3 of its Notes sheet."""
+    for row in sheets.get("Notes", []):
+        for cell in row:
+            match = isinstance(cell, str) and re.search(r"(\d{4}) General\s+Election", cell, re.I)
+            if match:
+                return (
+                    f"parliamentary constituencies as used in the {match.group(1)} General Election"
+                )
+    return "unstated in the vintage's Notes sheet"
+
+
 def to_dataset(sheets: dict[str, list[list]], release: pd.Timestamp) -> xr.Dataset:
     """One vintage as an xarray dataset: size band, region and constituency tables."""
     parts = []
@@ -303,6 +321,9 @@ def to_dataset(sheets: dict[str, list[list]], release: pd.Timestamp) -> xr.Datas
                 },
             )
         )
+    month_axes = [p["month"].values for p in parts if "month" in p.coords]
+    if any(not np.array_equal(month_axes[0], other) for other in month_axes[1:]):
+        raise ValueError("the size band and region tables cover different months")
     parts.append(build_constituency(sheets[SHEETS["constituency"]]))
     ds = xr.merge(parts, join="outer").assign_coords(release=[release])
     ds.attrs = {
@@ -317,6 +338,7 @@ def to_dataset(sheets: dict[str, list[list]], release: pd.Timestamp) -> xr.Datas
         "capacity_basis": "cumulative installed DC capacity (total installed capacity), MW",
         "revisions": "each vintage restates earlier months; vintages sit side by side as groups",
         "month_convention": "month is the first day; values are cumulative to month end",
+        "constituency_boundaries": constituency_boundaries(sheets),
         "domestic_definition": "recorded as domestic by MCS or the Central FiT register",
     }
     return ds

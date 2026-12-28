@@ -161,6 +161,17 @@ def test_dataset_shapes_values_and_attrs():
     assert "Open Government Licence v3.0" in ds.attrs["license"]
 
 
+def test_sept_header_and_boundary_attr_and_mismatched_months():
+    assert desnz.month_header("Sept\n2010") == pd.Timestamp("2010-09-01")
+    sheets = desnz.read_sheets(make_xlsx(SHEETS))
+    sheets["Notes"] = [["Note 3", "look-up table as used in the 2024 General ELection."]]
+    ds = desnz.to_dataset(sheets, desnz.release_month(sheets))
+    assert "2024 General Election" in ds.attrs["constituency_boundaries"]
+    bad = {**sheets, "Table_4_by_Region": [r[:2] for r in sheets["Table_4_by_Region"]]}
+    with pytest.raises(ValueError, match="different months"):
+        desnz.to_dataset(bad, desnz.release_month(bad))
+
+
 def test_workbook_url_picked_from_page():
     page = {
         "details": {
