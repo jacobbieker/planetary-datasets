@@ -45,6 +45,7 @@ AERDT_L2_VIIRS_<PLATFORM>.021 for Dark Target).
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import pathlib
 import re
@@ -63,7 +64,6 @@ from planetary_datasets.providers.virtualized.tropomi_refs import (
     MAX_WORKERS,
     STRUCTURAL,
     granule_groups,
-    stored_groups,
     verify,
     write_granule,
 )
@@ -92,13 +92,16 @@ def group_path(start: pd.Timestamp, production: str | None = None) -> str:
     return f"{start:%Y}/{start:%m}/{start:%d}/{name}"
 
 
-_STORES: dict[str, EarthdataHttpStore] = {}
+@functools.lru_cache(maxsize=4)
+def _store(bucket: str) -> EarthdataHttpStore:
+    """The (bounded-cache) Earthdata HTTPS store of a bucket."""
+    return EarthdataHttpStore(HTTPS_HOSTS[bucket])
 
 
 def fetch_laads(href: str) -> bytes:
     """The whole granule at an HTTPS data link, with the Earthdata login of ``~/.netrc``."""
     bucket, key, _ = https_to_s3(href)
-    store = _STORES.setdefault(bucket, EarthdataHttpStore(HTTPS_HOSTS[bucket]))
+    store = _store(bucket)
     store._session().headers["User-Agent"] = USER_AGENT
     path = f"{bucket}/{key}"
     return bytes(store.get_range(path, start=0, end=store.head(path)["size"]))
@@ -126,12 +129,19 @@ def read_token(path: str | os.PathLike | None = None) -> str:
     reader's own session: never into the repository config, attributes or messages.
 
     Raises:
-        FileNotFoundError: No token file (the message names the path, never a token).
+        FileNotFoundError: No token file.
+        PermissionError: The file has group or other permission bits (use mode 600).
+        ValueError: The file is empty. Messages name the path, never the token.
     """
     location = pathlib.Path(path or os.environ.get(TOKEN_ENV) or DEFAULT_TOKEN_FILE).expanduser()
     if not location.is_file():
         raise FileNotFoundError(f"Earthdata token file not found: {location}")
-    return location.read_text().strip()
+    if location.stat().st_mode & 0o077:
+        raise PermissionError(f"Earthdata token file {location} must not be group/other accessible")
+    token = location.read_text().strip()
+    if not token:
+        raise ValueError(f"Earthdata token file {location} is empty")
+    return token
 
 
 def open_reader(stream: str, token_path: str | os.PathLike | None = None):
@@ -139,11 +149,16 @@ def open_reader(stream: str, token_path: str | os.PathLike | None = None):
 
     The stored container config carries no credential, so each reader supplies its own token
     here: the container is replaced, for this handle only, by an HTTP store sending
-    ``Authorization: Bearer <token>``. Works from anywhere (Mac, pb, GCP).
+    ``Authorization: Bearer <token>``. Works from anywhere (Mac, pb, GCP). The chunk-reference
+    cache is bounded as for :func:`open_virtual_repo`.
+
+    Warning:
+        ``repo.config`` of the returned handle holds the Authorization header. Never print,
+        log or store it.
     """
     import icechunk
 
-    from planetary_datasets.config import get_config
+    from planetary_datasets.config import bounded_handle_config, cached_chunk_refs_for, get_config
 
     prefix = f"{HTTPS_HOSTS['prod-lads']}/prod-lads/"
     config = icechunk.RepositoryConfig.default()
@@ -157,11 +172,34 @@ def open_reader(stream: str, token_path: str | os.PathLike | None = None):
     )
     return icechunk.Repository.open(
         get_config().icechunk_storage(store_prefix(stream)),
-        config=config,
+        config=bounded_handle_config(config, cached_chunk_refs_for(store_prefix(stream))),
         authorize_virtual_chunk_access=icechunk.containers_credentials(
             {prefix: icechunk.Credentials.HttpAccess()}
         ),
     )
+
+
+def _initialised(repo) -> bool:
+    """True once the store's root attributes were written (the first commit happened)."""
+    import zarr
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except zarr.errors.GroupNotFoundError:
+        return False
+    return "layout" in root.attrs
+
+
+def _day_groups(repo, day: pd.Timestamp) -> dict[str, Any]:
+    """``{group path: source_key}`` of the groups of one day only (cost of that day alone)."""
+    import zarr
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        node = root[f"{day:%Y/%m/%d}"]
+    except (zarr.errors.GroupNotFoundError, KeyError):
+        return {}
+    return {f"{day:%Y/%m/%d}/{name}": g.attrs.get("source_key") for name, g in node.groups()}
 
 
 def append_day(
@@ -218,12 +256,8 @@ def append_day(
     if not rows:
         logger.info(f"viirs refs {stream} {day:%Y-%m-%d}: no granules")
         return 0
-    taken = stored_groups(repo, 4)
-    stored = {}
-    if taken:
-        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
-        stored = {p: root[p].attrs.get("source_key") for p in taken}
-    todo, seen = [], dict(stored)
+    first = not _initialised(repo)
+    todo, seen = [], _day_groups(repo, day)
     for row in rows:
         if row["key"] in seen.values():
             continue
@@ -259,7 +293,7 @@ def append_day(
                 "version": version,
             }
         )
-    if not taken:
+    if first:
         root = zarr.open_group(session.store, mode="a")
         doi = f"10.5067/VIIRS/{short_name}.{'002' if version == '2' else '021'}"
         root.attrs.update(
@@ -298,12 +332,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--verify", type=int, metavar="PER_MONTH", help="read back and stop")
     args = parser.parse_args(argv)
-    repo = open_repo(args.stream, create=args.verify is None)
     if args.verify is not None:
         repo = open_reader(args.stream)
         result = verify(repo, args.verify, fetch=fetch_laads_key, depth=4)
         logger.info(f"viirs refs verify: {result}")
         raise SystemExit(1 if result["mismatches"] else 0)
+    first_day = pd.Timestamp(STREAMS[args.stream][2])
+    if pd.Timestamp(args.start) < first_day:
+        raise SystemExit(
+            f"--start {args.start} is before {args.stream}'s first day {first_day:%Y-%m-%d}"
+        )
+    repo = open_repo(args.stream)
     failed = []
     for day in pd.date_range(args.start, args.end, freq="D"):
         try:

@@ -104,7 +104,7 @@ def test_ragged_granules_are_day_groups_and_a_reprocessing_is_suffixed(local_con
     base, entries, files = source
     repo = open_repo(local_config, base)
     assert run(repo, base, entries, files) == 3
-    assert viirs_refs.stored_groups(repo, 4) == {
+    assert tropomi_refs.stored_groups(repo, 4) == {
         "2018/01/05/0030",
         "2018/01/05/0036",
         "2018/01/05/0030_2026200000000",
@@ -157,7 +157,7 @@ def test_a_lost_commit_race_leaves_the_day_pending(local_config, source):
 
     with pytest.raises(icechunk.ConflictError):
         run(Racing(), base, entries, files)
-    assert viirs_refs.stored_groups(repo, 4) == set()
+    assert tropomi_refs.stored_groups(repo, 4) == set()
     assert run(repo, base, entries, files) == 3
 
 
@@ -181,10 +181,11 @@ def test_the_granule_is_fetched_with_a_generic_user_agent(monkeypatch):
             return b"abc"[start:end]
 
     monkeypatch.setattr(viirs_refs, "EarthdataHttpStore", Store)
-    monkeypatch.setattr(viirs_refs, "_STORES", {})
+    viirs_refs._store.cache_clear()
     href = f"{HOST}/AERDB_L2_VIIRS_NOAA20/{name('0030', '2026181154749')}"
     assert viirs_refs.fetch_laads(href) == b"abc"
     assert Session.headers["User-Agent"] == viirs_refs.USER_AGENT
+    viirs_refs._store.cache_clear()
 
 
 def test_streams_cover_both_products_and_versions():
@@ -205,6 +206,7 @@ def test_the_token_is_read_from_a_file_or_the_environment_and_never_stored(
 
     token = tmp_path / "token"
     token.write_text("secret-token\n")
+    token.chmod(0o600)
     assert viirs_refs.read_token(token) == "secret-token"
     monkeypatch.setenv(viirs_refs.TOKEN_ENV, str(token))
     assert viirs_refs.read_token() == "secret-token"
@@ -228,3 +230,130 @@ def test_the_token_is_read_from_a_file_or_the_environment_and_never_stored(
         get_config().icechunk_storage(viirs_refs.store_prefix("aerdb_noaa20"))
     )
     assert "secret-token" not in str(plain.config)
+
+
+def test_the_token_file_must_be_private_and_non_empty(tmp_path):
+    """A group/other-readable or empty token file is refused, naming the path only."""
+    token = tmp_path / "token"
+    token.write_text("secret-token")
+    token.chmod(0o640)
+    with pytest.raises(PermissionError) as error:
+        viirs_refs.read_token(token)
+    assert str(token) in str(error.value)
+    assert "secret-token" not in str(error.value)
+    token.chmod(0o600)
+    assert viirs_refs.read_token(token) == "secret-token"
+    token.write_text("  \n")
+    with pytest.raises(ValueError) as error:
+        viirs_refs.read_token(token)
+    assert str(token) in str(error.value)
+
+
+def test_a_day_does_not_read_the_attributes_of_other_days(local_config, source, monkeypatch):
+    """A day lists only its own group: the cost does not grow with the store."""
+    base, entries, files = source
+    repo = open_repo(local_config, base)
+    assert run(repo, base, entries, files) == 3
+    later = [
+        {**e, "time_start": e["time_start"].replace("-05T", "-06T")}
+        | {"links": [{"href": e["links"][0]["href"].replace("A2018005", "A2018006")}]}
+        for e in entries[:2]
+    ]
+    files = dict(files)
+    for old, new in zip(entries[:2], later, strict=True):
+        files[new["links"][0]["href"]] = files[old["links"][0]["href"]]
+    touched = []
+    real = zarr.Group.__getitem__
+
+    def spy(self, path):
+        touched.append(str(path))
+        return real(self, path)
+
+    monkeypatch.setattr(zarr.Group, "__getitem__", spy)
+    monkeypatch.setattr(
+        tropomi_refs, "stored_groups", lambda *a, **k: pytest.fail("whole-store listing")
+    )
+    written = viirs_refs.append_day(
+        repo,
+        STREAM,
+        pd.Timestamp("2018-01-06"),
+        fetch=files.__getitem__,
+        entries=later,
+        workers=1,
+        chunk_url=lambda url: url.replace(f"{HOST.rsplit('/', 1)[0]}/", f"file://{base}/"),
+    )
+    assert written == 2
+    assert not [path for path in touched if path.startswith("2018/01/05")]
+
+
+def test_authorization_is_not_forwarded_across_a_redirect_to_another_host(tmp_path):
+    """SECURITY: the bearer header goes to the first host only, never to its redirect target."""
+    import http.server
+    import threading
+
+    import icechunk
+
+    payload = bytes(range(16))
+    seen = {"a": [], "b": []}
+
+    class Target(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["b"].append({k.lower(): v for k, v in self.headers.items()})
+            ranged = self.headers.get("Range", "")
+            start, _, stop = ranged.removeprefix("bytes=").partition("-")
+            body = payload[int(start or 0) : int(stop or len(payload) - 1) + 1]
+            self.send_response(206)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Range", f"bytes 0-{len(body) - 1}/{len(payload)}")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+
+    class Origin(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["a"].append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{target.server_port}/data.bin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+    for server in (origin, target):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    prefix = f"http://127.0.0.1:{origin.server_port}/"
+    try:
+        config = icechunk.RepositoryConfig.default()
+        config.set_virtual_chunk_container(
+            icechunk.VirtualChunkContainer(
+                url_prefix=prefix,
+                store=icechunk.http_store(headers={"authorization": "Bearer secret-token"}),
+            )
+        )
+        credentials = icechunk.containers_credentials({prefix: icechunk.Credentials.HttpAccess()})
+        repo = icechunk.Repository.create(
+            icechunk.local_filesystem_storage(str(tmp_path / "redirect")),
+            config,
+            authorize_virtual_chunk_access=credentials,
+        )
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="a")
+        root.create_array(
+            "a", shape=(16,), chunks=(16,), dtype="u1", compressors=None, filters=None
+        )
+        session.store.set_virtual_ref("a/c/0", f"{prefix}data.bin", offset=0, length=len(payload))
+        session.commit("ref")
+        values = zarr.open_group(repo.readonly_session("main").store, mode="r")["a"][:]
+    finally:
+        origin.shutdown()
+        target.shutdown()
+    assert bytes(values) == payload
+    assert seen["a"][0].get("authorization") == "Bearer secret-token"
+    assert seen["b"], "the redirect target was never reached"
+    assert all("authorization" not in headers for headers in seen["b"])
