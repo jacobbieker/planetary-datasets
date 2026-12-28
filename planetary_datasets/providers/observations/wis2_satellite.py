@@ -104,6 +104,7 @@ a spool directory and hands its path to a process pool; workers decode to per-ob
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime as dt
 import multiprocessing
@@ -112,10 +113,11 @@ import pathlib
 import re
 import shutil
 import tempfile
+import threading
 import time
 import zipfile
 from collections import Counter
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
@@ -880,26 +882,54 @@ def _channel_table(group, decoded: list[dict], width: int, instrument: Instrumen
             )
 
 
-def _stored_identities(repo, group: str) -> set[int]:
+def _identity_array(identities) -> np.ndarray:
+    """Identities as a sorted, unique int64 array (from an array, a set or None)."""
+    if identities is None:
+        return np.empty(0, dtype="int64")
+    if isinstance(identities, (set, frozenset)):
+        identities = np.fromiter(identities, dtype="int64", count=len(identities))
+    if (
+        isinstance(identities, np.ndarray)
+        and identities.dtype == np.int64
+        and identities.ndim == 1
+        and bool(np.all(identities[1:] > identities[:-1]))
+    ):
+        return identities  # already sorted and unique, as the readers below return
+    # A sort and a mask: numpy's unique held ~9x the array's bytes at 5 million.
+    out = np.sort(np.asarray(identities, dtype="int64").ravel())
+    if out.size < 2:
+        return out
+    new = np.empty(out.size, dtype=bool)
+    new[0] = True
+    np.not_equal(out[1:], out[:-1], out=new[1:])
+    return out[new]
+
+
+def _stored_identities(repo, group: str) -> np.ndarray:
+    """The latest stored identities as a sorted, unique int64 array.
+
+    An array rather than a set of Python ints: ~8 bytes an identity instead of ~70-100,
+    for millions of them per group on each writer thread.
+    """
     import zarr
 
     try:
         node = zarr.open_group(repo.readonly_session("main").store, path=group, mode="r")
         array = node["observation_identity"]
     except Exception:  # noqa: BLE001 - a group not written yet has none
-        return set()
+        return _identity_array(None)
     rows = array.shape[0]
-    return set(array[max(0, rows - RECENT_IDENTITIES) :].tolist())
+    return _identity_array(array[max(0, rows - RECENT_IDENTITIES) :])
 
 
-def _stored_identities_at(repo, group: str, times: np.ndarray) -> set[int]:
+def _stored_identities_at(repo, group: str, times: np.ndarray) -> np.ndarray:
     """Identities of every stored row observed in the same minutes as ``times``.
 
     A row's identity fixes its time to 0.1 s, so a stored copy of any of these
     observations lies in one of their minutes; scanning the ``time`` column for those
     minutes finds it wherever the group holds it, not only among the latest rows. The
     column is read in blocks and identities only where a block has a match, so memory
-    stays at one block plus the matches.
+    stays at one block plus the matches. A sorted, unique int64 array.
     """
     import zarr
 
@@ -907,21 +937,22 @@ def _stored_identities_at(repo, group: str, times: np.ndarray) -> set[int]:
         node = zarr.open_group(repo.readonly_session("main").store, path=group, mode="r")
         stamps, ids = node["time"], node["observation_identity"]
     except Exception:  # noqa: BLE001 - a group not written yet has none
-        return set()
+        return _identity_array(None)
     if not str(stamps.attrs.get("units", "")).startswith("milliseconds since 1970-01-01"):
         logger.warning(f"wis2_satellite {group}: time not in ms; comparing every identity")
-        return set(ids[:].tolist())
+        return _identity_array(ids[:])
     minutes = np.unique(
         np.asarray(times).astype("datetime64[ms]").astype("int64")[~np.isnat(times)] // 60_000
     )
-    found: set[int] = set()
+    found: list[np.ndarray] = []
     step = stamps.chunks[0] * 8
     for start in range(0, stamps.shape[0], step):
         block = stamps[start : start + step] // 60_000
         hit = np.isin(block, minutes)
         if hit.any():
-            found.update(ids[start : start + block.size][hit].tolist())
-    return found
+            # Unique per block, so repeats across blocks never pile up before the union.
+            found.append(_identity_array(ids[start : start + block.size][hit]))
+    return _identity_array(np.concatenate(found)) if found else _identity_array(None)
 
 
 def write_group(
@@ -954,38 +985,22 @@ def write_group(
         # Part of the window is written already (its topics, before this group took GTS
         # bulletins): those rows may be anywhere in the group, not just the latest.
         catching_up = len(todo) < len(entries)
-    # Identities, channel counts and arrivals only, to choose the copy to keep.
-    keys = []
-    observed = []
-    for index, path in enumerate(paths):
-        with np.load(path, allow_pickle=True) as data:
-            ids, valid = data["observation_identity"], data["valid_channels"]
-            arrived = data["arrival_time"]
-            if catching_up:
-                observed.append(data["time"])
-        keys.append(
-            pd.DataFrame(
-                {
-                    "id": ids,
-                    "valid": valid,
-                    "arrival": arrived,
-                    "file": index,
-                    "row": np.arange(ids.size),
-                }
-            )
-        )
-    if not keys:
-        return 0
-    table = pd.concat(keys, ignore_index=True)
-    counts[f"{group}_decoded"] += len(table)
     stored = _stored_identities(repo, node_path)
-    if catching_up:
-        stored |= _stored_identities_at(repo, node_path, np.concatenate(observed))
-    table = table[~table["id"].isin(stored)]
-    first_arrival = table.groupby("id")["arrival"].min()
-    table = table.sort_values(["id", "valid"], ascending=[True, False]).drop_duplicates("id")
-    counts[f"{group}_duplicates"] += counts[f"{group}_decoded"] - len(table)
-    keep = {file: np.sort(rows["row"].to_numpy()) for file, rows in table.groupby("file")}
+    if catching_up and paths:
+        observed = []
+        for path in paths:
+            with np.load(path, allow_pickle=True) as data:
+                observed.append(data["time"])
+        at = _stored_identities_at(repo, node_path, np.concatenate(observed))
+        stored = _identity_array(np.concatenate((stored, at)))
+        del observed
+    # Identities, channel counts and arrivals only, to choose the copy to keep.
+    chosen = _most_channels_copies(paths, stored, group, counts)
+    del stored
+    release_freed_memory(collect=False, log=False)
+    if chosen is None:
+        return 0
+    keep, first_arrivals = chosen
     _unspool(p for i, p in enumerate(paths) if i not in keep)
 
     written = 0
@@ -1033,7 +1048,7 @@ def write_group(
             else values[rows]
             for name, values in arrays.items()
         }
-        subset["first_arrival_time"] = _first_arrivals(first_arrival, subset)
+        subset["first_arrival_time"] = first_arrivals.pop(file)
         width = max(width, int(arrays["channel_number"].size))
         batch.append(subset)
         values_in_batch += rows.size * width
@@ -1066,12 +1081,6 @@ def _time_counts(values: np.ndarray, unit: str, fill: int) -> tuple[np.ndarray, 
         "_FillValue": fill,
     }
     return counts.astype("int64"), attrs
-
-
-def _first_arrivals(first: pd.Series, subset: dict[str, np.ndarray]) -> np.ndarray:
-    """Each row's earliest arrival among the copies of its observation."""
-    values = first.reindex(subset["observation_identity"]).to_numpy()
-    return np.asarray(values, dtype="datetime64[s]")
 
 
 def _stored_dims(repo, group: str) -> dict[str, int]:
@@ -1126,59 +1135,205 @@ def product_dataset(batch: list[dict], stored_dims: dict[str, int]) -> xr.Datase
     return xr.Dataset(data)
 
 
+#: An unknown arrival among the uint32 seconds since 1970: after every known one.
+_NAT_32 = np.iinfo("uint32").max
+#: The same, once an arrival outside uint32's range widened the column to int64.
+_NAT_64 = np.iinfo("int64").max
+
+
+def _spooled_rows(path: str) -> int:
+    """Rows in a spooled object, from its identity column's header alone."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            with archive.open("observation_identity.npy") as member:
+                version = np.lib.format.read_magic(member)
+                if version == (1, 0):
+                    shape = np.lib.format.read_array_header_1_0(member)[0]
+                elif version == (2, 0):
+                    shape = np.lib.format.read_array_header_2_0(member)[0]
+                else:
+                    raise ValueError(f"npy format {version}")
+        return int(np.prod(shape))
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile):
+        with np.load(path, allow_pickle=True) as data:
+            return int(data["observation_identity"].size)
+
+
+def _arrival_seconds(arrived: np.ndarray, values: np.ndarray, start: int) -> np.ndarray:
+    """``values`` as seconds since 1970 into ``arrived[start:]``, NaT after every time.
+
+    ``arrived`` is uint32 (2106 is far off) unless a time outside it turns up; then the
+    rows so far are widened to int64, the NaT marker moving with them, and the wide
+    array is returned. Either way the order of every pair of arrivals is the order of
+    their int64 seconds with NaT last, as when the column was int64 throughout.
+    """
+    seconds = values.astype("datetime64[s]").view("int64")
+    unknown = seconds == np.iinfo("int64").min
+    if arrived.dtype == np.uint32:
+        known = seconds[~unknown]
+        if known.size and (known.min() < 0 or known.max() >= _NAT_32):
+            wide = arrived.astype("int64")
+            done = wide[:start]
+            done[done == _NAT_32] = _NAT_64
+            arrived = wide
+    marker = _NAT_32 if arrived.dtype == np.uint32 else _NAT_64
+    arrived[start : start + seconds.size] = np.where(unknown, marker, seconds)
+    return arrived
+
+
+def _arrival_times(seconds: np.ndarray) -> np.ndarray:
+    """:func:`_arrival_seconds` back to datetime64[s], the NaT marker as NaT."""
+    marker = _NAT_32 if seconds.dtype == np.uint32 else _NAT_64
+    out = seconds.astype("int64")
+    out[seconds == marker] = np.iinfo("int64").min
+    return out.view("datetime64[s]")
+
+
+class _DedupeGate:
+    """Bounds the rows the writer threads deduplicate at once.
+
+    A thread waits until the rows already being deduplicated plus its own fit the
+    budget; a group over the budget on its own runs once nothing else does. Only when
+    a group chooses its copies moves; the rows chosen and written are unchanged.
+    """
+
+    def __init__(self, budget: int):
+        self.budget = budget
+        self.running = 0
+        self.condition = threading.Condition()
+
+    @contextlib.contextmanager
+    def rows(self, rows: int) -> Iterator[None]:
+        with self.condition:
+            self.condition.wait_for(lambda: self.running == 0 or self.running + rows <= self.budget)
+            self.running += rows
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.running -= rows
+                self.condition.notify_all()
+
+
+#: Rows deduplicated at once across the writer threads (``WIS2_SATELLITE_DEDUPE_ROWS``):
+#: ~16 bytes a row at the peak, so the default holds ~5 GB however many groups write.
+DEDUPE_GATE = _DedupeGate(int(os.environ.get("WIS2_SATELLITE_DEDUPE_ROWS", "300000000")))
+
+
+def _choose_copies(
+    paths: Sequence[str],
+    stored,
+    group: str,
+    counts: Counter,
+    by_channels: bool,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None:
+    """The rows of each file to write, one per identity new to the store.
+
+    ``by_channels`` keeps each identity's copy with the most valid channels and also
+    returns, per file, each kept row's earliest arrival among its identity's copies;
+    otherwise the earliest-arriving copy is kept (an unknown arrival last). Ties go to
+    the first copy in file, row order. None when ``paths`` is empty.
+
+    Plain preallocated arrays rather than a table: OLCI water vapour alone is ~250
+    million rows a window. The window holds 8 bytes of identity, 4 of arrival, 1 of
+    slice and 1 of kept-flag a row (plus 4 of channel count and 4 of first arrival with
+    ``by_channels``); the sort runs over :data:`DEDUPE_BUCKETS` slices of the identities
+    in turn (every copy of one identity is in the same slice), so its temporaries cover a
+    slice, not the window.
+    """
+    if not paths:
+        return None
+    sizes = [_spooled_rows(path) for path in paths]
+    # Row i of the window is row i - offsets[f] of file f: one index orders by file, row.
+    offsets = np.cumsum([0, *sizes])
+    total = int(offsets[-1])
+    with DEDUPE_GATE.rows(total):
+        identity = np.empty(total, dtype="int64")
+        arrived = np.empty(total, dtype="uint32")
+        valid = np.empty(total, dtype="int32") if by_channels else None
+        for path, start, size in zip(paths, offsets[:-1], sizes):
+            with np.load(path, allow_pickle=True) as data:
+                ids = data["observation_identity"]
+                if ids.size != size:
+                    raise ValueError(f"{path}: {ids.size} identities, header said {size}")
+                identity[start : start + size] = ids
+                del ids
+                arrived = _arrival_seconds(arrived, data["arrival_time"], int(start))
+                if valid is not None:
+                    channels = data["valid_channels"]
+                    # A count of channels, so int32; wider only if a file says otherwise
+                    # (its minimum excluded so the descending sort's negation is exact).
+                    low, high = np.iinfo("int32").min, np.iinfo("int32").max
+                    if channels.size and (channels.min() <= low or channels.max() > high):
+                        valid = valid.astype("int64")
+                    valid[start : start + size] = channels
+                    del channels
+        counts[f"{group}_decoded"] += total
+        known = _identity_array(stored)
+        # The slice is the identity's low bits, cast as it is computed (no int64 copy).
+        bucket = np.empty(total, dtype="uint8")
+        np.bitwise_and(identity, DEDUPE_BUCKETS - 1, out=bucket, casting="unsafe")
+        kept = np.zeros(total, dtype=bool)
+        first_at = np.empty(total, dtype=arrived.dtype) if by_channels else None
+        narrow = "int32" if total < 2**31 else "int64"
+        for b in range(DEDUPE_BUCKETS):
+            # The slice's rows in window order, as a stable sort of the slices gave.
+            index = np.flatnonzero(bucket == b).astype(narrow)
+            ident = identity[index]
+            if known.size:
+                at = np.minimum(np.searchsorted(known, ident), known.size - 1)
+                new = known[at] != ident
+                index, ident = index[new], ident[new]
+            if by_channels:
+                order = np.lexsort((index, -valid[index], ident))
+            else:
+                order = np.lexsort((index, arrived[index], ident))
+            ident = ident[order]
+            first = np.ones(order.size, dtype=bool)
+            first[1:] = ident[1:] != ident[:-1]
+            del ident
+            chosen = index[order[first]]
+            kept[chosen] = True
+            if first_at is not None and chosen.size:
+                # The earliest arrival of each identity's copies: NaT only if all are.
+                first_at[chosen] = np.minimum.reduceat(arrived[index[order]], np.flatnonzero(first))
+            del index, order, first, chosen
+        del identity, bucket, valid, known
+        keep: dict[int, np.ndarray] = {}
+        firsts: dict[int, np.ndarray] = {}
+        for file, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
+            rows = np.flatnonzero(kept[start:end]).astype("int32")
+            if rows.size:
+                keep[file] = rows
+                if first_at is not None:
+                    firsts[file] = _arrival_times(first_at[start + rows])
+        counts[f"{group}_duplicates"] += counts[f"{group}_decoded"] - int(kept.sum())
+    return keep, firsts
+
+
 def _earliest_copies(
-    paths: Sequence[str], stored: set[int], group: str, counts: Counter
+    paths: Sequence[str], stored, group: str, counts: Counter
 ) -> dict[int, np.ndarray] | None:
     """For each decoded file, the rows to write: one per identity, its earliest copy.
 
-    Identities the store already holds are dropped. Plain arrays and one lexsort rather
-    than a table: OLCI water vapour alone is ~250 million rows a window, and a pandas sort
-    and group-by over that drove the archiver out of memory. Copies are chosen among
-    :data:`DEDUPE_BUCKETS` slices of the identities in turn (every copy of one identity
-    is in the same slice), so the sort's temporaries cover a slice, not the window. None
-    when nothing decoded.
+    Identities ``stored`` (a sorted array, or any collection of them) are dropped; an
+    unknown arrival is chosen last. See :func:`_choose_copies`. None when nothing
+    decoded.
     """
-    ids, arrivals = [], []
-    for path in paths:
-        with np.load(path, allow_pickle=True) as data:
-            ids.append(data["observation_identity"].astype("int64"))
-            arrivals.append(data["arrival_time"].astype("datetime64[s]").astype("int64"))
-    if not ids:
-        return None
-    # Row i of the window is row i - offsets[f] of file f: one index orders by file, row.
-    offsets = np.cumsum([0, *(a.size for a in ids)])
-    identity, arrived = np.concatenate(ids), np.concatenate(arrivals)
-    del ids, arrivals
-    counts[f"{group}_decoded"] += int(identity.size)
-    # NaT (int64's minimum) would sort first; a known arrival is preferred to none.
-    arrived[arrived == np.iinfo("int64").min] = np.iinfo("int64").max
-    known = np.sort(np.fromiter(stored, dtype="int64", count=len(stored))) if stored else None
-    bucket = (identity & (DEDUPE_BUCKETS - 1)).astype("uint8")
-    # Window rows by slice, each slice's in window order (a stable sort of small keys).
-    by_bucket = np.argsort(bucket, kind="stable")
-    bounds = np.cumsum([0, *np.bincount(bucket, minlength=DEDUPE_BUCKETS)])
-    del bucket
-    chosen = []
-    for b in range(DEDUPE_BUCKETS):
-        index = by_bucket[bounds[b] : bounds[b + 1]]
-        ident = identity[index]
-        if known is not None and known.size:
-            at = np.minimum(np.searchsorted(known, ident), known.size - 1)
-            new = known[at] != ident
-            index, ident = index[new], ident[new]
-        order = np.lexsort((index, arrived[index], ident))
-        first = np.ones(order.size, dtype=bool)
-        first[1:] = ident[order][1:] != ident[order][:-1]
-        chosen.append(index[order[first]])
-    del identity, arrived, by_bucket
-    rows = np.sort(np.concatenate(chosen))
-    counts[f"{group}_duplicates"] += counts[f"{group}_decoded"] - int(rows.size)
-    files = np.searchsorted(offsets, rows, side="right") - 1
-    keep: dict[int, np.ndarray] = {}
-    for index in np.unique(files):
-        mine = rows[files == index]
-        keep[int(index)] = (mine - offsets[index]).astype("int32")
-    return keep
+    chosen = _choose_copies(paths, stored, group, counts, by_channels=False)
+    return None if chosen is None else chosen[0]
+
+
+def _most_channels_copies(
+    paths: Sequence[str], stored, group: str, counts: Counter
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None:
+    """For each radiance file, the rows to write and each one's first arrival.
+
+    One row per identity not ``stored``: its copy with the most valid channels (the
+    first in file, row order on a tie), with the earliest arrival among its copies. See
+    :func:`_choose_copies`. None when nothing decoded.
+    """
+    return _choose_copies(paths, stored, group, counts, by_channels=True)
 
 
 def write_product_group(
@@ -1215,7 +1370,8 @@ def write_product_group(
         for path in paths:
             with np.load(path, allow_pickle=True) as data:
                 observed.append(data["time"])
-        stored |= _stored_identities_at(repo, node_path, np.concatenate(observed))
+        at = _stored_identities_at(repo, node_path, np.concatenate(observed))
+        stored = _identity_array(np.concatenate((stored, at)))
     keep = _earliest_copies(paths, stored, group, counts)
     del stored
     # The sort's temporaries (~10 GB for OLCI's ~250 million rows) go back before batching.
