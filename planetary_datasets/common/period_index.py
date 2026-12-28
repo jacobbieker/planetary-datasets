@@ -69,6 +69,7 @@ def append_period(
     message: str,
     settle: pd.Timedelta = pd.Timedelta(days=3),
     now: pd.Timestamp | None = None,
+    extra: dict | None = None,
 ) -> int:
     """Append ``ds`` (one period of rows, time ascending) and update the ledger.
 
@@ -81,6 +82,8 @@ def append_period(
         message: Commit message of the append.
         settle: How long after ``period_end`` the source is taken to be complete.
         now: The current time (for tests).
+        extra: Further ledger fields of the period (such as a count of skipped source items),
+            replacing the same keys of an earlier entry.
 
     Returns:
         Rows appended; 0 when the period was complete already or had nothing new.
@@ -109,6 +112,7 @@ def append_period(
         "rows": int(entry["rows"]) + rows if entry else rows,
         "complete": bool(now >= period_end + settle),
         "late": (int(entry.get("late", 0)) if entry else 0) + late,
+        **(extra or {}),
     }
     session = repo.writable_session("main")
     zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
