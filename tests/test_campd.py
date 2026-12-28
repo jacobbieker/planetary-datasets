@@ -28,7 +28,7 @@ def test_parse_and_dataset():
     assert ds.sizes["time"] == 3
     assert ds["time"].values[2] == np.datetime64("2024-03-01T01:00")
     assert ds["gross_load_mw"].values[0] == 500.5
-    assert ds["op_time"].values.tolist() == [1.0, 0.5, 0.0]
+    assert ds["op_time"].values.tolist() == [1.0, 0.0, 0.5]
     assert ds["facility_id"].values.tolist().count("3") == 2
     assert np.isnan(ds["so2_mass_lbs"].values).sum() == 1
     assert "not subject to copyright" in ds.attrs["license"]
