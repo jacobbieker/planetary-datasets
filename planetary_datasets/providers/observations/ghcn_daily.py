@@ -100,8 +100,15 @@ def month_rows(element_tables: dict[str, pd.DataFrame], stations: pd.DataFrame) 
     table = table.reset_index().sort_values(["DATE", "ID"], kind="stable")
     meta = stations.reindex(table["ID"])
     times = pd.to_datetime(table["DATE"], format="%Y%m%d").to_numpy("datetime64[ns]")
+    # Every element is always emitted (NaN when the month has none) so the variable set is
+    # the same in every partition and appends never skip a variable.
     data = {
-        name: table[name].to_numpy("float32") for name, _, _ in ELEMENTS.values() if name in table
+        name: (
+            table[name].to_numpy("float32")
+            if name in table
+            else np.full(len(table), np.nan, dtype="float32")
+        )
+        for name, _, _ in ELEMENTS.values()
     }
     data["prcp_trace"] = table["prcp_trace"].to_numpy(bool)
     data["station_id"] = table["ID"].to_numpy(object)
@@ -124,8 +131,7 @@ def month_rows(element_tables: dict[str, pd.DataFrame], stations: pd.DataFrame) 
         },
     )
     for _, (name, units, _) in ELEMENTS.items():
-        if name in ds:
-            ds[name].attrs["units"] = units
+        ds[name].attrs["units"] = units
     ds["latitude"].attrs["units"] = "degrees_north"
     ds["longitude"].attrs["units"] = "degrees_east"
     ds["elevation"].attrs["units"] = "m"

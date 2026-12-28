@@ -121,3 +121,38 @@ def test_months_that_are_not_whole_chunks_still_append(tmp_path, local_config, m
     ds = stored(provider)
     assert ds.sizes["time"] == 8
     assert float(ds.prcp[7]) == pytest.approx(2.5)
+
+
+def test_every_element_variable_is_emitted_and_appends_keep_later_variables(
+    tmp_path, local_config, stations, monkeypatch
+):
+    only_prcp = gd.month_rows({"PRCP": table([("USW00023183", "20200201", 10, None, None)])}, stations)
+    for name, _, _ in gd.ELEMENTS.values():
+        assert name in only_prcp
+    assert np.isnan(only_prcp["tmax"].values).all()
+
+    stations_path = tmp_path / "in" / "ghcnd-stations.txt"
+    stations_path.parent.mkdir()
+    stations_path.write_text(STATIONS)
+    months = {
+        "2020-02-01": {"PRCP": [("USW00023183", "20200201", 10, None, None)]},
+        "2020-03-01": {
+            "PRCP": [("GM000010147", "20200301", 20, None, None)],
+            "TMAX": [("GM000010147", "20200301", 50, None, None)],
+        },
+    }
+    provider = gd.GHCNDailyProvider()
+    for month, elements in months.items():
+        paths = []
+        for element, rows in elements.items():
+            path = tmp_path / "in" / f"{element}_{month}.parquet"
+            table(rows).to_parquet(path)
+            paths.append(str(path))
+        monkeypatch.setattr(
+            provider, "fetch", lambda it, temp_dir=None, p=paths, **k: [str(stations_path), *p]
+        )
+        assert provider.run_partition(pd.Timestamp(month))
+    ds = stored(provider)
+    assert ds.sizes["time"] == 2
+    assert np.isnan(ds.tmax.values[0])
+    assert float(ds.tmax.values[1]) == pytest.approx(5.0)
