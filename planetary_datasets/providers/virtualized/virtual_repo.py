@@ -186,7 +186,8 @@ def open_virtual_repo(
     for url_prefix in url_prefixes:
         repo_config.set_virtual_chunk_container(
             icechunk.VirtualChunkContainer(
-                url_prefix=url_prefix, store=_container_store(url_prefix, source_region, anonymous_s3)
+                url_prefix=url_prefix,
+                store=_container_store(url_prefix, source_region, anonymous_s3),
             ),
         )
     virtual_credentials = icechunk.containers_credentials(

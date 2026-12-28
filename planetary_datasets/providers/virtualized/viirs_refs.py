@@ -68,7 +68,9 @@ STREAMS = {
     for key, value in COLLECTIONS.items()
     if key.startswith(("aerdb_", "aerdt_"))
 }
-_NAME = re.compile(r"\.A(?P<year>\d{4})(?P<doy>\d{3})\.(?P<hhmm>\d{4})\.\d{3}\.(?P<production>\d+)\.")
+_NAME = re.compile(
+    r"\.A(?P<year>\d{4})(?P<doy>\d{3})\.(?P<hhmm>\d{4})\.\d{3}\.(?P<production>\d+)\."
+)
 Fetch = Callable[[str], bytes]
 
 
@@ -96,8 +98,11 @@ def fetch_laads(href: str) -> bytes:
 
 
 def open_repo(stream: str, create: bool = True):
-    """The store of a stream; its chunks are ``s3://prod-lads`` references read with the
-    reader's own credentials (the container is not forced anonymous)."""
+    """The store of a stream.
+
+    Its chunks are ``s3://prod-lads`` references read with the reader's own credentials (the
+    container is not forced anonymous).
+    """
     from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
     return open_virtual_repo(
@@ -117,11 +122,21 @@ def append_day(
     fetch: Fetch = fetch_laads,
     entries: Iterable[dict] | None = None,
     workers: int = 4,
+    chunk_url: Callable[[str], str] | None = None,
 ) -> int:
     """Write the day's granules of a stream that the store lacks, as one commit.
 
     A commit that conflicts with another writer raises (``icechunk.ConflictError``) and the
     day stays pending, so a rerun writes it.
+
+    Args:
+        repo: The stream's store (:func:`open_repo`).
+        stream: A key of :data:`STREAMS`.
+        day: The UTC day.
+        fetch: Whole granule bytes of an HTTPS data link.
+        entries: CMR entries of the day (listed from CMR when omitted).
+        workers: Concurrent fetches (at most ``MAX_WORKERS``).
+        chunk_url: Maps a granule's ``s3://`` URL to where the references point (tests).
 
     Returns:
         Granule groups written.
@@ -173,7 +188,8 @@ def append_day(
         return 0
 
     def load(item):
-        return granule_groups(item[0]["url"], fetch(item[0]["href"]))
+        url = item[0]["url"]
+        return granule_groups(chunk_url(url) if chunk_url else url, fetch(item[0]["href"]))
 
     with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
         parsed = list(pool.map(load, todo))
