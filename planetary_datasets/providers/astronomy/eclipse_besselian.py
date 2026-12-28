@@ -9,11 +9,11 @@ against a known irradiance deficit.
 Source: the static pages ``https://eclipse.gsfc.nasa.gov/SEbeselm/SEbeselm<1901|2001>/`` linked
 from the Five Millennium Catalog of Solar Eclipses (``SEcat5/SE<1901-2000|2001-2100>.html``), one
 HTML page per eclipse. Not on Source Cooperative or dynamical.org (searched 2026-12-28). The
-catalogue lists the eclipses; a page that is not published is skipped and named in the
-``pages_unavailable`` attribute. The calculations are NASA's (VSOP87/ELP2000); nothing is
-recomputed here.
+catalogue lists the eclipses; a partition is refused (nothing written, retried on the next run)
+when any catalogued page, other than one listed in ``KNOWN_MISSING``, cannot be fetched.
+The calculations are NASA's (VSOP87/ELP2000); nothing is recomputed here.
 
-Store ``bkr/astronomy/solar_eclipse_besselian.icechunk``: ``eclipse`` is the instant of greatest
+Store ``bkr/obs/astronomy/solar_eclipse_besselian.icechunk``: ``eclipse`` is the instant of greatest
 eclipse, UT, and one partition is a 50-year block (1901, 1951, 2001, 2051), the server's page
 folders. ``besselian_coefficients`` has dims
 ``(eclipse, element, order)``: element ``x y d l1 l2 mu``, order 0 to 3, giving
@@ -21,8 +21,8 @@ folders. ``besselian_coefficients`` has dims
 are NaN. ``delta_t_s`` converts between TDT and UT.
 
 Licence: NASA GSFC eclipse web site, "Permission is freely granted to reproduce this data when
-accompanied by an acknowledgment: 'Eclipse Predictions by Fred Espenak, NASA/GSFC'"
-(https://eclipse.gsfc.nasa.gov/eclipse.html).
+accompanied by an acknowledgment: "Eclipse Predictions by Fred Espenak, NASA's GSFC""
+(each eclipse page; NASA copyright information: https://eclipse.gsfc.nasa.gov/SEpubs/copyright.html).
 
 Environment: none.
 """
@@ -39,7 +39,6 @@ import urllib.request
 import numpy as np
 import pandas as pd
 import xarray as xr
-from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import PERMANENT_ERRORS, with_retries
@@ -47,23 +46,34 @@ from planetary_datasets.common.store import existing_times
 
 BASE = "https://eclipse.gsfc.nasa.gov"
 SOURCE_URL = "https://eclipse.gsfc.nasa.gov/SEcat5/SE.html"
-LICENSE_URL = "https://eclipse.gsfc.nasa.gov/eclipse.html"
-ACKNOWLEDGEMENT = "Eclipse Predictions by Fred Espenak, NASA/GSFC"
-LICENSE_TEXT = (
-    "NASA GSFC eclipse web site: permission is freely granted to reproduce this data when "
-    f'accompanied by an acknowledgment: "{ACKNOWLEDGEMENT}"'
+LICENSE_URL = "https://eclipse.gsfc.nasa.gov/SEpubs/copyright.html"
+ACKNOWLEDGEMENT = "Eclipse Predictions by Fred Espenak, NASA's GSFC"
+PERMISSION = (
+    "Permission is freely granted to reproduce this data when accompanied by an acknowledgment"
 )
-STORE_PREFIX = "bkr/astronomy/solar_eclipse_besselian.icechunk"
+LICENSE_TEXT = (
+    f'NASA GSFC eclipse web site: "{PERMISSION}: "{ACKNOWLEDGEMENT}"" (NASA material is not'
+    " protected by copyright unless noted; https://eclipse.gsfc.nasa.gov/SEpubs/copyright.html)"
+)
+STORE_PREFIX = "bkr/obs/astronomy/solar_eclipse_besselian.icechunk"
 USER_AGENT = "planetary-datasets (eclipse-besselian)"
 REQUEST_GAP = 0.5
 BLOCKS = (1901, 1951, 2001, 2051)
 SPAN = 50
 ELEMENTS = ("x", "y", "d", "l1", "l2", "mu")
 ORDERS = 4
+#: Values on each order row of the polynomial table (x y d l1 l2 mu, then fewer at higher order).
+ROW_VALUES = {0: 6, 1: 6, 2: 5, 3: 2}
+#: Catalogued pages known to be absent from the server (none; 452 of 452 were fetched).
+KNOWN_MISSING: frozenset[str] = frozenset()
 KINDS = {"T": "total", "A": "annular", "H": "hybrid", "P": "partial"}
 
 PLOT = re.compile(r"SEplot/SEplot(\d{4})/(SE\d{4}[A-Z][a-z]{2}\d{2}[TAHP])\.GIF")
 NUMBER = r"([-+]?\d+(?:\.\d+)?)"
+
+
+class IncompleteBlockError(RuntimeError):
+    """A catalogued page of a block could not be fetched, so the block is not written."""
 
 
 class PageNotPublished(FileNotFoundError):
@@ -231,8 +241,14 @@ def parse_page(page: str, name: str) -> dict:
     coefficients = np.full((len(ELEMENTS), ORDERS), np.nan)
     for row in poly.group(3).strip().splitlines():
         values = row.split()
+        order = int(values[0])
+        if len(values) - 1 != ROW_VALUES.get(order):
+            raise ValueError(
+                f"{name}: order {order} row has {len(values) - 1} values, expected "
+                f"{ROW_VALUES.get(order)}"
+            )
         for element, value in enumerate(values[1:]):
-            coefficients[element, int(values[0])] = float(value)
+            coefficients[element, order] = float(value)
     out["coefficients"] = coefficients
 
     point = re.search(
@@ -301,8 +317,8 @@ SCALARS = {
 }
 
 
-def to_dataset(parsed: list[dict], unavailable: list[str], block: int) -> xr.Dataset:
-    """The block's eclipses as one dataset on the ``eclipse`` axis, ascending in time."""
+def to_dataset(parsed: list[dict]) -> xr.Dataset:
+    """The eclipses as one dataset on the ``eclipse`` axis, ascending in time."""
     parsed = sorted(parsed, key=lambda p: p["time_greatest_ut"])
     data: dict = {
         key: (
@@ -340,7 +356,7 @@ def to_dataset(parsed: list[dict], unavailable: list[str], block: int) -> xr.Dat
             "order": np.arange(ORDERS),
         },
         attrs={
-            "title": f"Besselian elements of solar eclipses {block}-{block + SPAN - 1}",
+            "title": "Besselian elements of solar eclipses 1901-2100",
             "source": "NASA GSFC, Fred Espenak, Five Millennium Catalog of Solar Eclipses",
             "source_url": SOURCE_URL,
             "license": LICENSE_TEXT,
@@ -348,9 +364,7 @@ def to_dataset(parsed: list[dict], unavailable: list[str], block: int) -> xr.Dat
             "attribution": ACKNOWLEDGEMENT,
             "citation": ACKNOWLEDGEMENT,
             "time_convention": "eclipse = instant of greatest eclipse, UT; elements in TDT",
-            "block": f"{block}-{block + SPAN - 1}",
-            "n_eclipses": len(parsed),
-            "pages_unavailable": ",".join(unavailable),
+            "coverage": "1901-2100, one partition per 50-year block of the server's page folders",
         },
     )
 
@@ -386,7 +400,8 @@ class SolarEclipseBesselianProvider(BaseProvider):
             return []
         directory = pathlib.Path(temp_dir)
         paths, missing = [], []
-        for name in catalog_names(catalogue, block):
+        names = catalog_names(catalogue, block)
+        for name in names:
             time.sleep(REQUEST_GAP)
             page = get_text(page_url(block, name))
             if page is None:
@@ -395,16 +410,28 @@ class SolarEclipseBesselianProvider(BaseProvider):
             path = directory / f"{name}.html"
             path.write_text(page)
             paths.append(str(path))
-        (directory / "unavailable.txt").write_text("\n".join(missing))
-        if missing:
-            logger.warning(f"{self.name}: {len(missing)} page(s) not published: {missing[:10]}")
+        unexpected = sorted(set(missing) - KNOWN_MISSING)
+        if unexpected:
+            raise IncompleteBlockError(
+                f"{self.name}: {len(paths)} of {len(names)} catalogued pages of {block} fetched; "
+                f"missing {unexpected[:10]}"
+            )
         return paths
 
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
         """Parse the block's pages into one dataset."""
-        directory = pathlib.Path(input_files[0]).parent
         parsed = [
             parse_page(pathlib.Path(p).read_text(), pathlib.Path(p).stem) for p in input_files
         ]
-        unavailable = (directory / "unavailable.txt").read_text().split()
-        return to_dataset(parsed, unavailable, block_of(it))
+        return to_dataset(parsed)
+
+    def write_to_icechunk(self, repo, processed):
+        """Write the block, then put the eclipse axis back in order.
+
+        Blocks may be written in any order; the sort follows each write so the axis is always
+        ascending. It remaps chunk references only, and this store has a single writer.
+        """
+        written = super().write_to_icechunk(repo, processed)
+        if written and not self.axis_sorted():
+            self.sort_axis()
+        return written

@@ -76,31 +76,114 @@ def test_angle_parsing():
     assert eb.angle("15'47.0\"") == pytest.approx(15 / 60 + 47 / 3600)
 
 
-def test_block_store_round_trip_missing_page_and_rerun(local_config, monkeypatch):
-    catalogue = (
-        '<a href="x/SEplot/SEplot2001/SE2026Aug12T.GIF">1</a>'
-        '<a href="x/SEplot/SEplot2001/SE2025Mar29P.GIF">2</a>'
-        '<a href="x/SEplot/SEplot2001/SE2027Feb06A.GIF">3</a>'
-    )
-    pages = {
-        eb.catalog_url(2001): catalogue,
-        eb.page_url(2001, "SE2026Aug12T"): page("SE2026Aug12T"),
-        eb.page_url(2001, "SE2025Mar29P"): page("SE2025Mar29P"),
-    }
+def serve(monkeypatch, pages):
     monkeypatch.setattr(eb, "get_text", lambda url, timeout=0: pages.get(url))
     monkeypatch.setattr(eb, "REQUEST_GAP", 0)
+
+
+def catalogue(*names):
+    return "".join(f'<a href="x/SEplot/SEplot{n[2:6]}/{n}.GIF">1</a>' for n in names)
+
+
+def test_exact_attribution_matches_the_page_and_licence_attrs():
+    text = eb.plain(page("SE2026Aug12T"))
+    assert f'"{eb.ACKNOWLEDGEMENT}"' in text
+    assert (
+        eb.PERMISSION in text.replace("\n", " ").replace("  ", " ")
+        or "Permission is freely" in text
+    )
+    assert eb.ACKNOWLEDGEMENT == "Eclipse Predictions by Fred Espenak, NASA's GSFC"
+    ds = eb.to_dataset([eb.parse_page(page("SE2026Aug12T"), "SE2026Aug12T")])
+    assert ds.attrs["attribution"] == ds.attrs["citation"] == eb.ACKNOWLEDGEMENT
+    assert eb.ACKNOWLEDGEMENT in ds.attrs["license"]
+    assert ds.attrs["license_url"].endswith("SEpubs/copyright.html")
+    assert "block" not in ds.attrs and "n_eclipses" not in ds.attrs
+
+
+def test_ut_day_rollover_follows_the_julian_date():
+    # The page's UT instant is 17:45 on Aug 12; a name dated a day later must still land there.
+    p = eb.parse_page(page("SE2026Aug12T"), "SE2026Aug13T")
+    assert p["time_greatest_ut"] == pd.Timestamp("2026-08-12 17:45:53.8")
+
+
+def test_polynomial_row_with_the_wrong_value_count_is_refused():
+    broken = page("SE2026Aug12T").replace(
+        "-0.0000773 -0.0001245  -0.000003 -0.0000121 -0.0000121",
+        "-0.0000773 -0.0001245  -0.000003 -0.0000121",
+    )
+    assert broken != page("SE2026Aug12T")
+    with pytest.raises(ValueError, match="order 2"):
+        eb.parse_page(broken, "SE2026Aug12T")
+
+
+def test_block_store_round_trip_rerun_and_blocks_written_out_of_order(local_config, monkeypatch):
+    serve(
+        monkeypatch,
+        {
+            eb.catalog_url(2001): catalogue("SE2026Aug12T", "SE2025Mar29P"),
+            eb.page_url(2001, "SE2026Aug12T"): page("SE2026Aug12T"),
+            eb.page_url(2001, "SE2025Mar29P"): page("SE2025Mar29P"),
+        },
+    )
     provider = eb.SolarEclipseBesselianProvider()
     assert provider.run_partition(pd.Timestamp("2026-08-12")) is True
+    assert provider.run_partition(pd.Timestamp("2026-08-12")) is False
     assert provider.run_partition(pd.Timestamp("2050-01-01")) is False
     session = provider.get_icechunk_repo().readonly_session("main")
     ds = xr.open_zarr(session.store, consolidated=False)
     assert ds.indexes["eclipse"].is_monotonic_increasing and ds.sizes["eclipse"] == 2
     assert list(ds["page"].values) == ["SE2025Mar29P", "SE2026Aug12T"]
-    assert ds.attrs["pages_unavailable"] == "SE2027Feb06A"
-    assert "Fred Espenak" in ds.attrs["attribution"]
-    total = ds.isel(eclipse=list(ds["page"].values).index("SE2026Aug12T"))
+    total = ds.isel(eclipse=1)
     assert float(total["gamma"]) == pytest.approx(0.8978)
     assert float(total["besselian_coefficients"].sel(element="x", order=1)) == pytest.approx(
         0.5189288
     )
     assert np.isnan(float(ds["central_duration_s"].isel(eclipse=0)))
+    assert "pages_unavailable" not in ds.attrs
+
+    # An earlier block written afterwards lands before them and the axis is sorted again.
+    serve(
+        monkeypatch,
+        {
+            eb.catalog_url(1901): catalogue("SE1927Jun29T"),
+            eb.page_url(1901, "SE1927Jun29T"): (DATA / "SE1927Jun29T.html").read_text(),
+        },
+    )
+    assert provider.run_partition(pd.Timestamp("1927-01-01")) is True
+    ds = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+    assert list(ds["page"].values) == ["SE1927Jun29T", "SE2025Mar29P", "SE2026Aug12T"]
+    assert ds.indexes["eclipse"].is_monotonic_increasing and provider.axis_sorted()
+
+
+def test_a_missing_catalogued_page_fails_the_block_and_a_later_run_fills_it(
+    local_config, monkeypatch
+):
+    pages = {
+        eb.catalog_url(2001): catalogue("SE2026Aug12T", "SE2025Mar29P"),
+        eb.page_url(2001, "SE2026Aug12T"): page("SE2026Aug12T"),
+    }
+    serve(monkeypatch, pages)
+    provider = eb.SolarEclipseBesselianProvider()
+    with pytest.raises(eb.IncompleteBlockError, match="SE2025Mar29P"):
+        provider.run_partition(pd.Timestamp("2026-08-12"))
+    assert provider.missing_timesteps([pd.Timestamp("2026-08-12")]) != []
+    pages[eb.page_url(2001, "SE2025Mar29P")] = page("SE2025Mar29P")
+    assert provider.run_partition(pd.Timestamp("2026-08-12")) is True
+    ds = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+    assert ds.sizes["eclipse"] == 2
+
+
+def test_known_missing_pages_are_allowed(local_config, monkeypatch):
+    monkeypatch.setattr(eb, "KNOWN_MISSING", frozenset({"SE2025Mar29P"}))
+    serve(
+        monkeypatch,
+        {
+            eb.catalog_url(2001): catalogue("SE2026Aug12T", "SE2025Mar29P"),
+            eb.page_url(2001, "SE2026Aug12T"): page("SE2026Aug12T"),
+        },
+    )
+    assert eb.SolarEclipseBesselianProvider().run_partition(pd.Timestamp("2026-08-12")) is True
