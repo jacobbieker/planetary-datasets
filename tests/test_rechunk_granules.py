@@ -214,7 +214,7 @@ def test_verification_catches_a_changed_value(source, tmp_path, monkeypatch):
 
 
 def test_other_arguments_on_a_started_destination_are_refused(source, tmp_path):
-    """Snapshot, layout, total, offset and limit must match what the destination was started with."""
+    """Snapshot, layout, limit and offset must match what the destination was started with."""
     src_repo, _ = source
     dst_repo = _repo(tmp_path / "dst")
     rg.rechunk(src_repo, dst_repo, rg.Layout(4), code_sha="abc", allow_subset=True, limit=100)
