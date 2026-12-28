@@ -108,6 +108,48 @@ def update_ledger(repo, period: str, fields: dict, message: str) -> None:
     session.commit(message)
 
 
+def adopt_period(
+    repo,
+    period: str,
+    id_variable: str,
+    period_start: pd.Timestamp,
+    period_end: pd.Timestamp,
+    settle: pd.Timedelta,
+    now: pd.Timestamp | None = None,
+    extra: dict | None = None,
+) -> bool:
+    """Adopt a period an earlier writer left in the store without a current ledger entry.
+
+    The rows stored in ``[period_start, period_end)`` are counted into a ledger entry marked
+    ``adopted`` (``complete`` once ``settle`` has passed), keeping the fields of an existing
+    entry and adding ``extra``, in a commit of its own. Nothing is rewritten; scenes the old
+    writer left out are then added with :func:`append_late`.
+
+    Returns:
+        True if the period holds stored rows or an entry (and is now in the ledger).
+    """
+    import zarr
+
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    ids = stored_ids(repo, id_variable, period_start, period_end)[0]
+    ledger = read_ledger(repo)
+    entry = ledger.get(period)
+    if not ids and entry is None:
+        return False
+    ledger[period] = {
+        "late": 0,
+        **(entry or {}),
+        "rows": len(ids),
+        "complete": bool(now >= period_end + settle),
+        "adopted": True,
+        **(extra or {}),
+    }
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
+    session.commit(f"period ledger: {period} adopted rows={len(ids)}")
+    return True
+
+
 def late_rows(late_repo, period: str, id_variable: str) -> tuple[list, np.ndarray]:
     """``(ids, arrival times)`` of the late rows reconciled for ``period``."""
     import zarr

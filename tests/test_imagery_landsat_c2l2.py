@@ -64,7 +64,7 @@ class FakeClient:
         self.calls.append(kwargs)
         found = type("R", (), {})()
         found.items = lambda: iter(self.items)
-        found.matched = lambda: self.matched
+        found.matched = lambda: len(self.items) if self.matched is None else self.matched
         return found
 
 
@@ -205,3 +205,71 @@ def test_an_empty_reconcile_still_catches_up_the_revision_note(tmp_path, local_c
     update_ledger(repo, "2026-12", {"revisions_total": 0, "revisions": []}, "lose the note")
     assert ls.reconcile_month(repo, late, 2026, 12, FakeClient([]), now=SETTLED) == 0
     assert read_ledger(repo)["2026-12"]["revisions_total"] == 1
+
+
+def test_a_month_left_by_an_earlier_writer_is_adopted_and_its_gaps_go_to_the_late_store(
+    tmp_path, local_config
+):
+    from planetary_datasets.common import period_index as pi
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    repo = local_config.icechunk_repo("test/landsat_legacy.icechunk")
+    late = local_config.icechunk_repo("test/landsat_legacy_late.icechunk")
+    a = make_item(tmp_path, "LC09_A", dt.datetime(2026, 11, 3, 10, 0, 0, tzinfo=dt.UTC))
+    b = make_item(tmp_path, "LC09_B", dt.datetime(2026, 11, 9, 10, 0, 0, tzinfo=dt.UTC))
+    dec = make_item(tmp_path, "LC09_D", dt.datetime(2026, 12, 9, 10, 0, 0, tzinfo=dt.UTC))
+    # the old writer indexed November with only scene A and kept no (current) ledger entry
+    old = ls.index_month(2026, 11, FakeClient([a]))
+    old.attrs.pop("incomplete")
+    append_point_observations(repo, old, message="old writer")
+    # and a December month newer than all of it is appended afresh, in order
+    assert ls.append_month(repo, 2026, 11, FakeClient([a, b]), now=SETTLED, late_repo=late) == 1
+    entry = pi.read_ledger(repo)["2026-11"]
+    assert entry["adopted"] is True and entry["rows"] == 1 and entry["complete"] is True
+    assert pi.late_rows(late, "2026-11", "scene_id")[0] == ["LC09_B"]
+    assert ls.append_month(repo, 2026, 12, FakeClient([dec]), now=SETTLED, late_repo=late) == 1
+    other = local_config.icechunk_repo("test/landsat_legacy2.icechunk")
+    append_point_observations(other, old, message="old writer")
+    with pytest.raises(ValueError, match="pass late_repo"):
+        ls.append_month(other, 2026, 11, FakeClient([a, b]), now=SETTLED)
+    # an old entry without the settle marker, marked incomplete, is adopted too
+    third = local_config.icechunk_repo("test/landsat_legacy3.icechunk")
+    third_late = local_config.icechunk_repo("test/landsat_legacy3_late.icechunk")
+    end = pd.Timestamp("2026-12-01")
+    pi.append_period(third, old, "2026-11", end, "scene_id", "old", now=pd.Timestamp("2026-11-20"))
+    assert pi.read_ledger(third)["2026-11"]["complete"] is False  # as the old code left it
+    assert ls.reconcile_month(third, third_late, 2026, 11, FakeClient([a, b]), now=SETTLED) == 1
+    assert pi.read_ledger(third)["2026-11"]["complete"] is True
+
+
+def test_an_empty_month_is_recorded_after_a_second_count_and_not_asked_again(local_config):
+    from planetary_datasets.common.period_index import read_ledger
+
+    repo = local_config.icechunk_repo("test/landsat_empty.icechunk")
+    quiet = FakeClient([])
+    assert ls.append_month(repo, 2026, 12, quiet, now=SETTLED) == 0
+    assert read_ledger(repo)["2026-12"]["complete"] is True
+    before = len(quiet.calls)
+    ls.append_month(repo, 2026, 12, quiet, now=SETTLED)
+    assert len(quiet.calls) == before
+    liar = FakeClient([])
+
+    def search(**kwargs):
+        liar.calls.append(kwargs)
+        found = type("R", (), {})()
+        found.items = lambda: iter([])
+        found.matched = lambda: 0 if len(liar.calls) == 1 else 9
+        return found
+
+    liar.search = search
+    with pytest.raises(RuntimeError, match="service counts 9"):
+        ls.append_month(repo, 2026, 11, liar, now=SETTLED)
+
+
+def test_read_refuses_an_incomplete_row(tmp_path):
+    row = pd.Series({"id": "X", "crs": "", "href_lwir11": ""})
+    with pytest.raises(ValueError, match="no projection"):
+        ls.read(box(), row)
+    row = pd.Series({"id": "X", "crs": "EPSG:32630", "href_lwir11": ""})
+    with pytest.raises(ValueError, match="no bands"):
+        ls.read(box(), row)
