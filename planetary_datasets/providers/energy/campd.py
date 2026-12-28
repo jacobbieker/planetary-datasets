@@ -93,6 +93,7 @@ def parse_hourly(csv_text: str) -> pd.DataFrame:
     """One state-month CSV -> tidy table with a ``time`` column (date + hour, local standard)."""
     raw = pd.read_csv(io.StringIO(csv_text), dtype=str)
     raw = raw.rename(columns=normalise_columns(raw.columns))
+    raw = raw.rename(columns={"operating_time": "op_time"})
     if not {"date", "hour"} <= set(raw.columns):
         raise ValueError(f"CAMPD hourly CSV lacks date/hour columns: {list(raw.columns)}")
     out = pd.DataFrame(
