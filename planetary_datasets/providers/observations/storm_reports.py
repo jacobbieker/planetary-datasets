@@ -192,14 +192,24 @@ def read_spc_csv(path: str | pathlib.Path, kind: str) -> pd.DataFrame:
     return frame.reset_index(drop=True)
 
 
-def spc_to_dataset(frames: dict[str, pd.DataFrame], year: int) -> xr.Dataset:
-    """Shape the year's tornado, hail and wind rows into the store's layout, in UTC."""
+def spc_to_dataset(
+    frames: dict[str, pd.DataFrame], year: int, window: tuple | None = None
+) -> xr.Dataset:
+    """Shape the year's tornado, hail and wind rows into the store's layout, in UTC.
+
+    Without ``window`` the rows are those SPC dated ``year``. With a ``(start, end)`` UTC
+    window every row of ``frames`` is converted and the ones falling inside it are kept,
+    so GMT-stamped reports of the first hours of January (which SPC files under the new
+    year) land in the previous year's partition, with the CST ones.
+    """
     parts = []
     for code, kind in enumerate(SPC_KINDS):
         frame = frames.get(kind)
         if frame is None or frame.empty:
             continue
-        frame = frame[pd.to_numeric(frame["yr"], errors="coerce") == year].copy()
+        if window is None:
+            frame = frame[pd.to_numeric(frame["yr"], errors="coerce") == year]
+        frame = frame.copy()
         frame["report_type"] = code
         parts.append(frame)
     if not parts:
@@ -212,7 +222,13 @@ def spc_to_dataset(frames: dict[str, pd.DataFrame], year: int) -> xr.Dataset:
     tz = pd.to_numeric(df["tz"], errors="coerce")
     utc = local + pd.to_timedelta(np.where(tz == 9, 0, SPC_SHIFT / pd.Timedelta(hours=1)), unit="h")
     ok = utc.notna()
+    if (~ok).any():
+        logger.warning(f"spc: {int((~ok).sum())} rows without a parsable date/time dropped")
+    if window is not None:
+        ok &= (utc >= window[0]) & (utc < window[1])
     df, utc = df[ok], utc[ok]
+    if df.empty:
+        raise ValueError(f"no SPC reports for {year}")
     order = np.argsort(utc.to_numpy("datetime64[ns]"), kind="stable")
     data = {"report_type": ("time", df["report_type"].to_numpy("int8")[order])}
     df["om"] = _event_numbers(df["om"])
@@ -265,21 +281,35 @@ class SPCReportsProvider(PointObservationProvider):
         return start + SPC_SHIFT, end + SPC_SHIFT
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        """Download the three files holding the year's reports; ``[]`` before the archive."""
+        """Download the files holding the year's reports and its neighbours' (GMT spill-over).
+
+        Reports of the first hours of January stamped GMT are filed by SPC under the new
+        year but belong to this partition's window, so the neighbouring years' files are
+        fetched too; a neighbour that is not published (the year after the current one)
+        is skipped, the partition's own year must be there.
+        """
         year = pd.Timestamp(it).year
         dest_dir = pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir("spc")
         dest_dir.mkdir(parents=True, exist_ok=True)
         paths = []
         for kind in SPC_KINDS:
-            if kind != "torn" and year < 1955:
-                continue
-            name = spc_file(kind, year)
-            dest = dest_dir / f"{kind}__{name}"
-            response = _get(f"{SPC_BASE}/{name}")
-            if response.status_code != 200 or response.content.lstrip().startswith(b"<"):
-                raise RuntimeError(f"SPC file {name} not available (HTTP {response.status_code})")
-            dest.write_bytes(response.content)
-            paths.append(str(dest))
+            names = {}
+            for y in (year - 1, year, year + 1):
+                if kind != "torn" and y < 1955:
+                    continue
+                names.setdefault(spc_file(kind, y), y)
+            for name, y in names.items():
+                dest = dest_dir / f"{kind}__{name}"
+                response = _get(f"{SPC_BASE}/{name}")
+                ok = response.status_code == 200 and not response.content.lstrip().startswith(b"<")
+                if not ok:
+                    if y == year or kind == "torn":
+                        raise RuntimeError(
+                            f"SPC file {name} not available (HTTP {response.status_code})"
+                        )
+                    continue
+                dest.write_bytes(response.content)
+                paths.append(str(dest))
         return paths
 
     def process(
@@ -290,13 +320,13 @@ class SPCReportsProvider(PointObservationProvider):
         **kwargs,
     ) -> xr.Dataset:
         """The year's reports across the three types, with times in UTC."""
-        frames = {
-            kind: read_spc_csv(path, kind)
-            for path in input_files
-            for kind in SPC_KINDS
-            if pathlib.Path(path).name.startswith(f"{kind}__")
-        }
-        ds = spc_to_dataset(frames, pd.Timestamp(it).year)
+        frames = {}
+        for path in input_files:
+            for kind in SPC_KINDS:
+                if pathlib.Path(path).name.startswith(f"{kind}__"):
+                    frames.setdefault(kind, []).append(read_spc_csv(path, kind))
+        frames = {kind: pd.concat(parts, ignore_index=True) for kind, parts in frames.items()}
+        ds = spc_to_dataset(frames, pd.Timestamp(it).year, self.partition_bounds(it))
         return ds.chunk({"time": min(200_000, max(1, ds.sizes["time"]))})
 
 
@@ -314,8 +344,8 @@ def lsr_to_dataset(df: pd.DataFrame) -> xr.Dataset:
     times = pd.to_datetime(df["VALID"], format="%Y%m%d%H%M")
     order = np.argsort(times.to_numpy("datetime64[ns]"), kind="stable")
     data = {
-        "latitude": _floats(df["LAT"]).astype("float32"),
-        "longitude": _floats(df["LON"]).astype("float32"),
+        "latitude": _floats(df["LAT"]).astype("float64"),
+        "longitude": _floats(df["LON"]).astype("float64"),
         "magnitude": _floats(df["MAG"]).astype("float32"),
     }
     for name in LSR_TEXT:

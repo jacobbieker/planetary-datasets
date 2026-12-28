@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 from helpers import read_store
@@ -49,17 +50,19 @@ def test_spc_year_in_utc(local_config, tmp_path):
     provider = sr.SPCReportsProvider()
     files = [write(tmp_path, "torn__a.csv", TORN)]
     ds = provider.process(files, pd.Timestamp("1950-01-01"))
-    assert ds.sizes["time"] == 2  # the 1951 row is another partition
+    # The GMT row stamped 1951-01-01 01:00 falls in 1950's window, with the CST ones.
+    assert ds.sizes["time"] == 3
     # 11:00 CST is 17:00 UTC; 22:30 CST on 31 Dec is 04:30 UTC on 1 Jan 1951.
     assert ds["time"].values[0] == pd.Timestamp("1950-01-03 17:00").to_datetime64()
-    assert ds["time"].values[1] == pd.Timestamp("1951-01-01 04:30").to_datetime64()
-    assert ds["report_type"].values.tolist() == [0, 0]
-    assert ds["magnitude"].values.tolist() == [3.0, -9.0]
+    assert ds["time"].values[1] == pd.Timestamp("1951-01-01 01:00").to_datetime64()
+    assert ds["time"].values[2] == pd.Timestamp("1951-01-01 04:30").to_datetime64()
+    assert ds["report_type"].values.tolist() == [0, 0, 0]
+    assert ds["magnitude"].values.tolist() == [3.0, 1.0, -9.0]
     assert ds["length"].attrs["units"] == "mile"
     assert "Public domain" in ds.attrs["license"]
-    # GMT stays as it is.
-    gmt = provider.process(files, pd.Timestamp("1951-01-01"))
-    assert gmt["time"].values[0] == pd.Timestamp("1951-01-01 01:00").to_datetime64()
+    # Nothing of 1951 is left once the early-January GMT row belongs to 1950.
+    with pytest.raises(ValueError, match="no SPC reports"):
+        provider.process(files, pd.Timestamp("1951-01-01"))
 
 
 def test_spc_three_types_and_headerless_file(local_config, tmp_path):
@@ -137,6 +140,7 @@ def test_spc_year_end_spillover_does_not_mark_next_year_done(local_config, tmp_p
     provider = sr.SPCReportsProvider()
     ds = provider.process([write(tmp_path, "torn__a.csv", TORN)], pd.Timestamp("1950-01-01"))
     assert ds["time"].values[-1] == pd.Timestamp("1951-01-01 04:30").to_datetime64()
+    assert (np.diff(ds["time"].values) >= np.timedelta64(0)).all()
     provider.write_to_icechunk(provider.get_icechunk_repo(), ds)
     assert provider.missing_timesteps([pd.Timestamp("1950-01-01"), pd.Timestamp("1951-01-01")]) == [
         pd.Timestamp("1951-01-01")
@@ -218,3 +222,22 @@ def test_time_chunk_is_fixed_and_appends_are_aligned(local_config, tmp_path, mon
     group = zarr.open_group(provider.get_icechunk_repo().readonly_session("main").store, mode="r")
     assert group["state"].shape == (14,) and group["state"].chunks == (4,)
     assert dict(read_store(provider).sizes) == {"time": 14}
+
+
+def test_spc_fetch_takes_neighbour_years_and_skips_unpublished(local_config, tmp_path, monkeypatch):
+    asked = []
+
+    class Page:
+        def __init__(self, status):
+            self.status_code = status
+            self.content = b"om,yr\n"
+
+    def get(url, *a, **k):
+        asked.append(url.rsplit("/", 1)[-1])
+        return Page(404 if "2025" in url else 200)
+
+    monkeypatch.setattr(sr, "_get", get)
+    monkeypatch.setattr(sr, "spc_tornado_file", lambda: "1950-2024_torn.csv")
+    paths = sr.SPCReportsProvider().fetch(pd.Timestamp("2024-01-01"), tmp_path)
+    assert "2023_hail.csv" in asked and "2025_hail.csv" in asked
+    assert not any("2025" in p for p in paths) and any("2024_hail" in p for p in paths)
