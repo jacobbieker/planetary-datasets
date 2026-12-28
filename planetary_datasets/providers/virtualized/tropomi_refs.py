@@ -75,7 +75,8 @@ Fetch = Callable[[str], bytes]
 
 def store_prefix(stream: str, product: str, collection: str) -> str:
     """Store prefix of one stream, product and collection."""
-    return f"bkr/polar/tropomi_{stream.lower()}_{product.strip('_').lower()}_c{collection}_virtual.icechunk"
+    name = f"{stream.lower()}_{product.strip('_').lower()}_c{collection}"
+    return f"bkr/polar/tropomi_{name}_virtual.icechunk"
 
 
 def source_url(key: str) -> str:
@@ -90,8 +91,10 @@ def group_path(start: pd.Timestamp, orbit: int, created: str | None = None) -> s
 
 
 def fetch_s3(key: str) -> bytes:
-    """The whole object ``key`` from the anonymous bucket (one request: far faster than the
-    several dependent range reads the HDF parser makes)."""
+    """The whole object ``key`` from the anonymous bucket.
+
+    One request: far faster than the several dependent range reads the HDF parser makes.
+    """
     import obstore
 
     store = obstore.store.S3Store(

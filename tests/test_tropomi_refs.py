@@ -9,7 +9,10 @@ import zarr
 from planetary_datasets.providers.virtualized import tropomi_refs as refs
 from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
-NAME = "meeo-s5p/OFFL/L2__AER_LH/2024/03/15/S5P_OFFL_L2__AER_LH_{start}_{stop}_{orbit}_03_020400_{created}.nc"
+NAME = (
+    "meeo-s5p/OFFL/L2__AER_LH/2024/03/15/"
+    "S5P_OFFL_L2__AER_LH_{start}_{stop}_{orbit}_03_020400_{created}.nc"
+)
 
 
 def make_file(path, scanlines, seed):
@@ -41,6 +44,7 @@ def make_file(path, scanlines, seed):
 
 @pytest.fixture
 def source(tmp_path):
+    """Test helper."""
     base = tmp_path / "src"
     files = {}
     for i, (start, orbit, created, lines) in enumerate(
@@ -59,12 +63,14 @@ def source(tmp_path):
 
 
 def open_repo(local_config, base):
+    """Test helper."""
     return open_virtual_repo(
         "test/tropomi_refs.icechunk", virtual_buckets=f"file://{base}", config=local_config
     )
 
 
 def run(repo, base, files, **kwargs):
+    """Test helper."""
     return refs.append_day(
         repo,
         "OFFL",
@@ -82,6 +88,7 @@ def run(repo, base, files, **kwargs):
 def test_ragged_granules_become_groups_named_by_orbit_and_a_reprocessing_is_suffixed(
     local_config, source
 ):
+    """Test ragged granules become groups named by orbit and a reprocessing is suffixed."""
     base, files = source
     repo = open_repo(local_config, base)
     assert run(repo, base, files) == 3
@@ -102,6 +109,7 @@ def test_ragged_granules_become_groups_named_by_orbit_and_a_reprocessing_is_suff
 
 
 def test_a_rerun_writes_nothing_and_a_new_file_is_added(local_config, source):
+    """Test a rerun writes nothing and a new file is added."""
     base, files = source
     repo = open_repo(local_config, base)
     first = dict(list(files.items())[:2])
@@ -116,6 +124,7 @@ def test_a_rerun_writes_nothing_and_a_new_file_is_added(local_config, source):
 
 
 def test_other_collections_are_left_to_their_own_store(local_config, source):
+    """Test other collections are left to their own store."""
     base, files = source
     repo = open_repo(local_config, base)
     other = {k.replace("_03_", "_04_"): v for k, v in files.items()}
@@ -123,6 +132,7 @@ def test_other_collections_are_left_to_their_own_store(local_config, source):
 
 
 def test_verify_reads_the_chunks_back_equal_and_flags_a_changed_file(local_config, source):
+    """Test verify reads the chunks back equal and flags a changed file."""
     base, files = source
     repo = open_repo(local_config, base)
     run(repo, base, files)
@@ -140,6 +150,7 @@ def test_verify_reads_the_chunks_back_equal_and_flags_a_changed_file(local_confi
 
 
 def test_store_prefix_and_group_path():
+    """Test store prefix and group path."""
     assert (
         refs.store_prefix("OFFL", "AER_LH", "03")
         == "bkr/polar/tropomi_offl_aer_lh_c03_virtual.icechunk"
