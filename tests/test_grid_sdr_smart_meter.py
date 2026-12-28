@@ -6,6 +6,7 @@ import io
 import json
 import shutil
 import urllib.error
+import urllib.request
 import zipfile
 
 import numpy as np
@@ -14,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import xarray as xr
+import zarr
 
 from planetary_datasets.providers.grid import sdr_smart_meter as sdr
 
@@ -136,10 +138,10 @@ class FakeClient:
 
     def submit(self, dno, table, name):
         self.submitted.append(table)
-        return table
+        return table if table in self.tables else None
 
     def wait(self, job_id):
-        return job_id if job_id in self.tables else None
+        return job_id
 
 
 def run_provider(provider, tmp_path, monkeypatch, tables):
@@ -207,6 +209,68 @@ def test_off_grid_rows_are_stored_in_their_own_group(tmp_path, local_config, mon
     assert stored(provider).attrs["off_grid_rows"] == 1
 
 
+REPEATING = [
+    ("100", "2026-08-01 00:00", 5, 1.0),
+    ("200", "2026-08-01 00:00", 5, 7.0),
+    ("100", "2026-08-01 00:00", 5, 2.0),
+    ("100", "2026-08-01 00:30", 5, 3.0),
+    ("100", "2026-08-01 00:30", 5, 3.0),
+    ("100", "2026-08-01 00:00", 5, 4.0),
+]
+
+
+def test_all_rows_of_differing_repeats_are_kept(tmp_path, local_config, monkeypatch):
+    table = rows(REPEATING)
+    provider = sdr.SdrSmartMeterProvider(dno="ssen")
+    run_provider(
+        provider, tmp_path, monkeypatch, {"ssen_august2026": make_zip(tmp_path / "r.zip", table)}
+    )
+    store = provider.get_icechunk_repo().readonly_session("main").store
+    kept = xr.open_zarr(store, group=f"202608/{sdr.REPEATS}", consolidated=False).load()
+    assert list(kept["source_row"].values) == [0, 2, 5]
+    assert list(kept["total_active_import"].values) == [1.0, 2.0, 4.0]
+    grid = stored(provider)
+    assert float(grid["total_active_import"].isel(time=0, feeder=0)) == 4.0
+    attrs = grid.attrs
+    assert attrs["conflicting_repeats"] == 2 and attrs["conflicting_feeder_times"] == 1
+    assert attrs["repeats_rows"] == 3 and attrs["repeats_group"] == sdr.REPEATS
+    assert attrs["repeated_rows"] == 3
+
+
+def test_repeats_inside_one_row_group_are_found(tmp_path):
+    parquet, handle = sdr.parquet_in_zip(
+        make_zip(tmp_path / "g.zip", rows(REPEATING), row_group_size=100)
+    )
+    kept = []
+    ds = sdr.to_dataset(parquet, pd.Timestamp("2026-08-01"), "ssen", "t", False, [], kept)
+    handle.close()
+    assert parquet.metadata.num_row_groups == 1
+    assert ds.attrs["conflicting_repeats"] == 2 and ds.attrs["repeats_rows"] == 3
+    assert sum(part.num_rows for part in kept) == 3
+
+
+def test_repeats_are_added_to_a_stored_month_in_a_new_commit(tmp_path, local_config, monkeypatch):
+    zipped = make_zip(tmp_path / "r.zip", rows(REPEATING))
+    provider = sdr.SdrSmartMeterProvider(dno="ssen")
+    run_provider(provider, tmp_path, monkeypatch, {"ssen_august2026": zipped})
+    repo = provider.get_icechunk_repo()
+    assert provider.add_repeats(pd.Timestamp("2026-08-01")) is False
+    session = repo.writable_session("main")
+    attrs = zarr.open_group(session.store, path="202608", mode="r+").attrs
+    for name in ("repeats_group", "repeats_rows"):
+        del attrs[name]
+    attrs["conflicting_repeats"] = 1
+    session.commit("simulate a month written before the repeats group")
+    before = len(list(repo.ancestry(branch="main")))
+    provider.client = FakeClient({"ssen_august2026": zipped})
+    assert provider.add_repeats(pd.Timestamp("2026-08-01")) is True
+    assert len(list(repo.ancestry(branch="main"))) == before + 1
+    grid = stored(provider)
+    assert grid.attrs["repeats_rows"] == 3 and grid.attrs["conflicting_repeats"] == 2
+    log = json.loads(grid.attrs["revisions"])
+    assert log[-1]["previous_conflicting_repeats"] == 1 and log[-1]["repeats_rows"] == 3
+
+
 def test_only_own_job_is_read_and_secrets_never_surface(monkeypatch):
     others = {
         "job_id": "OTHERJOB",
@@ -220,14 +284,14 @@ def test_only_own_job_is_read_and_secrets_never_surface(monkeypatch):
         calls.append((request.method, request.full_url, request.headers.get("Authorization")))
         return io.BytesIO(json.dumps([others, mine]).encode())
 
-    monkeypatch.setattr(sdr.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(sdr.OPENER, "open", fake_open)
     assert sdr.SenseClient().wait("MYJOB") == LINK
     assert calls[0][2] == f"Bearer {KEY}"
 
     def refuse(request, timeout=0):
         raise urllib.error.HTTPError(request.full_url, 401, "no", {}, None)
 
-    monkeypatch.setattr(sdr.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(sdr.OPENER, "open", refuse)
     with pytest.raises(RuntimeError) as caught:
         sdr.SenseClient().request("GET", "/api/v1/jobs/downloads")
     assert KEY not in str(caught.value) and "401" in str(caught.value)
@@ -238,11 +302,34 @@ def test_only_own_job_is_read_and_secrets_never_surface(monkeypatch):
 def test_a_job_that_errors_returns_none(monkeypatch):
     job = {"job_id": "J", "job_status": "error", "download_link": None}
     monkeypatch.setattr(
-        sdr.urllib.request,
-        "urlopen",
-        lambda request, timeout=0: io.BytesIO(json.dumps([job]).encode()),
+        sdr.OPENER, "open", lambda request, timeout=0: io.BytesIO(json.dumps([job]).encode())
     )
-    assert sdr.SenseClient().wait("J") is None
+    with pytest.raises(RuntimeError, match="ended in error"):
+        sdr.SenseClient().wait("J")
+
+
+def test_an_errored_job_is_retried_then_raised_never_read_as_absent(tmp_path, monkeypatch):
+    class Failing:
+        submitted = 0
+
+        def submit(self, dno, table, name):
+            self.submitted += 1
+            return f"job{self.submitted}"
+
+        def wait(self, job_id):
+            raise RuntimeError("SENSE download job ended in error")
+
+    provider = sdr.SdrSmartMeterProvider(dno="ssen")
+    provider.client = Failing()
+    with pytest.raises(RuntimeError, match="kept failing"):
+        provider.fetch(pd.Timestamp("2026-08-01"), tmp_path)
+    assert provider.client.submitted == 3
+
+
+def test_redirects_are_refused_so_the_key_is_not_forwarded():
+    request = urllib.request.Request("https://data.sdr-sense.org.uk/x")
+    with pytest.raises(urllib.error.HTTPError, match="redirect refused"):
+        sdr.NoRedirect().redirect_request(request, None, 302, "Found", {}, "https://evil.example/")
 
 
 def test_missing_key_configuration_is_a_clear_error(monkeypatch):
@@ -255,5 +342,5 @@ def test_unknown_table_is_skipped_on_a_404(monkeypatch):
     def refuse(request, timeout=0):
         raise urllib.error.HTTPError(request.full_url, 404, "no", {}, None)
 
-    monkeypatch.setattr(sdr.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(sdr.OPENER, "open", refuse)
     assert sdr.SenseClient().submit("ssen", "ssen_march2020", "n") is None

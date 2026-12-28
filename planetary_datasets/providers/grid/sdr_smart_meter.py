@@ -26,8 +26,9 @@ latitude, longitude, output area code and name, region). Nothing is masked or ro
 source's unit (Wh per half hour, UTC stamps) is kept. The source repeats some feeder-times; the
 value is stored once, the number of repeats is the ``repeated_rows`` attribute (months written
 before it existed lack it) and differing repeats are counted in ``conflicting_repeats`` with the
-last one kept. Rows whose stamp is off the half-hour grid are written as published to the
-group ``YYYYMM/off_grid``. A month
+last one kept in the grid, while every row of a feeder-time repeated with differing values is
+also written, in source order with its ``source_row``, to ``YYYYMM/repeats``. Rows whose stamp
+is off the half-hour grid are written as published to ``YYYYMM/off_grid``. A month
 whose full table is not yet published is read from its ``_partial`` table and marked
 ``source_partial``; when the full table appears it replaces the group in a new commit, which
 keeps the earlier version in the repository history.
@@ -43,21 +44,25 @@ import json
 import os
 import pathlib
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import zipfile
 
+import icechunk
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import xarray as xr
+import zarr
+from icechunk.xarray import to_icechunk
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import download_one
-from planetary_datasets.common.store import holds_data
+from planetary_datasets.common.store import build_encoding, holds_data, quiet_timedelta_decoding
 
 API_URL = "https://data.sdr-sense.org.uk"
 KEY_FILE_ENV = "SDR_SENSE_API_KEY_FILE"
@@ -72,6 +77,7 @@ LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
 TERMS_URL = "https://sdr-sense.org.uk/terms-and-conditions"
 STEP = pd.Timedelta(minutes=30)
 OFF_GRID = "off_grid"
+REPEATS = "repeats"
 UNIT_COLUMNS = {
     "dataset_id": "feeder_id",
     "secondary_substation_id": "substation_id",
@@ -124,6 +130,22 @@ def scrub(text: str, *secrets: str) -> str:
     return LINK_QUERY.sub(r"\1<redacted>", text)
 
 
+def scrub_record(record) -> None:
+    """Loguru patcher: remove the key and presigned-link queries from every log message."""
+    record["message"] = scrub(record["message"])
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects, so the Authorization header is never forwarded to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Raise the redirect as an error instead of following it."""
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 class SenseClient:
     """The few documented API calls this reader needs."""
 
@@ -146,7 +168,7 @@ class SenseClient:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
+            with OPENER.open(request, timeout=120) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"SENSE API {method} {path} answered {exc.code}") from None
@@ -175,7 +197,7 @@ class SenseClient:
             raise
 
     def wait(self, job_id: str, timeout: float = JOB_TIMEOUT_SECONDS) -> str | None:
-        """The presigned link of this job once complete, or None if the job errored.
+        """The presigned link of this job once complete; raises if the job errored.
 
         The job list holds every user's jobs: only the entry with ``job_id`` is read.
         """
@@ -187,7 +209,7 @@ class SenseClient:
             if status == "complete":
                 return own[0]["download_link"]
             if status == "error":
-                return None
+                raise RuntimeError("SENSE download job ended in error")
             time.sleep(POLL_SECONDS)
         raise TimeoutError("SENSE download job did not finish in time")
 
@@ -263,9 +285,12 @@ def feeder_table(parquet: pq.ParquetFile) -> pd.DataFrame:
 
 
 def stray_dataset(tables: list[pa.Table], units: pd.DataFrame) -> xr.Dataset:
-    """Rows whose stamp is off the half-hour grid, exactly as published, one entry per row.
+    """Source rows kept outside the dense grid, exactly as published, one entry per row.
 
-    ``feeder`` indexes the month's feeder axis; ``stamp`` is the exact UTC timestamp.
+    Used for rows whose stamp is off the half-hour grid and for every row of a feeder-time
+    that the source repeats with differing values. ``feeder`` indexes the month's feeder
+    axis, ``stamp`` is the exact UTC timestamp and ``source_row`` (when the tables have it)
+    is the row's position in the source table.
     """
     table = pa.concat_tables(tables) if tables else None
     index = pd.Index(units["dataset_id"])
@@ -278,12 +303,76 @@ def stray_dataset(tables: list[pa.Table], units: pd.DataFrame) -> xr.Dataset:
             name: table[source].to_numpy(zero_copy_only=False).astype("float64")
             for source, name in VALUE_COLUMNS.items()
         }
+    extra = {}
+    if table is not None and "source_row" in table.column_names:
+        extra["source_row"] = (("row",), table["source_row"].to_numpy().astype("int64"))
     return xr.Dataset(
         {"feeder": (("row",), np.asarray(keys, dtype="int64"))}
+        | extra
         | {"stamp": (("row",), np.asarray(stamps, dtype="datetime64[us]"))}
         | {name: (("row",), np.asarray(array)) for name, array in values.items()},
         attrs={"description": f"rows of the month's table with a stamp off the {STEP} grid"},
     )
+
+
+def differing_repeats(
+    parquet: pq.ParquetFile,
+    month: pd.Timestamp,
+    index: pd.Index,
+    data: dict[str, np.ndarray],
+    repeats: list | None,
+) -> tuple[int, int, int]:
+    """Find feeder-times whose repeated source rows differ, and collect all their rows.
+
+    ``data`` holds the grid with the last value of each feeder-time. A row differs when any
+    value differs from the grid's. Returns the number of differing rows, the number of
+    feeder-times they sit in, and the number of rows appended to ``repeats`` (every row of
+    those feeder-times, in source order, with ``source_row``).
+    """
+    columns = ["dataset_id", TIME_COLUMN, *VALUE_COLUMNS]
+    first = next(iter(data.values()))
+    conflict = np.zeros(first.shape, dtype=bool)
+    differing = 0
+
+    def on_grid_rows(group, offset):
+        stamps = group[TIME_COLUMN].to_pandas().dt.tz_convert("UTC").dt.tz_localize(None)
+        steps = ((pd.DatetimeIndex(stamps) - month) / STEP).to_numpy()
+        keep = steps == np.floor(steps)
+        group = group.filter(pa.array(keep))
+        position = np.arange(offset, offset + len(keep))[keep]
+        return group, steps[keep].astype(np.int64), position
+
+    offset = 0
+    for group_index in range(parquet.metadata.num_row_groups):
+        group = parquet.read_row_group(group_index, columns=columns)
+        size = group.num_rows
+        group, row_time, _ = on_grid_rows(group, offset)
+        offset += size
+        row_unit = index.get_indexer(group["dataset_id"].to_pandas())
+        unequal = np.zeros(len(row_time), dtype=bool)
+        for source, name in VALUE_COLUMNS.items():
+            values = group[source].to_numpy(zero_copy_only=False).astype("float64")
+            kept = data[name][row_time, row_unit]
+            unequal |= ~((kept == values) | (np.isnan(kept) & np.isnan(values)))
+        differing += int(unequal.sum())
+        conflict[row_time[unequal], row_unit[unequal]] = True
+    cells = int(conflict.sum())
+    collected = 0
+    if repeats is not None and cells:
+        offset = 0
+        for group_index in range(parquet.metadata.num_row_groups):
+            group = parquet.read_row_group(group_index, columns=columns)
+            size = group.num_rows
+            group, row_time, position = on_grid_rows(group, offset)
+            offset += size
+            row_unit = index.get_indexer(group["dataset_id"].to_pandas())
+            chosen = conflict[row_time, row_unit]
+            if chosen.any():
+                part = group.filter(pa.array(chosen))
+                part = part.append_column("source_row", pa.array(position[chosen]))
+                repeats.append(part)
+                collected += part.num_rows
+    return differing, cells, collected
 
 
 def to_dataset(
@@ -293,12 +382,15 @@ def to_dataset(
     table: str,
     partial: bool,
     stray: list | None = None,
+    repeats: list | None = None,
 ) -> xr.Dataset:
     """The month as a dense ``(time, feeder)`` dataset, streaming the parquet row groups.
 
     Rows with a stamp off the half-hour grid cannot sit in the grid. They are appended, as
     published, to ``stray`` when it is given (see :func:`stray_dataset`) and counted in the
-    ``off_grid_rows`` attribute.
+    ``off_grid_rows`` attribute. The grid keeps the last value of a feeder-time the source
+    repeats; when repeats differ, every row of that feeder-time is appended, in source order
+    and with its ``source_row``, to ``repeats`` when it is given.
     """
     month = pd.Timestamp(month).to_period("M").to_timestamp()
     times = pd.date_range(month, month + pd.offsets.MonthBegin(1), freq=STEP, inclusive="left")
@@ -307,7 +399,6 @@ def to_dataset(
     shape = (len(times), len(units))
     data = {name: np.full(shape, np.nan) for name in VALUE_COLUMNS.values()}
     seen = np.zeros(shape, dtype=bool)
-    conflicts = 0
     on_grid_rows = 0
     off_grid = 0
     columns = ["dataset_id", TIME_COLUMN, *VALUE_COLUMNS]
@@ -330,13 +421,16 @@ def to_dataset(
         for source, name in VALUE_COLUMNS.items():
             values = group[source].to_numpy(zero_copy_only=False).astype("float64")
             target = data[name]
-            before = target[row_time, row_unit]
-            same = (before == values) | (np.isnan(before) & np.isnan(values))
-            conflicts += int((seen[row_time, row_unit] & ~same).sum())
             target[row_time, row_unit] = values
         seen[row_time, row_unit] = True
+    conflicts, conflicting_cells, repeat_rows = differing_repeats(
+        parquet, month, index, data, repeats
+    )
     if conflicts:
-        logger.warning(f"{table}: {conflicts} repeated feeder-times with differing values")
+        logger.warning(
+            f"{table}: {conflicts} rows differ from the kept value of {conflicting_cells} "
+            f"repeated feeder-times; all their rows are kept in {REPEATS}"
+        )
     if off_grid:
         logger.warning(f"{table}: {off_grid} rows at off-half-hour stamps kept in {OFF_GRID}")
     label = DATASETS[dno][1]
@@ -365,6 +459,9 @@ def to_dataset(
         "registers": "active import only; each value aggregated by the DNO over at least 5 meters",
         "generation_netting": "not netted: import only, no export register is published",
         "conflicting_repeats": conflicts,
+        "conflicting_feeder_times": conflicting_cells,
+        "repeats_rows": repeat_rows,
+        "repeats_group": REPEATS if repeat_rows else "",
         "off_grid_rows": off_grid,
         "repeated_rows": on_grid_rows - int(seen.sum()),
         "month": f"{month:%Y-%m}",
@@ -394,6 +491,7 @@ class SdrSmartMeterProvider(BaseProvider):
         self.client = client or SenseClient()
         self.table = ""
         self.partial = False
+        logger.configure(patcher=scrub_record)
 
     def group_for(self, it) -> str:
         """Zarr group of the month containing ``it``."""
@@ -414,22 +512,37 @@ class SdrSmartMeterProvider(BaseProvider):
                 missing.append(t)
         return missing
 
+    def wait_for_link(self, job: str, table: str, attempts: int = 3) -> str:
+        """The download link of a job, resubmitting a job that ended in error.
+
+        Raises when every attempt errors: a failed job never means the table is absent.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.client.wait(job)
+            except RuntimeError as exc:
+                logger.warning(f"{self.name}: job for {table} failed ({attempt}/{attempts})")
+                if attempt == attempts:
+                    raise RuntimeError(f"SENSE download of {table} kept failing") from exc
+                job = self.client.submit(self.dno, table, f"{JOB_PREFIX}-{table}-retry{attempt}")
+                if job is None:
+                    raise RuntimeError(f"SENSE table {table} vanished during retry") from exc
+        raise AssertionError("unreachable")
+
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """Download the month's table (the full one, else the partial); [] if neither exists."""
         month = pd.Timestamp(it).to_period("M").to_timestamp()
         for partial in (False, True):
             table = table_name(self.dno, month, partial)
             job = self.client.submit(self.dno, table, f"{JOB_PREFIX}-{table}")
-            link = None if job is None else self.client.wait(job)
-            if link is None:
+            if job is None:
                 logger.info(f"{self.name}: no table {table}")
                 continue
-            dest = pathlib.Path(temp_dir) / f"{table}.zip"
-            logger.disable("planetary_datasets.common.download")
-            try:
-                path = download_one(link, dest, retries=3, backoff=5.0, timeout=600.0)
-            finally:
-                logger.enable("planetary_datasets.common.download")
+            link = self.wait_for_link(job, table)
+            job_dir = pathlib.Path(tempfile.mkdtemp(prefix="job-", dir=temp_dir))
+            path = download_one(
+                link, job_dir / f"{table}.zip", retries=3, backoff=5.0, timeout=600.0
+            )
             if path is None:
                 raise RuntimeError(f"download of table {table} failed")
             self.table, self.partial = table, partial
@@ -443,49 +556,109 @@ class SdrSmartMeterProvider(BaseProvider):
         self.group = self.group_for(it)
         parquet, handle = parquet_in_zip(input_files[0])
         try:
-            self.stray = []
+            self.stray, self.repeats = [], []
             ds = to_dataset(
-                parquet, pd.Timestamp(it), self.dno, self.table, self.partial, self.stray
+                parquet,
+                pd.Timestamp(it),
+                self.dno,
+                self.table,
+                self.partial,
+                self.stray,
+                self.repeats,
             )
             self.units = feeder_table(parquet)
             return ds
         finally:
             handle.close()
 
-    def stray_dataset(self) -> xr.Dataset:
-        """The off-grid rows of the month last processed."""
-        return stray_dataset(self.stray, self.units)
+    def encoding(self, processed: xr.Dataset) -> dict:
+        """Compression, and chunks of a week by a few thousand feeders for the grids."""
+        encoding = build_encoding(processed, append_dim=self.append_dim)
+        for name in VALUE_COLUMNS.values():
+            encoding[name]["chunks"] = (min(336, processed.sizes["time"]), 2048)
+        return encoding
+
+    def extras(self, processed: xr.Dataset) -> dict[str, xr.Dataset]:
+        """The month's rows kept outside the grid, by subgroup name."""
+        out = {}
+        if processed.attrs["off_grid_rows"]:
+            out[OFF_GRID] = stray_dataset(self.stray, self.units)
+        if processed.attrs["repeats_rows"]:
+            out[REPEATS] = stray_dataset(self.repeats, self.units)
+        return out
+
+    def write_extras(self, session, processed: xr.Dataset) -> None:
+        """Write the off-grid and repeats subgroups into ``session``."""
+        for name, ds in self.extras(processed).items():
+            ds.to_zarr(session.store, group=f"{self.group}/{name}", mode="w", consolidated=False)
+
+    def add_repeats(self, it) -> bool:
+        """Redo a stored month's repeat accounting in one new commit; nothing is deleted.
+
+        Re-reads the month's table, and when it holds feeder-times repeated with differing
+        values writes every row of them to ``YYYYMM/repeats``. The group's attributes get the
+        exact repeat counts and a pointer to it, and ``revisions`` logs the change with the
+        earlier ``conflicting_repeats``. Returns False for a month already accounted for.
+        """
+        repo = self.get_icechunk_repo()
+        group = self.group_for(it)
+        session = repo.writable_session("main")
+        stored = xr.open_zarr(session.store, group=group, consolidated=False).attrs
+        if "repeats_rows" in stored or stored.get("source_partial"):
+            return False
+        with self.local_tempdir() as temp_dir:
+            files = self.fetch(it, temp_dir)
+            if not files:
+                return False
+            processed = self.process(files, it, temp_dir)
+        if processed.attrs["source_table"] != stored.get("source_table"):
+            return False
+        if processed.attrs["repeats_rows"]:
+            repeats = stray_dataset(self.repeats, self.units)
+            repeats.to_zarr(session.store, group=f"{group}/{REPEATS}", mode="w", consolidated=False)
+        revisions = json.loads(stored.get("revisions", "[]"))
+        revisions.append(
+            {
+                "change": f"repeat accounting redone, {REPEATS} group added when rows differ",
+                "repeats_rows": processed.attrs["repeats_rows"],
+                "previous_conflicting_repeats": stored.get("conflicting_repeats"),
+            }
+        )
+        keys = (
+            "conflicting_repeats",
+            "conflicting_feeder_times",
+            "repeats_rows",
+            "repeats_group",
+            "repeated_rows",
+        )
+        zarr.open_group(session.store, path=group, mode="r+").attrs.update(
+            {k: processed.attrs[k] for k in keys} | {"revisions": json.dumps(revisions)}
+        )
+        session.commit(f"{self.name}: {group} {REPEATS} group (all rows of differing repeats)")
+        return True
 
     def write_to_icechunk(self, repo, processed):
         """Write the month's group; a full table replaces a stored partial one as a new commit."""
-        from planetary_datasets.common.store import write_to_icechunk
-
         message = f"{self.name}: {self.group} from {processed.attrs['source_table']}"
         if not holds_data(repo, self.group):
-            written = write_to_icechunk(
-                repo,
-                processed,
-                append_dim=self.append_dim,
-                message=message,
-                alignment_coords=self.alignment_coords,
-                group=self.group,
-            )
-            if written and processed.attrs["off_grid_rows"]:
-                session = repo.writable_session("main")
-                self.stray_dataset().to_zarr(
-                    session.store, group=f"{self.group}/{OFF_GRID}", mode="w", consolidated=False
-                )
-                session.commit(f"{message} ({OFF_GRID} rows)")
-            return written
+            session = repo.writable_session("main")
+            with quiet_timedelta_decoding():
+                to_icechunk(processed, session, encoding=self.encoding(processed), group=self.group)
+            self.write_extras(session, processed)
+            session.commit(message, rebase_with=icechunk.ConflictDetector())
+            return True
         session = repo.writable_session("main")
         old = xr.open_zarr(session.store, group=self.group, consolidated=False)
         if not old.attrs.get("source_partial") or processed.attrs["source_partial"]:
             return False
-        processed.to_zarr(session.store, group=self.group, mode="w", consolidated=False)
-        if processed.attrs["off_grid_rows"]:
-            self.stray_dataset().to_zarr(
-                session.store, group=f"{self.group}/{OFF_GRID}", mode="w", consolidated=False
-            )
+        processed.to_zarr(
+            session.store,
+            group=self.group,
+            mode="w",
+            consolidated=False,
+            encoding=self.encoding(processed),
+        )
+        self.write_extras(session, processed)
         session.commit(f"{message} (revision: full month replaces the partial table)")
         return True
 
