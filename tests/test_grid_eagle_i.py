@@ -62,7 +62,8 @@ def test_provider_writes_year(files, local_config, monkeypatch):
     assert prov.run_partition(pd.Timestamp("2015-01-01"))
     ds = read_store(prov)
     assert ds.sizes["time"] == 35040
-    assert ds.sizes["county"] == 3
+    assert ds.sizes["county"] == len(ei.county_axis(["01001", "01003", "37001"]))
+    assert set(ei.EXTRA_FIPS) <= set(ds.county.values)
     assert float(ds.customers_out.isel(time=0).sel(county="01001")) == 12
     assert float(ds.county_customers.sel(county="01003")) == 195253
     assert "CC BY 4.0" in ds.attrs["license"]
