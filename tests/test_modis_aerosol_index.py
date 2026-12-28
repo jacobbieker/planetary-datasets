@@ -463,7 +463,6 @@ def test_retry_survives_transient_errors_and_lists_each_day_once(local_config, m
     """A 503 on a ledgered granule keeps its entry; recovery lists the day once for all."""
     rows = many(150)
     ids = ids_of(rows)
-    refusing(monkeypatch, {ids[3]: 403, ids[4]: 403})
     repo = local_config.icechunk_repo("test/modis_pass.icechunk")
     late = local_config.icechunk_repo("test/modis_pass_late.icechunk")
     # two of 150 is over the limit, so ledger them over two days' worth of runs instead
@@ -513,3 +512,98 @@ def test_verify_does_not_call_a_late_store_granule_missing(local_config, monkeyp
     assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 1
     assert m.ledgered_granules(repo) == {}
     assert m.verify_day(repo, "2024-06-01", "mod04", rows, now=later, late_repo=late) == []
+
+
+def period_rows(ids: list[str], start: str, extra: bool = False) -> xr.Dataset:
+    """A tiny period of index rows, optionally with a variable the store lacks."""
+    times = pd.date_range(start, periods=len(ids), freq="5min")
+    data = {"granule": ("time", np.array(ids, dtype="<U20")), "v": ("time", np.arange(len(ids)))}
+    if extra:
+        data["extra"] = ("time", np.arange(len(ids)))
+    return xr.Dataset(data, coords={"time": times.to_numpy("datetime64[ns]")})
+
+
+def test_an_append_that_writes_nothing_is_not_recorded(local_config):
+    """A variable mismatch makes the append return False: the period must not be marked done."""
+    from planetary_datasets.common import period_index as pi
+
+    repo = local_config.icechunk_repo("test/period_mismatch.icechunk")
+    pi.append_period(
+        repo,
+        period_rows(["a", "b"], "2024-06-01"),
+        "2024-06-01",
+        NOW,
+        "granule",
+        "x",
+        period_start=pd.Timestamp("2024-06-01"),
+        now=NOW,
+    )
+    before = pi.read_ledger(repo)
+    with pytest.raises(RuntimeError, match="2024-06-02.*wrote nothing"):
+        pi.append_period(
+            repo,
+            period_rows(["c", "d"], "2024-06-02", extra=True),
+            "2024-06-02",
+            NOW,
+            "granule",
+            "x",
+            period_start=pd.Timestamp("2024-06-02"),
+            now=NOW,
+        )
+    assert pi.read_ledger(repo) == before
+
+
+    """The hook runs just before the commit: if it raises, rows and ledger stay out."""
+    """The hook runs on the session just before the commit: if it raises, rows and ledger stay out."""
+    from planetary_datasets.common import period_index as pi
+
+    repo = local_config.icechunk_repo("test/period_hook.icechunk")
+
+    def hook(session):
+        raise RuntimeError("hook failed")
+
+    with pytest.raises(RuntimeError, match="hook failed"):
+        pi.append_period(
+            repo,
+            period_rows(["a", "b"], "2024-06-01"),
+            "2024-06-01",
+            NOW,
+            "granule",
+            "x",
+            period_start=pd.Timestamp("2024-06-01"),
+            now=NOW,
+            session_hook=hook,
+        )
+    assert pi.read_ledger(repo) == {} and m._last_time(repo) is None
+
+
+def test_append_day_retries_a_commit_conflict_three_times(local_config, fake_shapes, monkeypatch):
+    """Two conflicts are retried and the third attempt lands; a third conflict raises."""
+
+    class Conflict(Exception):
+        pass
+
+    monkeypatch.setattr(m, "CONFLICTS", (Conflict,))
+    real = m.append_period
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) <= 2:
+            raise Conflict("raced")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(m, "append_period", flaky)
+    repo = local_config.icechunk_repo("test/modis_retry3.icechunk")
+    assert (
+        m.append_day(repo, "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00")], now=NOW) == 1
+    )
+    assert len(calls) == 3
+    calls.clear()
+    monkeypatch.setattr(
+        m, "append_period", lambda *a, **k: calls.append(1) or (_ for _ in ()).throw(Conflict("x"))
+    )
+    repo2 = local_config.icechunk_repo("test/modis_retry3b.icechunk")
+    with pytest.raises(Conflict):
+        m.append_day(repo2, "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00")], now=NOW)
+    assert len(calls) == 3

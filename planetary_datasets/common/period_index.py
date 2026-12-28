@@ -314,7 +314,11 @@ def append_period(
             session_hook(session)
 
     if rows:
-        append_point_observations(repo, ds, message=message, before_commit=stage)
+        if not append_point_observations(repo, ds, message=message, before_commit=stage):
+            raise RuntimeError(
+                f"{period}: appending {rows} rows wrote nothing (the variables differ from the "
+                "store's); the period is not recorded"
+            )
         return rows
     session = repo.writable_session("main")
     stage(session)
