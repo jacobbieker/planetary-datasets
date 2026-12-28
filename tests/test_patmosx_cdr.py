@@ -110,3 +110,14 @@ def test_list_files_groups_by_version_platform_node_and_keeps_newest():
         ("v06r00-preliminary", "METOP-B", "asc"),
         ("v07r00", "NOAA-19", "asc"),
     }
+
+
+def test_non_finite_attributes_become_strings():
+    import numpy as np
+
+    from planetary_datasets.providers.virtualized import patmosx_cdr as mod
+
+    assert mod._json_safe(float("nan")) == "nan"
+    assert mod._json_safe(np.float32("inf")) == "inf"
+    assert mod._json_safe(np.array([1.0, np.nan])) == [1.0, "nan"]
+    assert mod._json_safe("x") == "x" and mod._json_safe(3) == 3

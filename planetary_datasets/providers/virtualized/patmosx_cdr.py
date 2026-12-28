@@ -130,6 +130,17 @@ def open_one(url: str, registry) -> xr.Dataset:
     )
 
 
+def _json_safe(value):
+    """``value`` with non-finite floats (not valid JSON in zarr metadata) as their names."""
+    import numpy as np
+
+    if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+        return str(float(value))
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [_json_safe(v) for v in np.asarray(value).tolist()]
+    return value
+
+
 def build_virtual_dataset(urls: Iterable[str], registry, group: Group, workers: int = 4):
     """The files of one group stacked on ``time``."""
     with warnings.catch_warnings():
@@ -144,6 +155,8 @@ def build_virtual_dataset(urls: Iterable[str], registry, group: Group, workers: 
         compat="override",
         combine_attrs="drop_conflicts",
     ).sortby("time")
+    for node in (ds, *ds.variables.values()):
+        node.attrs.update({k: _json_safe(v) for k, v in node.attrs.items()})
     ds.attrs.update(
         {
             "title": "PATMOS-x AVHRR reflectance, brightness temperature and cloud CDR, "
