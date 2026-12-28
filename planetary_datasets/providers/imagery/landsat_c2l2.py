@@ -35,7 +35,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.period_index import append_period, to_naive_utc
+from planetary_datasets.common.period_index import append_late, append_period, to_naive_utc
 from planetary_datasets.providers.imagery import _cog
 from planetary_datasets.providers.imagery.sentinel1_rtc import (
     STAC_URL,
@@ -47,6 +47,11 @@ from planetary_datasets.providers.imagery.sentinel1_rtc import (
 COLLECTION = "landsat-c2-l2"
 ACCOUNT, CONTAINER = "landsateuwest", "landsat-c2"
 STORE_PREFIX = "bkr/obs/landsat_c2l2_index.icechunk"
+LATE_PREFIX = "bkr/obs/landsat_c2l2_index_late.icechunk"
+#: Days after a month ends before it is indexed. PC ``created`` minus acquisition time was a
+#: median of 4 to 15 days and at most 16 days on four sampled days (2025-06 to 2026-12), with a
+#: 134-day case on 2026-06-10; later scenes go through :func:`reconcile_month`.
+SETTLE = pd.Timedelta(days=20)
 LICENSE = "Public domain (USGS Landsat data policy)"
 CITATION = (
     "Landsat Collection 2 Level-2 courtesy of the U.S. Geological Survey, "
@@ -66,16 +71,28 @@ RESOLUTION = 30.0
 INDEX_BANDS = ("lwir11", "red", "qa_pixel")
 
 
-def _rows(items) -> tuple[list[dict], int]:
-    rows, skipped = [], 0
+def _rows(items, keep_incomplete: bool = False) -> tuple[list[dict], int]:
+    """One row per scene id (repeats are dropped).
+
+    A scene without a projection, a footprint or any band is left out, and counted, when
+    ``keep_incomplete`` is false (the reader needs all three); with it true the scene is kept
+    with empty fields and only counted. Returns the rows and that count.
+    """
+    rows, seen, incomplete = [], set(), 0
     for item in items:
+        if item.id in seen:
+            continue
+        seen.add(item.id)
         props = item.properties
         bands = [b for b in BANDS if b in item.assets]
-        if not props.get("proj:code") or not bands or item.geometry is None:
-            skipped += 1
-            continue
-        ring = item.geometry["coordinates"][0][:4]
-        west, south, east, north = item.bbox
+        complete = bool(props.get("proj:code") and bands and item.geometry is not None)
+        if not complete:
+            incomplete += 1
+            if not keep_incomplete:
+                continue
+        ring = item.geometry["coordinates"][0][:4] if item.geometry is not None else []
+        ring = [*ring, *[(np.nan, np.nan)] * (4 - len(ring))]
+        west, south, east, north = item.bbox if item.bbox else [np.nan] * 4
         rows.append(
             {
                 "id": item.id,
@@ -86,19 +103,24 @@ def _rows(items) -> tuple[list[dict], int]:
                 "north": north,
                 "corner_lon": [float(p[0]) for p in ring],
                 "corner_lat": [float(p[1]) for p in ring],
-                "crs": props["proj:code"],
+                "crs": props.get("proj:code") or "",
                 "platform": props.get("platform"),
                 "wrs_path": int(props.get("landsat:wrs_path", -1)),
                 "wrs_row": int(props.get("landsat:wrs_row", -1)),
-                "cloud_cover": float(props.get("eo:cloud_cover", np.nan)),
-                "cloud_cover_land": float(props.get("landsat:cloud_cover_land", np.nan)),
-                "sun_elevation": float(props.get("view:sun_elevation", np.nan)),
-                "off_nadir": float(props.get("view:off_nadir", np.nan)),
+                "cloud_cover": _number(props.get("eo:cloud_cover")),
+                "cloud_cover_land": _number(props.get("landsat:cloud_cover_land")),
+                "sun_elevation": _number(props.get("view:sun_elevation")),
+                "off_nadir": _number(props.get("view:off_nadir")),
                 "category": props.get("landsat:collection_category"),
                 **{f"href_{b}": item.assets[b].href for b in bands},
             }
         )
-    return rows, skipped
+    return rows, incomplete
+
+
+def _number(value) -> float:
+    """``value`` as a float; a missing property becomes NaN."""
+    return np.nan if value is None else float(value)
 
 
 def _frame(rows: list[dict]) -> pd.DataFrame:
@@ -160,7 +182,7 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         datetime=f"{first:%Y-%m-%dT%H:%M:%SZ}/{last - pd.Timedelta(seconds=1):%Y-%m-%dT%H:%M:%SZ}",
         limit=page,
     )
-    rows, skipped = _rows(found.items())
+    rows, incomplete = _rows(found.items(), keep_incomplete=True)
     frame = _frame(rows)
     if frame.empty:
         raise ValueError(f"no Landsat scenes in {year}-{month:02d}")
@@ -199,39 +221,79 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         "attribution": CITATION,
         "note": "An index only: no pixels. Links are unsigned blob URLs; read pixels with "
         "planetary_datasets.providers.imagery.landsat_c2l2.read (SAS token at read time).",
-        "skipped": skipped,
+        "incomplete": incomplete,
     }
     return ds
 
 
 def append_month(repo, year: int, month: int, client=None, now=None) -> int:
-    """Append one month of the index; a month still being filled is completed on later runs.
+    """Append one month of the index once it has settled; a scene is never left out.
 
-    Rows go in through :func:`~planetary_datasets.common.period_index.append_period`: a month
-    that ended more than three days ago is marked complete, an earlier run's partial month gets
-    only its new scenes. The scenes skipped for lacking projection or assets are counted per
-    month in the store attribute ``periods``.
+    A month is indexed only ``SETTLE`` after it ended, so it is complete when written; an
+    earlier month is left for a later run (0 is returned). Rows go in through
+    :func:`~planetary_datasets.common.period_index.append_period` with ``late="raise"``: a scene
+    older than the store's newest row raises instead of being counted and dropped. Scenes that
+    lack a projection, a footprint or a band are indexed with empty fields and counted per month
+    as ``incomplete`` in the store attribute ``periods``. Scenes published after the month was
+    indexed are added by :func:`reconcile_month`.
 
     Returns:
         Scenes added.
     """
     first = pd.Timestamp(year=year, month=month, day=1)
+    end = first + pd.offsets.MonthBegin(1)
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    if now < end + SETTLE:
+        logger.info(f"landsat c2l2: {year}-{month:02d} has not settled yet")
+        return 0
     try:
         ds = index_month(year, month, client)
     except ValueError:
         logger.info(f"landsat c2l2: no scenes in {year}-{month:02d}")
         return 0
-    skipped = ds.attrs.pop("skipped")
+    incomplete = ds.attrs.pop("incomplete")
     return append_period(
         repo,
         ds,
         f"{year}-{month:02d}",
-        first + pd.offsets.MonthBegin(1),
+        end,
         "scene_id",
         f"landsat c2l2 index {year}-{month:02d}",
         period_start=first,
+        settle=SETTLE,
         now=now,
-        extra={"skipped": int(skipped)},
+        extra={"incomplete": int(incomplete)},
+        late="raise",
+    )
+
+
+def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=None) -> int:
+    """Add the scenes of an indexed month that the source lists now and the index lacks.
+
+    Landsat scenes are published up to about two weeks after acquisition and a few months later
+    when reprocessed. The new rows go to ``late_repo`` (see
+    :func:`~planetary_datasets.common.period_index.append_late`) with a ``revisions`` note on
+    the month's ledger entry; the main store is not touched. Run it monthly.
+
+    Returns:
+        Late scenes added.
+    """
+    first = pd.Timestamp(year=year, month=month, day=1)
+    try:
+        ds = index_month(year, month, client)
+    except ValueError:
+        return 0
+    ds.attrs.pop("incomplete")
+    return append_late(
+        repo,
+        late_repo,
+        ds,
+        f"{year}-{month:02d}",
+        first,
+        first + pd.offsets.MonthBegin(1),
+        "scene_id",
+        f"landsat c2l2 late scenes {year}-{month:02d}",
+        now=now,
     )
 
 
@@ -291,7 +353,7 @@ def read(
     )
 
 
-__all__ = ["search", "read", "index_month", "append_month"]
+__all__ = ["search", "read", "index_month", "append_month", "reconcile_month"]
 
 
 def main(argv=None) -> None:
