@@ -106,7 +106,12 @@ def test_unknown_region_and_type_rows_dropped_with_a_warning(tmp_path):
 
     messages = []
     sink = logger.add(messages.append, level="WARNING")
-    rows = all_rows() + [(START + pd.Timedelta(30, "min"), "XX1", 1.0, "2024/03/01", "OTHER", 1)]
+    stamp = START + pd.Timedelta(30, "min")
+    rows = all_rows() + [
+        (stamp, "XX1", 1.0, "2024/03/01", "OTHER", 1),
+        (stamp, "", 1.0, "2024/03/01", "MEASUREMENT", 1),
+        (stamp, "NSW1", 1.0, "2024/03/01", "", 1),
+    ]
     frame = rooftop.AemoRooftopProvider.load(
         [archive(tmp_path / "u.zip", rows)],
         "rooftop",
@@ -162,3 +167,19 @@ def test_months_written_out_of_order_are_sorted_within_the_group(tmp_path, local
     assert float(first["power_mw"].sel(region="NSW1", source="measurement")) == 2.0
     assert float(last["power_mw"].sel(region="NSW1", source="measurement")) == 5.0
     assert provider.sort_axis() is False
+
+
+def test_nan_region_or_type_cell_does_not_break_the_warning():
+    stamp = f"{START + pd.Timedelta(30, 'min'):%Y/%m/%d %H:%M:%S}"
+    frame = pd.DataFrame(
+        {
+            "INTERVAL_DATETIME": [stamp, stamp],
+            "REGIONID": [np.nan, "NSW1"],
+            "POWER": ["1", "2"],
+            "LASTCHANGED": ["2024/03/01", "2024/03/01"],
+            "TYPE": ["MEASUREMENT", np.nan],
+            "QI": ["1", "1"],
+        }
+    )
+    ds = rooftop.rooftop_dataset(START, END, frame)
+    assert np.isnan(ds["power_mw"].values).all()

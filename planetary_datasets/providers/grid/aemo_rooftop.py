@@ -66,9 +66,10 @@ def rooftop_dataset(start: pd.Timestamp, end: pd.Timestamp, rows: pd.DataFrame) 
     )
     unknown = rows[rows["r"].isna() | rows["s"].isna()]
     if len(unknown):
-        seen = sorted(set(unknown["REGIONID"]) | set(unknown["TYPE"]))
+        seen = sorted(map(str, set(unknown["REGIONID"]) | set(unknown["TYPE"])))
         logger.warning(
-            f"aemo rooftop: dropping {len(unknown)} row(s) with an unknown region or type: {seen[:10]}"
+            f"aemo rooftop: dropping {len(unknown)} row(s) with an unknown region or type: "
+            f"{seen[:10]}"
         )
     rows = rows.dropna(subset=["r", "s"])
     rows = rows[rows["t"] >= 0]
@@ -138,8 +139,11 @@ class AemoRooftopProvider(_AemoMonthly, BaseProvider):
         return out
 
     def process(self, input_files, it, temp_dir=None, **kwargs):
-        """Assemble the month; raise if a region's measurement covers under 99% of the intervals; a thin satellite
-        series only logs a warning."""
+        """Assemble the month.
+
+        Raises if a region's measurement covers under 99% of the intervals; a thin satellite
+        series only logs a warning.
+        """
         start, end = month_window(it)
         rows = self.load(
             input_files,
