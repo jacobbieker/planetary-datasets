@@ -112,3 +112,22 @@ def test_month_index_appends_once_and_is_ascending(tmp_path, local_config):
     assert (np.diff(got.time.values.astype("int64")) >= 0).all()
     assert got.corner_lat.shape == (2, 4) and got.cloud_cover.values.tolist() == [80.0, 10.0]
     assert pd.Timestamp(got.time.values[1]).second == 47
+
+
+def test_partial_month_is_completed_and_naive_times_are_accepted(tmp_path, local_config):
+    from planetary_datasets.common.period_index import read_ledger
+
+    first = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
+    second = make_item(tmp_path, "LC09_B", dt.datetime(2026, 12, 11, 10, 0, 0, tzinfo=dt.UTC))
+    repo = local_config.icechunk_repo("test/landsat_partial.icechunk")
+    in_month = pd.Timestamp("2026-12-15")
+    assert ls.append_month(repo, 2026, 12, FakeClient([first]), now=in_month) == 1
+    assert read_ledger(repo)["2026-12"]["complete"] is False
+    assert ls.append_month(repo, 2026, 12, FakeClient([first, second]), now=in_month) == 1
+    done = pd.Timestamp("2027-01-10")
+    assert ls.append_month(repo, 2026, 12, FakeClient([first, second]), now=done) == 0
+    entry = read_ledger(repo)["2026-12"]
+    assert entry["rows"] == 2 and entry["complete"] is True and entry["skipped"] == 0
+    naive = make_item(tmp_path, "LC09_C", dt.datetime(2026, 12, 20, 10, 0, 0))
+    ds = ls.index_month(2026, 12, FakeClient([naive]))
+    assert pd.Timestamp(ds.time.values[0]) == pd.Timestamp("2026-12-20 10:00:00")

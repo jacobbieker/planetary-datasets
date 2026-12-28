@@ -35,6 +35,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.period_index import append_period, to_naive_utc
 from planetary_datasets.providers.imagery import _cog
 from planetary_datasets.providers.imagery.sentinel1_rtc import (
     STAC_URL,
@@ -163,7 +164,7 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
     frame = _frame(rows)
     if frame.empty:
         raise ValueError(f"no Landsat scenes in {year}-{month:02d}")
-    time_values = frame["datetime"].dt.tz_convert(None).dt.floor("s").to_numpy("datetime64[ns]")
+    time_values = to_naive_utc(frame["datetime"]).dt.floor("s").to_numpy("datetime64[ns]")
     ds = xr.Dataset(
         {
             "scene_id": ("time", frame["id"].to_numpy().astype("<U40")),
@@ -198,28 +199,40 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         "attribution": CITATION,
         "note": "An index only: no pixels. Links are unsigned blob URLs; read pixels with "
         "planetary_datasets.providers.imagery.landsat_c2l2.read (SAS token at read time).",
-        "skipped_scenes_last_month": skipped,
+        "skipped": skipped,
     }
     return ds
 
 
-def append_month(repo, year: int, month: int, client=None) -> int:
-    """Append one month of the index unless the store already holds it; returns scenes added."""
-    from planetary_datasets.providers.observations._points import (
-        append_point_observations,
-        stored_windows,
-    )
+def append_month(repo, year: int, month: int, client=None, now=None) -> int:
+    """Append one month of the index; a month still being filled is completed on later runs.
 
-    start = pd.Timestamp(year=year, month=month, day=1)
-    if stored_windows(repo, [(start, start + pd.offsets.MonthBegin(1))])[0]:
-        return 0
+    Rows go in through :func:`~planetary_datasets.common.period_index.append_period`: a month
+    that ended more than three days ago is marked complete, an earlier run's partial month gets
+    only its new scenes. The scenes skipped for lacking projection or assets are counted per
+    month in the store attribute ``periods``.
+
+    Returns:
+        Scenes added.
+    """
+    first = pd.Timestamp(year=year, month=month, day=1)
     try:
         ds = index_month(year, month, client)
     except ValueError:
         logger.info(f"landsat c2l2: no scenes in {year}-{month:02d}")
         return 0
-    append_point_observations(repo, ds, message=f"landsat c2l2 index {year}-{month:02d}")
-    return int(ds.sizes["time"])
+    skipped = ds.attrs.pop("skipped")
+    return append_period(
+        repo,
+        ds,
+        f"{year}-{month:02d}",
+        first + pd.offsets.MonthBegin(1),
+        "scene_id",
+        f"landsat c2l2 index {year}-{month:02d}",
+        period_start=first,
+        now=now,
+        extra={"skipped": int(skipped)},
+    )
 
 
 def read(
