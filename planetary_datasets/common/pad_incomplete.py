@@ -32,6 +32,11 @@ from zarr.core.sync import sync
 from planetary_datasets.common.densify import _marks_absence
 from planetary_datasets.common.store import _axis_arrays
 
+#: Chunk probes in flight at once, and chunk keys asked per request batch (a row stops at its
+#: first chunk). Unbounded, a 14,000-row axis stalls the store.
+PROBE_CONCURRENCY = 32
+PROBE_BATCH = 16
+
 #: Name of the per-step flag array the repair adds.
 COMPLETE = "complete"
 
@@ -152,14 +157,20 @@ def present_rows(store, path: str, shape: tuple[int, ...], chunks: tuple[int, ..
     other = [range(-(-n // c)) for i, (n, c) in enumerate(zip(shape, chunks)) if i != axis]
     keys = list(itertools.product(*other))
 
+    gate = asyncio.Semaphore(PROBE_CONCURRENCY)
+
     async def probe() -> list[int]:
         async def row_held(row: int) -> bool:
-            names = []
-            for key in keys:
-                index = list(key)
-                index.insert(axis, row)
-                names.append(f"{path}/c/" + "/".join(map(str, index)))
-            return any(await asyncio.gather(*(store.exists(name) for name in names)))
+            for start in range(0, len(keys), PROBE_BATCH):
+                names = []
+                for key in keys[start : start + PROBE_BATCH]:
+                    index = list(key)
+                    index.insert(axis, row)
+                    names.append(f"{path}/c/" + "/".join(map(str, index)))
+                async with gate:
+                    if any(await asyncio.gather(*(store.exists(name) for name in names))):
+                        return True
+            return False
 
         flags = await asyncio.gather(*(row_held(row) for row in range(shape[axis])))
         return [row for row, held in enumerate(flags) if held]

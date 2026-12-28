@@ -434,3 +434,24 @@ def test_first_probes_few_indexes_near_the_start():
     probes.clear()
     assert _Fake(10).first(lambda i: probes.append(i) or False, start=4) == 10
     assert max(probes) < 10
+
+
+def test_present_rows_is_bounded_and_correct(tmp_path):
+    """Probing many rows with several chunks each finds exactly the rows holding a chunk."""
+    from planetary_datasets.common.pad_incomplete import present_rows
+
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    array = root.create_array(
+        "a",
+        shape=(300, 40),
+        chunks=(1, 4),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("time", "x"),
+    )
+    held = [0, 7, 8, 150, 299]
+    for row in held:
+        array[row, 36:] = 1.0  # only the last chunk of the row
+    assert present_rows(session.store, "a", array.shape, array.chunks, 0) == held
