@@ -97,7 +97,9 @@ POLL_SECONDS = 10.0
 JOB_TIMEOUT_SECONDS = 3600.0
 JOB_PREFIX = "pd-sdr"
 LINK_QUERY = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*")
-SIGNED_QUERY = re.compile(r"[?&]X-Amz-[^\s'\"]*")
+SIGNED_QUERY = re.compile(
+    r"\?(?=(?:[^\s'\"]*(?:x-amz-|x-goog-signature|&sig=))|sig=)[^\s'\"]*", re.IGNORECASE
+)
 
 
 def store_prefix(dno: str) -> str:
@@ -140,6 +142,9 @@ def scrub_record(record) -> None:
             f" ({getattr(error.type, '__name__', error.type)}: {error.value})"
         )
         record["exception"] = None
+
+
+logger.configure(patcher=scrub_record)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -498,7 +503,6 @@ class SdrSmartMeterProvider(BaseProvider):
         self.client = client or SenseClient()
         self.table = ""
         self.partial = False
-        logger.configure(patcher=scrub_record)
 
     def group_for(self, it) -> str:
         """Zarr group of the month containing ``it``."""
@@ -536,10 +540,8 @@ class SdrSmartMeterProvider(BaseProvider):
                     raise RuntimeError(f"SENSE table {table} vanished during retry") from exc
         raise AssertionError("unreachable")
 
-    def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
+    def fetch(self, it, temp_dir: pathlib.Path, **kwargs) -> list[str]:
         """Download the month's table (the full one, else the partial); [] if neither exists."""
-        if temp_dir is None:
-            raise ValueError("temp_dir is required: the download is removed with it")
         month = pd.Timestamp(it).to_period("M").to_timestamp()
         for partial in (False, True):
             table = table_name(self.dno, month, partial)
@@ -624,6 +626,13 @@ class SdrSmartMeterProvider(BaseProvider):
         if processed.attrs["source_table"] != stored.get("source_table"):
             return False
         session = repo.writable_session("main")
+        current = xr.open_zarr(session.store, group=group, consolidated=False).attrs
+        if (
+            "repeats_rows" in current
+            or current.get("source_partial")
+            or current.get("source_table") != stored.get("source_table")
+        ):
+            return False
         if processed.attrs["repeats_rows"]:
             repeats = stray_dataset(self.repeats, self.units)
             repeats.to_zarr(session.store, group=f"{group}/{REPEATS}", mode="w", consolidated=False)

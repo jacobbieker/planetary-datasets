@@ -346,16 +346,48 @@ def test_unknown_table_is_skipped_on_a_404(monkeypatch):
     assert sdr.SenseClient().submit("ssen", "ssen_march2020", "n") is None
 
 
-def test_scrub_catches_path_only_signed_queries_and_exception_text():
-    assert "SIG" not in sdr.scrub("GET /x.zip?X-Amz-Signature=SIG&X-Amz-Date=1 failed")
-    seen = {}
-    record = {"message": "download failed", "exception": None}
-    try:
-        raise RuntimeError(f"bad {LINK}")
-    except RuntimeError as exc:
-        import types
+def test_scrub_catches_signed_queries_whole_and_case_insensitively():
+    out = sdr.scrub("GET /x.zip?a=1&x-amz-signature=SIG&b=PLAIN failed; /y?sig=SECRET2&c=1")
+    assert "SIG" not in out and "PLAIN" not in out and "SECRET2" not in out
+    assert sdr.scrub("https://h/p?q=1") == "https://h/p<redacted>"
 
-        record["exception"] = types.SimpleNamespace(type=type(exc), value=exc, traceback=None)
-    sdr.scrub_record(record)
-    seen.update(record)
-    assert "SIGSECRET" not in seen["message"] and seen["exception"] is None
+
+def test_a_fresh_sink_sees_only_scrubbed_messages_and_exception_text():
+    lines = []
+    sink = sdr.logger.add(lines.append, format="{message}", level="DEBUG")
+    try:
+        sdr.logger.info(f"fetching {LINK}")
+        try:
+            raise RuntimeError(f"bad {LINK} {KEY}")
+        except RuntimeError:
+            sdr.logger.exception("download failed")
+    finally:
+        sdr.logger.remove(sink)
+    text = "".join(lines)
+    assert "<redacted>" in text and "SIGSECRET" not in text and KEY not in text
+
+
+def test_add_repeats_refuses_when_the_month_changed_during_the_fetch(
+    tmp_path, local_config, monkeypatch
+):
+    zipped = make_zip(tmp_path / "r.zip", rows(REPEATING))
+    provider = sdr.SdrSmartMeterProvider(dno="ssen")
+    run_provider(provider, tmp_path, monkeypatch, {"ssen_august2026": zipped})
+    repo = provider.get_icechunk_repo()
+    session = repo.writable_session("main")
+    attrs = zarr.open_group(session.store, path="202608", mode="r+").attrs
+    for name in ("repeats_group", "repeats_rows"):
+        del attrs[name]
+    session.commit("month written before the repeats group")
+    provider.client = FakeClient({"ssen_august2026": zipped})
+    process = provider.process
+
+    def process_then_race(*args, **kwargs):
+        done = process(*args, **kwargs)
+        other = repo.writable_session("main")
+        zarr.open_group(other.store, path="202608", mode="r+").attrs["repeats_rows"] = 3
+        other.commit("another writer got there first")
+        return done
+
+    monkeypatch.setattr(provider, "process", process_then_race)
+    assert provider.add_repeats(pd.Timestamp("2026-08-01")) is False
