@@ -249,6 +249,39 @@ def test_the_token_file_must_be_private_and_non_empty(tmp_path):
     assert str(token) in str(error.value)
 
 
+def spy_store_operations(monkeypatch, calls):
+    """Record every key or prefix the Icechunk store is asked to read or list."""
+    import icechunk
+
+    for name in (
+        "get",
+        "exists",
+        "list",
+        "list_dir",
+        "list_prefix",
+        "get_partial_values",
+        "getsize",
+        "getsize_prefix",
+    ):
+        original = getattr(icechunk.IcechunkStore, name)
+
+        def make(original=original, name=name):
+            if name.startswith("list"):
+
+                def wrapper(self, *args, **kwargs):
+                    calls.append((name, args))
+                    return original(self, *args, **kwargs)
+            else:
+
+                async def wrapper(self, *args, **kwargs):
+                    calls.append((name, args))
+                    return await original(self, *args, **kwargs)
+
+            return wrapper
+
+        monkeypatch.setattr(icechunk.IcechunkStore, name, make())
+
+
 def test_a_day_does_not_read_the_attributes_of_other_days(local_config, source, monkeypatch):
     """A day lists only its own group: the cost does not grow with the store."""
     base, entries, files = source
@@ -262,17 +295,8 @@ def test_a_day_does_not_read_the_attributes_of_other_days(local_config, source, 
     files = dict(files)
     for old, new in zip(entries[:2], later, strict=True):
         files[new["links"][0]["href"]] = files[old["links"][0]["href"]]
-    touched = []
-    real = zarr.Group.__getitem__
-
-    def spy(self, path):
-        touched.append(str(path))
-        return real(self, path)
-
-    monkeypatch.setattr(zarr.Group, "__getitem__", spy)
-    monkeypatch.setattr(
-        tropomi_refs, "stored_groups", lambda *a, **k: pytest.fail("whole-store listing")
-    )
+    calls = []
+    spy_store_operations(monkeypatch, calls)
     written = viirs_refs.append_day(
         repo,
         STREAM,
@@ -283,7 +307,9 @@ def test_a_day_does_not_read_the_attributes_of_other_days(local_config, source, 
         chunk_url=lambda url: url.replace(f"{HOST.rsplit('/', 1)[0]}/", f"file://{base}/"),
     )
     assert written == 2
-    assert not [path for path in touched if path.startswith("2018/01/05")]
+    assert calls
+    assert not [c for c in calls if "2018/01/05" in str(c)]
+    assert ("list", ()) not in calls and ("list_prefix", ("",)) not in calls
 
 
 def test_authorization_is_not_forwarded_across_a_redirect_to_another_host(tmp_path):
@@ -357,3 +383,19 @@ def test_authorization_is_not_forwarded_across_a_redirect_to_another_host(tmp_pa
     assert seen["a"][0].get("authorization") == "Bearer secret-token"
     assert seen["b"], "the redirect target was never reached"
     assert all("authorization" not in headers for headers in seen["b"])
+
+
+def test_start_before_the_streams_first_day_is_refused_and_a_missing_start_defaults(
+    monkeypatch,
+):
+    """--start before the first day exits with a message; no --start begins at the first day."""
+    with pytest.raises(SystemExit) as refused:
+        viirs_refs.main(["--stream", "aerdb_snpp", "--start", "2020-01-01", "--end", "2020-01-02"])
+    assert "first day 2026-06-12" in str(refused.value)
+    days = []
+    monkeypatch.setattr(viirs_refs, "open_repo", lambda stream: None)
+    monkeypatch.setattr(
+        viirs_refs, "append_day", lambda repo, stream, day, **kwargs: days.append(day) or 0
+    )
+    viirs_refs.main(["--stream", "aerdb_noaa20", "--end", "2018-01-06"])
+    assert days == [pd.Timestamp("2018-01-05"), pd.Timestamp("2018-01-06")]

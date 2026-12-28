@@ -327,8 +327,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Write the references of every day from ``--start`` to ``--end``, oldest first."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stream", choices=sorted(STREAMS), required=True)
-    parser.add_argument("--start")
-    parser.add_argument("--end")
+    parser.add_argument("--start", help="first day (default: the stream's first day)")
+    parser.add_argument("--end", help="last day (default: yesterday, UTC)")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--verify", type=int, metavar="PER_MONTH", help="read back and stop")
     args = parser.parse_args(argv)
@@ -338,13 +338,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         logger.info(f"viirs refs verify: {result}")
         raise SystemExit(1 if result["mismatches"] else 0)
     first_day = pd.Timestamp(STREAMS[args.stream][2])
-    if pd.Timestamp(args.start) < first_day:
+    start = pd.Timestamp(args.start) if args.start else first_day
+    if start < first_day:
         raise SystemExit(
             f"--start {args.start} is before {args.stream}'s first day {first_day:%Y-%m-%d}"
         )
+    yesterday = pd.Timestamp.now("UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+    end = pd.Timestamp(args.end) if args.end else yesterday
     repo = open_repo(args.stream)
     failed = []
-    for day in pd.date_range(args.start, args.end, freq="D"):
+    for day in pd.date_range(start, end, freq="D"):
         try:
             added = append_day(repo, args.stream, day, workers=args.workers)
         except Exception as exc:  # noqa: BLE001 - one failed day must not abort the range
