@@ -144,8 +144,16 @@ def attr_value(value: Any) -> Any:
 
 
 def attrs_of(obj) -> dict[str, Any]:
-    """Every attribute of an h5py object except the object-reference ones."""
-    return {k: attr_value(v) for k, v in obj.attrs.items() if k not in STRUCTURAL}
+    """Every attribute of an h5py object except the object-reference ones.
+
+    A one-element ``_FillValue`` array (how netCDF4 writes it) is stored as the scalar, which
+    is what readers (xarray) decode as the fill value.
+    """
+    out = {k: attr_value(v) for k, v in obj.attrs.items() if k not in STRUCTURAL}
+    fill = out.get("_FillValue")
+    if isinstance(fill, list) and len(fill) == 1:
+        out["_FillValue"] = fill[0]
+    return out
 
 
 def _is_compact(dataset) -> bool:
@@ -203,6 +211,11 @@ def _parse(handle, url: str, registry) -> Granule:
     for name, group in groups.items():
         out.group_attrs[name] = attrs_of(group)
     for group, names in datasets.items():
+        for n in names:
+            if handle[f"{group}/{n}"].shape is None:
+                raise Unreferenceable(
+                    f"{group}/{n}: an empty (null dataspace) dataset cannot be stored"
+                )
         inline = [
             n
             for n in names
@@ -219,7 +232,6 @@ def _parse(handle, url: str, registry) -> Granule:
                 width = max([len(v) for v in text.ravel()] + [1])
                 values = np.asarray(text, dtype=f"<U{width}")
                 _cap(group, n, values.nbytes)
-                attrs = {k: v for k, v in attrs.items() if k != "_FillValue"}
                 out.inline[(group, n)] = (values, _dimension_names(dataset, group, n), attrs)
             elif n in inline:
                 _cap(group, n, dataset.size * dataset.dtype.itemsize)
@@ -420,8 +432,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--stream", choices=("NRTI", "OFFL", "RPRO"), required=True)
     parser.add_argument("--product", choices=PRODUCTS, required=True)
     parser.add_argument("--collection", required=True)
-    parser.add_argument("--start")
-    parser.add_argument("--end")
+    parser.add_argument("--start", help="first day (required unless --verify)")
+    parser.add_argument("--end", help="last day (default: yesterday, UTC)")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--batch-days", type=int, default=7, help="days per commit")
     parser.add_argument("--verify", type=int, metavar="PER_MONTH", help="read back and stop")
@@ -431,13 +443,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         result = verify(repo, args.verify)
         logger.info(f"tropomi refs verify: {result}")
         raise SystemExit(1 if result["mismatches"] else 0)
+    if not args.start:
+        parser.error("--start is required")
     failed = []
-    from planetary_datasets.providers.virtualized.stacked_refs import batches
+    from planetary_datasets.providers.virtualized import stacked_refs
 
-    for batch in batches(pd.date_range(args.start, args.end, freq="D"), args.batch_days):
+    yesterday = pd.Timestamp.now("UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+    end = pd.Timestamp(args.end) if args.end else yesterday
+    for batch in stacked_refs.batches(pd.date_range(args.start, end, freq="D"), args.batch_days):
         try:
-            added = append_days(
-                repo, args.stream, args.product, args.collection, batch, workers=args.workers
+            added = stacked_refs.retry(
+                lambda batch=batch: append_days(
+                    repo, args.stream, args.product, args.collection, batch, workers=args.workers
+                )
             )
         except Exception as exc:  # noqa: BLE001 - one failed batch must not abort the range
             logger.error(f"tropomi refs {batch[0]:%Y-%m-%d}.. failed: {exc}")

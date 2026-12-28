@@ -16,9 +16,18 @@ another class. Datasets that cannot be referenced (strings, compact layout, load
 coordinates) are stacked as copied arrays; per-file group attributes and the file's root
 attributes are JSON strings in ``granule_group_attrs`` and ``granule_file_attrs``.
 
-Within a class the granules are in the order they were written (start time within one write);
-use ``granule_start_time``. A file already in the day is skipped by ``granule_source_key``, so a
-rerun adds only the new files, appended along ``granule``. A commit batches days.
+Granules of a class are in start-time order. A file already in the day is skipped by
+``granule_source_key``, so a rerun appends only the new files along ``granule``. Existing
+granules are never reordered: when a new file starts earlier than the last stored granule of its
+class (a late-arriving file), the new files of that class go to a sibling group
+``<class>_late<n>`` that is itself time-sorted. Readers combine ``<class>`` and its
+``<class>_late<n>`` groups; :func:`verify` samples all of them. The processor version is part of
+the class, so two processors never share a granule axis. A dataset's ``_FillValue`` attribute is
+stored as ``source_FillValue`` (see :data:`FILL_ATTR`). Text longer than the stored width is
+refused (:class:`Unreferenceable`), never truncated. A commit batches days.
+
+:func:`retry` re-runs a batch after a lost commit race or a transient network error, with full
+jitter and a bounded number of tries; refused data is never retried.
 """
 
 from __future__ import annotations
@@ -28,11 +37,15 @@ import hashlib
 import io
 import json
 import math
+import random
+import re
+import time
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from loguru import logger
 
 from planetary_datasets.providers.virtualized.tropomi_refs import (
     MARKER,
@@ -48,6 +61,9 @@ TEXT_WIDTH = 512
 #: Largest per-file attribute JSON (characters) that is copied.
 MAX_ATTRS_CHARS = 1 << 22
 KEY_ARRAY = "granule_source_key"
+#: The source ``_FillValue`` attribute is kept under this name: xarray reads a Zarr v3
+#: ``_FillValue`` attribute in its own encoding and fails on the HDF5 value.
+FILL_ATTR = "source_FillValue"
 Fetch = Callable[[str], bytes]
 
 
@@ -81,9 +97,14 @@ def _virtual_arrays(granule: Granule) -> dict[tuple[str, str], Any]:
     }
 
 
-def signature(granule: Granule) -> dict[str, Any]:
-    """What must be equal for two files to stack: every array's layout and attributes."""
-    parts: dict[str, Any] = {}
+def signature(granule: Granule, processor: str | int | None = None) -> dict[str, Any]:
+    """What must be equal for two files to stack: every array's layout and attributes.
+
+    Args:
+        granule: The parsed file.
+        processor: The processor version of the file, so versions never share a granule axis.
+    """
+    parts: dict[str, Any] = {"processor": str(processor)}
     for group, vds in granule.refs.items():
         for name, var in vds.variables.items():
             meta = var.data.metadata
@@ -102,16 +123,21 @@ def signature(granule: Granule) -> dict[str, Any]:
     return parts
 
 
-def class_name(granule: Granule) -> tuple[str, dict[str, Any]]:
+def class_name(granule: Granule, processor: str | int | None = None) -> tuple[str, dict[str, Any]]:
     """``(name, signature)`` of the shape class of a file."""
-    sig = signature(granule)
+    sig = signature(granule, processor)
     digest = hashlib.sha1(json.dumps(sig, sort_keys=True, default=str).encode()).hexdigest()
     return f"c{digest[:10]}", sig
 
 
 def _json_width(longest: int) -> int:
     """Character width for a JSON array: a power of two with headroom, at least 4096."""
-    return 1 << max(12, math.ceil(math.log2(max(longest, 1) * 1.25)))
+    return 1 << max(12, math.ceil(math.log2(max(longest, 1) * 2)))
+
+
+def stored_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+    """Array attributes as stored: the source ``_FillValue`` under :data:`FILL_ATTR`."""
+    return {(FILL_ATTR if k == "_FillValue" else k): v for k, v in attrs.items()}
 
 
 def _create_virtual(group, name: str, var, granules: int, attrs: dict[str, Any]):
@@ -135,8 +161,22 @@ def _create_virtual(group, name: str, var, granules: int, attrs: dict[str, Any])
     )
 
 
-def _text(values: Sequence[str], width: int) -> np.ndarray:
-    return np.asarray(list(values), dtype=f"<U{width}")
+def _text(values: Sequence[str], width: int, what: str) -> np.ndarray:
+    """Fixed-width text; a value longer than ``width`` is refused, never cut."""
+    values = list(values)
+    longest = max((len(v) for v in values), default=0)
+    if longest > width:
+        raise Unreferenceable(f"{what}: text of {longest} characters exceeds the width {width}")
+    return np.asarray(values, dtype=f"<U{width}")
+
+
+def _width_of(root, path: str, default: int) -> int:
+    """Character width of the stored text array at ``path`` (``default`` when absent)."""
+    group_path, _, name = path.rpartition("/")
+    try:
+        return root[group_path][name].dtype.itemsize // 4
+    except KeyError:
+        return default
 
 
 def _put(root, path: str, values: np.ndarray, first: int, dims=None, attrs=None) -> None:
@@ -159,7 +199,7 @@ def _put(root, path: str, values: np.ndarray, first: int, dims=None, attrs=None)
             chunks=(1, *values.shape[1:]) if values.ndim > 1 else (1024,),
             dtype=values.dtype,
             dimension_names=names,
-            attributes={k: v for k, v in (attrs or {}).items() if k != "_FillValue"},
+            attributes=dict(attrs or {}),
         )
     array[first:count] = values
 
@@ -203,11 +243,25 @@ def stage_day(root, day: pd.Timestamp, items: Sequence[Item]) -> int:
     classes: dict[str, list[Item]] = {}
     signatures: dict[str, dict[str, Any]] = {}
     for item in sorted(fresh, key=lambda i: (i.start, i.key)):
-        name, sig = class_name(item.granule)
+        name, sig = class_name(item.granule, item.meta.get("processor"))
         classes.setdefault(name, []).append(item)
         signatures[name] = sig
     for name, members in classes.items():
-        _write_class(root, f"{day:%Y/%m/%d}/{name}", members, signatures[name])
+        base = f"{day:%Y/%m/%d}/{name}"
+        target = base
+        try:
+            starts = root[base]["granule_start_time"]
+            tail = starts[starts.shape[0] - 1]
+        except (KeyError, IndexError):
+            tail = None
+        if tail is not None and pd.Timestamp(members[0].start).to_datetime64() < tail:
+            late = [g for g, _ in root[f"{day:%Y/%m/%d}"].groups() if g.startswith(f"{name}_late")]
+            target = f"{base}_late{len(late) + 1}"
+            logger.warning(
+                f"{base}: {len(members)} late granule(s) from {members[0].start} precede the "
+                f"stored tail {tail}; writing {target}"
+            )
+        _write_class(root, target, members, signatures[name])
     return len(fresh)
 
 
@@ -234,13 +288,12 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
             array = parent[name]
             array.resize((first + len(members), *array.shape[1:]))
         else:
-            attrs = template.array_attrs.get((gname, name), {})
             _create_virtual(
                 parent,
                 name,
                 var,
                 first + len(members),
-                {k: v for k, v in attrs.items() if k != "_FillValue"},
+                stored_attrs(template.array_attrs.get((gname, name), {})),
             )
     store = root.store
     for offset, item in enumerate(members):
@@ -256,18 +309,26 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
     for (gname, name), (values, dims, attrs) in template.inline.items():
         array_path = "/".join(p for p in (path, gname, name) if p)
         stacked = np.stack([m.granule.inline[(gname, name)][0] for m in members])
-        _put(root, array_path, stacked, first, dims, attrs)
+        _put(root, array_path, stacked, first, dims, stored_attrs(attrs))
     # Per-granule index and attributes.
     _put(root, f"{path}/granule_start_time", _times([m.start for m in members]), first)
     _put(root, f"{path}/granule_end_time", _times([m.end for m in members]), first)
-    _put(root, f"{path}/{KEY_ARRAY}", _text([m.key for m in members], TEXT_WIDTH), first)
-    _put(root, f"{path}/granule_source_url", _text([m.url for m in members], TEXT_WIDTH), first)
+    for field, values in (
+        (KEY_ARRAY, [m.key for m in members]),
+        ("granule_source_url", [m.url for m in members]),
+    ):
+        text = _text(values, _width_of(root, f"{path}/{field}", TEXT_WIDTH), f"{path}/{field}")
+        _put(root, f"{path}/{field}", text, first)
     for field in sorted({k for m in members for k in m.meta}):
         values = [m.meta[field] for m in members]
         column = (
             np.asarray(values, dtype="int64")
             if all(isinstance(v, int) for v in values)
-            else _text([str(v) for v in values], TEXT_WIDTH)
+            else _text(
+                [str(v) for v in values],
+                _width_of(root, f"{path}/granule_{field}", TEXT_WIDTH),
+                f"{path}/granule_{field}",
+            )
         )
         _put(root, f"{path}/granule_{field}", column, first)
     for label, texts in (
@@ -286,8 +347,8 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
         longest = max(len(t) for t in texts)
         if longest > MAX_ATTRS_CHARS:
             raise Unreferenceable(f"{path}: {label} of {longest} characters exceeds the cap")
-        width = group[label].dtype.itemsize // 4 if label in group else _json_width(longest)
-        _put(root, f"{path}/{label}", _text(texts, width), first)
+        width = _width_of(root, f"{path}/{label}", _json_width(longest))
+        _put(root, f"{path}/{label}", _text(texts, width, f"{path}/{label}"), first)
 
 
 def _times(stamps: Sequence[pd.Timestamp]) -> np.ndarray:
@@ -325,8 +386,12 @@ def sample_granules(root, per_month: int) -> list[tuple[str, int]]:
 def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
     """Compare sampled granules with a direct h5py read of their source files.
 
-    For each sampled granule: every dataset of the file (values, shape, dtype, attributes),
-    every group's attributes and the file's root attributes must equal what is stored.
+    Late groups (``<class>_late<n>``) are sampled like any other. For each sampled granule:
+    every dataset of the file (values, shape, dtype, fill value) and the attributes of every
+    dataset, group and the file root must equal what is stored, in both directions: nothing
+    stored that the source lacks and nothing missing, apart from the documented
+    ``DIMENSION_LIST``/``REFERENCE_LIST`` (carried as dimension names) and the netCDF
+    dimension-marker record the writer adds to a group.
 
     Returns:
         ``{"sampled": n, "mismatches": [...], "months": n}``.
@@ -341,16 +406,19 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
         label = f"{path}[{index}]"
         with h5py.File(io.BytesIO(fetch(key)), "r") as handle:
             file_attrs = json.loads(str(klass["granule_file_attrs"][index]))
-            if not _same(file_attrs, attrs_of(handle)):
+            if not _equal_attrs(file_attrs, attrs_of(handle)):
                 mismatches.append(f"{label}: file attrs")
             stored_groups = json.loads(str(klass["granule_group_attrs"][index]))
             found: list[tuple[str, Any]] = []
             handle.visititems(lambda n, o, found=found: found.append((n, o)))
+            source_groups = {n for n, o in found if isinstance(o, h5py.Group)}
+            if set(stored_groups) != source_groups:
+                mismatches.append(f"{label}: group set")
             for name, obj in found:
                 if isinstance(obj, h5py.Group):
-                    want = attrs_of(obj)
-                    have = stored_groups.get(name, {})
-                    if not all(k in have and _same(have[k], v) for k, v in want.items()):
+                    have = dict(stored_groups.get(name, {}))
+                    have.pop("netcdf_dimensions_without_variable", None)
+                    if not _equal_attrs(have, attrs_of(obj)):
                         mismatches.append(f"{label}: group {name}")
                     continue
                 if str(attr_value(obj.attrs.get("NAME", ""))).startswith(MARKER):
@@ -369,11 +437,7 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
                     ok = stored.dtype.newbyteorder("=") == direct.dtype.newbyteorder(
                         "="
                     ) and np.array_equal(stored, direct, equal_nan=stored.dtype.kind == "f")
-                want_attrs = {k: v for k, v in attrs_of(obj).items() if k != "_FillValue"}
-                have_attrs = array.attrs.asdict()
-                attrs_ok = all(
-                    k in have_attrs and _same(have_attrs[k], v) for k, v in want_attrs.items()
-                )
+                attrs_ok = _equal_attrs(array.attrs.asdict(), stored_attrs(attrs_of(obj)))
                 if not (ok and stored.shape == direct.shape and attrs_ok):
                     mismatches.append(f"{label}: {name}")
     return {
@@ -383,6 +447,11 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
     }
 
 
+def _equal_attrs(stored: dict[str, Any], direct: dict[str, Any]) -> bool:
+    """True when both hold the same names with equal values."""
+    return set(stored) == set(direct) and all(_same(stored[k], v) for k, v in direct.items())
+
+
 def _same(stored: Any, direct: Any) -> bool:
     """Equality of two attribute values, NaN equal to NaN."""
     if isinstance(direct, list) and isinstance(stored, list) and len(direct) == len(stored):
@@ -390,6 +459,52 @@ def _same(stored: Any, direct: Any) -> bool:
     if isinstance(direct, float) and isinstance(stored, float | int):
         return bool(stored == direct or (np.isnan(stored) and np.isnan(direct)))
     return stored == direct
+
+
+_TRANSIENT_TEXT = re.compile(
+    r"timed? ?out|timeout|connection|temporar|\b(?:429|500|502|503|504)\b|reset by peer|"
+    r"slow ?down|broken pipe",
+    re.IGNORECASE,
+)
+
+
+def is_transient(error: BaseException) -> bool:
+    """True for a lost commit race or a transient network error; refused data is never."""
+    import icechunk
+
+    if isinstance(error, Unreferenceable):
+        return False
+    if isinstance(error, icechunk.ConflictError | ConnectionError | TimeoutError):
+        return True
+    if isinstance(error, FileNotFoundError | PermissionError):
+        return False
+    return isinstance(error, OSError) or bool(_TRANSIENT_TEXT.search(str(error)))
+
+
+def retry(
+    action: Callable[[], Any],
+    *,
+    tries: int = 5,
+    base: float = 2.0,
+    cap: float = 60.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Run ``action``, retrying transient failures with full jitter, at most ``tries`` times.
+
+    The pause before retry ``n`` is uniform in ``[0, min(cap, base * 2**n)]``. A non-transient
+    error (refused data, a bug) raises at once; the last transient error raises after the
+    final try.
+    """
+    for attempt in range(tries):
+        try:
+            return action()
+        except Exception as error:
+            if attempt == tries - 1 or not is_transient(error):
+                raise
+            pause = random.uniform(0, min(cap, base * 2**attempt))
+            logger.warning(f"retry {attempt + 1}/{tries - 1} in {pause:.1f}s after: {error!r}")
+            sleep(pause)
+    raise AssertionError("unreachable")
 
 
 def batches(days: Iterable[pd.Timestamp], size: int):
@@ -409,6 +524,8 @@ __all__ = [
     "batches",
     "class_name",
     "day_keys",
+    "is_transient",
+    "retry",
     "sample_granules",
     "stage_day",
     "verify",

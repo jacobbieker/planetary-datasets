@@ -23,7 +23,7 @@ GRANULES = (
 )
 
 
-def make_file(path, scanlines, seed, compound=False):
+def make_file(path, scanlines, seed, compound=False, empty=False, big_attr=False):
     """A small granule with every storage kind, strings, attributes and metadata-only groups."""
     rng = np.random.default_rng(seed)
     with h5py.File(path, "w") as handle:
@@ -60,6 +60,7 @@ def make_file(path, scanlines, seed, compound=False):
         dataset_id.write(h5py.h5s.ALL, h5py.h5s.ALL, np.arange(4, dtype="int32"))
         compact = product["compact_var"]
         compact.dims[0].attach_scale(product["ground_pixel"])
+        compact.attrs["_FillValue"] = np.int32(-1)
         strings = np.array([[f"2024-03-15T00:00:{i:02d}Z" for i in range(scanlines)]], dtype=object)
         text = product.create_dataset("time_utc", data=strings, dtype=h5py.string_dtype())
         text.attrs["long_name"] = "ISO time"
@@ -70,6 +71,10 @@ def make_file(path, scanlines, seed, compound=False):
             dtype=h5py.string_dtype(),
         )
         names.make_scale("state_vector_length")
+        if empty:
+            product.create_dataset("nothing", data=h5py.Empty("f"))
+        if big_attr:
+            handle.attrs["big"] = "x" * 200_000
         if compound:
             product.create_dataset("odd", data=np.zeros(2, dtype=[("a", "i4"), ("b", "f4")]))
         handle.create_dataset("root_var", data=np.arange(3, dtype="int16"))
@@ -319,3 +324,168 @@ def test_store_prefix():
         refs.store_prefix("OFFL", "AER_LH", "03")
         == "bkr/polar/tropomi_offl_aer_lh_c03_virtual_stacked.icechunk"
     )
+
+
+def extra_file(base, start, orbit, lines=12, processor="020400", date="20240315", **kwargs):
+    """One more granule of the day (file bytes by key)."""
+    key = (
+        f"meeo-s5p/OFFL/L2__AER_LH/2024/03/15/S5P_OFFL_L2__AER_LH_{date}T{start}00_"
+        f"{date}T{start}50_{orbit}_03_{processor}_20240316T010000.nc"
+    )
+    path = base / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    make_file(path, lines, int(orbit), **kwargs)
+    return {key: path.read_bytes()}
+
+
+def test_a_late_granule_goes_to_a_sibling_group_and_verify_covers_it(local_config, source):
+    """A file starting before the stored tail of its class never reorders; it is a late group."""
+    base, files = source
+    repo = open_repo(local_config, base)
+    late = extra_file(base, "2330", "33290", date="20240314")
+    run(repo, base, files)
+    before = classes(repo)
+    two = next(n for n, c in before.items() if c == 2)
+    tail = stored(repo)[f"2024/03/15/{two}"]["granule_start_time"][...].copy()
+    assert run(repo, base, {**files, **late}) == 1
+    after = classes(repo)
+    assert after[two] == 2 and after[f"{two}_late1"] == 1
+    root = stored(repo)
+    assert (root[f"2024/03/15/{two}"]["granule_start_time"][...] == tail).all()
+    assert "signature" in root[f"2024/03/15/{two}_late1"].attrs
+    assert refs.verify(repo, 50, fetch={**files, **late}.__getitem__)["mismatches"] == []
+    # another late file is a second sibling; a later file still appends to the main group.
+    later = extra_file(base, "2340", "33291", date="20240314")
+    assert run(repo, base, {**files, **late, **later}) == 1
+    assert classes(repo)[f"{two}_late2"] == 1
+    newest = extra_file(base, "0800", "33292")
+    assert run(repo, base, {**files, **late, **later, **newest}) == 1
+    assert classes(repo)[two] == 3
+
+
+def test_two_processor_versions_never_share_a_granule_axis(local_config, source):
+    """The same layout under another processor version is its own class."""
+    base, files = source
+    other = extra_file(base, "0200", "33300", processor="020500")
+    same = extra_file(base, "0210", "33301", processor="020400")
+    repo = open_repo(local_config, base)
+    run(repo, base, {**dict(list(files.items())[:1]), **same})
+    run(repo, base, {**dict(list(files.items())[:1]), **same, **other})
+    found = classes(repo)
+    assert sorted(found.values()) == [1, 2]
+    odd = next(n for n, c in found.items() if c == 1)
+    assert [str(p) for p in stored(repo)[f"2024/03/15/{odd}/granule_processor"][...]] == ["020500"]
+
+
+def test_attribute_text_longer_than_the_stored_width_is_refused_not_cut(local_config, source):
+    """A later granule whose attribute JSON exceeds the stored width raises; nothing is cut."""
+    base, files = source
+    repo = open_repo(local_config, base)
+    run(repo, base, files)
+    huge = extra_file(base, "0900", "33310", big_attr=True)
+    with pytest.raises(refs.Unreferenceable, match="exceeds the width"):
+        run(repo, base, {**files, **huge})
+    assert sum(classes(repo).values()) == 3
+
+
+def test_an_index_text_longer_than_its_width_is_refused(local_config, source, monkeypatch):
+    """Source keys longer than the index width are refused."""
+    from planetary_datasets.providers.virtualized import stacked_refs
+
+    base, files = source
+    monkeypatch.setattr(stacked_refs, "TEXT_WIDTH", 20)
+    repo = open_repo(local_config, base)
+    with pytest.raises(refs.Unreferenceable, match="exceeds the width"):
+        run(repo, base, files)
+
+
+def test_an_empty_dataset_is_refused_clearly(local_config, source):
+    """A null-dataspace dataset cannot be stored: a clear refusal, not a crash."""
+    base, _ = source
+    odd = extra_file(base, "0500", "33320", empty=True)
+    repo = open_repo(local_config, base)
+    with pytest.raises(refs.Unreferenceable, match="empty"):
+        run(repo, base, odd)
+
+
+def test_fill_values_are_kept_and_verify_compares_attributes_both_ways(local_config, source):
+    """_FillValue stays (as source_FillValue) on every array; extra attributes are flagged."""
+    base, files = source
+    repo = open_repo(local_config, base)
+    run(repo, base, files)
+    klass = next(
+        g for _, g in stored(repo)["2024/03/15"].groups() if g["granule_orbit"].shape[0] == 2
+    )
+    assert klass["PRODUCT/compact_var"].attrs["source_FillValue"] == -1
+    assert klass["PRODUCT/latitude"].attrs["source_FillValue"] == -999
+    assert refs.verify(repo, 50, fetch=files.__getitem__)["mismatches"] == []
+    changed = {}
+    for key, data in files.items():
+        copy = base / "changed.nc"
+        copy.write_bytes(data)
+        with h5py.File(copy, "r+") as handle:
+            handle["PRODUCT/compact_var"].attrs["_FillValue"] = np.int32(-2)
+            handle["PRODUCT"].attrs["added"] = "source has more"
+        changed[key] = copy.read_bytes()
+    bad = refs.verify(repo, 50, fetch=changed.__getitem__)["mismatches"]
+    assert any(m.endswith("PRODUCT/compact_var") for m in bad)
+    assert any(m.endswith("group PRODUCT") for m in bad)
+
+
+def test_a_missing_end_defaults_to_yesterday_utc(monkeypatch):
+    """Without --end the range stops at yesterday (UTC), never today."""
+    days = []
+    monkeypatch.setattr(refs, "open_repo", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        refs, "append_days", lambda repo, s, p, c, batch, **kwargs: days.extend(batch) or 0
+    )
+    yesterday = pd.Timestamp.now("UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+    start = yesterday - pd.Timedelta(days=1)
+    refs.main(
+        [
+            "--stream",
+            "OFFL",
+            "--product",
+            "AER_LH",
+            "--collection",
+            "03",
+            "--start",
+            f"{start:%Y-%m-%d}",
+        ]
+    )
+    assert days == [start, yesterday]
+
+
+def test_retry_repeats_transient_errors_with_full_jitter_and_stops_at_refusals():
+    """Conflicts and network errors are retried a bounded number of times; refusals are not."""
+    from planetary_datasets.providers.virtualized import stacked_refs
+
+    pauses, calls = [], []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise ConnectionError("reset")
+        return "ok"
+
+    assert stacked_refs.retry(flaky, sleep=pauses.append) == "ok"
+    assert len(pauses) == 2 and all(0 <= p <= 2.0 * 2**i for i, p in enumerate(pauses))
+
+    def always():
+        raise TimeoutError("timed out")
+
+    pauses.clear()
+    with pytest.raises(TimeoutError):
+        stacked_refs.retry(always, tries=4, base=1.0, cap=2.0, sleep=pauses.append)
+    assert len(pauses) == 3 and max(pauses) <= 2.0
+
+    def refused():
+        calls.append(2)
+        raise refs.Unreferenceable("no")
+
+    calls.clear()
+    with pytest.raises(refs.Unreferenceable):
+        stacked_refs.retry(refused, sleep=pauses.append)
+    assert calls == [2]
+    assert stacked_refs.is_transient(RuntimeError("HTTP status 503 from server"))
+    assert not stacked_refs.is_transient(ValueError("bad value"))

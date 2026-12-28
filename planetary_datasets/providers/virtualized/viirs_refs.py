@@ -334,7 +334,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     failed = []
     for batch in stacked_refs.batches(pd.date_range(start, end, freq="D"), args.batch_days):
         try:
-            added = append_days(repo, args.stream, batch, workers=args.workers)
+            added = stacked_refs.retry(
+                lambda batch=batch: append_days(repo, args.stream, batch, workers=args.workers)
+            )
         except Exception as exc:  # noqa: BLE001 - one failed batch must not abort the range
             logger.error(f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}.. failed: {exc}")
             failed.extend(batch)
