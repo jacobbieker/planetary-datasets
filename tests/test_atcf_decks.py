@@ -6,6 +6,8 @@ import gzip
 
 import numpy as np
 import pandas as pd
+import pytest
+import xarray as xr
 from helpers import read_store
 
 from planetary_datasets.providers.observations import atcf_decks as dk
@@ -105,3 +107,110 @@ def test_legacy_short_line_name():
     )
     row = dk.parse_lines([line], "ep061966").iloc[0]
     assert row["storm_name"] == "FRANCESCA" and row["initials"] == ""
+
+
+class FakeNHC:
+    """An in-memory NHC site: directory listings and file bodies that tests can change."""
+
+    def __init__(self, monkeypatch):
+        """Serve this site in place of the network."""
+        self.files: dict[str, bytes] = {}
+        monkeypatch.setattr(dk, "_get", self.get)
+
+    def put(self, url, lines, gz=True):
+        """Set the file at ``url`` to ``lines``."""
+        body = ("\n".join(lines) + "\n").encode()
+        self.files[url] = gzip.compress(body) if gz else body
+
+    def get(self, url, retries=3):
+        """Stand-in for the module's ``_get``."""
+
+        class Response:
+            def __init__(self, status, text="", content=b""):
+                self.status_code, self.text, self.content = status, text, content
+
+        if url in self.files:
+            return Response(200, content=self.files[url])
+        if url.endswith("/"):
+            names = [
+                u[len(url) :] for u in self.files if u.startswith(url) and "/" not in u[len(url) :]
+            ]
+            if not names:
+                return Response(404)
+            return Response(200, "".join(f'<a href="{n}">x</a>' for n in names))
+        return Response(404)
+
+
+def _line(stamp, tau=12, wind=30):
+    return (
+        f"AL, 09, {stamp}, 03, OFCL, {tau:3d}, 247N,  949W, {wind:3d}, 1011, XX,  34, NEQ,"
+        "    0,    0,    0,    0, "
+    )
+
+
+def _provider():
+    return dk.ATCFADeckProvider(
+        base="https://x/archive", current={"a": "https://x/live", "b": "https://x/livebtk"}
+    )
+
+
+def test_live_files_redownloaded_and_ledger(local_config, monkeypatch):
+    """A growing live file is fetched again for the next month; the ledger records sources."""
+    nhc = FakeNHC(monkeypatch)
+    nhc.put("https://x/live/aal092026.dat.gz", [_line("2026080100"), _line("2026080106")])
+    provider = _provider()
+    assert provider.run_partition(pd.Timestamp("2026-08-01"))
+    nhc.put(
+        "https://x/live/aal092026.dat.gz",
+        [_line("2026080100"), _line("2026080106"), _line("2026090100"), "AL, 09, bad"],
+    )
+    assert provider.run_partition(pd.Timestamp("2026-09-01"))
+    store = read_store(provider).load()
+    assert store.sizes["time"] == 3
+    ledger = provider.read_ledger()
+    assert ledger["2026-08-01/MS"]["source"] == "live"
+    assert ledger["2026-08-01/MS"]["rows"] == 2 and ledger["2026-09-01/MS"]["rows"] == 1
+    assert ledger["2026-09-01/MS"]["dropped_bad_time_lines"] == 1
+
+
+def test_order_gap_and_skip(local_config, monkeypatch):
+    """Gaps are fine, present months are skipped, an older month after a newer is refused."""
+    nhc = FakeNHC(monkeypatch)
+    nhc.put(
+        "https://x/archive/2022/aal092022.dat.gz",
+        [_line("2022010100"), _line("2022030100"), _line("2022050100")],
+    )
+    provider = _provider()
+    assert provider.run_partition(pd.Timestamp("2022-01-01"))
+    assert not provider.run_partition(pd.Timestamp("2022-02-01"))
+    assert provider.run_partition(pd.Timestamp("2022-05-01"))
+    assert not provider.run_partition(pd.Timestamp("2022-01-01"))
+    with pytest.raises(dk.OutOfOrderError):
+        provider.run_partition(pd.Timestamp("2022-03-01"))
+    assert read_store(provider).sizes["time"] == 2
+
+
+def test_revision_recorded_in_group(local_config, monkeypatch):
+    """When the archive differs from what was written, the difference goes to a group."""
+    nhc = FakeNHC(monkeypatch)
+    nhc.put("https://x/live/aal092026.dat.gz", [_line("2026080100", wind=30), _line("2026080106")])
+    provider = _provider()
+    provider.run_partition(pd.Timestamp("2026-08-01"))
+    assert provider.revise_partition(pd.Timestamp("2026-08-01")) is None
+    nhc.put(
+        "https://x/archive/2026/aal092026.dat.gz",
+        [_line("2026080100", wind=35), _line("2026080106"), _line("2026080112")],
+    )
+    record = provider.revise_partition(pd.Timestamp("2026-08-01"))
+    assert (record["added"], record["removed"]) == (2, 1)
+    store = read_store(provider).load()
+    assert store.sizes["time"] == 2 and list(store["wind"].values) == [30, 30]
+    group = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store,
+        group=record["group"],
+        consolidated=False,
+    ).load()
+    assert sorted(group["change"].values.tolist()) == ["added", "added", "removed"]
+    assert provider.read_ledger()["2026-08-01/MS"]["revisions"][0]["added"] == 2
+    again = provider.revise_partition(pd.Timestamp("2026-08-01"))
+    assert (again["added"], again["removed"]) == (2, 1)
