@@ -157,3 +157,12 @@ def test_non_finite_values_helper():
         "valid_min": 0.0,
         "x": "nan",
     }
+
+
+def test_encoded_string_masking_attributes_are_kept():
+    from planetary_datasets.providers.virtualized import patmosx_cdr as mod
+
+    assert mod._safe_attrs({"_FillValue": "AAAAAAA4j8A=", "valid_range": [0.0, 1.0]}) == {
+        "_FillValue": "AAAAAAA4j8A=",
+        "valid_range": [0.0, 1.0],
+    }
