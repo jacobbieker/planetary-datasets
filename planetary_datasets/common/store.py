@@ -46,6 +46,16 @@ COMMIT_ATTEMPTS = 5
 _TIMEDELTA_DECODE_WARNING = "In a future version, xarray will not decode the variable"
 
 
+class MisalignedVariables(ValueError):
+    """An append would create a variable that spans only part of the append axis.
+
+    ``to_icechunk(append_dim=...)`` makes a variable the store does not hold yet as long as
+    the incoming partition only, so it ends up shorter than the axis and its rows sit at the
+    wrong steps (see :mod:`planetary_datasets.common.densify`). Adding a variable to a
+    populated store has to be a backfill over the whole axis, not an append.
+    """
+
+
 class StoreReadError(RuntimeError):
     """A store that is known to hold data could not be read.
 
@@ -1212,6 +1222,18 @@ def _write_once(
             f"only in store: {sorted(only_old)}"
         )
         return False
+
+    new_variables = sorted(
+        str(name)
+        for name, variable in ds.data_vars.items()
+        if name not in existing.variables and append_dim in variable.dims
+    )
+    if new_variables:
+        raise MisalignedVariables(
+            f"{len(new_variables)} variable(s) are not in the store and would be created "
+            f"shorter than the {append_dim} axis, e.g. {new_variables[:3]}; backfill a new "
+            f"variable over the whole axis instead of appending it"
+        )
 
     ds, snapped = snap_coords_to(existing, ds, tuple(alignment_coords), coord_atol)
     if snapped:
