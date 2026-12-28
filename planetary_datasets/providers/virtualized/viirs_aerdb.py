@@ -14,8 +14,15 @@ Layout: ``time`` (granule start, UTC) by the product's own along-track and acros
 (dimensions are named ``d404``, ``d400``, ... after their length because the file's are
 anonymous). Every variable of the file is kept as published, fills unmasked. Latitude and
 longitude are per-granule 2-D arrays (``Latitude``, ``Longitude``), not coordinates. Static
-1-D arrays (band wavelengths, index axes) are written once. A granule joins the store only
-when it is newer than the store's last (references append in ascending time).
+1-D arrays (band wavelengths, index axes) are written once.
+
+Time axis: strictly increasing but NOT dense. Granules are about six minutes apart with
+gaps wherever the product has none (outages, missing granules), so step ``i`` is not a fixed
+offset from step ``0``; use the ``time`` values. References append in ascending time, so a
+granule joins only when newer than the store's last; an older one that is absent is refused
+(the run fails, naming it, and the root attribute ``refused_granules`` records it) and days
+must be run oldest first. A granule whose arrays have another along-track length than the
+stored ones (a truncated granule) is refused the same way while the rest of the day carries on.
 
 Licence: NASA EOSDIS open data, free to use with citation; reading the referenced bytes needs
 an Earthdata login (``~/.netrc``). S3 keys for in-region reads come from
@@ -121,6 +128,8 @@ def _provider(platform: str) -> type[ViirsAerdbProvider]:
                 "license": "NASA EOSDIS open data: freely, openly, and fully available to use "
                 "without restrictions, provided that you cite the data; reading needs an "
                 "Earthdata login",
+                "time_axis": "strictly increasing, not dense: granules about 6 minutes apart "
+                "with gaps; use the time values",
                 "attribution": f"NASA Atmosphere SIPS, {short_name} version {VERSION}, "
                 f"LAADS DAAC, doi:{doi}",
             },

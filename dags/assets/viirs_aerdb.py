@@ -3,7 +3,8 @@
 A daily partition references that day's LAADS granules (about 240 a platform). Needs an
 Earthdata login (``EARTHDATA_USERNAME``/``EARTHDATA_PASSWORD`` or ``~/.netrc``). Kept off the
 schedules until a host has the login: backfill by hand, oldest day first (references append in
-ascending time only).
+ascending time only). An out-of-order or differently shaped granule fails the run and is
+recorded in the store's ``refused_granules`` attribute; rerun the days oldest first.
 """
 
 import dagster as dg

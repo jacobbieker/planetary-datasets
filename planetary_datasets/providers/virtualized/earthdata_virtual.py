@@ -119,6 +119,19 @@ def virtual_dataset(path: pathlib.Path, **kwargs) -> xr.Dataset:
     return vz.open_virtual_dataset(f"file://{path}", registry=registry, parser=parser, **kwargs)
 
 
+class GranuleRefused(Exception):
+    """One granule cannot join the store (out of order, or a different shape)."""
+
+    def __init__(self, url: str, message: str):
+        """Keep the granule link beside the message."""
+        super().__init__(message)
+        self.url = url
+
+
+class GranulesRefused(RuntimeError):
+    """A partition ran but refused granules; Dagster must see it as a failure."""
+
+
 class EarthdataVirtualProvider(BaseProvider):
     """One UTC day of a collection's granules per partition, as references."""
 
@@ -207,8 +220,24 @@ class EarthdataVirtualProvider(BaseProvider):
         """Granule times already stored."""
         return committed_times(self.get_icechunk_repo(), dim=self.append_dim, group=self.group)
 
+    def already_stored(self, entry: dict[str, Any]) -> bool:
+        """True when the store holds a time inside the granule's span, checked before fetching."""
+        if "time_start" not in entry:
+            return False
+        start = pd.Timestamp(entry["time_start"]).tz_convert(None).to_datetime64()
+        end = pd.Timestamp(entry.get("time_end") or entry["time_start"])
+        end = end.tz_convert(None).to_datetime64()
+        stored = self.stored_times()
+        return bool(len(stored) and ((stored >= start) & (stored <= end)).any())
+
     def run_partition(self, it: pd.Timestamp, check_present: bool = True) -> bool:
-        """Reference the day's granules not yet stored. True if any were written."""
+        """Reference the day's granules not yet stored. True if any were written.
+
+        A granule that cannot join (older than the store's last time, or shaped unlike the
+        stored ones) is recorded in the store's ``refused_granules`` attribute, the rest of
+        the day carries on, and the run then raises :class:`GranulesRefused`, so a backfill
+        out of order or a truncated granule is never mistaken for success.
+        """
         day = pd.Timestamp(it).normalize()
         if day.tzinfo is not None:
             day = day.tz_convert("UTC").tz_localize(None)
@@ -220,14 +249,42 @@ class EarthdataVirtualProvider(BaseProvider):
             tempfile.mkdtemp(prefix=f"{self.name}-", dir=self.config.scratch_dir)
         )
         written = 0
+        refused: dict[str, str] = {}
         try:
             for entry in entries:
-                written += self._add(entry, scratch)
+                try:
+                    written += self._add(entry, scratch)
+                except GranuleRefused as err:
+                    logger.error(f"{self.name}: {err}")
+                    refused[err.url] = str(err)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
+        if refused:
+            self._record_refused(refused)
+            raise GranulesRefused(
+                f"{self.name} {day:%Y-%m-%d}: {len(refused)} granule(s) refused: "
+                + "; ".join(refused.values())
+            )
         return written > 0
 
+    def _record_refused(self, refused: dict[str, str]) -> None:
+        """Add the refused granules to the root attribute ``refused_granules`` (new commit)."""
+        import json
+
+        import zarr
+
+        session = self.get_icechunk_repo().writable_session("main")
+        try:
+            root = zarr.open_group(session.store, mode="r+", path=self.group or "")
+        except (FileNotFoundError, zarr.errors.GroupNotFoundError):
+            return  # nothing stored yet: the raised error still reports them
+        known = json.loads(root.attrs.get("refused_granules", "{}"))
+        root.attrs["refused_granules"] = json.dumps({**known, **refused}, sort_keys=True)
+        session.commit(f"{self.name}: record {len(refused)} refused granule(s)")
+
     def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+        if self.already_stored(entry):
+            return 0
         url = data_link(entry)
         _, _, s3_url = https_to_s3(url)
         path = self._fetcher(url, scratch)
@@ -238,16 +295,45 @@ class EarthdataVirtualProvider(BaseProvider):
         finally:
             path.unlink(missing_ok=True)
 
+    def _check_shapes(self, vds: xr.Dataset, url: str) -> None:
+        """Refuse a granule whose arrays differ in shape from the stored ones."""
+        import zarr
+
+        session = self.get_icechunk_repo().readonly_session("main")
+        group = zarr.open_group(session.store, mode="r", path=self.group or "")
+        for name, variable in vds.variables.items():
+            if name not in group:
+                continue
+            stored = group[name].shape
+            if self.append_dim in variable.dims:
+                stored, got = stored[1:], variable.shape[1:]
+            else:
+                got = variable.shape
+            if tuple(stored) != tuple(got):
+                raise GranuleRefused(
+                    url, f"{name} has shape {tuple(got)}, the store's is {tuple(stored)}"
+                )
+
     def _commit(self, vds: xr.Dataset, url: str) -> int:
-        """Append one granule's references unless the store already holds it. 1 if written."""
+        """Append one granule's references unless the store already holds it. 1 if written.
+
+        Raises:
+            GranuleRefused: The granule is older than the store's last time and absent from
+                it (references only append in ascending time), or is shaped unlike the store.
+        """
         vds = vds.assign_attrs(self.attrs)
         stored = self.stored_times()
         times = vds[self.append_dim].values
         if len(stored) and np.isin(times, stored).all():
             return 0
         if len(stored) and times.min() <= stored.max():
-            logger.warning(f"{self.name}: {url} is not newer than the store; skipped")
-            return 0
+            raise GranuleRefused(
+                url,
+                f"{url} is older than the store's last time {stored.max()} and not in it; "
+                "references append in ascending time, so run days oldest first",
+            )
+        if len(stored):
+            self._check_shapes(vds, url)
         session = self.get_icechunk_repo().writable_session("main")
         first = not len(stored)
         vds.vz.to_icechunk(
@@ -268,6 +354,8 @@ class EarthdataVirtualProvider(BaseProvider):
 
 
 __all__ = [
+    "GranuleRefused",
+    "GranulesRefused",
     "EarthdataVirtualProvider",
     "data_link",
     "https_to_s3",
