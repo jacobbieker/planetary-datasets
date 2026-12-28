@@ -207,16 +207,23 @@ def write_state(repo, release: Release, ds: xr.Dataset) -> bool:
 
 
 def fetch_state(release: Release, state: str, dest: pathlib.Path) -> dict[str, pd.DataFrame]:
-    """Download and read every building-type CSV of ``state`` (missing types are skipped)."""
-    from planetary_datasets.common.download import download_one
+    """Download and read every building-type CSV of ``state``.
+
+    A building type the server does not have (HTTP 404) is skipped. Any other failure
+    raises, so a transient error is never stored as missing data.
+    """
+    from planetary_datasets.common import download
 
     frames = {}
     for bt in BUILDING_TYPES[release.group]:
-        path = download_one(release.url(state, bt), dest / f"{state}-{bt}.csv")
-        if path is None:
+        response = download.get_with_retries(release.url(state, bt), none_on_404=True)
+        if response is None:
             continue
+        path = pathlib.Path(dest) / f"{state}-{bt}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(response.content)
         frames[bt] = read_aggregate(path)
-        pathlib.Path(path).unlink()
+        path.unlink()
     return frames
 
 

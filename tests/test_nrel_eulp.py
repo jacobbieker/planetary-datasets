@@ -82,3 +82,29 @@ def test_urls_match_oedi_layout():
         )
     )
     assert REL.url("WY", "warehouse").endswith("state=WY/up0-wy-warehouse.csv")
+
+
+def test_fetch_state_skips_404_but_raises_on_other_failures(tmp_path, monkeypatch):
+    from planetary_datasets.common import download
+
+    source = fake_csv(tmp_path / "src.csv", "CA", "hospital", 1.0)
+
+    class Response:
+        content = source.read_bytes()
+
+    def only_hospital(url, **kwargs):
+        assert kwargs["none_on_404"]
+        return Response() if "hospital" in url else None
+
+    monkeypatch.setattr(download, "get_with_retries", only_hospital)
+    frames = eulp.fetch_state(REL, "CA", tmp_path / "dl")
+    assert list(frames) == ["hospital"]
+
+    def failing(url, **kwargs):
+        raise RuntimeError("all attempts failed")
+
+    monkeypatch.setattr(download, "get_with_retries", failing)
+    import pytest
+
+    with pytest.raises(RuntimeError):
+        eulp.fetch_state(REL, "CA", tmp_path / "dl")
