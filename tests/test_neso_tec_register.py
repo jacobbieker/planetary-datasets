@@ -10,7 +10,8 @@ TEC = (
     "Cumulative Total Capacity (MW),MW Effective From,Project Status,Agreement Type,HOST TO,"
     "Plant Type,Project ID,Project Number,Gate\n"
     "Wind A,Cust A,Site A,1,0,92.4,92.4,31/10/2034,Scoping,Embedded,NGET,Wind Onshore,id1,PRO-1,2\n"
-    'Storage B,Cust B,Site B,,10,0,"1,010.5",,Built,Direct Connection,SPT,Energy Storage System,id2,PRO-2,\n'
+    'Storage B,Cust B,Site B,,10,0,"1,010.5",,Built,Direct Connection,SPT,'
+    'Energy Storage System,id2,PRO-2,\n'
 )
 TEC_RENAMED = TEC.replace("MW Increase / Decrease", "MW Change").replace(
     "Cumulative Total Capacity (MW)", "MW Cumulative Total Capacity"

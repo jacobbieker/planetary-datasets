@@ -162,7 +162,9 @@ def to_dataset(tables: dict[str, tuple[pd.Timestamp, pd.DataFrame]]) -> xr.Datas
     ds.attrs = {
         "title": "NESO TEC, embedded and interconnector registers (dated snapshots)",
         "source": "National Energy System Operator (NESO) data portal",
-        "source_url": "https://www.neso.energy/data-portal/transmission-entry-capacity-tec-register",
+        "source_url": (
+            "https://www.neso.energy/data-portal/transmission-entry-capacity-tec-register"
+        ),
         "license": LICENSE,
         "attribution": ATTRIBUTION,
         "citation": (
