@@ -164,8 +164,9 @@ def _safe_attrs(attrs: dict) -> dict:
 
     out = {}
     for key, value in attrs.items():
-        if key in NUMERIC_ATTRS and not np.all(np.isfinite(np.asarray(value, dtype="f8"))):
-            continue
+        if key in NUMERIC_ATTRS and not isinstance(value, str):
+            if not np.all(np.isfinite(np.asarray(value, dtype="f8"))):
+                continue
         out[key] = _json_safe(value)
     return out
 
