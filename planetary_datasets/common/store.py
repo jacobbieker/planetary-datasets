@@ -1106,7 +1106,9 @@ def record_revision(
     """Commit root attributes and append ``change`` to the ``revisions`` attribute.
 
     An attribute-only commit: no data moves and the earlier state stays in history. Each
-    revision records its date, what changed and the snapshot it was made from. A commit that
+    revision records its date, what changed and the snapshot it was made from. The list is
+    kept as a JSON string, the form :func:`~planetary_datasets.common.densify.
+    densify_append_axis` writes. A commit that
     races another writer is redone from the new tip.
 
     Returns:
@@ -1115,7 +1117,8 @@ def record_revision(
     for attempt in range(attempts):
         session = repo.writable_session("main")
         root = zarr.open_group(session.store, mode="r+", zarr_format=3)
-        revisions = list(root.attrs.get("revisions", []))
+        stored = root.attrs.get("revisions", "[]")
+        revisions = json.loads(stored) if isinstance(stored, str) else list(stored)
         revisions.append(
             {
                 "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
@@ -1123,7 +1126,7 @@ def record_revision(
                 "from_snapshot": session.snapshot_id,
             }
         )
-        root.attrs.update({**(attrs or {}), "revisions": revisions})
+        root.attrs.update({**(attrs or {}), "revisions": json.dumps(revisions)})
         try:
             return session.commit(f"revision: {change}"[:200])
         except RACE_ERRORS:
