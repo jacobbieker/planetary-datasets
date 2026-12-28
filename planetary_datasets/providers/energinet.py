@@ -15,26 +15,25 @@ Store ``bkr/obs/grid/energinet.icechunk``, one Zarr group per dataset, naive UTC
     forecasts              Forecasts_Hour, hourly, area x wind and solar type, 2019-11 on
     system_now             PowerSystemRightNow, 1 minute, whole system, 2018-10 on (MW)
 
-Times are as published (hourly, 15-minute where the portal changed step). Months are written
-once complete (three days after the end). The API throttles hard, so requests are spaced and a
-429 waits for the time the portal asks for.
+Steps are as published (hourly, 15-minute where the portal changed step; steps without a row
+are NaN). Months are written once complete (three days after the end). The API throttles
+hard, so requests are spaced and a 429 waits for the time the portal asks for.
 """
 
 from __future__ import annotations
 
 import pathlib
 import re
-import time
 from typing import List
 
 import numpy as np
 import pandas as pd
-import requests
 import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
-from planetary_datasets.common.store import existing_times
+from planetary_datasets.common.download import get_with_retries
+from planetary_datasets.common.store import existing_times, missing_windows
 
 BASE_URL = "https://api.energidataservice.dk/dataset"
 USER_AGENT = "planetary-datasets (energinet)"
@@ -61,6 +60,12 @@ DATASETS = {
 _DROP = re.compile(r"(DK$|^Hour|^Minutes1|^Timestamp|^PriceArea$|^ForecastType$)")
 
 
+def _throttle_wait(resp) -> float | None:
+    """Seconds the portal asks us to wait, from its 429 message."""
+    match = re.search(r"(\d+) seconds", resp.text)
+    return int(match.group(1)) + 5 if match else None
+
+
 def get_records(dataset_id: str, field: str, start, end, session=None) -> list[dict]:
     """All rows with ``start <= field < end`` (naive UTC), waiting out the throttle."""
     params = {
@@ -70,28 +75,26 @@ def get_records(dataset_id: str, field: str, start, end, session=None) -> list[d
         "sort": f"{field} asc",
         "timezone": "utc",
     }
-    getter = session or requests
-    for _ in range(12):
-        resp = getter.get(
-            f"{BASE_URL}/{dataset_id}",
-            params=params,
-            headers={"User-Agent": USER_AGENT},
-            timeout=300,
-        )
-        if resp.status_code == 429:
-            match = re.search(r"(\d+) seconds", resp.text)
-            time.sleep(int(match.group(1)) + 5 if match else 60)
-            continue
-        resp.raise_for_status()
-        time.sleep(_SLEEP_S)
-        return resp.json()["records"]
-    raise RuntimeError(f"Energinet {dataset_id} still throttled")
+    resp = get_with_retries(
+        f"{BASE_URL}/{dataset_id}",
+        session=session,
+        params=params,
+        headers={"User-Agent": USER_AGENT},
+        timeout=300,
+        attempts=12,
+        status_wait=60,
+        pause=_SLEEP_S,
+        wait_hint=_throttle_wait,
+    )
+    return resp.json()["records"]
 
 
-def to_dataset(records: list[dict], spec: dict) -> xr.Dataset:
-    """Rows to a dataset on ``time`` (and ``area``) at the times the portal published.
+def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
+    """Rows to a dataset on ``time`` (and ``area``) over ``[start, end)``.
 
-    The portal moved some hourly datasets to 15-minute steps, so no fixed grid is imposed.
+    The step is the finest the rows show (the portal moved some hourly datasets to 15-minute
+    steps), and steps without a row become NaN, so a stored month always holds
+    ``(end - start) / step`` times.
     """
     df = pd.DataFrame(records)
     if df.empty:
@@ -99,24 +102,43 @@ def to_dataset(records: list[dict], spec: dict) -> xr.Dataset:
     df["time"] = pd.to_datetime(df[spec["field"]])
     values = [c for c in df.columns if not _DROP.search(c) and c != "time"]
     df[values] = df[values].apply(pd.to_numeric, errors="coerce").astype("float32")
-    if not spec["area"]:
-        ds = xr.Dataset.from_dataframe(
-            df.drop_duplicates("time", keep="last").set_index("time")[values]
-        )
-        return ds
+    step = pd.Series(df["time"].drop_duplicates().sort_values()).diff().dropna().min()
+    grid = pd.date_range(start, end, freq=step if pd.notna(step) else "1h", inclusive="left")
+    keys = ["time", "area"] if spec["area"] else ["time"]
+    if spec["area"]:
+        df = df.rename(columns={"PriceArea": "area"})
     if spec.get("kind"):
         df["variable"] = df["ForecastType"].str.lower().str.replace(" ", "_")
-        wide = df.pivot_table(
-            index=["time", "PriceArea"], columns="variable", values=values, aggfunc="last"
+        df = df.pivot_table(index=keys, columns="variable", values=values, aggfunc="last")
+        df.columns = [f"{a}_{b}" for a, b in df.columns]
+        df = df.reset_index()
+        values = [c for c in df.columns if c not in keys]
+    duplicated = df.duplicated(keys, keep=False)
+    if duplicated.any():
+        differing = int(
+            (df[duplicated].groupby(keys)[values].nunique(dropna=False) > 1).any(axis=1).sum()
         )
-        wide.columns = [f"{a}_{b}" for a, b in wide.columns]
-        wide = wide.reset_index().rename(columns={"PriceArea": "area"})
-    else:
-        wide = df.rename(columns={"PriceArea": "area"})[["time", "area", *values]]
-    wide = wide.drop_duplicates(["time", "area"], keep="last")
-    ds = xr.Dataset.from_dataframe(wide.set_index(["time", "area"]))
-    ds = ds.reindex(area=AREAS)
+        logger.warning(
+            f"Energinet {spec['id']}: {int(duplicated.sum())} duplicate rows, "
+            f"{differing} keys with differing values; keeping the last"
+        )
+        df = df.drop_duplicates(keys, keep="last")
+    ds = xr.Dataset.from_dataframe(df.set_index(keys)[values])
+    ds = ds.reindex(time=grid, area=AREAS) if spec["area"] else ds.reindex(time=grid)
     return ds.astype("float32")
+
+
+def _expected_steps(stored: np.ndarray, start, end) -> int:
+    """Steps a complete month has, from the finest step already stored inside it.
+
+    A month with fewer than two stored times has no step yet, so it expects more than any
+    month holds and is counted as missing.
+    """
+    times = stored[(stored >= np.datetime64(start, "ns")) & (stored < np.datetime64(end, "ns"))]
+    if times.size < 2:
+        return 1 << 40
+    step = np.diff(np.sort(times)).min()
+    return int((np.datetime64(end, "ns") - np.datetime64(start, "ns")) / step)
 
 
 def _window(start: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -154,17 +176,14 @@ class EnerginetProvider(BaseProvider):
         )
 
     def missing_timesteps(self, desired):
-        """Partitions in ``desired`` with no stored time inside their month."""
-        desired = list(desired)
+        """Partitions in ``desired`` whose month does not hold every step yet."""
         stored = existing_times(self.get_icechunk_repo(), append_dim="time", group=self.group)
-        if stored.size == 0:
-            return desired
-        out = []
-        for t in desired:
+
+        def window(t):
             a, b = _window(pd.Timestamp(t))
-            if not ((stored >= np.datetime64(a, "ns")) & (stored < np.datetime64(b, "ns"))).any():
-                out.append(t)
-        return out
+            return a, b, _expected_steps(stored, a, b)
+
+        return missing_windows(stored, desired, window)
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         a, b = _window(pd.Timestamp(it))
@@ -176,7 +195,8 @@ class EnerginetProvider(BaseProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
-        ds = to_dataset(pd.read_parquet(input_files[0]).to_dict("records"), self.spec)
+        a, b = _window(pd.Timestamp(it))
+        ds = to_dataset(pd.read_parquet(input_files[0]).to_dict("records"), self.spec, a, b)
         ds.attrs.update(
             title=f"Energinet Energi Data Service {self.spec['id']}",
             source=f"Energi Data Service dataset {self.spec['id']}",
@@ -190,7 +210,7 @@ class EnerginetProvider(BaseProvider):
         return ds
 
     def run_partition(self, it, check_present: bool = True) -> bool:
-        """As the base, but an empty month is nothing to do."""
+        """As the base, but an empty month is nothing to do and only missing steps are written."""
         repo = self.get_icechunk_repo()
         if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
             return False
@@ -200,4 +220,8 @@ class EnerginetProvider(BaseProvider):
                 logger.info(f"{self.name}: nothing for {it}")
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
+            stored = existing_times(repo, append_dim="time", group=self.group)
+            ds = ds.sel(time=~ds.time.isin(stored.astype("datetime64[ns]")))
+            if ds.sizes["time"] == 0:
+                return False
             return self.write_to_icechunk(self.store_for(ds, repo), self.prepare_names(ds, repo))
