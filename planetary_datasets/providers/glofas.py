@@ -357,7 +357,7 @@ class GloFASForecastProvider(GloFASProvider):
     name = "glofas-forecast"
     dataset = "cems-glofas-forecast"
     append_dim = "init_time"
-    store_prefix = "bkr/glofas/forecast.icechunk"
+    store_prefix = "bkr/obs/hydrology/glofas_forecast.icechunk"
     partition_freq = "D"
 
     #: First initialisation day available from the operational system.
@@ -409,7 +409,7 @@ class GloFASReforecastProvider(GloFASProvider):
     name = "glofas-reforecast"
     dataset = "cems-glofas-reforecast"
     append_dim = "init_time"
-    store_prefix = "bkr/glofas/reforecast.icechunk"
+    store_prefix = "bkr/obs/hydrology/glofas_reforecast.icechunk"
     partition_freq = "MS"
 
     #: The version 4.0 hindcast period.
@@ -491,7 +491,7 @@ class GloFASHistoricalProvider(GloFASProvider):
     name = "glofas-historical"
     dataset = "cems-glofas-historical"
     append_dim = "time"
-    store_prefix = "bkr/glofas/historical.icechunk"
+    store_prefix = "bkr/obs/hydrology/glofas_reanalysis.icechunk"
     partition_freq = "MS"
 
     start_date = pd.Timestamp("1979-01-01")

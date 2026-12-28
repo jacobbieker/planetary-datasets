@@ -1,6 +1,6 @@
 """Dagster asset for ERA5-Land hourly land-surface reanalysis.
 
-One UTC day per partition into ``bkr/era5_land/hourly.icechunk``; see
+One UTC day per partition into ``bkr/ifs/era5_land/hourly.icechunk``; see
 :mod:`planetary_datasets.providers.era5_land`. Days newer than the dataset's latency are
 skipped by the provider, so the schedule may run ahead of availability.
 """

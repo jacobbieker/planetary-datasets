@@ -3,7 +3,7 @@
 ERA5-Land (Munoz-Sabater et al. 2021, https://doi.org/10.5194/essd-13-4349-2021) replays
 the land component of ERA5 at 0.1 degrees (about 9 km), hourly, from 1950 to within about
 six days of the present. :class:`ERA5LandProvider` writes one UTC day per partition of a
-hydrology-oriented subset (:data:`DEFAULT_VARIABLES`) into ``bkr/era5_land/hourly.icechunk``
+hydrology-oriented subset (:data:`DEFAULT_VARIABLES`) into ``bkr/ifs/era5_land/hourly.icechunk``
 along ``time``, with the grid sorted south to north and longitudes on -180 to 180.
 
 Accumulated fields (precipitation, evaporation, runoff, radiation) are kept as the CDS
@@ -122,7 +122,7 @@ class ERA5LandProvider(BaseProvider):
     name = "era5-land"
     dataset = DATASET
     append_dim = "time"
-    store_prefix = "bkr/era5_land/hourly.icechunk"
+    store_prefix = "bkr/ifs/era5_land/hourly.icechunk"
     partition_freq = "D"
     start_date = pd.Timestamp("1950-01-01")
 
