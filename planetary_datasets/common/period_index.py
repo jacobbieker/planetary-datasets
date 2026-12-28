@@ -84,28 +84,78 @@ def record_empty(
 
 
 REVISIONS_KEPT = 100
+OWN_FIELDS = ("rows", "complete", "late", "late_ids")
 
 
 def update_ledger(repo, period: str, fields: dict, message: str) -> None:
-    """Merge ``fields`` into the ledger entry of ``period`` in one commit of its own."""
+    """Merge ``fields`` into the ledger entry of ``period`` in one commit of its own.
+
+    Raises:
+        ValueError: The store has no ledger or no entry for ``period`` (never indexed).
+    """
     import zarr
 
     ledger = read_ledger(repo)
-    ledger[period] = {**ledger.get(period, {}), **fields}
+    if period not in ledger:
+        raise ValueError(f"period {period} was never indexed in this store")
+    ledger[period] = {**ledger[period], **fields}
     session = repo.writable_session("main")
-    zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
+    try:
+        group = zarr.open_group(session.store, mode="r+")
+    except GroupNotFoundError as exc:
+        raise ValueError("the store has no ledger to update") from exc
+    group.attrs[LEDGER_ATTR] = ledger
     session.commit(message)
 
 
-def stored_id_set(repo, id_variable: str) -> set:
-    """Every value of ``id_variable`` in a store (empty for a store that does not exist yet)."""
+def late_rows(late_repo, period: str, id_variable: str) -> tuple[list, np.ndarray]:
+    """``(ids, arrival times)`` of the late rows reconciled for ``period``."""
     import zarr
 
     try:
-        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-        return set(group[id_variable][:].tolist())
+        group = zarr.open_group(late_repo.readonly_session("main").store, mode="r")
+        mine = group["period"][:] == period
+        ids = group[id_variable][:][mine].tolist()
+        raw = group["time"][:][mine]
+        unit = group["time"].attrs.get("units", "seconds since 1970-01-01").split(" since ")[0]
     except (GroupNotFoundError, KeyError):
-        return set()
+        return [], np.array([], dtype="datetime64[s]")
+    step = {"seconds": "s", "milliseconds": "ms", "days": "D", "hours": "h"}[unit]
+    return ids, raw.astype(f"datetime64[{step}]")
+
+
+def _last_arrival(late_repo) -> np.datetime64 | None:
+    """The newest arrival time in the late store (None for an empty or missing store)."""
+    import zarr
+
+    try:
+        group = zarr.open_group(late_repo.readonly_session("main").store, mode="r")
+        raw = group["time"][-1:]
+        unit = group["time"].attrs.get("units", "seconds since 1970-01-01").split(" since ")[0]
+    except (GroupNotFoundError, KeyError):
+        return None
+    step = {"seconds": "s", "milliseconds": "ms", "days": "D", "hours": "h"}[unit]
+    return raw.astype(f"datetime64[{step}]")[0] if len(raw) else None
+
+
+def _sync_revisions(repo, late_repo, period: str, id_variable: str) -> None:
+    """Make the period's ledger revisions note agree with the late store, in a commit.
+
+    The note is derived from the late store (its rows carry their arrival time on the time
+    axis), so a crash between the data commit and this one is caught up on the next call.
+    """
+    ids, arrival = late_rows(late_repo, period, id_variable)
+    entry = read_ledger(repo).get(period, {})
+    if len(ids) == int(entry.get("revisions_total", 0)):
+        return
+    stamps, counts = np.unique(arrival, return_counts=True)
+    notes = [{"at": str(t), "added": int(c)} for t, c in zip(stamps, counts, strict=True)]
+    dropped = notes[:-REVISIONS_KEPT]
+    fields = {"revisions": notes[-REVISIONS_KEPT:], "revisions_total": len(ids)}
+    if dropped:
+        fields["revisions_dropped"] = len(dropped)
+        fields["revisions_oldest_dropped"] = dropped[0]["at"]
+    update_ledger(repo, period, fields, f"period ledger: {period} {len(ids)} late rows")
 
 
 def append_late(
@@ -119,19 +169,24 @@ def append_late(
     message: str,
     now: pd.Timestamp | None = None,
 ) -> int:
-    """Add the rows of an already indexed period that the source lists now and the index lacks.
+    """Add the rows of an indexed period that the source lists now and the index lacks.
 
     A period is indexed once and its time axis stays ascending, so a row that appears
     afterwards (a reprocessed scene) cannot go into the main store in order. It goes into
-    ``late_repo`` instead, append-only and in arrival order, and the period's ledger entry in
-    ``repo`` gets a ``revisions`` note (``{"at", "added"}``, the last ``REVISIONS_KEPT`` kept)
-    with the running ``revisions_total``, in a commit of its own. Nothing is dropped and nothing
-    is rewritten; a reader takes the main store and the late store together.
+    ``late_repo`` instead, append-only. That store's ``time`` axis is the *arrival* time
+    (``now``, the same for one call and never earlier than the store's last row), so it is
+    monotonic; the scene's own time is the variable ``scene_time`` and the period key the
+    variable ``period``. Because the arrival time and period are in the rows, the period's
+    ledger ``revisions`` note (``{"at", "added"}`` per arrival, the last
+    ``REVISIONS_KEPT`` kept, ``revisions_dropped`` and ``revisions_oldest_dropped`` for the
+    rest) and ``revisions_total`` are derived from the data and written in a commit of their
+    own; a crash before it is caught up by the next call. Nothing is dropped or rewritten; a
+    reader takes the main store and the late store together.
 
     Args:
         repo: The main index store (holds the ledger).
         late_repo: The store of late rows (created on first use).
-        ds: The period's rows as the source lists them now.
+        ds: The period's rows as the source lists them now (``time`` is the scene time).
         period: Ledger key of the period.
         period_start: First instant of the period.
         period_end: First instant after the period.
@@ -141,28 +196,33 @@ def append_late(
 
     Returns:
         Late rows added.
+
+    Raises:
+        ValueError: ``period`` is not in the ledger, or ``now`` is before the store's last row.
     """
     from planetary_datasets.providers.observations._points import append_point_observations
 
-    now = now or pd.Timestamp.now("UTC").tz_localize(None)
-    have = stored_ids(repo, id_variable, period_start, period_end)[0]
-    have |= stored_id_set(late_repo, id_variable)
-    new = ~np.isin(ds[id_variable].values, list(have))
-    rows = int(new.sum())
-    if not rows:
-        return 0
-    append_point_observations(late_repo, ds.isel(time=np.flatnonzero(new)), message=message)
-    entry = read_ledger(repo).get(period, {})
-    notes = [*entry.get("revisions", []), {"at": str(now), "added": rows}]
-    update_ledger(
-        repo,
-        period,
-        {
-            "revisions": notes[-REVISIONS_KEPT:],
-            "revisions_total": int(entry.get("revisions_total", 0)) + rows,
-        },
-        f"period ledger: {period} {rows} late rows",
+    if period not in read_ledger(repo):
+        raise ValueError(f"period {period} was never indexed in this store")
+    now = (now or pd.Timestamp.now("UTC").tz_localize(None)).floor("s")
+    have = set(late_rows(late_repo, period, id_variable)[0])
+    new = ~np.isin(
+        ds[id_variable].values,
+        list(have | stored_ids(repo, id_variable, period_start, period_end)[0]),
     )
+    rows = int(new.sum())
+    if rows:
+        chosen = ds.isel(time=np.flatnonzero(new))
+        last = _last_arrival(late_repo)
+        if last is not None and np.datetime64(now, "s") < last:
+            raise ValueError("the late store has rows later than now; the clock went back")
+        stamp = np.datetime64(now, "ns")
+        late = chosen.assign(
+            scene_time=("time", chosen["time"].values),
+            period=("time", np.full(rows, period, dtype="<U16")),
+        ).assign_coords(time=("time", np.full(rows, stamp)))
+        append_point_observations(late_repo, late, message=message)
+    _sync_revisions(repo, late_repo, period, id_variable)
     return rows
 
 
@@ -230,7 +290,9 @@ def append_period(
     if rows:
         append_point_observations(repo, ds, message=message)
     previous = dict(entry) if entry else None
+    kept = {k: v for k, v in (entry or {}).items() if k not in OWN_FIELDS}
     ledger[period] = {
+        **kept,
         "rows": len(have) + rows,
         "complete": bool(now >= period_end + settle),
         "late": len(late_ids),

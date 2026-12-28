@@ -43,7 +43,8 @@ from loguru import logger
 from planetary_datasets.common.period_index import (
     append_late,
     append_period,
-    stored_id_set,
+    late_rows,
+    read_ledger,
     stored_ids,
     to_naive_utc,
     update_ledger,
@@ -508,13 +509,21 @@ def append_month(repo, year: int, month: int, client=None, now=None) -> int:
 
 
 def _service_ids(client, year: int, month: int) -> tuple[set[str], int]:
-    """``(ids, matched)`` the service lists for a month, with the box-free day queries."""
-    from concurrent.futures import ThreadPoolExecutor
+    """``(ids, matched)`` the service lists for a month, day by day (cancelled on a failure)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     first = pd.Timestamp(year=year, month=month, day=1)
     days = list(pd.date_range(first, first + pd.offsets.MonthBegin(1), freq="D", inclusive="left"))
+    parts: list = [None] * len(days)
     with ThreadPoolExecutor(6) as pool:
-        parts = list(pool.map(lambda day: _day_rows(client, day, 200), days))
+        futures = {pool.submit(_day_rows, client, day, 200): i for i, day in enumerate(days)}
+        try:
+            for future in as_completed(futures):
+                parts[futures[future]] = future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
     return {row["id"] for part in parts for row in part[0]}, sum(part[2] for part in parts)
 
 
@@ -526,63 +535,87 @@ def _open(client):
     return client
 
 
+def _complete_month(repo, year: int, month: int) -> str:
+    """The month's ledger key; refuses a month that was never indexed or is not complete."""
+    key = f"{year}-{month:02d}"
+    entry = read_ledger(repo).get(key)
+    if entry is None:
+        raise ValueError(f"{key} was never indexed; run the append first")
+    if not entry.get("complete"):
+        raise ValueError(f"{key} is not complete yet; run the append again after it settles")
+    return key
+
+
 def verify_month(repo, late_repo, year: int, month: int, client=None, now=None) -> dict:
-    """Compare a month's stored scene ids (main and late stores) with the service's ids today.
+    """Compare a complete month's stored scene ids (main and late stores) with the service's.
 
     Writes ``verified_at``, ``matched_now``, ``missing_ids_count`` (on the service, not stored:
     published or reprocessed since indexing) and ``new_ids_count`` (stored, no longer on the
     service: superseded, kept and only counted) to the month's ledger entry in a commit of its
     own. Run it monthly; :func:`reconcile_month` stores the missing scenes.
 
+    Raises:
+        ValueError: The month was never indexed or is not complete.
+
     Returns:
         The fields written.
     """
+    key = _complete_month(repo, year, month)
     client = _open(client)
     now = now or pd.Timestamp.now("UTC").tz_localize(None)
     first = pd.Timestamp(year=year, month=month, day=1)
     end = first + pd.offsets.MonthBegin(1)
     service, matched = _service_ids(client, year, month)
-    if matched is None:
-        raise RuntimeError("the service did not report a scene count")
-    have = stored_ids(repo, "scene_id", first, end)[0] | stored_id_set(late_repo, "scene_id")
+    have = stored_ids(repo, "scene_id", first, end)[0] | set(
+        late_rows(late_repo, key, "scene_id")[0]
+    )
     fields = {
         "verified_at": str(now),
         "matched_now": int(matched),
         "missing_ids_count": len(service - have),
         "new_ids_count": len(have - service),
     }
-    update_ledger(repo, f"{year}-{month:02d}", fields, f"sentinel2 l2a verify {year}-{month:02d}")
+    update_ledger(repo, key, fields, f"sentinel2 l2a verify {key}")
     return fields
 
 
 def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=None) -> int:
     """Add the scenes of a complete month that the index lacks to the late store.
 
-    Scenes published or reprocessed after the month was indexed go into ``LATE_PREFIX`` in
-    arrival order with a ``revisions`` note on the month's ledger entry; nothing is dropped,
-    and ids that left the service stay in the index (see :func:`verify_month`). Readers take
-    the main and late stores together.
+    Scenes published or reprocessed after the month was indexed go into ``LATE_PREFIX`` with
+    their arrival time as the store's ``time`` axis, the scene time as ``scene_time`` and the
+    month as ``period``, and a ``revisions`` note on the month's ledger entry; nothing is
+    dropped, and ids that left the service stay in the index (see :func:`verify_month`).
+    Readers take the main and late stores together.
+
+    Raises:
+        ValueError: The month was never indexed or is not complete.
 
     Returns:
         Scenes added.
     """
+    key = _complete_month(repo, year, month)
     client = _open(client)
+    first = pd.Timestamp(year=year, month=month, day=1)
     try:
         ds = index_month(year, month, client)
     except NoScenes:
         return 0
-    first = pd.Timestamp(year=year, month=month, day=1)
     ds.attrs.pop("incomplete", None)
     ds.attrs.pop("matched", None)
+    ds.attrs["note"] = (
+        "Scenes published after their month was indexed. time is the arrival (reconcile) time, "
+        "scene_time the scene's own time, period the month of the main index it belongs to."
+    )
     return append_late(
         repo,
         late_repo,
         ds,
-        f"{year}-{month:02d}",
+        key,
         first,
         first + pd.offsets.MonthBegin(1),
         "scene_id",
-        f"sentinel2 l2a late scenes {year}-{month:02d}",
+        f"sentinel2 l2a late scenes {key}",
         now=now,
     )
 

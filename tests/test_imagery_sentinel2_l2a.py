@@ -12,6 +12,7 @@ import rasterio
 from pyproj import Transformer
 from rasterio.transform import from_origin
 
+from planetary_datasets.common.period_index import read_ledger
 from planetary_datasets.providers.imagery import sentinel2_l2a as l2a
 
 ZONE = "EPSG:32630"
@@ -190,8 +191,6 @@ def at(day, hour=11):
 
 def test_month_index_has_footprints_and_every_scene_and_appends_once(local_config):
     import xarray as xr
-
-    from planetary_datasets.common.period_index import read_ledger
 
     items = [
         index_item("B", at(11), 80.0),
@@ -385,8 +384,6 @@ def test_nan_cloud_passes_the_cloud_filter_and_boxes_normalise():
 
 
 def test_verify_and_reconcile_keep_scenes_published_later(local_config):
-    from planetary_datasets.common.period_index import read_ledger
-
     repo = local_config.icechunk_repo("test/s2_rec.icechunk")
     late = local_config.icechunk_repo("test/s2_rec_late.icechunk")
     first = [index_item("B", at(11), 5.0), index_item("D", at(20), 5.0)]
@@ -401,6 +398,72 @@ def test_verify_and_reconcile_keep_scenes_published_later(local_config):
     assert l2a.reconcile_month(repo, late, 2026, 12, IndexClient(now), now=NOW) == 0
     entry = read_ledger(repo)["2026-12"]
     assert entry["revisions_total"] == 1 and entry["revisions"][0]["added"] == 1
+    assert entry["missing_ids_count"] == 1  # carried until verified again
     # a scene that left the service stays stored and is only counted
     gone = l2a.verify_month(repo, late, 2026, 12, IndexClient(first[:1]), now=NOW)
     assert gone["new_ids_count"] == 2 and gone["missing_ids_count"] == 0
+
+
+def test_late_ids_of_other_months_are_not_counted(local_config):
+    repo = local_config.icechunk_repo("test/s2_multi.icechunk")
+    late = local_config.icechunk_repo("test/s2_multi_late.icechunk")
+    dec = [index_item("D1", at(11), 5.0)]
+    nov = [index_item("N1", dt.datetime(2026, 11, 5, 11, tzinfo=dt.UTC), 5.0)]
+    assert l2a.append_month(repo, 2026, 11, IndexClient(nov), now=NOW) == 1
+    assert l2a.append_month(repo, 2026, 12, IndexClient(dec), now=NOW) == 1
+    extra_nov = [*nov, index_item("N2", dt.datetime(2026, 11, 6, 11, tzinfo=dt.UTC), 5.0)]
+    assert l2a.reconcile_month(repo, late, 2026, 11, IndexClient(extra_nov), now=NOW) == 1
+    fields = l2a.verify_month(repo, late, 2026, 12, IndexClient(dec), now=NOW)
+    assert fields["new_ids_count"] == 0 and fields["missing_ids_count"] == 0
+    assert read_ledger(repo)["2026-12"].get("revisions_total") is None
+
+
+def test_verify_and_reconcile_refuse_unindexed_and_incomplete_months(local_config):
+    repo = local_config.icechunk_repo("test/s2_refuse.icechunk")
+    late = local_config.icechunk_repo("test/s2_refuse_late.icechunk")
+    client = IndexClient([index_item("B", at(11), 5.0)])
+    with pytest.raises(ValueError, match="never indexed"):
+        l2a.verify_month(repo, late, 2026, 12, client)
+    with pytest.raises(ValueError, match="never indexed"):
+        l2a.reconcile_month(repo, late, 2026, 12, client)
+    soon = pd.Timestamp("2027-01-02")
+    assert l2a.append_month(repo, 2026, 12, client, now=soon) == 0  # unsettled: not written
+    from planetary_datasets.common.period_index import append_period
+
+    ds = l2a.index_month(2026, 12, client)
+    append_period(repo, ds, "2026-12", pd.Timestamp("2027-01-01"), "scene_id", "x", now=soon)
+    with pytest.raises(ValueError, match="not complete"):
+        l2a.verify_month(repo, late, 2026, 12, client)
+
+
+def test_a_service_without_a_count_raises():
+    class NoCount(IndexClient):
+        def search(self, **kwargs):
+            return Found([], None)
+
+    with pytest.raises(RuntimeError, match="service counts None"):
+        l2a._service_ids(NoCount([]), 2026, 12)
+
+
+def test_a_failing_day_stops_the_month(monkeypatch):
+    class Down:
+        def search(self, **kwargs):
+            raise ValueError("a bug")
+
+    with pytest.raises(ValueError, match="a bug"):
+        l2a._service_ids(Down(), 2026, 12)
+
+
+def test_an_oversized_hull_and_a_bad_geometry_abort_the_month(local_config):
+    repo = local_config.icechunk_repo("test/s2_bad.icechunk")
+    import math
+
+    circle = [[math.cos(t * 2 * math.pi / 40), math.sin(t * 2 * math.pi / 40)] for t in range(40)]
+    circle.append(circle[0])
+    many = ring_item("H", at(11), 5.0, circle)
+    with pytest.raises(ValueError):
+        l2a.append_month(repo, 2026, 12, IndexClient([many]), now=NOW)
+    point = index_item("P", at(11), 5.0)
+    point.geometry = {"type": "Point", "coordinates": [0, 0]}
+    with pytest.raises(ValueError):
+        l2a.append_month(repo, 2026, 12, IndexClient([point]), now=NOW)
