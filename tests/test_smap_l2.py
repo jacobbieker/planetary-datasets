@@ -117,11 +117,9 @@ def test_each_collection_has_its_own_prefix_and_attributes():
 def test_main_writes_to_the_store_of_the_collection(monkeypatch):
     opened = []
 
-    class Config:
-        def icechunk_repo(self, prefix):
-            opened.append(prefix)
-
-    monkeypatch.setattr("planetary_datasets.config.get_config", lambda: Config())
+    monkeypatch.setattr(
+        "planetary_datasets.config.Config.icechunk_repo", lambda self, prefix: opened.append(prefix)
+    )
     monkeypatch.setattr(smap_l2, "append_day", lambda *a, **k: 0)
     smap_l2.main(["--collection", "science", "--start", "2015-03-31", "--end", "2015-03-31"])
     smap_l2.main(["--collection", "nrt", "--start", "2026-12-27", "--end", "2026-12-27"])
