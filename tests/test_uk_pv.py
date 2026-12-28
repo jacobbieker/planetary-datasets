@@ -271,3 +271,10 @@ def test_drop_implausible_is_opt_in(tree):
     assert out["generation_Wh"].tolist() == [100.0, 5000.0]
     nan = frame.assign(generation_Wh=np.float32("nan"))
     assert len(uk_pv.drop_implausible(nan, uk_pv.metadata(root=tree))) == 4
+
+
+def test_missing_local_root_raises_without_hub_guidance(tmp_path):
+    """A local root that does not exist is an empty listing, with no Hub login advice."""
+    with pytest.raises(uk_pv.HubAccessError) as info:
+        uk_pv.partitions("30_minutely", root=str(tmp_path / "absent"))
+    assert "hf auth login" not in str(info.value)
