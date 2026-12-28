@@ -58,6 +58,18 @@ UNBOUNDED_STORE_PREFIXES = (
 )
 
 
+#: Snapshot nodes (groups and arrays, summed over every cached snapshot) a handle keeps
+#: cached. icechunk's default is 500,000 and every commit caches the snapshot it writes, so
+#: a handle kept across commits holds hundreds of past snapshots (one grew from 432 MB to
+#: 1.3 GB over ~420 commits; reopened each time it stayed near 190 MB). A snapshot with
+#: more nodes than the bound is not cached at all and is re-read on every access, so this
+#: sits well above the node counts of the largest stores checked (``wis2`` 2,853, the HRRR
+#: Alaska nests ~1,100, 2026-12-28): seven WIS2 snapshots, room for the several that
+#: concurrent writers and commit rebases use at once. Evicting an older one costs a single
+#: re-read of its file (~0.1 MB for WIS2) if it is needed again.
+DEFAULT_CACHED_SNAPSHOT_NODES = 20_000
+
+
 def cached_chunk_refs_for(prefix: str) -> int | None:
     """Chunk references a handle on ``prefix`` caches by default; None for icechunk's own.
 
@@ -69,22 +81,33 @@ def cached_chunk_refs_for(prefix: str) -> int | None:
     return DEFAULT_CACHED_CHUNK_REFS
 
 
-def bounded_handle_config(config=None, num_chunk_refs: int | None = DEFAULT_CACHED_CHUNK_REFS):
-    """``config`` with a bounded chunk-reference cache, for opening a handle.
+def bounded_handle_config(
+    config=None,
+    num_chunk_refs: int | None = DEFAULT_CACHED_CHUNK_REFS,
+    num_snapshot_nodes: int | None = DEFAULT_CACHED_SNAPSHOT_NODES,
+):
+    """``config`` with bounded chunk-reference and snapshot caches, for opening a handle.
 
     Args:
-        config: Optional ``icechunk.RepositoryConfig``. Caching it sets itself wins.
-        num_chunk_refs: Chunk references to cache when ``config`` sets none; None leaves
-            ``config`` as it is (icechunk's default, or the repository's own).
+        config: Optional ``icechunk.RepositoryConfig``. Caching it sets itself wins, field
+            by field.
+        num_chunk_refs: Chunk references to cache when ``config`` sets none; None keeps
+            icechunk's default (or the repository's own).
+        num_snapshot_nodes: Snapshot nodes to cache when ``config`` sets none; None keeps
+            icechunk's default (or the repository's own).
 
     Returns:
-        An ``icechunk.RepositoryConfig`` (or None); ``config`` is not modified.
+        An ``icechunk.RepositoryConfig`` (or ``config`` itself when both bounds are None);
+        ``config`` is not modified.
     """
     import icechunk
 
-    if num_chunk_refs is None:
+    if num_chunk_refs is None and num_snapshot_nodes is None:
         return config
-    bound = icechunk.RepositoryConfig(caching=icechunk.CachingConfig(num_chunk_refs=num_chunk_refs))
+    caching = icechunk.CachingConfig(
+        num_chunk_refs=num_chunk_refs, num_snapshot_nodes=num_snapshot_nodes
+    )
+    bound = icechunk.RepositoryConfig(caching=caching)
     return bound if config is None else bound.merge(config)
 
 
@@ -321,8 +344,9 @@ class Config:
 
         The handle caches at most :data:`DEFAULT_CACHED_CHUNK_REFS` chunk references unless
         ``config`` sets its own caching or the store is one of
-        :data:`UNBOUNDED_STORE_PREFIXES`. Caching is never persisted: a repository created
-        here is created with ``config`` less its caching.
+        :data:`UNBOUNDED_STORE_PREFIXES`, and at most :data:`DEFAULT_CACHED_SNAPSHOT_NODES`
+        snapshot nodes unless ``config`` sets its own. Caching is never persisted: a
+        repository created here is created with ``config`` less its caching.
 
         Args:
             prefix: Store prefix.

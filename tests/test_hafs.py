@@ -14,6 +14,7 @@ import pytest
 import xarray as xr
 import zarr
 
+from planetary_datasets import config as config_module
 from planetary_datasets.providers.virtualized import hafs
 from planetary_datasets.providers.virtualized.hafs import (
     STEPS,
@@ -279,3 +280,88 @@ def test_missing_timesteps_lists_cycles_with_unstored_runs(local_config, fake_bu
     assert provider.missing_timesteps(cycles) == [CYCLE, second]
     provider.run_partition(CYCLE)
     assert provider.missing_timesteps(cycles) == [second]
+
+
+# ---------------------------------------------------------------------------- memory
+
+
+def test_each_partition_releases_its_repository_handles(local_config, fake_bucket, monkeypatch):
+    """Handles opened for a cycle are dropped after it, written or failed, so caches reset."""
+    provider = HafsVirtualProvider("hafs_a_storm", config=local_config)
+    second = CYCLE + pd.Timedelta(hours=6)
+    _publish(fake_bucket, CYCLE, ["20e"])
+    _publish(fake_bucket, second, ["20e"])
+
+    opened = []
+    real_repo = provider.repo
+
+    def tracking_repo(prefix):
+        repo = real_repo(prefix)
+        opened.append(repo)
+        return repo
+
+    monkeypatch.setattr(provider, "repo", tracking_repo)
+    assert provider.run_partition(CYCLE)
+    assert provider._repos == {}
+    assert provider.run_partition(second)
+    assert provider._repos == {}
+    assert opened[0] is not opened[-1], "the second cycle opened a fresh handle"
+    caching = opened[-1].config.caching
+    assert caching.num_snapshot_nodes == config_module.DEFAULT_CACHED_SNAPSHOT_NODES
+
+    held = []
+
+    def broken(*args, **kwargs):
+        held.append(len(provider._repos))
+        raise RuntimeError("boom")
+
+    _publish(fake_bucket, second + pd.Timedelta(hours=6), ["20e"])
+    monkeypatch.setattr(provider, "run_storm", broken)
+    with pytest.raises(RuntimeError):
+        provider.run_partition(second + pd.Timedelta(hours=6))
+    assert held == [1], "the ledger check had opened the store"
+    assert provider._repos == {}
+
+
+class _ListingFS:
+    """Stands in for s3fs: one folder's keys, and the kwargs it was built with."""
+
+    def __init__(self, keys, **kwargs):
+        self.keys = keys
+        self.kwargs = kwargs
+
+    def ls(self, path, refresh=False):
+        if not refresh:
+            raise AssertionError("listings must always refresh")
+        found = [k for k in self.keys if k.rsplit("/", 1)[0] == path]
+        if not found:
+            raise FileNotFoundError(path)
+        return found
+
+
+def test_folder_listings_are_unchanged_and_not_cached(monkeypatch):
+    """The same names come back, from a filesystem built without a listing cache."""
+    import fsspec
+
+    product = hafs.PRODUCTS["hafs_a_storm"]
+    folder = product.folder(CYCLE)
+    names = listing(CYCLE, ["20e"], steps=(0, 3))
+    built = []
+
+    def filesystem(protocol, **kwargs):
+        assert protocol == "s3"
+        fs = _ListingFS([f"{product.bucket}/{folder}/{n}" for n in names], **kwargs)
+        built.append(fs)
+        return fs
+
+    monkeypatch.setattr(fsspec, "filesystem", filesystem)
+    assert hafs._list_folder(product.bucket, folder) == names
+    assert hafs._list_folder(product.bucket, "hfsa/20261016/00") == []
+    assert all(fs.kwargs == {"anon": True, "use_listings_cache": False} for fs in built)
+
+
+def test_the_listing_filesystem_keeps_no_listings():
+    """A real s3fs instance from listing_fs() drops whatever is put in its listing cache."""
+    fs = hafs.listing_fs()
+    fs.dircache["noaa-nws-hafs-pds/hfsa"] = [{"name": "x", "type": "file", "size": 0}]
+    assert "noaa-nws-hafs-pds/hfsa" not in fs.dircache

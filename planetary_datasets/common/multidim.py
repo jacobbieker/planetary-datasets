@@ -30,6 +30,7 @@ from loguru import logger
 
 from planetary_datasets.common.lossless import (
     cast_exactly,
+    cast_variable_exactly,
     fits,
     narrowest_dtype,
     narrowest_dtypes,
@@ -161,19 +162,23 @@ def pad_to(
     variables = {}
     changed = False
     for name, variable in ds.variables.items():
-        widths = [(0, max(0, sizes.get(d, n) - n)) for d, n in zip(variable.dims, variable.shape)]
-        if any(w[1] for w in widths):
-            values = variable.values
-            fill = pad_value(variable.attrs, values.dtype, (stored_fills or {}).get(name))
-            if values.dtype.kind in "OUS":
-                values = values.astype(object)
-            variable = xr.Variable(
-                variable.dims, np.pad(values, widths, constant_values=fill), variable.attrs
-            )
-            changed = True
-        variables[name] = variable
+        padded = _pad_variable(variable, sizes, (stored_fills or {}).get(name))
+        changed = changed or padded is not variable
+        variables[name] = padded
     # Built in one go: padding variable by variable leaves a dimension at two sizes.
     return xr.Dataset(variables, attrs=ds.attrs) if changed else ds
+
+
+def _pad_variable(variable: xr.Variable, sizes: Mapping[str, int], stored_fill=None) -> xr.Variable:
+    """One variable as :func:`pad_to` pads it; ``variable`` itself when nothing grows."""
+    widths = [(0, max(0, sizes.get(d, n) - n)) for d, n in zip(variable.dims, variable.shape)]
+    if not any(w[1] for w in widths):
+        return variable
+    values = variable.values
+    fill = pad_value(variable.attrs, values.dtype, stored_fill)
+    if values.dtype.kind in "OUS":
+        values = values.astype(object)
+    return xr.Variable(variable.dims, np.pad(values, widths, constant_values=fill), variable.attrs)
 
 
 def _stored_size(group: zarr.Group, dim: str) -> int | None:
@@ -348,7 +353,11 @@ def fits_stored(stored: np.dtype, wider: np.dtype) -> bool:
 
 
 def _append(
-    session: icechunk.Session, ds: xr.Dataset, fixed: set[str], path: str | None = None
+    session: icechunk.Session,
+    ds: xr.Dataset,
+    fixed: set[str],
+    path: str | None = None,
+    casts: Mapping[str, np.dtype] | None = None,
 ) -> None:
     """Append ``ds`` along each of its growing dimensions.
 
@@ -357,7 +366,15 @@ def _append(
     variable the store lacks is created (earlier rows read as fill); one the partition
     lacks is extended with fill. Products' processing baselines differ in exactly these
     ways (EarthCARE's height grid went from 241 to 242 levels).
+
+    Each variable named in ``casts`` is cast exactly to that dtype, then padded, as it is
+    written: one variable's copy at a time, rather than every variable's at once.
+
+    Raises:
+        LossyCastError: A value does not fit its cast exactly. Arrays may have been
+            written in ``session`` already; the caller must not commit it.
     """
+    casts = casts or {}
     group = _open(session.store, path, "a")
     targets = {}
     for dim in fixed:
@@ -367,15 +384,27 @@ def _append(
             # Every array narrower than the target, not only when the store as a whole grows.
             _grow_dim(group, dim, targets[dim])
     # Floats pad with NaN, which reads as missing whatever the stored fill; integers need it.
+    # The dtype is the one written: an integer column cast to a stored float pads with NaN.
     stored_fills = {
         name: group[name].attrs.get("_FillValue")
         for name in ds.variables
-        if name in group and ds[name].dtype.kind in "iub"
+        if name in group and np.dtype(casts.get(name, ds[name].dtype)).kind in "iub"
     }
-    ds = pad_to(ds, targets, stored_fills)
-    for dim in ds.dims:
-        if dim in fixed or not ds.sizes[dim]:
-            continue
+
+    def prepared(name: str) -> xr.Variable:
+        variable = ds[name].variable
+        if name in casts:
+            variable = cast_variable_exactly(name, variable, casts[name])
+        return _pad_variable(variable, targets, stored_fills.get(name))
+
+    growing = [d for d in ds.dims if d not in fixed and ds.sizes[d]]
+    written = {name for dim in growing for name in _growing_variables(ds, dim)}
+    for name in casts:
+        if name not in written:
+            # Never written (not on a growing dimension), but a value that does not fit
+            # still refuses the partition, as when every variable was cast up front.
+            cast_variable_exactly(name, ds[name].variable, casts[name])
+    for dim in growing:
         existing = [n for n in group.array_keys() if _array_dims(group[n])[:1] == (dim,)]
         start = group[existing[0]].shape[0] if existing else 0
         for name in existing:
@@ -385,39 +414,32 @@ def _append(
                 )
         stop = start + ds.sizes[dim]
         names = _growing_variables(ds, dim)
-        for name in names:
-            if name not in group:
-                variable = ds[name].variable
-                if variable.dtype.kind == "f":
-                    narrowed = narrowest_dtype(variable.values, variable.attrs.get("_FillValue"))
-                    variable = cast_exactly(xr.Dataset({name: variable}), {name: narrowed})[
-                        name
-                    ].variable
-                _create_array(group, name, variable, start)
-                existing.append(name)
         for name in existing:
-            array = group[name]
-            array.resize((stop, *array.shape[1:]))
             if name not in names:
+                array = group[name]
+                array.resize((stop, *array.shape[1:]))
                 _fill_rows(array, start, stop)
         # The values are already in the store's encoding (read raw, cast exactly), so they
         # go to zarr as they are. A region write through xarray would re-encode them with
         # the store's attributes: dividing by a stored scale_factor, and putting the fill
         # value in place of any NaN.
-        times = [name for name in names if ds[name].dtype.kind in "Mm"]
         for name in names:
-            if name in times:
-                continue
-            values = ds[name].values
-            if values.dtype.kind in "OUS":
-                values = np.asarray(values, dtype=object)
-            elif group[name].dtype != values.dtype:
-                values = cast_exactly(xr.Dataset({name: ds[name]}), {name: group[name].dtype})[
-                    name
-                ].values
-            group[name][start:stop] = values
-        for name in times:
-            group[name][start:stop] = encode_times(group[name], ds[name].values)
+            variable = prepared(name)
+            if name not in group:
+                if variable.dtype.kind == "f":
+                    narrowed = narrowest_dtype(variable.values, variable.attrs.get("_FillValue"))
+                    variable = cast_variable_exactly(name, variable, narrowed)
+                _create_array(group, name, variable, start)
+            array = group[name]
+            array.resize((stop, *array.shape[1:]))
+            if variable.dtype.kind in "Mm":
+                array[start:stop] = encode_times(array, variable.values)
+            elif variable.dtype.kind in "OUS":
+                array[start:stop] = np.asarray(variable.values, dtype=object)
+            else:
+                array[start:stop] = cast_variable_exactly(name, variable, array.dtype).values
+            # Dropped before the next variable is cast and padded.
+            del variable
 
 
 #: Suffix of an array's wider copy while :func:`widen` replaces it.
@@ -672,16 +694,13 @@ def _append_once(
                     widen(repo, name, np.dtype(wider), label, path)
                 return _append_once(repo, ds, partition, fixed, label, path, keep, also)
             # Times are encoded into their stored units by encode_times, not cast: a cast of
-            # datetime64 to the stored int64 is raw nanoseconds whatever the units say.
-            ds = cast_exactly(
-                ds,
-                {
-                    k: v
-                    for k, v in dtypes.items()
-                    if v.kind in "fiu" and ds[k].dtype.kind not in "Mm"
-                },
-            )
-            _append(session, ds, fixed, path)
+            # datetime64 to the stored int64 is raw nanoseconds whatever the units say. The
+            # casts are made variable by variable as _append writes; a LossyCastError
+            # partway leaves this session uncommitted, so nothing of the partition lands.
+            casts = {
+                k: v for k, v in dtypes.items() if v.kind in "fiu" and ds[k].dtype.kind not in "Mm"
+            }
+            _append(session, ds, fixed, path, casts)
         else:
             # A new store, or variables new to it (another product sharing the store):
             # their dtypes are decided now, from this partition.
@@ -791,7 +810,68 @@ def concat_frames(
     Each file's variables are expected on ``<prefix>_along_track`` (first) or on
     ``<prefix>_<frame>``, one row per file. Every track row gets ``<prefix>_<frame>_index``,
     its file's position in the store counting from ``first_index``.
+
+    ``frames`` is emptied. The result is built variable by variable, each file's copy of a
+    variable dropped once it is joined, so the files are not held alongside a padded copy
+    of them and the joined result all at once. Each variable is joined exactly as
+    ``xarray.concat`` of the whole files would join it.
     """
+    along, per = f"{prefix}_along_track", f"{prefix}_{frame}"
+    if not frames or any(ds.coords for ds in frames):
+        # Coordinates take part in xarray's alignment of the whole files.
+        combined = _concat_frames_whole(list(frames), prefix, first_index, frame)
+        frames.clear()
+        return combined
+    secondary = sorted({d for ds in frames for d in ds.dims} - {along, per})
+    largest = {d: max(ds.sizes.get(d, 0) for ds in frames) for d in secondary}
+    items: list[dict[str, xr.Variable]] = []
+    for offset, ds in enumerate(frames):
+        variables = dict(ds.variables)
+        variables[f"{prefix}_{frame}_index"] = xr.Variable(
+            (along,), np.full(ds.sizes[along], first_index + offset, dtype="uint32")
+        )
+        for d in secondary:
+            variables[f"{prefix}_size_{d.removeprefix(prefix + '_')}"] = xr.Variable(
+                (per,), np.array([ds.sizes.get(d, 0)], "uint32")
+            )
+        items.append(variables)
+    del ds, variables  # the last file's, which would otherwise outlive frames.clear()
+    names = list(dict.fromkeys(n for d in items for n in d))
+    track = [n for n in names if next(d[n] for d in items if n in d).dims[:1] == (along,)]
+    if len(track) == len(names):
+        # Nothing per file to join: left to xarray, as before.
+        combined = _concat_frames_whole(list(frames), prefix, first_index, frame)
+        frames.clear()
+        return combined
+    rows = [ds.sizes[along] for ds in frames]
+    attrs = dict(frames[0].attrs)
+    frames.clear()
+    joined: dict[str, xr.Variable] = {}
+    # Track variables first, as the merge of the two concatenations ordered them.
+    for n in track + [n for n in names if n not in track]:
+        dim = along if n in track else per
+        parts = [d.pop(n, None) for d in items]
+        parts = [None if v is None else _pad_variable(v, largest) for v in parts]
+        like = next(v for v in parts if v is not None)
+        fill = pad_value(like.attrs, like.dtype)
+        dtype = object if like.dtype.kind in "OUS" else like.dtype
+        for i in range(len(parts)):
+            if parts[i] is None:
+                # A variable some files lack is given fill there, so the files concatenate.
+                shape = (rows[i] if n in track else 1, *like.shape[1:])
+                parts[i] = xr.Variable(like.dims, np.full(shape, fill, dtype=dtype), like.attrs)
+        del like
+        joined[n] = xr.concat([xr.Dataset({n: part}) for part in parts], dim=dim, data_vars="all")[
+            n
+        ].variable
+        del parts
+    return xr.Dataset(joined, attrs=attrs)
+
+
+def _concat_frames_whole(
+    frames: list[xr.Dataset], prefix: str, first_index: int, frame: str
+) -> xr.Dataset:
+    """:func:`concat_frames` through one ``xarray.concat`` of the whole (padded) files."""
     along, per = f"{prefix}_along_track", f"{prefix}_{frame}"
     secondary = sorted({d for ds in frames for d in ds.dims} - {along, per})
     largest = {d: max(ds.sizes.get(d, 0) for ds in frames) for d in secondary}
