@@ -279,6 +279,22 @@ def fit_station_strings(
     logger.info(f"{label}: restored station strings cut short: {sorted({v for *_, v in repairs})}")
 
 
+def _attribute_only_root(session) -> dict | None:
+    """Root attributes of a store holding only attributes, else None.
+
+    A ledger committed before any rows leaves a root group with attributes and no arrays,
+    which the create-only write mode refuses. A store with any array or group keeps that mode, so
+    existing arrays are never overwritten.
+    """
+    try:
+        root = zarr.open_group(session.store, mode="r")
+    except zarr.errors.GroupNotFoundError:
+        return None
+    if next(iter(root.members()), None) is not None:
+        return None
+    return dict(root.attrs)
+
+
 def append_point_observations(
     repo: icechunk.Repository,
     ds: xr.Dataset,
@@ -333,8 +349,13 @@ def append_point_observations(
             for name, variable in ds.variables.items():
                 if variable.dims == (append_dim,):
                     encoding.setdefault(name, {})["chunks"] = (chunk_rows,)
+        kept_attrs = _attribute_only_root(session)
+        mode = "w-" if kept_attrs is None else "a"
         with quiet_timedelta_decoding():
-            to_icechunk(ds, session, encoding=encoding)
+            to_icechunk(ds, session, encoding=encoding, mode=mode)
+        if kept_attrs:
+            root = zarr.open_group(session.store, mode="r+")
+            root.attrs.update({**kept_attrs, **dict(root.attrs)})
         write_time_markers(session, ds, append_dim)
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
