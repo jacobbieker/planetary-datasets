@@ -1,5 +1,7 @@
 """eSett provider, offline: synthetic API rows."""
 
+import json
+
 import pandas as pd
 import xarray as xr
 
@@ -146,3 +148,14 @@ def test_closed_group_is_never_refreshed():
     p = m.EsettProvider.__new__(m.EsettProvider)
     p.spec = m.DATASETS["prices_two_price"]
     assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == 0
+
+
+def test_empty_upstream_month_is_recorded(local_config, monkeypatch):
+    p = m.EsettProvider("consumption")
+    month = JAN[0]
+    _stub(monkeypatch, _rows())
+    assert p.run_partition(month)
+    _stub(monkeypatch, [])
+    assert not p.run_partition(pd.Timestamp("2025-12-01"))
+    assert not p.run_partition(pd.Timestamp("2025-12-01"))
+    assert json.loads(_open(p).attrs["upstream_empty_months"]) == ["2025-12"]

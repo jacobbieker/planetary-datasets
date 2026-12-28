@@ -391,6 +391,37 @@ def _dense_template(ds: xr.Dataset, grid: pd.DatetimeIndex, chunk_steps: int) ->
     return out
 
 
+def add_group_item(repo: icechunk.Repository, group: str, attribute: str, item: str) -> bool:
+    """Add ``item`` to the JSON list attribute ``attribute`` of ``group`` (once), in a commit.
+
+    Used for facts about the source that a reader cannot tell from the data, such as months for
+    which upstream publishes nothing. Nothing happens when the item is already listed or the
+    group does not exist yet.
+
+    Returns:
+        Whether a commit was made.
+    """
+    for attempt in range(COMMIT_ATTEMPTS):
+        session = repo.writable_session("main")
+        try:
+            zgroup = zarr.open_group(session.store, path=group, mode="r+")
+        except STORE_READ_ERRORS:
+            return False
+        items = json.loads(zgroup.attrs.get(attribute, "[]"))
+        if item in items:
+            return False
+        zgroup.attrs[attribute] = json.dumps(sorted([*items, item]))
+        try:
+            message = f"Record {item} in {group} {attribute}"
+            session.commit(message, rebase_with=icechunk.ConflictDetector())
+            return True
+        except RACE_ERRORS:
+            if attempt == COMMIT_ATTEMPTS - 1:
+                raise
+            _backoff(attempt)
+    return False
+
+
 def add_group_count(repo: icechunk.Repository, group: str, attribute: str, count: int) -> None:
     """Add ``count`` to the integer attribute ``attribute`` of ``group`` in a new commit.
 

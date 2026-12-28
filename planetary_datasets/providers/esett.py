@@ -26,7 +26,10 @@ complete (three days after the end).
 
 Values are stored as float64, exactly as published (up to six decimals; float32 would not keep
 them). Values that are not numeric are set to NaN, logged, and counted in the group attribute
-``coerced_to_nan`` (absent when there were none). Signs are not changed (:data:`SIGN_CONVENTION`).
+``coerced_to_nan`` (absent when there were none). A month for which eSett publishes nothing is
+listed in the group attribute ``upstream_empty_months`` (a JSON list of ``YYYY-MM``), so that
+"no data upstream" can be told from "not ingested yet". Signs are not changed
+(:data:`SIGN_CONVENTION`).
 """
 
 from __future__ import annotations
@@ -44,6 +47,7 @@ from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
     RefreshRecentMixin,
     add_group_count,
+    add_group_item,
     dense_grid,
     ingested_times,
     missing_windows,
@@ -248,6 +252,8 @@ class EsettProvider(RefreshRecentMixin, BaseProvider):
             files = self.fetch(it, temp_dir=temp_dir)
             if not files:
                 logger.info(f"{self.name}: nothing for {it}")
+                month = f"{pd.Timestamp(it):%Y-%m}"
+                add_group_item(repo, self.group, "upstream_empty_months", month)
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
             coerced = int(ds.attrs.pop("coerced_to_nan", 0))
