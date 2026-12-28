@@ -64,8 +64,9 @@ def read_xlsx_rows(path, sheet: str = "xl/worksheets/sheet1.xml") -> Iterator[di
     """Rows of the first worksheet of an ``.xlsx`` as ``{column letter: value}`` dicts.
 
     Reads with the standard library (a workbook is a zip of XML) so no spreadsheet package
-    is needed. Strings come from the shared-string table, numbers as ``float`` (error cells such as ``#DIV/0!`` as text); empty cells
-    are absent from the dict. Rows stream, so a 150 MB sheet is not held whole.
+    is needed. Strings come from the shared-string table, numbers as ``float`` (error cells
+    such as ``#DIV/0!`` as text); empty cells are absent from the dict. Rows stream, so a
+    150 MB sheet is not held whole.
     """
     with zipfile.ZipFile(path) as z:
         strings: list[str] = []
