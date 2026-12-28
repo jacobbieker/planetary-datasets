@@ -4284,7 +4284,7 @@ Rules: tidied 8453, long_name 5777, coordinate 4427, grib 1243, channel 944, cf 
 |---|---|---|---|---|
 | `pressure` | `pressure` | kept |  | Pa |
 
-## bkr/observation/sondehub (1 store(s))
+## bkr/obs/sondehub (1 store(s))
 
 | old | new | rule | long_name | units |
 |---|---|---|---|---|
@@ -7948,7 +7948,7 @@ Rules: tidied 8453, long_name 5777, coordinate 4427, grib 1243, channel 944, cf 
 |---|---|---|---|---|
 | `rainfall_rate` | `radar_rainfall_rate_composite` | long_name | radar rainfall rate composite | mm h-1 |
 
-## bkr/silam-aerosol/silam_global_surface_aerosol (1 store(s))
+## bkr/silam-dust/silam_global_surface_aerosol (1 store(s))
 
 | old | new | rule | long_name | units |
 |---|---|---|---|---|
