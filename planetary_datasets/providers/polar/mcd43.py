@@ -109,10 +109,11 @@ class Mcd43c3Provider(EarthdataVirtualProvider):
         for name in ALBEDO + list(OTHER):
             var = vds[name].variable
             var = xr.Variable(("latitude", "longitude"), var.data, attrs=dict(var.attrs))
-            for key in ("scale_factor", "add_offset", "valid_range", "_FillValue"):
-                var.attrs.pop(key, None)
             if name.startswith("Albedo_") and name != "Albedo_Quality":
-                var.attrs.update(scale_factor=0.001, _FillValue=32767, units="1")
+                # The file's own attributes win; these are the product's documented values.
+                var.attrs.setdefault("scale_factor", 0.001)
+                var.attrs.setdefault("_FillValue", 32767)
+                var.attrs.setdefault("units", "1")
             data[name] = var
         out = xr.Dataset(data).expand_dims(time=[granule_day(entry)])
         rows, cols = out.sizes["latitude"], out.sizes["longitude"]

@@ -22,6 +22,13 @@ URL = (
 ENTRY = {"title": "MCD43C3.A2010160.061.2021162163724", "links": [{"href": URL}]}
 
 
+#: Distinct source fill values, so a fill that is lost or replaced shows up.
+FILLS = {
+    name: 32700 + i
+    for i, name in enumerate([*mcd43.ALBEDO, "BRDF_Albedo_Uncertainty"])
+}
+
+
 def write_file(path: pathlib.Path) -> None:
     """A small deflate-compressed grid with every field the provider takes."""
     sd = SD(str(path), SDC.WRITE | SDC.CREATE)
@@ -34,6 +41,7 @@ def write_file(path: pathlib.Path) -> None:
         kind, dtype = (SDC.INT16, "int16") if small else (SDC.UINT8, "uint8")
         sds = sd.create(name, kind, (ROWS, COLS))
         sds.setcompress(SDC.COMP_DEFLATE, 6)
+        sds.setfillvalue(FILLS[name] if small else 255)
         sds[:] = np.full((ROWS, COLS), 250, dtype)
         sds.endaccess()
     sd.end()
@@ -67,12 +75,21 @@ def test_open_granule_references_decode_attrs(local_config, tmp_path):
     assert ds.Albedo_BSA_vis.dims == ("time", "latitude", "longitude")
     assert ds.Albedo_BSA_vis.shape == (1, ROWS, COLS)
     assert ds.Albedo_BSA_vis.attrs["scale_factor"] == 0.001
-    assert ds.Albedo_BSA_vis.attrs["_FillValue"] == 32767
+    assert ds.Albedo_BSA_vis.attrs["_FillValue"] == FILLS["Albedo_BSA_vis"]
     assert "scale_factor" not in ds.Albedo_Quality.attrs
     assert ds.time.values[0] == np.datetime64("2010-06-09")
     assert float(ds.latitude[0]) == pytest.approx(89.975)
     assert float(ds.longitude[0]) == pytest.approx(-179.975)
     assert ds.latitude.dtype == "float64" and ds.longitude.dtype == "float64"
+
+
+def test_every_source_fill_is_kept(local_config, tmp_path):
+    """Each variable keeps the _FillValue the HDF declares; nothing is dropped or replaced."""
+    write_file(tmp_path / "f.hdf")
+    ds = mcd43.Mcd43c3Provider(config=local_config).open_granule(tmp_path / "f.hdf", ENTRY)
+    for name in [*mcd43.ALBEDO, *mcd43.OTHER]:
+        small = name in FILLS
+        assert ds[name].attrs["_FillValue"] == (FILLS[name] if small else 255), name
 
 
 def test_provider_writes_references(local_config, tmp_path, monkeypatch):
