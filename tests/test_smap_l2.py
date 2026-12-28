@@ -91,3 +91,11 @@ def test_partial_day_is_completed(tmp_path, monkeypatch):
     assert smap_l2.append_day(repo, day, entries=[a, b], now=live) == 1
     assert smap_l2.append_day(repo, day, entries=[a, b], now=pd.Timestamp("2026-12-31")) == 0
     assert read_ledger(repo)["2026-12-27"] == {"rows": 2, "complete": True, "late": 0}
+
+
+def test_a_day_without_granules_adds_nothing(tmp_path, monkeypatch):
+    from planetary_datasets.config import get_config
+
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    repo = get_config().icechunk_repo("bkr/polar/test_smap_l2_empty.icechunk")
+    assert smap_l2.append_day(repo, pd.Timestamp("2025-06-26"), entries=[]) == 0

@@ -166,7 +166,11 @@ def append_day(repo, day: pd.Timestamp, collection: str = "nrt", entries=None, n
         Granules added.
     """
     day = pd.Timestamp(day).normalize()
-    ds = index_day(day, collection, entries)
+    try:
+        ds = index_day(day, collection, entries)
+    except ValueError:
+        logger.info(f"smap {collection}: no granules on {day:%Y-%m-%d}")
+        return 0
     return append_period(
         repo,
         ds,
