@@ -40,6 +40,10 @@ _UNIT_NS = {"nanoseconds": 1, "microseconds": 1_000, "milliseconds": 1_000_000, 
 def convert_units(values: np.ndarray, source: str, target: str) -> np.ndarray:
     """``values`` in time units ``source`` (``"<unit> since <epoch>"``) expressed in ``target``.
 
+    Converting to a coarser unit floors toward negative infinity (``//``), so 2_999_999 ns is
+    2 ms and -1 ns is -1 ms. The ``calendar`` attribute is ignored, and the epoch text after
+    ``since`` must be identical in both units.
+
     Raises:
         ValueError: The epochs differ or a unit is unknown.
     """
@@ -147,7 +151,7 @@ def write_index(
         group: Name of the group.
         dim: The store's append dimension.
         branch: Branch to commit to.
-        overwrite: Rewrite an existing group.
+        overwrite: Rewrite an existing group (needs ``revision_note``).
         local_dir: Dry run: write the index arrays as ``.npy`` files here and commit nothing.
         revision_note: What an overwrite corrects, recorded in ``revisions``.
 
@@ -156,6 +160,8 @@ def write_index(
 
     Raises:
         FileExistsError: ``group`` exists and ``overwrite`` is False.
+        ValueError: ``overwrite`` without a ``revision_note``, or the start or end array has no
+            ``units`` attribute (raw values are never copied without units).
     """
     import pathlib
 
@@ -165,18 +171,20 @@ def write_index(
     root = zarr.open_group(session.store, mode="r+")
     if group in root and not overwrite and local_dir is None:
         raise FileExistsError(f"{group} already exists; pass overwrite=True to replace it")
+    if overwrite and not revision_note and local_dir is None:
+        raise ValueError("overwrite=True needs a revision_note saying what is corrected")
     axis = axis_arrays(root, dim)
     store_time, store_attrs = axis["store_time"]
     start = axis["start"]
     key, key_attrs = start if start is not None else (store_time, store_attrs)
     end = axis["end"]
     end_values = None
+    if "units" not in key_attrs:
+        raise ValueError(f"{'start_time' if start is not None else dim} has no units attribute")
     if end is not None:
-        end_values = (
-            convert_units(end[0], end[1]["units"], key_attrs["units"])
-            if "units" in end[1] and "units" in key_attrs
-            else end[0]
-        )
+        if "units" not in end[1]:
+            raise ValueError("end_time has no units attribute")
+        end_values = convert_units(end[0], end[1]["units"], key_attrs["units"])
     platform = axis["platform"]
     index = build_index(
         key,

@@ -24,6 +24,7 @@ def repo(tmp_path):
     t.attrs.update({"units": "seconds since 1970-01-01", "calendar": "standard"})
     e = root.create_array("end_time", shape=time.shape, dtype="int64", chunks=(10,))
     e[:] = time + 100
+    e.attrs.update({"units": "seconds since 1970-01-01", "calendar": "standard"})
     p = root.create_array("platform_name", shape=time.shape, dtype="<U7", chunks=(10,))
     p[:] = np.repeat(["MetOp-C", "MetOp-B", "MetOp-A"], (30, 50, 70)).astype("<U7")
     d = root.create_array("data", shape=(150, 4), dtype="float32", chunks=(10, 4))
@@ -66,7 +67,7 @@ def test_existing_group_needs_overwrite(repo):
     gi.write_index(r, code_sha="a")
     with pytest.raises(FileExistsError):
         gi.write_index(r, code_sha="b")
-    gi.write_index(r, code_sha="b", overwrite=True)
+    gi.write_index(r, code_sha="b", overwrite=True, revision_note="rerun")
     root = zarr.open_group(r.readonly_session("main").store, mode="r")
     assert root[gi.GROUP].attrs["code_sha"] == "b"
 
@@ -121,5 +122,46 @@ def test_convert_units():
     ns, ms = "nanoseconds since 1970-01-01", "milliseconds since 1970-01-01"
     assert gi.convert_units(np.array([2_000_000]), ns, ms).tolist() == [2]
     assert gi.convert_units(np.array([2]), ms, ns).tolist() == [2_000_000]
+    assert gi.convert_units(np.array([2_999_999]), ns, ms).tolist() == [2]  # floors
+    assert gi.convert_units(np.array([-1, -1_000_001]), ns, ms).tolist() == [-1, -2]  # pre-1970
     with pytest.raises(ValueError):
         gi.convert_units(np.array([1]), ms, "seconds since 2000-01-01")
+
+
+def test_overwrite_needs_a_note_and_keeps_data_and_accumulates_revisions(mid_time_repo):
+    gi.write_index(mid_time_repo, code_sha="x")
+    with pytest.raises(ValueError, match="revision_note"):
+        gi.write_index(mid_time_repo, code_sha="y", overwrite=True)
+    before = {
+        name: zarr.open_group(mid_time_repo.readonly_session("main").store, mode="r")[name][:]
+        for name in ("time", "start_time", "end_time")
+    }
+    gi.write_index(mid_time_repo, code_sha="y", overwrite=True, revision_note="first fix")
+    gi.write_index(mid_time_repo, code_sha="z", overwrite=True, revision_note="second fix")
+    group = zarr.open_group(mid_time_repo.readonly_session("main").store, mode="r")
+    notes = group[gi.GROUP].attrs["revisions"]
+    assert [n.split(": ", 1)[1] for n in notes] == ["first fix", "second fix"]
+    for name, values in before.items():
+        assert (group[name][:] == values).all(), "data arrays untouched"
+
+
+def test_a_store_without_start_time_uses_its_dim_and_has_no_store_time(repo):
+    r, _ = repo
+    gi.write_index(r, code_sha="x")
+    index = zarr.open_group(r.readonly_session("main").store, mode="r")[gi.GROUP]
+    assert index.attrs["time_is"] == "time" and "store_time" not in index
+
+
+def test_missing_units_raise_instead_of_copying_raw_values(tmp_path):
+    for broken in ("time", "end_time"):
+        repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / broken)))
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="w")
+        for name in ("time", "end_time"):
+            array = root.create_array(name, shape=(2,), dtype="int64", chunks=(2,))
+            array[:] = [1, 2]
+            if name != broken:
+                array.attrs["units"] = "seconds since 1970-01-01"
+        session.commit("data")
+        with pytest.raises(ValueError, match="units"):
+            gi.write_index(repo, code_sha="x")
