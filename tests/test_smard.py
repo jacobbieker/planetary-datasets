@@ -295,3 +295,35 @@ def test_malformed_json_is_retried(monkeypatch):
 
     session = Session()
     assert m._get_json("u", session) == {"ok": 1} and session.calls == 2
+
+
+def test_refresh_recent_rechecks_only_the_last_months(local_config, monkeypatch):
+    p = m.SmardProvider("DE-LU")
+    seen = []
+    monkeypatch.setattr(
+        p, "run_partition", lambda month, refresh=False, **k: seen.append((month, refresh)) or True
+    )
+    assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == m.REVISION_MONTHS
+    assert seen == [
+        (pd.Timestamp("2026-09-01"), True),
+        (pd.Timestamp("2026-10-01"), True),
+        (pd.Timestamp("2026-11-01"), True),
+    ]
+
+
+def test_revisions_attr_is_capped_and_total_kept(local_config, monkeypatch, tmp_path):
+    import json
+
+    from planetary_datasets.common import store
+
+    monkeypatch.setattr(store, "REVISIONS_KEPT", 3)
+    month = pd.Timestamp("2026-01-01")
+    p = m.SmardProvider("DE-LU")
+    _stub_series(monkeypatch)
+    assert p.run_partition(month)
+    for value in (1.0, 2.0, 3.0):
+        _full_month(p, monkeypatch, tmp_path, month, value=value)
+        assert p.run_partition(month, refresh=True)
+    attrs = _open(p).attrs
+    assert len(json.loads(attrs["revisions"])) == 3
+    assert attrs["revisions_total"] == 3 * 2976 * len(m.SERIES)

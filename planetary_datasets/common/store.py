@@ -328,6 +328,9 @@ def missing_windows(stored: np.ndarray, desired, window) -> list:
 
 #: Name of the 0/1 flag that marks a step of a dense-grid group as written.
 INGESTED = "ingested"
+#: Entries of the group's ``revisions`` attribute that are kept; every revision is also in its
+#: commit message, and ``revisions_total`` counts all revised values ever.
+REVISIONS_KEPT = 100
 
 
 def dense_grid(start, end, step) -> pd.DatetimeIndex:
@@ -357,7 +360,10 @@ def _dense_template(ds: xr.Dataset, grid: pd.DatetimeIndex, chunk_steps: int) ->
         shape = (grid.size, *var.shape[1:])
         chunks = (chunk_steps, *var.shape[1:])
         variables[name] = (var.dims, da.full(shape, np.nan, dtype=np.float32, chunks=chunks))
-    variables[INGESTED] = (("time",), da.zeros(grid.size, dtype=np.int8, chunks=chunk_steps))
+    variables[INGESTED] = (
+        ("time",),
+        da.zeros(grid.size, dtype=np.int8, chunks=chunk_steps),
+    )
     coords = {k: v for k, v in ds.coords.items() if k != "time"}
     out = xr.Dataset(variables, coords={"time": grid, **coords}, attrs=ds.attrs)
     for name in ds.data_vars:
@@ -402,7 +408,8 @@ def write_dense_region(
     now gives a different value (a NaN upstream never overwrites a stored value) the new value
     is written in the same commit, so the old value stays in the repository history. Each
     revision is counted per variable in the commit message and appended to the group's
-    ``revisions`` attribute (a JSON list of ``{"at", "variable", "count", "first", "last"}``).
+    ``revisions`` attribute (a JSON list of ``{"at", "variable", "count", "first", "last"}``,
+    the last ``REVISIONS_KEPT`` entries) with the running ``revisions_total`` of revised values.
 
     Args:
         repo: Target repository.
@@ -495,7 +502,10 @@ def write_dense_region(
                 zgroup = zarr.open_group(session.store, path=group, mode="r+")
                 previous = json.loads(zgroup.attrs.get("revisions", "[]"))
                 stamped = [{**row, "at": pd.Timestamp.now("UTC").isoformat()} for row in log]
-                zgroup.attrs["revisions"] = json.dumps(previous + stamped)
+                zgroup.attrs["revisions"] = json.dumps((previous + stamped)[-REVISIONS_KEPT:])
+                zgroup.attrs["revisions_total"] = int(zgroup.attrs.get("revisions_total", 0)) + sum(
+                    row["count"] for row in log
+                )
                 summary = "; ".join(
                     f"{r['variable']}: {r['count']} ({r['first']}..{r['last']})" for r in log
                 )

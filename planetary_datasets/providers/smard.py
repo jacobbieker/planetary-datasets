@@ -62,6 +62,10 @@ SITE_LICENSE = (
 )
 ATTRIBUTION = "Bundesnetzagentur | SMARD.de"
 LAG = pd.Timedelta("3D")
+#: Months re-fetched on every scheduled run to pick up upstream revisions. SMARD republishes
+#: corrected generation and load values for a while after the first publication, in practice up
+#: to a couple of months (no formal settlement lag is documented), so three months are rechecked.
+REVISION_MONTHS = 3
 _SLEEP_S = 0.25
 
 #: SMARD filter id -> (variable, long name, units). Forecast ids checked against the published
@@ -208,6 +212,19 @@ class SmardProvider(BaseProvider):
         """Partitions in ``desired`` whose month does not hold every 15-minute step yet."""
         stored = ingested_times(self.get_icechunk_repo(), self.group)
         return missing_windows(stored, desired, _month_window)
+
+    def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
+        """Re-fetch the last ``months`` final months and apply upstream revisions.
+
+        Args:
+            now: Reference time, naive UTC (default: the current time).
+            months: How many of the most recent final months to recheck.
+
+        Returns:
+            The number of months in which something was written.
+        """
+        recent = self.partitions(end=now)[-months:]
+        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         a, b = _window(pd.Timestamp(it))
