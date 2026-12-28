@@ -57,14 +57,27 @@ def make_item(tmp_path, name, when, cloud=10.0, st_dn=40000):
 
 
 class FakeClient:
+    """Lists the items inside the closed interval; ``matched`` is the service count.
+
+    ``matched`` None means the service gives no count (as Planetary Computer): the month is
+    then confirmed by the two-pass check. An int is returned as is.
+    """
+
     def __init__(self, items):
         self.items, self.calls, self.matched = items, [], None
 
     def search(self, **kwargs):
         self.calls.append(kwargs)
+
+        def naive(value):
+            stamp = pd.Timestamp(value)
+            return stamp.tz_convert(None) if stamp.tzinfo else stamp
+
+        start, end = (naive(t) for t in kwargs["datetime"].split("/"))
+        hit = [i for i in self.items if start <= naive(i.datetime) <= end + pd.Timedelta(days=1)]
         found = type("R", (), {})()
-        found.items = lambda: iter(self.items)
-        found.matched = lambda: len(self.items) if self.matched is None else self.matched
+        found.items = lambda: iter(hit)
+        found.matched = lambda: self.matched
         return found
 
 
@@ -133,18 +146,22 @@ def test_an_unsettled_month_is_left_alone_and_a_settled_one_is_complete(tmp_path
     assert pd.Timestamp(ds.time.values[0]) == pd.Timestamp("2026-12-20 10:00:00")
 
 
-def test_incomplete_scenes_are_kept_duplicates_dropped_and_counts_checked(tmp_path):
+def test_incomplete_scenes_are_kept_and_a_service_count_is_checked(tmp_path):
     good = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
     bare = make_item(tmp_path, "LC09_B", dt.datetime(2026, 12, 4, 10, 0, 0, tzinfo=dt.UTC))
     bare.properties.pop("proj:code")
     bare.geometry = None
-    client = FakeClient([good, bare, good])
+    client = FakeClient([good, bare])
     ds = ls.index_month(2026, 12, client)
     assert ds.scene_id.values.tolist() == ["LC09_A", "LC09_B"] and ds.attrs["incomplete"] == 1
     assert np.isnan(ds.corner_lon.values[1]).all()
+    assert ds.attrs["count_check"] == "two-pass" and ds.attrs["pass_counts"] == [2, 2]
+    assert ds.attrs["matched"] is None
     client.matched = 5
     with pytest.raises(RuntimeError, match="service counts 5"):
         ls.index_month(2026, 12, client)
+    with pytest.raises(RuntimeError, match="duplicate ids"):
+        ls.index_month(2026, 12, FakeClient([good, bare, good]))
 
 
 def test_over_width_values_abort_and_an_empty_month_is_skipped(tmp_path, local_config):
@@ -262,7 +279,7 @@ def test_an_empty_month_is_recorded_after_a_second_count_and_not_asked_again(loc
         return found
 
     liar.search = search
-    with pytest.raises(RuntimeError, match="service counts 9"):
+    with pytest.raises(RuntimeError, match="second count says 9"):
         ls.append_month(repo, 2026, 11, liar, now=SETTLED)
 
 
@@ -281,15 +298,19 @@ def test_read_refuses_a_nan_crs(tmp_path):
         ls.read(box(), row)
 
 
-def test_a_service_without_a_count_is_refused_for_any_month(tmp_path):
-    class NoCount(FakeClient):
-        def search(self, **kwargs):
-            found = super().search(**kwargs)
-            found.matched = lambda: None
-            return found
+def test_the_ledger_records_a_two_pass_check_and_an_empty_month_is_two_pass_too(
+    tmp_path, local_config
+):
+    from planetary_datasets.common.period_index import read_ledger
 
-    some = [make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, tzinfo=dt.UTC))]
-    with pytest.raises(RuntimeError, match="no count"):
-        ls.index_month(2026, 12, NoCount(some))
-    with pytest.raises(RuntimeError, match="no count"):
-        ls.index_month(2026, 12, NoCount([]))
+    repo = local_config.icechunk_repo("test/landsat_twopass.icechunk")
+    item = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, tzinfo=dt.UTC))
+    ls.append_month(repo, 2026, 12, FakeClient([item]), now=SETTLED)
+    entry = read_ledger(repo)["2026-12"]
+    assert entry["matched"] is None and entry["count_check"] == "two-pass"
+    assert entry["pass_counts"] == [1, 1]
+    empty = local_config.icechunk_repo("test/landsat_twopass_empty.icechunk")
+    ls.append_month(empty, 2026, 12, FakeClient([]), now=SETTLED)
+    entry = read_ledger(empty)["2026-12"]
+    assert entry["count_check"] == "two-pass" and entry["pass_counts"] == [0, 0]
+    assert entry["complete"] is True and entry["rows"] == 0
