@@ -38,7 +38,12 @@ from loguru import logger
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
 from planetary_datasets.common.period_index import append_period
 
-STORE_PREFIX = "bkr/polar/smap_l2_nrt_index.icechunk"
+#: Index store of each collection: the near-real-time product (about the last month) and the
+#: science product (reprocessed, from 2015-03-31, a few days to weeks behind).
+STORE_PREFIXES = {
+    "nrt": "bkr/polar/smap_l2_nrt_index.icechunk",
+    "science": "bkr/polar/smap_l2_index.icechunk",
+}
 COLLECTIONS = {"nrt": ("SPL2SMP_NRT", "107"), "science": ("SPL2SMP", "009")}
 GROUP = "Soil_Moisture_Retrieval_Data"
 ATTRS = {
@@ -242,7 +247,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     from planetary_datasets.config import get_config
 
-    repo = get_config().icechunk_repo(STORE_PREFIX)
+    repo = get_config().icechunk_repo(STORE_PREFIXES[args.collection])
     for day in pd.date_range(args.start, args.end, freq="D"):
         logger.info(
             f"smap {args.collection} index {day:%Y-%m-%d}: {append_day(repo, day, args.collection)}"
