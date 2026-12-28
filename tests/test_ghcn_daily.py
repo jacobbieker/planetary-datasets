@@ -100,6 +100,7 @@ def test_run_partition_round_trip(tmp_path, local_config, monkeypatch):
 
 
 def test_months_that_are_not_whole_chunks_still_append(tmp_path, local_config, monkeypatch):
+    monkeypatch.setattr(gd.GHCNDailyProvider, "chunk_rows", 2)
     monkeypatch.setattr(gd, "CHUNK_ROWS", 2)
     stations_path = tmp_path / "in" / "ghcnd-stations.txt"
     stations_path.parent.mkdir()

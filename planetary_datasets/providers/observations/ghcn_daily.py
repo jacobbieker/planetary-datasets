@@ -148,6 +148,7 @@ class GHCNDailyProvider(PointObservationProvider):
     partition_freq = "MS"
     # A month is not a whole number of chunks, so appends start mid-chunk.
     align_chunks = True
+    chunk_rows = CHUNK_ROWS
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Write the month's rows per element, and the station list, under ``temp_dir``."""
