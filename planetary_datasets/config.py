@@ -169,6 +169,7 @@ class Credentials:
     pvoutput_system_id: str | None = None
     knmi_api_key: str | None = None
     firms_map_key: str | None = None
+    campd_api_key: str | None = None
     aircraft_id_salt: str | None = None
     pirep_id_salt: str | None = None
 
@@ -405,6 +406,7 @@ def load_config(env_file: str | os.PathLike | None = None, override: bool = Fals
             pvoutput_system_id=_env("PVOUTPUT_SYSTEM_ID"),
             knmi_api_key=_env("KNMI_API_KEY"),
             firms_map_key=_env("FIRMS_MAP_KEY"),
+            campd_api_key=_env("CAMPD_API_KEY"),
             aircraft_id_salt=_env("AIRCRAFT_ID_SALT"),
             pirep_id_salt=_env("PIREP_ID_SALT"),
         ),
