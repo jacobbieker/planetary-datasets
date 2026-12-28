@@ -183,3 +183,25 @@ def test_stored_granule_is_not_fetched(provider):
     provider.run_partition(pd.Timestamp("2024-06-01"))
     provider._fetcher = lambda url, directory: pytest.fail("fetched a stored granule")
     assert not provider.run_partition(pd.Timestamp("2024-06-01"))
+
+
+def test_run_range_raises_after_refusals(provider, monkeypatch, tmp_path):
+    """A range backfill finishes, then fails loudly when a partition refused granules."""
+    provider.run_partition(pd.Timestamp("2024-06-01"))
+    late = tmp_path / "late.nc"
+    write_granule(late, 9.0)
+    fetch = provider._fetcher
+
+    def fetch_late(url, directory):
+        if url == url_for("2024-06-01T00:03"):
+            shutil.copy(late, directory / "late.nc")
+            return directory / "late.nc"
+        return fetch(url, directory)
+
+    provider._fetcher = fetch_late
+    monkeypatch.setattr(
+        provider, "list_granules", lambda day: _entries("2024-06-01T00:03", "2024-06-01T00:00")
+    )
+    monkeypatch.setattr(provider, "missing_timesteps", lambda ts: list(ts))
+    with pytest.raises(ev.GranulesRefused):
+        provider.run_range(pd.DatetimeIndex([pd.Timestamp("2024-06-01")]))
