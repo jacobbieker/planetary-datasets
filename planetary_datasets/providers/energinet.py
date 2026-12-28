@@ -13,10 +13,13 @@ Store ``bkr/obs/grid/energinet.icechunk``, one Zarr group per dataset, naive UTC
     production_settlement  ProductionConsumptionSettlement, hourly, area DK1/DK2, 2005 on (MWh)
     balance                ElectricityBalanceNonv, hourly, area DK1/DK2, 2017 on (MWh)
     forecasts              Forecasts_Hour, hourly, area x wind and solar type, 2019-11 on
-    system_now             PowerSystemRightNow, 1 minute, whole system, 2018-10 on (MW)
+    system_now             PowerSystemRightNow, 1 minute, whole system, 2018-11 on (MW)
 
-Steps are as published (hourly, 15-minute where the portal changed step; steps without a row
-are NaN). Months are written once complete (three days after the end). The API throttles
+Each group has a dense preallocated ``time`` axis to ``HORIZON`` (15 minutes; 1 minute for
+``system_now``) and an ``ingested`` flag per step. Hourly rows land on the :00 steps and the
+rest are NaN; steps without a row are NaN. A month is written into its own slot by index, so
+``time`` stays sorted in any order, a partial month is completed in place, and stored values
+never change. Months are written once complete (three days after the end). The API throttles
 hard, so requests are spaced and a 429 waits for the time the portal asks for.
 """
 
@@ -26,14 +29,18 @@ import pathlib
 import re
 from typing import List
 
-import numpy as np
 import pandas as pd
 import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import get_with_retries
-from planetary_datasets.common.store import existing_times, missing_windows
+from planetary_datasets.common.store import (
+    dense_grid,
+    ingested_times,
+    missing_windows,
+    write_dense_region,
+)
 
 BASE_URL = "https://api.energidataservice.dk/dataset"
 USER_AGENT = "planetary-datasets (energinet)"
@@ -44,6 +51,8 @@ LICENSE = (
 LICENSE_URL = "https://www.energidataservice.dk/terms-and-conditions"
 ATTRIBUTION = "Source: Energinet (www.energidataservice.dk)"
 LAG = pd.Timedelta("3D")
+#: End of the preallocated time axis; a month past it needs the axis extended first.
+HORIZON = "2030-01-01"
 AREAS = ["DK1", "DK2"]
 FORECAST_TYPES = ["Solar", "Onshore Wind", "Offshore Wind"]
 _SLEEP_S = 4.0
@@ -51,11 +60,21 @@ _SLEEP_S = 4.0
 #: Per dataset: portal name, time field, first month, area flag, long-format key.
 DATASETS = {
     "production_settlement": dict(
-        id="ProductionConsumptionSettlement", field="HourUTC", first="2005-01", area=True
+        id="ProductionConsumptionSettlement",
+        field="HourUTC",
+        first="2005-01",
+        area=True,
+        step="15min",
     ),
-    "balance": dict(id="ElectricityBalanceNonv", field="HourUTC", first="2017-01", area=True),
-    "forecasts": dict(id="Forecasts_Hour", field="HourUTC", first="2019-11", area=True, kind=True),
-    "system_now": dict(id="PowerSystemRightNow", field="Minutes1UTC", first="2018-11", area=False),
+    "balance": dict(
+        id="ElectricityBalanceNonv", field="HourUTC", first="2017-01", area=True, step="15min"
+    ),
+    "forecasts": dict(
+        id="Forecasts_Hour", field="HourUTC", first="2019-11", area=True, kind=True, step="15min"
+    ),
+    "system_now": dict(
+        id="PowerSystemRightNow", field="Minutes1UTC", first="2018-11", area=False, step="1min"
+    ),
 }
 _DROP = re.compile(r"(DK$|^Hour|^Minutes1|^Timestamp|^PriceArea$|^ForecastType$)")
 
@@ -92,9 +111,7 @@ def get_records(dataset_id: str, field: str, start, end, session=None) -> list[d
 def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
     """Rows to a dataset on ``time`` (and ``area``) over ``[start, end)``.
 
-    The step is the finest the rows show (the portal moved some hourly datasets to 15-minute
-    steps), and steps without a row become NaN, so a stored month always holds
-    ``(end - start) / step`` times.
+    Steps without a row become NaN, so a month always holds ``(end - start) / step`` times.
     """
     df = pd.DataFrame(records)
     if df.empty:
@@ -102,8 +119,7 @@ def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
     df["time"] = pd.to_datetime(df[spec["field"]])
     values = [c for c in df.columns if not _DROP.search(c) and c != "time"]
     df[values] = df[values].apply(pd.to_numeric, errors="coerce").astype("float32")
-    step = pd.Series(df["time"].drop_duplicates().sort_values()).diff().dropna().min()
-    grid = pd.date_range(start, end, freq=step if pd.notna(step) else "1h", inclusive="left")
+    grid = pd.date_range(start, end, freq=spec["step"], inclusive="left")
     keys = ["time", "area"] if spec["area"] else ["time"]
     if spec["area"]:
         df = df.rename(columns={"PriceArea": "area"})
@@ -126,19 +142,6 @@ def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
     ds = xr.Dataset.from_dataframe(df.set_index(keys)[values])
     ds = ds.reindex(time=grid, area=AREAS) if spec["area"] else ds.reindex(time=grid)
     return ds.astype("float32")
-
-
-def _expected_steps(stored: np.ndarray, start, end) -> int:
-    """Steps a complete month has, from the finest step already stored inside it.
-
-    A month with fewer than two stored times has no step yet, so it expects more than any
-    month holds and is counted as missing.
-    """
-    times = stored[(stored >= np.datetime64(start, "ns")) & (stored < np.datetime64(end, "ns"))]
-    if times.size < 2:
-        return 1 << 40
-    step = np.diff(np.sort(times)).min()
-    return int((np.datetime64(end, "ns") - np.datetime64(start, "ns")) / step)
 
 
 def _window(start: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -176,12 +179,13 @@ class EnerginetProvider(BaseProvider):
         )
 
     def missing_timesteps(self, desired):
-        """Partitions in ``desired`` whose month does not hold every step yet."""
-        stored = existing_times(self.get_icechunk_repo(), append_dim="time", group=self.group)
+        """Partitions in ``desired`` whose month does not have every step ingested yet."""
+        stored = ingested_times(self.get_icechunk_repo(), self.group)
+        step = pd.Timedelta(self.spec["step"])
 
         def window(t):
             a, b = _window(pd.Timestamp(t))
-            return a, b, _expected_steps(stored, a, b)
+            return a, b, int((b - a) / step)
 
         return missing_windows(stored, desired, window)
 
@@ -210,7 +214,7 @@ class EnerginetProvider(BaseProvider):
         return ds
 
     def run_partition(self, it, check_present: bool = True) -> bool:
-        """As the base, but an empty month is nothing to do and only missing steps are written."""
+        """Write a month into its slot of the dense grid; only steps not yet ingested change."""
         repo = self.get_icechunk_repo()
         if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
             return False
@@ -220,8 +224,8 @@ class EnerginetProvider(BaseProvider):
                 logger.info(f"{self.name}: nothing for {it}")
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
-            stored = existing_times(repo, append_dim="time", group=self.group)
-            ds = ds.sel(time=~ds.time.isin(stored.astype("datetime64[ns]")))
-            if ds.sizes["time"] == 0:
-                return False
-            return self.write_to_icechunk(self.store_for(ds, repo), self.prepare_names(ds, repo))
+            step = self.spec["step"]
+            grid = dense_grid(self.spec["first"] + "-01", HORIZON, step)
+            chunk = 10080 if step == "1min" else 672
+            message = f"Write {self.dataset} {pd.Timestamp(it):%Y-%m}"
+            return write_dense_region(repo, ds, self.group, grid, chunk, message) > 0

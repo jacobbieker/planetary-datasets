@@ -28,13 +28,13 @@ def _open(p):
 def test_area_dataset_pivot_and_gap_fill():
     rows = [r for r in _rows() if not r["HourUTC"].startswith("2026-01-01T05")]
     ds = m.to_dataset(rows, m.DATASETS["balance"], *JAN)
-    assert ds.sizes == {"time": 744, "area": 2}
-    assert int(ds["TotalLoad"].isnull().sum()) == 2
+    assert ds.sizes == {"time": 2976, "area": 2}
+    assert int(ds["TotalLoad"].notnull().sum()) == 744 * 2 - 2
 
 
-def test_step_follows_the_finest_rows():
-    ds = m.to_dataset(_rows(freq="15min"), m.DATASETS["balance"], *JAN)
-    assert ds.sizes["time"] == 2976
+def test_hourly_rows_land_on_the_15_minute_grid():
+    ds = m.to_dataset(_rows(freq="1h"), m.DATASETS["balance"], *JAN)
+    assert ds.sizes["time"] == 2976 and int(ds["TotalLoad"].notnull().sum()) == 744 * 2
 
 
 def test_forecast_long_to_wide():
@@ -76,20 +76,64 @@ def test_partitions_wait_for_lag():
     assert len(p.partitions("2026-10-01", "2026-12-02")) == 1
 
 
-def test_partial_month_is_missing_and_gets_completed(local_config, monkeypatch, tmp_path):
+def _assert_sorted(p):
+    time = _open(p)["time"].to_index()
+    assert time.is_monotonic_increasing and time.is_unique
+
+
+def _month(ds):
+    return ds.sel(time=slice(*JAN[:1], "2026-01-31 23:45"))
+
+
+def test_months_in_any_order_keep_time_sorted(local_config, monkeypatch):
+    p = m.EnerginetProvider("balance")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows())
+    assert p.run_partition(JAN[0])
+    december = [{**r, "HourUTC": r["HourUTC"].replace("2026-01", "2025-12")} for r in _rows()[:200]]
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: december)
+    assert p.run_partition(pd.Timestamp("2025-12-01"))
+    _assert_sorted(p)
+    ds = _open(p)
+    assert int(ds["ingested"].sel(time=slice("2025-12-01", "2025-12-31 23:45")).sum()) == 2976
+    assert p.missing_timesteps([JAN[0]]) == []
+
+
+def _grid_args(p):
+    return m.dense_grid(p.spec["first"] + "-01", m.HORIZON, p.spec["step"])
+
+
+def test_start_gap_is_filled_in_place_and_stored_values_stay(local_config, monkeypatch, tmp_path):
+    month = JAN[0]
+    p = m.EnerginetProvider("balance")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows(extra={"TotalLoad": 5.0}))
+    full = p.process(p.fetch(month, temp_dir=tmp_path), month)
+    part = full.isel(time=slice(500, 2976))
+    assert m.write_dense_region(p.get_icechunk_repo(), part, p.group, _grid_args(p), 672, "x")
+    assert p.missing_timesteps([month]) == [month]
+    # Upstream now says something different: stored steps must not change.
+    monkeypatch.setattr(
+        m, "get_records", lambda *a, **k: [{**r, "TotalLoad": 7.0} for r in _rows()]
+    )
+    assert p.run_partition(month)
+    _assert_sorted(p)
+    load = _month(_open(p))["TotalLoad"].sel(area="DK1")
+    assert (load.isel(time=slice(0, 500)).dropna("time") == 7.0).all()
+    assert (load.isel(time=slice(500, 2976)).dropna("time") == 5.0).all()
+    assert p.missing_timesteps([month]) == []
+
+
+def test_mid_gap_is_filled_in_place(local_config, monkeypatch, tmp_path):
     month = JAN[0]
     p = m.EnerginetProvider("balance")
     monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows())
-    files = p.fetch(month, temp_dir=tmp_path)
-    full = p.process(files, month)
-    repo = p.get_icechunk_repo()
-    part = full.isel(time=slice(0, 300))
-    assert p.write_to_icechunk(p.store_for(part, repo), part)
+    full = p.process(p.fetch(month, temp_dir=tmp_path), month)
+    part = full.isel(time=slice(0, 1000))
+    assert m.write_dense_region(p.get_icechunk_repo(), part, p.group, _grid_args(p), 672, "x")
     assert p.missing_timesteps([month]) == [month]
     assert p.run_partition(month)
-    ds = _open(p)
-    assert ds.sizes["time"] == 744 and ds.time.to_index().is_unique
-    assert p.missing_timesteps([month]) == []
+    _assert_sorted(p)
+    ds = _month(_open(p))
+    assert int(ds["ingested"].sum()) == 2976 and p.missing_timesteps([month]) == []
     assert not p.run_partition(month)
 
 
@@ -98,7 +142,8 @@ def test_complete_month_with_upstream_gap_counts_as_present(local_config, monkey
     monkeypatch.setattr(m, "get_records", lambda *a, **k: rows)
     p = m.EnerginetProvider("balance")
     assert p.run_partition(JAN[0])
-    assert _open(p).sizes["time"] == 744 and p.missing_timesteps([JAN[0]]) == []
+    assert int(_month(_open(p))["ingested"].sum()) == 2976
+    assert p.missing_timesteps([JAN[0]]) == []
 
 
 def test_throttle_hint():
