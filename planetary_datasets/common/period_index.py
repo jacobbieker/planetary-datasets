@@ -108,12 +108,15 @@ def append_period(
     rows = int(ds.sizes["time"])
     if rows:
         append_point_observations(repo, ds, message=message)
+    previous = dict(entry) if entry else None
     ledger[period] = {
         "rows": int(entry["rows"]) + rows if entry else rows,
         "complete": bool(now >= period_end + settle),
         "late": (int(entry.get("late", 0)) if entry else 0) + late,
         **(extra or {}),
     }
+    if rows == 0 and previous == ledger[period]:
+        return 0
     session = repo.writable_session("main")
     zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
     session.commit(
