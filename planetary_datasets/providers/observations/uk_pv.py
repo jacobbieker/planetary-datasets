@@ -192,11 +192,14 @@ def partitions(
 
             listed = [
                 i.path
-                for i in fs.get_file_info(pafs.FileSelector(f"{root}/{resolution}", recursive=True))
+                for i in fs.get_file_info(
+                    pafs.FileSelector(f"{root}/{resolution}", recursive=True, allow_not_found=True)
+                )
                 if i.is_file
             ]
     if not listed:
-        raise HubAccessError(f"No files listed under {root}/{resolution}. {_GUIDANCE}")
+        hint = f" {_GUIDANCE}" if root == HUB_ROOT else ""
+        raise HubAccessError(f"No files listed under {root}/{resolution}.{hint}")
     # A period-ending stamp at 00:00 on the 1st may sit in the previous month's file.
     first = _utc(start).tz_localize(None).to_period("M") - 1 if start is not None else None
     last = _utc(end).tz_localize(None).to_period("M") if end is not None else None
@@ -342,15 +345,22 @@ def to_dataset(
                 {
                     "long_name": "AC energy generated in the period ending at time",
                     "units": "Wh",
-                    **({} if instantaneous else {"cell_methods": "time: sum"}),
+                    **(
+                        {}
+                        if instantaneous
+                        else {"cell_methods": "time: sum (interval: end of period)"}
+                    ),
                 },
             ),
             "power_W": (
                 ("time", "ss_id"),
                 energy * np.float32(POWER_FACTOR[resolution]),
                 {
-                    "long_name": "AC power, generation_Wh scaled by "
-                    + ("12 (5-minute)" if instantaneous else "2 (30-minute)"),
+                    "long_name": (
+                        "AC power, generation_Wh scaled by 12 (5-minute)"
+                        if instantaneous
+                        else "mean AC power over the period ending at time"
+                    ),
                     "units": "W",
                     **({"comment": FIVE_MIN_CAVEAT} if instantaneous else {}),
                 },
@@ -392,8 +402,9 @@ def drop_implausible(
     """Opt-in cleaning from the card: drop negative values and rows above ``kWp * max_wh_per_kwp``.
 
     Meant for 30-minute rows (the card's 750 is for that series). Systems missing from
-    ``meta`` have no cap, so only their negative values are dropped. Not applied by :func:`read`.
+    ``meta`` have no cap, so only their negative values are dropped. NaN rows are kept.
+    Not applied by :func:`read`.
     """
     cap = frame["ss_id"].map(meta["kWp"]) * max_wh_per_kwp
-    keep = (frame["generation_Wh"] >= 0) & ~(frame["generation_Wh"] > cap)
+    keep = ~(frame["generation_Wh"] < 0) & ~(frame["generation_Wh"] > cap)
     return frame[keep].reset_index(drop=True)

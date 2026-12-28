@@ -202,6 +202,12 @@ def test_five_minute_caveat_and_resolution_check(tree):
     assert "instantaneous" in five.power_W.attrs["comment"]
     assert "instantaneous" in five.attrs["caveat"]
     assert "cell_methods" not in five.generation_Wh.attrs
+    thirty = uk_pv.to_dataset(
+        uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", mask_bad=False, root=tree),
+        resolution="30_minutely",
+    )
+    assert thirty.generation_Wh.attrs["cell_methods"] == "time: sum (interval: end of period)"
+    assert thirty.power_W.attrs["long_name"] == "mean AC power over the period ending at time"
     thirty = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", mask_bad=False, root=tree)
     with pytest.raises(ValueError, match="spacing"):
         uk_pv.to_dataset(thirty, resolution="5_minutely")
@@ -209,13 +215,47 @@ def test_five_minute_caveat_and_resolution_check(tree):
         uk_pv.to_dataset(thirty)
 
 
-def test_duplicates_keep_last_and_bad_mask_only_for_requested_ids(tree):
-    """Duplicate (ss_id, time) rows do not break the pivot; masking is per system."""
-    df = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", ss_ids=[1], root=tree)
-    assert set(df.ss_id) == {1} and len(df) == 4
+def test_duplicates_keep_last(tree):
+    """Duplicate (ss_id, time) rows do not break the pivot; the last one wins."""
+    df = uk_pv.read(
+        "30_minutely", "2020-06-01", "2020-06-02", ss_ids=[1], mask_bad=False, root=tree
+    )
     dup = pd.concat([df, df.assign(generation_Wh=-5.0).iloc[:1]])
     ds = uk_pv.to_dataset(dup, resolution="30_minutely")
     assert ds.generation_Wh.sel(ss_id=1, time=df["datetime_GMT"].iloc[0]).item() == -5.0
+
+
+def test_apply_bad_data_inclusive_bounds_and_requested_systems_only():
+    """Start and end are inclusive, an open end runs on, other systems are untouched."""
+    t = pd.date_range("2020-01-01", periods=5, freq="30min")
+    frame = pd.DataFrame(
+        {
+            "ss_id": np.repeat([1, 2], 5).astype("int32"),
+            "datetime_GMT": list(t) * 2,
+            "generation_Wh": np.arange(10, dtype="float32"),
+        }
+    )
+    bad = pd.DataFrame(
+        {
+            "ss_id": [1, 2, 3],
+            "start": [t[1], t[3], t[0]],
+            "end": [t[2], pd.NaT, t[4]],
+            "reason": ["", "", ""],
+        }
+    )
+    out = uk_pv.apply_bad_data(frame, bad)
+    assert out[out.ss_id == 1]["datetime_GMT"].tolist() == [t[0], t[3], t[4]]
+    assert out[out.ss_id == 2]["datetime_GMT"].tolist() == list(t[:3])
+    only_one = uk_pv.apply_bad_data(frame[frame.ss_id == 1], bad)
+    assert len(only_one) == 3
+    assert len(uk_pv.apply_bad_data(frame, bad.iloc[:0])) == 10
+
+
+def test_local_empty_listing_has_no_hub_guidance(tmp_path):
+    """A local root with nothing in it does not suggest logging in to the Hub."""
+    with pytest.raises(uk_pv.HubAccessError) as info:
+        uk_pv.partitions("30_minutely", root=str(tmp_path))
+    assert "hf auth login" not in str(info.value)
 
 
 def test_drop_implausible_is_opt_in(tree):
@@ -229,3 +269,5 @@ def test_drop_implausible_is_opt_in(tree):
     )
     out = uk_pv.drop_implausible(frame, uk_pv.metadata(root=tree))
     assert out["generation_Wh"].tolist() == [100.0, 5000.0]
+    nan = frame.assign(generation_Wh=np.float32("nan"))
+    assert len(uk_pv.drop_implausible(nan, uk_pv.metadata(root=tree))) == 4
