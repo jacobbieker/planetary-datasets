@@ -1013,3 +1013,25 @@ def test_mhs_creates_stores_with_few_orbits_per_chunk_and_appends_to_them(local_
     assert stored["radiance"].encoding["chunks"] == (4, 5, 3)
     assert stored["start_time"].encoding["chunks"] == (4,)
     assert stored["radiance"].values.sum() == 13 * 15
+
+
+def test_mhs_appends_to_an_existing_100_orbit_store_keep_its_chunking(local_config):
+    """The finer default is for new stores; an older store with other chunks is appended as it is."""
+    from planetary_datasets.providers.polar import MetopMhsProvider
+
+    def orbits(start: str, count: int) -> xr.Dataset:
+        times = pd.date_range(start, periods=count, freq="100min")
+        data = np.ones((count, 5, 3), dtype="float32")
+        return xr.Dataset({"radiance": (("time", "y", "x"), data)}, coords={"time": times})
+
+    old = MetopMhsProvider(config=local_config)
+    old.granules_per_chunk = 5
+    repo = old.get_icechunk_repo()
+    assert old.write_to_icechunk(repo, orbits("2026-09-01", 6))
+    current = MetopMhsProvider(config=local_config)
+    assert current.write_to_icechunk(repo, orbits("2026-09-02", 7))
+    assert current.write_to_icechunk(repo, orbits("2026-09-03", 5))
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert stored.sizes["time"] == 18
+    assert stored["radiance"].encoding["chunks"][0] == 5
+    assert float(stored["radiance"].sum()) == 18 * 15
