@@ -59,7 +59,8 @@ LICENSE = (
 )
 CITATION = (
     "U.S. Census Bureau, Longitudinal Employer-Household Dynamics Program, LEHD "
-    "Origin-Destination Employment Statistics (LODES) version 8, https://lehd.ces.census.gov/data/lodes/"
+    "Origin-Destination Employment Statistics (LODES) version 8, "
+    "https://lehd.ces.census.gov/data/lodes/"
 )
 
 _SEG = "CA01 CA02 CA03 CE01 CE02 CE03".split()
