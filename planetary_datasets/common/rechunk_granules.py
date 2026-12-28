@@ -120,6 +120,8 @@ def _plan(src, dim: str) -> tuple[list[str], list[str]]:
         names = names or ()
         if dim in names[1:]:
             raise RechunkRefused(f"{name} has {dim} as other than its first dimension")
+        if array.dtype.hasobject:
+            raise RechunkRefused(f"{name} has an object dtype; only fixed-width types are copied")
         if names and names[0] == dim:
             if array.shape[0] != length:
                 raise RechunkRefused(f"{name} is {array.shape[0]} long on {dim}, not {length}")
@@ -173,8 +175,25 @@ def _read_rows(src, positions: np.ndarray, workers: int) -> np.ndarray:
     return out
 
 
+def _same_attrs(left, right) -> bool:
+    """Equality of attribute values, with NaN equal to NaN at any depth."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_attrs(left[k], right[k]) for k in left)
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(_same_attrs(a, b) for a, b in zip(left, right))
+    if isinstance(left, float) and isinstance(right, float) and left != left:
+        return right != right
+    return left == right
+
+
 def _same_bits(left: np.ndarray, right: np.ndarray) -> bool:
-    """Bit-for-bit equality (so NaN equals NaN and -0.0 differs from 0.0)."""
+    """Bit-for-bit equality (so NaN equals NaN and -0.0 differs from 0.0).
+
+    Raises:
+        RechunkRefused: An object-dtype array, whose bytes are pointers, not values.
+    """
+    if left.dtype.hasobject or right.dtype.hasobject:
+        raise RechunkRefused("object-dtype arrays cannot be compared bit for bit")
     if left.shape != right.shape or left.dtype != right.dtype:
         return False
     return np.array_equal(
@@ -215,7 +234,7 @@ def _verify_metadata(src, dst, name: str, layout: Layout | None) -> None:
         problems.append("dtype")
     if not _same_bits(np.asarray(left.fill_value), np.asarray(right.fill_value)):
         problems.append("fill value")
-    if dict(left.attrs) != dict(right.attrs):
+    if not _same_attrs(dict(left.attrs), dict(right.attrs)):
         problems.append("attributes")
     if left.metadata.dimension_names != right.metadata.dimension_names:
         problems.append("dimension names")
@@ -274,7 +293,24 @@ def rechunk(
     """
     if (limit is not None or offset) and not allow_subset:
         raise RechunkRefused("limit and offset are only for a non-production destination")
-    snapshot = source_snapshot or src_repo.lookup_branch("main")
+    session, dst = _fresh_session(dst_repo)
+    state = dict(dst.attrs).get(PROGRESS_ATTR)
+    if state is not None and state.get("complete"):
+        asked = {
+            "granules_per_chunk": layout.granules_per_chunk,
+            "shard_granules": layout.shard_granules,
+            "offset": int(offset),
+            "limit": limit,
+        }
+        if source_snapshot is not None:
+            asked["source_snapshot"] = source_snapshot
+        mismatched = {k: (state.get(k), v) for k, v in asked.items() if state.get(k) != v}
+        if mismatched:
+            raise RechunkRefused(f"the destination was started with other arguments: {mismatched}")
+        logger.info("rechunk already complete; nothing to do")
+        return dst_repo.lookup_branch("main")
+    snapshot = source_snapshot or (state or {}).get("source_snapshot")
+    snapshot = snapshot or src_repo.lookup_branch("main")
     _check_source_unmoved(src_repo, snapshot, "at the start")
     src = zarr.open_group(src_repo.readonly_session(snapshot_id=snapshot).store, mode="r")
     on_axis, other = _plan(src, dim)
@@ -285,8 +321,6 @@ def rechunk(
     order = order[offset : offset + total]
     duplicates = duplicate_times(src, dim)
 
-    session, dst = _fresh_session(dst_repo)
-    state = dict(dst.attrs).get(PROGRESS_ATTR)
     wanted = {
         "source_snapshot": snapshot,
         "granules_per_chunk": layout.granules_per_chunk,
@@ -318,9 +352,6 @@ def rechunk(
         mismatched = {k: (state.get(k), v) for k, v in wanted.items() if state.get(k) != v}
         if mismatched:
             raise RechunkRefused(f"the destination was started with other arguments: {mismatched}")
-        if state["complete"]:
-            logger.info("rechunk already complete; nothing to do")
-            return dst_repo.lookup_branch("main")
 
     step = _batch_granules(src, on_axis, layout, batch)
     started = time.time()
@@ -403,15 +434,38 @@ def _finish(dst_repo, state: dict, layout: Layout, code_sha: str, dim: str, offs
     return gi.write_index(dst_repo, code_sha=code_sha, dim=dim, root_update=finish)
 
 
-def check_destination(source: str, destination: str) -> None:
-    """Refuse a destination that is the source or outside the allowed bucket folders.
+def _nested(first, second) -> bool:
+    """True when path ``first`` is ``second`` or inside it, or the other way round."""
+    short, long = sorted((first.parts, second.parts), key=len)
+    return long[: len(short)] == short
+
+
+def check_destination(source: str, destination: str, local_destination=None, config=None) -> None:
+    """Refuse a destination that is, contains or sits inside the source, or is out of bounds.
+
+    Args:
+        source: Source store prefix.
+        destination: Destination store prefix (ignored for the folder check when
+            ``local_destination`` is given, which is not a bucket store).
+        local_destination: Local directory the copy would be written to, or None.
+        config: A config whose local store path, when set, is where source prefixes live.
 
     Raises:
-        RechunkRefused: The prefixes are equal, or the destination is not under
-            :data:`ALLOWED_PREFIXES`.
+        RechunkRefused: The prefixes or the paths are equal or nested, or a bucket destination
+            is not under :data:`ALLOWED_PREFIXES`.
     """
-    if source.strip("/") == destination.strip("/"):
-        raise RechunkRefused("the destination is the source")
+    import pathlib
+
+    if local_destination is not None:
+        target = pathlib.Path(local_destination).expanduser().resolve()
+        if config is not None and config.use_local_store:
+            if _nested(target, config.local_store_path(source).resolve()):
+                raise RechunkRefused("the local destination is, contains or is inside the source")
+        return
+    first = pathlib.PurePosixPath(source.strip("/"))
+    second = pathlib.PurePosixPath(destination.strip("/"))
+    if _nested(first, second):
+        raise RechunkRefused("the destination is, contains or is inside the source")
     if not destination.startswith(ALLOWED_PREFIXES):
         raise RechunkRefused(f"the destination must be under {ALLOWED_PREFIXES}")
 
@@ -442,6 +496,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     config = get_config()
     if args.destination_local:
+        check_destination(args.source, args.destination, args.destination_local, config)
         storage = icechunk.local_filesystem_storage(args.destination_local)
     else:
         if args.limit is not None or args.offset:
