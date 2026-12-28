@@ -521,23 +521,44 @@ def test_a_head_that_fails_once_is_retried(tmp_path):
     assert FlakyHead.heads == 2 and session.gets == 1 and len(slept) == 1
 
 
-def test_the_memory_wait_comes_before_each_batch_is_written(portal, repo, tmp_path, monkeypatch):
-    """The call order is wait, write..., wait, write...: never a write before its wait."""
+def test_the_memory_wait_comes_before_each_download_and_write(portal, repo, tmp_path, monkeypatch):
+    """Per batch the order is: wait, every download, then every write; never out of order."""
     root, p = portal
     bridge(root, MET, FIRST, 60, offset=30)
     events = []
-    monkeypatch.setattr(c, "wait_for_memory", lambda *a, **k: events.append("wait") or True)
-    real = c._write_file
+    monkeypatch.setattr(c, "wait_for_memory", lambda *a, **k: events.append("w") or True)
+    real_fetch, real_write = c.fetch, c._write_file
 
-    def spy(*args, **kwargs):
-        events.append("write")
-        return real(*args, **kwargs)
+    def fetch(*args, **kwargs):
+        events.append("f")
+        return real_fetch(*args, **kwargs)
 
-    monkeypatch.setattr(c, "_write_file", spy)
+    def write(*args, **kwargs):
+        events.append("x")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(c, "fetch", fetch)
+    monkeypatch.setattr(c, "_write_file", write)
     c.run(p, repo, tmp_path / "s", today=FIRST, now=NOW)
-    assert events[0] == "wait"
     batches = -(-24 // c.BATCH_FILES)
-    assert events.count("wait") == batches and events.count("write") == 24
-    # Each wait is followed by exactly one batch of writes before the next wait.
-    runs = "".join("w" if e == "wait" else "x" for e in events).split("w")[1:]
-    assert [len(r) for r in runs] == [c.BATCH_FILES] * batches
+    assert "".join(events) == ("w" + "f" * c.BATCH_FILES + "x" * c.BATCH_FILES) * batches
+
+
+def test_a_head_404_is_a_missing_file_at_once(tmp_path):
+    """A HEAD that answers 404 raises FileNotFoundError with one HEAD, no GET, no sleep."""
+    slept = []
+
+    class Counting(Session):
+        """A session that counts its HEADs."""
+
+        heads = 0
+
+        def head(self, url, **kwargs):
+            """Answer 404 and count."""
+            Counting.heads += 1
+            return Reply(404)
+
+    session = Counting([])
+    with pytest.raises(FileNotFoundError):
+        c.fetch("https://x/f", tmp_path / "f", session=session, sleep=slept.append)
+    assert Counting.heads == 1 and session.gets == 0 and slept == []
