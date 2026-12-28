@@ -26,7 +26,10 @@ complete (three days after the end).
 
 Values are stored as float64, exactly as published (up to six decimals; float32 would not keep
 them). Values that are not numeric are set to NaN, logged, and counted in the group attribute
-``coerced_to_nan`` (absent when there were none). Signs are not changed (:data:`SIGN_CONVENTION`).
+``coerced_to_nan`` (absent when there were none). A month for which eSett publishes nothing is
+listed in the group attribute ``upstream_empty_months`` (a JSON list of ``YYYY-MM``), so that
+"no data upstream" can be told from "not ingested yet". Signs are not changed
+(:data:`SIGN_CONVENTION`).
 """
 
 from __future__ import annotations
@@ -44,6 +47,7 @@ from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
     RefreshRecentMixin,
     add_group_count,
+    add_group_item,
     dense_grid,
     ingested_times,
     missing_windows,
@@ -58,6 +62,8 @@ LICENSE = "All data is provided in accordance with the Creative Commons CC Zero 
 LICENSE_URL = "https://opendata.esett.com/"
 ATTRIBUTION = "eSett Oy (opendata.esett.com), CC0 1.0"
 LAG = pd.Timedelta("3D")
+#: A month that ended longer ago than this and has no rows is recorded as empty upstream.
+EMPTY_AFTER = pd.Timedelta("60D")
 HORIZON = "2030-01-01"
 CHUNK_STEPS = 672
 STEP = "15min"
@@ -206,6 +212,17 @@ class EsettProvider(RefreshRecentMixin, BaseProvider):
             return 0
         return super().refresh_recent(now, months)
 
+    def _is_settled_empty(self, it, now=None) -> bool:
+        """Whether an empty month can be recorded as "no data upstream".
+
+        Only in a closed group (its last month is past) or for a month that ended more than
+        ``EMPTY_AFTER`` ago; a recent month of an open group may simply not be published yet.
+        """
+        if self.spec["last"]:
+            return True
+        now = pd.Timestamp(now) if now is not None else pd.Timestamp.now("UTC").tz_localize(None)
+        return month_window(it)[1] + EMPTY_AFTER <= now
+
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         a, b = month_window(pd.Timestamp(it))
         rows = []
@@ -248,13 +265,23 @@ class EsettProvider(RefreshRecentMixin, BaseProvider):
             files = self.fetch(it, temp_dir=temp_dir)
             if not files:
                 logger.info(f"{self.name}: nothing for {it}")
+                if self._is_settled_empty(it):
+                    month = f"{pd.Timestamp(it):%Y-%m}"
+                    add_group_item(repo, self.group, "upstream_empty_months", month)
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
             coerced = int(ds.attrs.pop("coerced_to_nan", 0))
             grid = dense_grid(self.spec["first"] + "-01", HORIZON, STEP)
             message = f"Write {self.dataset} {pd.Timestamp(it):%Y-%m}"
             written = write_dense_region(
-                repo, ds, self.group, grid, CHUNK_STEPS, message, revise=refresh
+                repo,
+                ds,
+                self.group,
+                grid,
+                CHUNK_STEPS,
+                message,
+                revise=refresh,
+                unlist=("upstream_empty_months", f"{pd.Timestamp(it):%Y-%m}"),
             )
             add_group_count(repo, self.group, "coerced_to_nan", coerced)
             return written > 0
