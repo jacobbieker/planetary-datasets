@@ -8,7 +8,8 @@ just the window of each band COG that covers a box.
 
 Reflectance is scaled from each asset's ``raster:bands`` metadata (scale 0.0001 and, for
 processing baselines 04.00 and later, offset -0.1, as published); 0 is nodata and becomes NaN. The
-scene classification layer ``scl`` is returned as integer codes (nodata 0), not scaled. Bands of
+scene classification layer ``scl`` is returned as float32 codes (nodata 0 becomes
+NaN), not scaled. Bands of
 20 m and 60 m are resampled to the 10 m grid by nearest neighbour.
 
 Licence: the collection's licence is "proprietary" and links the Legal Notice on the Use of
@@ -112,6 +113,21 @@ def search(
     )
 
 
+def reflectance_offset(scene: pd.Series, band: str) -> float:
+    """The band's additive offset: the published one, else from the processing baseline.
+
+    Baselines 04.00 and later add -0.1 to the scaled value. A scene with neither the offset nor
+    a baseline raises, since guessing 0 would shift every reflectance silently.
+    """
+    offset = scene.get(f"offset_{band}")
+    if not pd.isna(offset):
+        return float(offset)
+    baseline = scene.get("baseline")
+    if baseline is None or pd.isna(baseline):
+        raise ValueError(f"scene {scene['id']} has neither an offset for {band} nor a baseline")
+    return -0.1 if float(str(baseline)) >= 4.0 else 0.0
+
+
 def read(
     bbox: Sequence[float], scene: pd.Series, bands: Sequence[str] = ("B04", "B03", "B02")
 ) -> xr.DataArray:
@@ -135,9 +151,8 @@ def read(
             layers.append(np.where(raw == 0, np.nan, raw.astype("float32")))
             continue
         scale = scene.get(f"scale_{band}")
-        offset = scene.get(f"offset_{band}")
         scale = 0.0001 if pd.isna(scale) else float(scale)
-        offset = 0.0 if pd.isna(offset) else float(offset)
+        offset = reflectance_offset(scene, band)
         layers.append(np.where(raw == 0, np.nan, raw.astype("float32") * scale + offset))
     array = np.stack(layers).astype("float32")
     y, x = _cog.grid(transform, *array.shape[1:])

@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime as dt
 
 import numpy as np
-import pandas as pd
 import pystac
 import pytest
 import rasterio
@@ -45,7 +44,9 @@ def make_item(tmp_path, with_offset=True):
     for key, (band, res, value) in spec.items():
         path = tmp_path / f"{band}.tif"
         write(path, int(500 / res), res, "uint16", value)
-        info = {"scale": 0.0001, "offset": -0.1 if with_offset else 0.0, "nodata": 0}
+        info = {"scale": 0.0001, "nodata": 0}
+        if with_offset:
+            info["offset"] = -0.1
         item.add_asset(key, pystac.Asset(href=str(path), extra_fields={"raster:bands": [info]}))
     path = tmp_path / "SCL.tif"
     write(path, 25, 20.0, "uint8", 4)
@@ -105,7 +106,20 @@ def test_read_applies_offset_resamples_20m_and_masks_nodata(tmp_path):
         l2a.read(box(), scene.iloc[0], bands=("B12",))
 
 
-def test_a_scene_without_offset_metadata_defaults_to_scale_only(tmp_path):
+def test_a_scene_without_offset_metadata_uses_its_processing_baseline(tmp_path):
     item = make_item(tmp_path, with_offset=False)
     scene = l2a.search(box(), "2024-06-01", "2024-06-30", client=FakeClient([item])).iloc[0]
-    assert float(l2a.read(box(), scene, bands=("B04",)).mean()) == pytest.approx(0.3)
+    assert float(l2a.read(box(), scene, bands=("B04",)).mean()) == pytest.approx(0.2)
+    old = scene.copy()
+    old["baseline"] = "03.00"
+    assert float(l2a.read(box(), old, bands=("B04",)).mean()) == pytest.approx(0.3)
+    unknown = scene.copy()
+    unknown["baseline"] = None
+    with pytest.raises(ValueError, match="neither an offset"):
+        l2a.read(box(), unknown, bands=("B04",))
+
+
+def test_limit_is_passed_to_the_search(tmp_path):
+    client = FakeClient([make_item(tmp_path)])
+    l2a.search(box(), "2024-06-01", "2024-06-30", limit=7, client=client)
+    assert client.calls[0]["max_items"] == 7
