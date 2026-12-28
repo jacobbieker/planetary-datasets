@@ -219,7 +219,7 @@ class Stage4SixHourlyProvider(Stage4Provider):
 
 
 class Stage4DailyProvider(Stage4Provider):
-    """Stage IV 24 h accumulations (ending 12 UTC), ``bkr/precipradar/stage4_conus_24h.icechunk``."""
+    """Stage IV 24 h accumulations (ending 12 UTC) in ``stage4_conus_24h.icechunk``."""
 
     def __init__(self, config=None):
         """Build the provider."""
