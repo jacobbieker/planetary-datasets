@@ -49,6 +49,7 @@ import pandas as pd
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
+from planetary_datasets.memory import release_freed_memory
 from planetary_datasets.providers.arome import (
     OVERSEAS_REGIONS,
     AromeFranceHDProvider,
@@ -284,6 +285,10 @@ class OperaCatchUp(CatchUp):
                     except Exception as exc:  # noqa: BLE001 - one bad hour must not stop the rest
                         logger.exception(f"{provider.name}: partition {it} failed: {exc}")
                         continue
+                    finally:
+                        # As run_range does: an hour's freed heap goes back to the OS before
+                        # the next, so the process holds one hour's peak, not its largest.
+                        release_freed_memory(log=False)
                     written += wrote
                     provider.discard_staged(it, settled=wrote)
         return written
