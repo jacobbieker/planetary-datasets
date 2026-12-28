@@ -27,6 +27,7 @@ from planetary_datasets.providers.cmems.client import (
 )
 from planetary_datasets.providers.cmems.global_ocean import (
     CMEMSGlobalOceanForecastProvider,
+    CMEMSGlobalWaveReanalysisContinuationProvider,
     CMEMSGlobalWaveReanalysisProvider,
     rename_to_standard_names,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "ANALYSIS_FORECAST_DATASETS",
     "BULK_DATASETS",
     "CMEMSGlobalOceanForecastProvider",
+    "CMEMSGlobalWaveReanalysisContinuationProvider",
     "CMEMSGlobalWaveReanalysisProvider",
     "CMEMSWaveProvider",
     "WAVE_REGIONS",

@@ -166,6 +166,46 @@ class CMEMSGlobalWaveReanalysisProvider(BaseProvider):
         return ds.chunk({self.append_dim: 1, "latitude": -1, "longitude": -1})
 
 
+class CMEMSGlobalWaveReanalysisContinuationProvider(CMEMSGlobalWaveReanalysisProvider):
+    """Continuation of ``bkr/marine/copernicus_wave_reanalysis.icechunk`` from 1987.
+
+    That store holds the 1980-1986 days of the same dataset. This writes 1987 onwards to
+    a new store, with the same variables, names, grid and float16 encoding (the store-name
+    table resolves the ``_1987`` generation to the original's names), and leaves the
+    original untouched.
+
+    Licence: Copernicus Marine Service, free of charge, redistribution allowed with the
+    credit below. Product ``GLOBAL_MULTIYEAR_WAV_001_032`` (Meteo-France MFWAM).
+    """
+
+    name = "cmems_global_wave_reanalysis_1987"
+    store_prefix = "bkr/marine/copernicus_wave_reanalysis_1987.icechunk"
+    #: First day of the continuation; the original store ends 1986-12-31 21:00.
+    start_date = "1987-01-01"
+    attribution = (
+        "E.U. Copernicus Marine Service Information; "
+        "https://marine.copernicus.eu/user-corner/service-commitments-and-licence"
+    )
+
+    def process(
+        self,
+        input_files: List[str],
+        it: pd.Timestamp,
+        temp_dir: pathlib.Path | None = None,
+        **kwargs,
+    ) -> xr.Dataset:
+        """As the base class, plus licence and attribution attributes."""
+        ds = super().process(input_files, it, temp_dir=temp_dir, **kwargs)
+        ds.attrs.update(
+            source=f"Copernicus Marine Service GLOBAL_MULTIYEAR_WAV_001_032 ({self.dataset_id})",
+            source_url="https://data.marine.copernicus.eu/product/GLOBAL_MULTIYEAR_WAV_001_032",
+            license="Copernicus Marine Service licence: free of charge, redistribution "
+            "allowed with attribution",
+            attribution=self.attribution,
+        )
+        return ds
+
+
 class CMEMSGlobalOceanForecastProvider(BaseProvider):
     """Daily partitions of the merged global ocean analysis and forecast.
 
