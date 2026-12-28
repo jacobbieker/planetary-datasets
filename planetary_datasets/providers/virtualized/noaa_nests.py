@@ -157,11 +157,21 @@ def _parse(product: NestProduct, url: str, registry) -> Dict[str, xr.Dataset] | 
     return {node.path: node.to_dataset(inherit=False) for node in tree.subtree if node.ds.data_vars}
 
 
-def _listed_steps(product: NestProduct, it: pd.Timestamp) -> List[int]:
-    """Steps of the run at ``it`` that are actually published."""
+def listing_fs():
+    """An anonymous S3 filesystem that keeps no directory listings.
+
+    fsspec caches one instance per thread, and an instance's listing cache keeps every
+    folder it has listed for the life of the process. These listings are always refreshed,
+    so the cache only ever cost memory: a long backfill grew by gigabytes.
+    """
     import fsspec
 
-    fs = fsspec.filesystem("s3", anon=True)
+    return fsspec.filesystem("s3", anon=True, use_listings_cache=False)
+
+
+def _listed_steps(product: NestProduct, it: pd.Timestamp) -> List[int]:
+    """Steps of the run at ``it`` that are actually published."""
+    fs = listing_fs()
     wanted = {product.url(it, s).removeprefix("s3://"): s for s in product.steps}
     folder = next(iter(wanted)).rsplit("/", 1)[0]
     try:
@@ -383,6 +393,14 @@ class NestVirtualProvider:
     def store_path(self) -> str:
         return self.config.store_path(self.product.store_prefix)
 
+    def release_repos(self) -> None:
+        """Drop the open repository handles, whose caches grow with every commit.
+
+        Called at the end of each partition, so a backfill holds at most one partition's
+        handles; the next partition reopens them.
+        """
+        self._repos.clear()
+
     def repo(self, prefix: str):
         if prefix not in self._repos:
             self._repos[prefix] = open_virtual_repo(
@@ -493,7 +511,12 @@ class NestVirtualProvider:
 
     def run_partition(self, it: pd.Timestamp, check_present: bool = True) -> bool:
         """Reference one run. False when it is not published (or already stored)."""
-        it = pd.Timestamp(it)
+        try:
+            return self._run_partition(pd.Timestamp(it), check_present)
+        finally:
+            self.release_repos()
+
+    def _run_partition(self, it: pd.Timestamp, check_present: bool) -> bool:
         if check_present and not self.missing_timesteps([it]):
             return False
         steps = _listed_steps(self.product, it)

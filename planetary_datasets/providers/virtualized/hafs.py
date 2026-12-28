@@ -66,6 +66,7 @@ from planetary_datasets.providers.virtualized.noaa_nests import (
     _Schema,
     _store_schema,
     _Var,
+    listing_fs,
 )
 
 BUCKET = "noaa-nws-hafs-pds"
@@ -165,9 +166,7 @@ class StormRun:
 
 
 def _list_folder(bucket: str, folder: str) -> List[str]:
-    import fsspec
-
-    fs = fsspec.filesystem("s3", anon=True)
+    fs = listing_fs()
     try:
         return [p.rsplit("/", 1)[-1] for p in fs.ls(f"{bucket}/{folder}", refresh=True)]
     except FileNotFoundError:
@@ -199,9 +198,7 @@ def _storm_runs(product: HafsProduct, it: pd.Timestamp, names: Iterable[str]) ->
 
 def _storm_name(product: HafsProduct, it: pd.Timestamp, storm: str) -> str:
     """The storm's name (``simon``, ``invest``) from the run's ``storm_info`` file."""
-    import fsspec
-
-    fs = fsspec.filesystem("s3", anon=True)
+    fs = listing_fs()
     key = f"{product.bucket}/{product.folder(it)}/{storm}.{it:%Y%m%d%H}.{product.model}.storm_info"
     try:
         text = fs.cat_file(key).decode(errors="replace").strip().lower()
@@ -391,14 +388,17 @@ class HafsVirtualProvider(NestVirtualProvider):
         consulted, because a cycle is written storm by storm.
         """
         it = pd.Timestamp(it)
-        runs = self.pending(it)
-        if not runs:
-            logger.info(f"{self.name}: nothing to reference for {it}")
-            return False
-        wrote = False
-        for run in runs:
-            wrote |= self.run_storm(it, run.storm, run.steps)
-        return wrote
+        try:
+            runs = self.pending(it)
+            if not runs:
+                logger.info(f"{self.name}: nothing to reference for {it}")
+                return False
+            wrote = False
+            for run in runs:
+                wrote |= self.run_storm(it, run.storm, run.steps)
+            return wrote
+        finally:
+            self.release_repos()
 
     def run_storm(self, it: pd.Timestamp, storm: str, steps: List[int] | None = None) -> bool:
         """Reference one storm's run of the cycle at ``it``."""

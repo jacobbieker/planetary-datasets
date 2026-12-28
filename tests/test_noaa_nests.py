@@ -164,3 +164,61 @@ def test_nothing_stored_means_every_run_is_missing(local_config):
 
 def test_the_ledger_attribute_name_is_stable():
     assert noaa_nests.LEDGER_ATTR == "ingested_runs"
+
+
+def test_each_partition_releases_its_repository_handles(local_config, monkeypatch):
+    """Handles opened during a run are dropped after it, whether it wrote or raised."""
+    provider = NestVirtualProvider("nam_hawaii", config=local_config)
+    it = pd.Timestamp("2021-09-16T00:00")
+
+    def opens_then(result):
+        def run(it, check_present):
+            provider._repos["bkr/dmi/virtualized/nam_hawaii.icechunk"] = object()
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return run
+
+    monkeypatch.setattr(provider, "_run_partition", opens_then(True))
+    assert provider.run_partition(it) is True
+    assert provider._repos == {}
+    monkeypatch.setattr(provider, "_run_partition", opens_then(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        provider.run_partition(it)
+    assert provider._repos == {}
+
+
+def test_a_run_with_no_files_still_releases_handles(local_config, monkeypatch):
+    """The real partition path: the ledger check opens nothing, no files, nothing held."""
+    provider = NestVirtualProvider("nam_hawaii", config=local_config)
+    monkeypatch.setattr(noaa_nests, "_listed_steps", lambda product, it: [])
+    assert provider.run_partition(pd.Timestamp("2021-09-16T00:00")) is False
+    assert provider._repos == {}
+
+
+def test_published_steps_are_listed_without_a_listing_cache(monkeypatch):
+    """The same steps are found, from a filesystem built without a listing cache."""
+    import fsspec
+
+    product = PRODUCTS["hrrr_alaska_sfc"]
+    it = pd.Timestamp("2026-10-14T03:00")
+    keys = [product.url(it, s).removeprefix("s3://") for s in (0, 1, 2, 7)]
+    folder = keys[0].rsplit("/", 1)[0]
+    built = []
+
+    class FakeFS:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            built.append(self)
+
+        def ls(self, path, refresh=False):
+            assert refresh, "listings must always refresh"
+            if path != folder:
+                raise FileNotFoundError(path)
+            return [*keys, f"{folder}/hrrr.t03z.wrfsfcf07.ak.grib2.idx"]
+
+    monkeypatch.setattr(fsspec, "filesystem", lambda protocol, **kw: FakeFS(**kw))
+    assert noaa_nests._listed_steps(product, it) == [0, 1, 2, 7]
+    assert noaa_nests._listed_steps(product, it + pd.Timedelta(days=1)) == []
+    assert all(fs.kwargs == {"anon": True, "use_listings_cache": False} for fs in built)

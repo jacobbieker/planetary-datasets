@@ -32,6 +32,7 @@ def entries():
 def fake_zenodo(monkeypatch):
     monkeypatch.setattr(aij, "list_files", lambda record: entries())
     monkeypatch.setattr(aij, "fetch_file", lambda entry: FILES[entry["key"]])
+    monkeypatch.setattr(aij, "workbook_datasets", lambda raw: {})
 
 
 def test_a_case_is_copied_once(local_config, fake_zenodo):
