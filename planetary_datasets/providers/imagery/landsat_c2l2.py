@@ -35,7 +35,12 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.period_index import append_late, append_period, to_naive_utc
+from planetary_datasets.common.period_index import (
+    append_late,
+    append_period,
+    catch_up_revisions,
+    to_naive_utc,
+)
 from planetary_datasets.providers.imagery import _cog
 from planetary_datasets.providers.imagery.sentinel1_rtc import (
     STAC_URL,
@@ -48,6 +53,8 @@ COLLECTION = "landsat-c2-l2"
 ACCOUNT, CONTAINER = "landsateuwest", "landsat-c2"
 STORE_PREFIX = "bkr/obs/landsat_c2l2_index.icechunk"
 LATE_PREFIX = "bkr/obs/landsat_c2l2_index_late.icechunk"
+#: Widths of the text columns; a longer value raises instead of being cut.
+WIDTHS = {"scene_id": 40, "platform": 12, "category": 4, "crs": 12, "href": 200}
 #: Days after a month ends before it is indexed. PC ``created`` minus acquisition time was a
 #: median of 4 to 15 days and at most 16 days on four sampled days (2025-06 to 2026-12), with a
 #: 134-day case on 2026-06-10; later scenes go through :func:`reconcile_month`.
@@ -118,6 +125,20 @@ def _rows(items, keep_incomplete: bool = False) -> tuple[list[dict], int]:
     return rows, incomplete
 
 
+class NoScenes(Exception):
+    """The service lists no scene for the month."""
+
+
+def _fit(values, name: str) -> np.ndarray:
+    """``values`` as fixed-width text; a value longer than the column raises ``ValueError``."""
+    width = WIDTHS[name]
+    array = np.asarray(values).astype(str)
+    longest = max((len(v) for v in array), default=0)
+    if longest > width:
+        raise ValueError(f"a {name} value is {longest} characters, longer than the {width} column")
+    return array.astype(f"<U{width}")
+
+
 def _number(value) -> float:
     """``value`` as a float; a missing property becomes NaN."""
     return np.nan if value is None else float(value)
@@ -182,17 +203,23 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         datetime=f"{first:%Y-%m-%dT%H:%M:%SZ}/{last - pd.Timedelta(seconds=1):%Y-%m-%dT%H:%M:%SZ}",
         limit=page,
     )
-    rows, incomplete = _rows(found.items(), keep_incomplete=True)
+    items = list(found.items())
+    matched = found.matched()
+    if matched is not None and len(items) != matched:
+        raise RuntimeError(
+            f"landsat c2l2: {year}-{month:02d} returned {len(items)} scenes, service counts {matched}"
+        )
+    rows, incomplete = _rows(items, keep_incomplete=True)
     frame = _frame(rows)
     if frame.empty:
-        raise ValueError(f"no Landsat scenes in {year}-{month:02d}")
+        raise NoScenes(f"no Landsat scenes in {year}-{month:02d}")
     time_values = to_naive_utc(frame["datetime"]).dt.floor("s").to_numpy("datetime64[ns]")
     ds = xr.Dataset(
         {
-            "scene_id": ("time", frame["id"].to_numpy().astype("<U40")),
-            "platform": ("time", frame["platform"].fillna("").to_numpy().astype("<U12")),
-            "category": ("time", frame["category"].fillna("").to_numpy().astype("<U4")),
-            "crs": ("time", frame["crs"].to_numpy().astype("<U12")),
+            "scene_id": ("time", _fit(frame["id"], "scene_id")),
+            "platform": ("time", _fit(frame["platform"].fillna(""), "platform")),
+            "category": ("time", _fit(frame["category"].fillna(""), "category")),
+            "crs": ("time", _fit(frame["crs"], "crs")),
             "wrs_path": ("time", frame["wrs_path"].to_numpy().astype("int16")),
             "wrs_row": ("time", frame["wrs_row"].to_numpy().astype("int16")),
             "cloud_cover": ("time", frame["cloud_cover"].to_numpy().astype("float32")),
@@ -204,10 +231,10 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
             **{
                 f"href_{b}": (
                     "time",
-                    frame.get(f"href_{b}", pd.Series("", index=frame.index))
-                    .fillna("")
-                    .to_numpy()
-                    .astype("<U200"),
+                    _fit(
+                        frame.get(f"href_{b}", pd.Series("", index=frame.index)).fillna(""),
+                        "href",
+                    ),
                 )
                 for b in INDEX_BANDS
             },
@@ -248,7 +275,7 @@ def append_month(repo, year: int, month: int, client=None, now=None) -> int:
         return 0
     try:
         ds = index_month(year, month, client)
-    except ValueError:
+    except NoScenes:
         logger.info(f"landsat c2l2: no scenes in {year}-{month:02d}")
         return 0
     incomplete = ds.attrs.pop("incomplete")
@@ -271,28 +298,42 @@ def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=Non
     """Add the scenes of an indexed month that the source lists now and the index lacks.
 
     Landsat scenes are published up to about two weeks after acquisition and a few months later
-    when reprocessed. The new rows go to ``late_repo`` (see
-    :func:`~planetary_datasets.common.period_index.append_late`) with a ``revisions`` note on
-    the month's ledger entry; the main store is not touched. Run it monthly.
+    when reprocessed. The new rows go to ``late_repo`` (arrival time on its ``time`` axis, see
+    :func:`~planetary_datasets.common.period_index.append_late`) with a ``revisions`` note on the
+    month's ledger entry; the main store is not touched. Run it monthly and serially.
+
+    Raises:
+        ValueError: The month was never indexed or is not complete.
 
     Returns:
         Late scenes added.
     """
+    from planetary_datasets.common.period_index import read_ledger
+
+    key = f"{year}-{month:02d}"
+    entry = read_ledger(repo).get(key)
+    if entry is None or not entry.get("complete"):
+        raise ValueError(f"{key} is not indexed and complete; run the append first")
     first = pd.Timestamp(year=year, month=month, day=1)
     try:
         ds = index_month(year, month, client)
-    except ValueError:
+    except NoScenes:
+        catch_up_revisions(repo, late_repo, key, "scene_id")
         return 0
     ds.attrs.pop("incomplete")
+    ds.attrs["note"] = (
+        "Scenes published after their month was indexed. time is the arrival (reconcile) time, "
+        "scene_time the scene's own time, period the month of the main index it belongs to."
+    )
     return append_late(
         repo,
         late_repo,
         ds,
-        f"{year}-{month:02d}",
+        key,
         first,
         first + pd.offsets.MonthBegin(1),
         "scene_id",
-        f"landsat c2l2 late scenes {year}-{month:02d}",
+        f"landsat c2l2 late scenes {key}",
         now=now,
     )
 
@@ -357,7 +398,11 @@ __all__ = ["search", "read", "index_month", "append_month", "reconcile_month"]
 
 
 def main(argv=None) -> None:
-    """Append the index of every month from ``--start`` to ``--end`` (YYYY-MM), oldest first."""
+    """Append (or ``--reconcile``) the index of every month from ``--start`` to ``--end``.
+
+    The append run MUST go oldest first (a month older than the store's newest row raises);
+    reconciles run serially.
+    """
     import argparse
 
     from planetary_datasets.config import get_config
@@ -365,11 +410,17 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
+    parser.add_argument("--reconcile", action="store_true")
     args = parser.parse_args(argv)
     repo = get_config().icechunk_repo(STORE_PREFIX)
+    late_repo = get_config().icechunk_repo(LATE_PREFIX)
     for month in pd.period_range(args.start, args.end, freq="M"):
-        added = append_month(repo, month.year, month.month)
-        logger.info(f"landsat c2l2 index {month}: {added} scene(s) added")
+        if args.reconcile:
+            added = reconcile_month(repo, late_repo, month.year, month.month)
+            logger.info(f"landsat c2l2 index {month}: {added} late scene(s) added")
+        else:
+            added = append_month(repo, month.year, month.month)
+            logger.info(f"landsat c2l2 index {month}: {added} scene(s) added")
 
 
 if __name__ == "__main__":

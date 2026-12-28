@@ -43,6 +43,7 @@ from loguru import logger
 from planetary_datasets.common.period_index import (
     append_late,
     append_period,
+    catch_up_revisions,
     late_rows,
     read_ledger,
     stored_ids,
@@ -600,6 +601,7 @@ def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=Non
     try:
         ds = index_month(year, month, client)
     except NoScenes:
+        catch_up_revisions(repo, late_repo, key, "scene_id")
         return 0
     ds.attrs.pop("incomplete", None)
     ds.attrs.pop("matched", None)
