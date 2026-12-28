@@ -46,6 +46,8 @@ PAYLOAD_WIDTH = 2_621_440
 #: Hours fetched, written and committed together. One week is about 0.4 GB resident.
 HOURS_PER_PARTITION = 168
 MAX_WORKERS = 8
+#: Seconds an unreachable or absent mirror is left alone before it is tried again.
+FAILED_OPEN_BACKOFF_S = 30.0
 
 #: Plausible size of one hour. Upstream spans 2,307,016-2,539,292 bytes; this leaves
 #: margin and still rejects an error page or a truncated body.
@@ -259,6 +261,10 @@ class Cra5Reader:
         config: Where the mirror lives; defaults to the process configuration. A local
             ``ICECHUNK_LOCAL_PATH`` is read as is, otherwise the bucket is read anonymously.
         hf_fallback: Fetch an hour that the mirror does not hold from Hugging Face.
+
+    The reader holds a snapshot of the mirror taken at the first read. A miss re-opens the
+    mirror once before falling back to Hugging Face, and :meth:`refresh` drops the snapshot
+    explicitly, so hours committed later are found by a long-lived reader.
     """
 
     def __init__(self, config: Config | None = None, hf_fallback: bool = True):
@@ -268,11 +274,17 @@ class Cra5Reader:
         self._dataset: xr.Dataset | None = None
         self._times: np.ndarray | None = None
         self._nbytes: np.ndarray | None = None
+        self._failed_at: float | None = None
 
     def _open(self) -> xr.Dataset | None:
         """Open the mirror once, caching the time index and lengths; None when absent."""
         if self._dataset is not None:
             return self._dataset
+        if (
+            self._failed_at is not None
+            and time.monotonic() - self._failed_at < FAILED_OPEN_BACKOFF_S
+        ):
+            return None
         import icechunk
 
         prefix = Cra5Provider.store_prefix
@@ -288,6 +300,7 @@ class Cra5Reader:
                     **self.config._s3_addressing(),
                 )
             if not icechunk.Repository.exists(storage):
+                self._failed_at = time.monotonic()
                 return None
             session = icechunk.Repository.open(storage).readonly_session("main")
             dataset = xr.open_zarr(session.store, consolidated=False)
@@ -297,16 +310,36 @@ class Cra5Reader:
             if not self.hf_fallback:
                 raise
             logger.warning(f"cra5 mirror unavailable ({type(exc).__name__}: {exc})")
+            self._failed_at = time.monotonic()
             return None
         self._dataset = dataset
         return dataset
 
-    def _row(self, stamp: pd.Timestamp) -> int | None:
-        """Row of ``stamp`` in the mirror, or None. Uses the cached sorted-or-not time axis."""
+    def refresh(self) -> None:
+        """Forget the cached snapshot so the next read opens the mirror's latest commit."""
+        self._dataset = None
+        self._times = None
+        self._nbytes = None
+        self._failed_at = None
+
+    def _lookup(self, stamp: pd.Timestamp) -> int | None:
         if self._open() is None:
             return None
         index = np.flatnonzero(self._times == np.datetime64(stamp))
         return int(index[0]) if index.size else None
+
+    def _row(self, stamp: pd.Timestamp) -> int | None:
+        """Row of ``stamp`` in the mirror, or None.
+
+        On a miss the mirror is re-opened once, since the hour may have been committed after
+        this reader's snapshot was taken; a failed open is not retried for
+        :data:`FAILED_OPEN_BACKOFF_S` seconds.
+        """
+        row = self._lookup(stamp)
+        if row is None and self._dataset is not None:
+            self.refresh()
+            row = self._lookup(stamp)
+        return row
 
     def has(self, stamp: pd.Timestamp) -> bool:
         """True when the mirror holds ``stamp``."""

@@ -155,3 +155,37 @@ def test_unreachable_mirror_error_is_not_hidden_without_fallback(local_config, m
     monkeypatch.setattr(type(local_config), "icechunk_storage", boom)
     with pytest.raises(OSError, match="mirror down"):
         Cra5Reader(config=local_config, hf_fallback=False).read_bytes(START)
+
+
+def test_reader_sees_hours_committed_after_its_snapshot(provider, local_config, monkeypatch):
+    provider.run_partition(START)
+    reader = Cra5Reader(config=local_config, hf_fallback=False)
+    later = START + pd.Timedelta(hours=6)
+    assert reader.has(START) and not reader.has(later)
+    provider.run_partition(later)
+    assert reader.read_bytes(later) == blob(later)
+
+
+def test_refresh_drops_the_snapshot(provider, local_config):
+    provider.run_partition(START)
+    reader = Cra5Reader(config=local_config, hf_fallback=False)
+    assert reader.has(START)
+    reader.refresh()
+    assert reader._dataset is None and reader.has(START)
+
+
+def test_failed_open_is_not_retried_immediately(local_config, monkeypatch):
+    calls = []
+    real = type(local_config).icechunk_storage
+
+    def counting(self, prefix):
+        calls.append(prefix)
+        return real(self, prefix)
+
+    monkeypatch.setattr(type(local_config), "icechunk_storage", counting)
+    monkeypatch.setattr(cra5, "hf_token", lambda: None)
+    monkeypatch.setattr(cra5, "download_hour", lambda stamp, session=None, **kw: b"hf")
+    reader = Cra5Reader(config=local_config)
+    reader.read_bytes(START)
+    reader.read_bytes(START)
+    assert len(calls) == 1
