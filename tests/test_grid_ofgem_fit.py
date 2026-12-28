@@ -31,8 +31,12 @@ def serial(day: str) -> float:
     return float((pd.Timestamp(day) - fit.EXCEL_EPOCH).days)
 
 
-def row(ext, tech, kw, net, day, kind, authority, llsoa):
-    return [ext, "AB1", tech, kw, net, serial(day), serial(day), kind, authority, llsoa, 7.0]
+IDS = iter(range(1, 10_000))
+
+
+def row(ext, tech, kw, net, day, kind, authority, llsoa, fit_id=None):
+    fit_id = float(next(IDS)) if fit_id is None else fit_id
+    return [ext, "AB1", tech, kw, net, serial(day), serial(day), kind, authority, llsoa, fit_id]
 
 
 ROWS = [
@@ -114,11 +118,8 @@ def test_capacity_bands_and_slugs():
 
 
 def test_part_urls_ordered_and_absolute():
-    page = (
-        '<a href="/sites/default/files/2025-06/Feed-in%20Tariff%20Installation%20Report%20Part%203.xlsx">'
-        '<a href="/sites/default/files/2025-06/Feed-in%20Tariff%20Installation%20Report%20Part%201.xlsx">'
-        '<a href="/sites/default/files/2025-06/Feed-in%20Tariff%20Installation%20Report%20Part%202.xlsx">'
-    )
+    base = "/sites/default/files/2025-06/Feed-in%20Tariff%20Installation%20Report%20Part%20"
+    page = "".join(f'<a href="{base}{n}.xlsx">' for n in (3, 1, 2))
     urls = fit.part_urls(page)
     assert [u.split("Part%20")[1][0] for u in urls] == ["1", "2", "3"]
     assert urls[0].startswith("https://www.ofgem.gov.uk/") and "Part%201" in urls[0]
@@ -198,3 +199,13 @@ def test_report_group_round_trip_and_missing_reports(local_config, monkeypatch, 
     assert provider.missing_timesteps([pd.Timestamp("2026-03-31"), pd.Timestamp("2025-12-31")]) == [
         pd.Timestamp("2025-12-31")
     ]
+
+
+def test_a_repeated_fit_id_across_parts_is_refused(tmp_path):
+    first = row("N", "Photovoltaic", 3.0, 3.0, "2012-03-05", "Domestic", "Leeds", "E01", 42.0)
+    again = row("N", "Photovoltaic", 3.0, 3.0, "2012-03-05", "Domestic", "Leeds", "E01", 42.0)
+    paths = write_parts(tmp_path, [[first], [again]])
+    agg = fit.Aggregate()
+    agg.read(paths[0])
+    with pytest.raises(ValueError, match="overlap"):
+        agg.read(paths[1])

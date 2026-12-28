@@ -16,8 +16,10 @@ Each table has ``count``, ``installed_kw`` and ``declared_net_kw`` variables.
 
 Capacity bands (installed capacity, kW): ``<=4``, ``4-10``, ``10-50``, ``50-250``, ``>250``;
 a missing capacity is ``unknown``. Rows without an LLSOA code (for example Northern Ireland or
-unmatched postcodes) are kept under ``unknown``, as are blank local authorities. Rows with no
-commissioning date are dropped and counted in the ``dropped_without_date`` attribute.
+unmatched postcodes) are kept under ``unknown``, as are blank local authorities. The ``FIT ID``
+of every row is held in memory only, to refuse a report whose parts overlap (the same
+installation in two parts); it is never written. Rows with no commissioning date are dropped and
+counted in the ``dropped_without_date`` attribute.
 
 Licence: Open Government Licence v3.0 (Ofgem website, Crown copyright); contains public sector
 information licensed under the OGL v3.0. Source:
@@ -76,6 +78,7 @@ REQUIRED = {
     "llsoa": "llsoa code",
     "local_authority": "local authority",
 }
+FIT_ID = "fit id"
 MONTHS = (
     "january february march april may june july august september october november december"
 ).split()
@@ -164,7 +167,10 @@ def locate_columns(header: list) -> dict[str, int] | None:
     names = {str(v).strip().lower(): i for i, v in enumerate(header) if isinstance(v, str)}
     if not all(wanted in names for wanted in REQUIRED.values()):
         return None
-    return {key: names[wanted] for key, wanted in REQUIRED.items()}
+    columns = {key: names[wanted] for key, wanted in REQUIRED.items()}
+    if FIT_ID in names:
+        columns["fit_id"] = names[FIT_ID]
+    return columns
 
 
 def month_of(value) -> pd.Timestamp | None:
@@ -208,6 +214,7 @@ class Aggregate:
         self.la: dict[tuple, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
         self.rows = 0
         self.dropped_without_date = 0
+        self.fit_ids: set[float] = set()
         self.columns: dict[str, int] | None = None
 
     def add(self, row: list) -> None:
@@ -224,6 +231,11 @@ class Aggregate:
         if technology is None or str(technology).strip() == "":
             return
         self.rows += 1
+        if "fit_id" in columns and get("fit_id") is not None:
+            fit_id = get("fit_id")
+            if fit_id in self.fit_ids:
+                raise ValueError(f"FIT ID {fit_id} appears twice: the report parts overlap")
+            self.fit_ids.add(fit_id)
         month = month_of(get("commissioned"))
         if month is None:
             self.dropped_without_date += 1
