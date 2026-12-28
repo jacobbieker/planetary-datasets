@@ -286,3 +286,89 @@ def test_zarr_group_api_is_public():
     """The reader uses zarr's own opening of the manifest store (no private attributes)."""
     _, group = m._manifest_group("https://example.test/hdf4/tiny.hdf", LocalStore(str(DATA.parent)))
     assert isinstance(group, zarr.Group)
+
+
+def refusing(monkeypatch, refused: dict[str, int | Exception]):
+    """Reading a shape fails for hrefs containing a key of ``refused``; others read fine."""
+    calls = []
+
+    def read(href, collection, store=None):
+        calls.append(href)
+        for key, outcome in refused.items():
+            if key in href:
+                if isinstance(outcome, Exception):
+                    raise outcome
+                raise earthdata.EarthdataHTTPError(outcome, href)
+        return (203, 135, -1)
+
+    monkeypatch.setattr(m, "reference_shape", read)
+    monkeypatch.setattr(m, "RETRY_DELAY", 0.0)
+    return calls
+
+
+def many(count: int, bad: str | None = None) -> list[dict]:
+    """``count`` granules on 2024-06-01, five minutes apart."""
+    start = pd.Timestamp("2024-06-01")
+    return [entry(f"{start + pd.Timedelta(minutes=5 * i):%Y-%m-%dT%H:%M}") for i in range(count)]
+
+
+def test_an_unreadable_granule_is_ledgered_and_the_day_completes(local_config, monkeypatch):
+    """403 three times: recorded with status and attempts, left out, the day is complete."""
+    rows = many(120)
+    bad = rows[7]["producer_granule_id"].removesuffix(".hdf")
+    calls = refusing(monkeypatch, {bad: 403})
+    repo = local_config.icechunk_repo("test/modis_unreadable.icechunk")
+    assert m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW) == 119
+    assert sum(bad in c for c in calls) == m.UNREADABLE_ATTEMPTS
+    ledger = m.ledgered_granules(repo, "2024-06-01")
+    assert list(ledger) == [bad]
+    info = ledger[bad]
+    assert info["status"] == 403 and info["attempts"] == 3 and info["day"] == "2024-06-01"
+    assert info["href"].endswith(f"{bad}.hdf") and info["first_seen"] == info["last_seen"]
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert stored.sizes["time"] == 119 and bad not in stored["granule"].values
+    assert m.read_ledger(repo)["2024-06-01"]["complete"] is True
+    # verify reports the ledgered granule separately from missing ones
+    assert m.verify_day(repo, "2024-06-01", "mod04", rows, now=NOW) == []
+    assert m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW) == 0
+
+
+def test_too_many_unreadable_granules_or_a_server_error_stop_the_day(local_config, monkeypatch):
+    """More than 1% unreadable raises; so does any 5xx (a transient error); nothing is written."""
+    rows = many(20)
+    ids = [r["producer_granule_id"].removesuffix(".hdf") for r in rows]
+    refusing(monkeypatch, {ids[3]: 404})  # 1 of 20 is 5%
+    repo = local_config.icechunk_repo("test/modis_toomany.icechunk")
+    with pytest.raises(RuntimeError, match="unreadable"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+    assert m.read_ledger(repo) == {} and m.ledgered_granules(repo) == {}
+    refusing(monkeypatch, {ids[3]: earthdata.EarthdataTransientError("503 for x")})
+    with pytest.raises(earthdata.EarthdataTransientError):
+        m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+    assert m.read_ledger(repo) == {}
+
+
+def test_a_ledgered_granule_that_turns_readable_goes_to_the_late_store(local_config, monkeypatch):
+    """Still refused: attempts grow. Readable: late store row, revisions note, main untouched."""
+    rows = many(120)
+    bad = rows[7]["producer_granule_id"].removesuffix(".hdf")
+    refusing(monkeypatch, {bad: 410})
+    repo = local_config.icechunk_repo("test/modis_retry.icechunk")
+    late = local_config.icechunk_repo("test/modis_retry_late.icechunk")
+    m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+    first = m.ledgered_granules(repo)[bad]
+    later = NOW + pd.Timedelta(days=1)
+    assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 0
+    second = m.ledgered_granules(repo)[bad]
+    assert second["attempts"] == 6 and second["last_seen"] > first["last_seen"]
+    assert second["first_seen"] == first["first_seen"]
+    refusing(monkeypatch, {})  # now it serves
+    assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 1
+    assert m.ledgered_granules(repo) == {}  # resolved entries are no longer ledgered
+    main = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert main.sizes["time"] == 119 and bad not in main["granule"].values
+    extra = xr.open_zarr(late.readonly_session("main").store, consolidated=False)
+    assert extra["granule"].values.tolist() == [bad] and int(extra["shape0"][0]) == 203
+    note = m.read_ledger(repo)["2024-06-01"]
+    assert note["revisions_total"] == 1 and note["revisions"][0]["added"] == 1
+    assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 0

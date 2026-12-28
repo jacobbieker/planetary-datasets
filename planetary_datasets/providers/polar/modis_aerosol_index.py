@@ -19,7 +19,16 @@ Shapes: ``shape0``..``shape2`` hold the shape of the collection's reference arra
 (``Longitude`` for MOD04/MYD04, ``Optical_Depth_055`` for MCD19A2), ``-1`` for axes the array
 does not have. Every row is written with its true shape: each granule's metadata is read by byte
 range (about a second each, in a thread pool), and :func:`append_day` refuses a day whose shapes
-were not read. A granule that cannot be read stops the day (nothing partial is written).
+were not read. A server error stops the day (nothing partial is written).
+
+A granule the source lists but refuses to serve (HTTP 401, 403, 404 or 410) is tried 3 times,
+then recorded in the store attribute ``unreadable_granules`` (granule id, href, status, first
+and last seen, attempts) and left out of the day's rows; the day is complete without it. More
+than 1% of a day's new granules unreadable stops the day as before. :func:`retry_unreadable`
+tries the ledgered granules again on every run; one that becomes readable is appended to the
+late store (``<index>_late.icechunk``) with a revisions note, never out of order on the main
+axis. :func:`verify_day` leaves ledgered granules out of its missing list, and
+:func:`ledgered_granules` lists them.
 
 Licence: NASA EOSDIS open data, freely available with citation; reading needs an Earthdata
 login. Citations: Levy, R., Hsu, C. MODIS Atmosphere L2 Aerosol Product, NASA MODIS Adaptive
@@ -148,6 +157,11 @@ GRANULE_WIDTH = 80
 HREF_WIDTH = 240
 #: Days after a day's end before it is indexed, so the source has listed all its granules.
 SETTLE = pd.Timedelta(days=3)
+UNREADABLE_ATTR = "unreadable_granules"
+UNREADABLE_STATUSES = (401, 403, 404, 410)
+UNREADABLE_ATTEMPTS = 3
+#: Largest fraction of a day's new granules that may be unreadable before the day stops.
+UNREADABLE_LIMIT = 0.01
 #: Seconds to wait before asking CMR again about a day it listed nothing for.
 RETRY_DELAY = 30.0
 
@@ -316,25 +330,98 @@ def index_day(day: pd.Timestamp, collection: str, entries=None) -> xr.Dataset:
     return ds
 
 
+def _shape_or_status(href: str, collection: str, store: Any | None) -> tuple | int:
+    """The reference shape, or the HTTP status when the source refuses the file 3 times.
+
+    Server errors and anything else propagate: only 401/403/404/410 are taken as "unreadable".
+    """
+    for attempt in range(1, UNREADABLE_ATTEMPTS + 1):
+        try:
+            return reference_shape(href, collection, store)
+        except earthdata.EarthdataHTTPError as exc:
+            if exc.status not in UNREADABLE_STATUSES:
+                raise
+            if attempt == UNREADABLE_ATTEMPTS:
+                return exc.status
+            time.sleep(min(RETRY_DELAY, 2.0) * 2 ** (attempt - 1))
+    raise AssertionError("unreachable")
+
+
 def fill_shapes(
     ds: xr.Dataset,
     collection: str,
     rows: np.ndarray | None = None,
     store: Any | None = None,
     workers: int = WORKERS,
+    unreadable: dict | None = None,
 ) -> xr.Dataset:
-    """``ds`` with the shape columns read from the files of ``rows`` (a boolean mask; all)."""
+    """``ds`` with the shape columns read from the files of ``rows`` (a boolean mask; all).
+
+    With ``unreadable`` given, a file the source refuses (401/403/404/410 three times in a row)
+    is recorded there as ``granule -> {"href", "status", "attempts"}`` and keeps shape ``-1``;
+    without it that error propagates.
+    """
     rows = np.ones(ds.sizes["time"], dtype=bool) if rows is None else np.asarray(rows)
     index = np.flatnonzero(rows)
     hrefs = ds["href"].values[index].tolist()
+    reader = (
+        (lambda h: _shape_or_status(h, collection, store))
+        if unreadable is not None
+        else (lambda h: reference_shape(h, collection, store))
+    )
     with ThreadPoolExecutor(workers) as pool:
-        found = list(pool.map(lambda h: reference_shape(h, collection, store), hrefs))
+        found = list(pool.map(reader, hrefs))
     out = ds.copy(deep=True)
+    shapes = []
+    for position, shape in zip(index, found):
+        if isinstance(shape, int):
+            granule = str(ds["granule"].values[position])
+            unreadable[granule] = {
+                "href": str(ds["href"].values[position]),
+                "status": shape,
+                "attempts": UNREADABLE_ATTEMPTS,
+            }
+            shape = (-1, -1, -1)
+        shapes.append(shape)
     for axis in range(3):
         values = out[f"shape{axis}"].values.copy()
-        values[index] = [shape[axis] for shape in found]
+        values[index] = [shape[axis] for shape in shapes]
         out[f"shape{axis}"] = ("time", values.astype("int32"))
     return out
+
+
+def _write_unreadable(repo, found: dict, now: pd.Timestamp, day: str) -> dict:
+    """Merge refused granules into the store's ``unreadable_granules`` attribute in a commit."""
+    import zarr
+
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, mode="a")
+    known = dict(group.attrs.get(UNREADABLE_ATTR, {}))
+    stamp = f"{now:%Y-%m-%dT%H:%M:%S}"
+    for granule, info in found.items():
+        old = known.get(granule, {})
+        known[granule] = {
+            **info,
+            "day": day,
+            "first_seen": old.get("first_seen", stamp),
+            "last_seen": stamp,
+            "attempts": int(old.get("attempts", 0)) + int(info["attempts"]),
+        }
+    group.attrs[UNREADABLE_ATTR] = known
+    session.commit(f"index: {len(found)} unreadable granule(s) recorded on {day}")
+    return known
+
+
+def ledgered_granules(repo, day: pd.Timestamp | None = None) -> dict:
+    """The unreadable-granule ledger (all of it, or one day's), resolved entries excluded."""
+    group = _stored_group(repo)
+    known = dict(group.attrs.get(UNREADABLE_ATTR, {})) if group is not None else {}
+    stamp = None if day is None else f"{pd.Timestamp(day):%Y-%m-%d}"
+    return {
+        g: v
+        for g, v in known.items()
+        if not v.get("resolved_at") and (stamp is None or v.get("day") == stamp)
+    }
 
 
 def _stored_group(repo):
@@ -419,7 +506,20 @@ def append_day(
             f"row and cannot be appended in order (nothing written): {late[:5]}"
         )
     if new.any():
-        ds = fill_shapes(ds, collection, new, store, workers)
+        refused: dict = {}
+        ds = fill_shapes(ds, collection, new, store, workers, unreadable=refused)
+        if refused:
+            share = len(refused) / int(new.sum())
+            if share > UNREADABLE_LIMIT:
+                raise RuntimeError(
+                    f"{collection} {period}: {len(refused)} of {int(new.sum())} new granules are "
+                    f"unreadable ({share:.1%} > {UNREADABLE_LIMIT:.0%}); not recording the day"
+                )
+            _write_unreadable(repo, refused, now, period)
+            for granule, info in refused.items():
+                logger.warning(f"{collection} {granule}: HTTP {info['status']}; ledgered")
+            keep = ~np.isin(ds["granule"].values, list(refused))
+            ds, new = ds.isel(time=np.flatnonzero(keep)), new[keep]
         if (ds["shape0"].values[new] < 0).any():
             raise ValueError(f"{collection} {period}: granule shapes were not read")
     group = _stored_group(repo)
@@ -439,6 +539,92 @@ def append_day(
         settle=settle,
         now=now,
     )
+
+
+def late_prefix(collection: str) -> str:
+    """Store of granules that became readable after their day was indexed."""
+    return COLLECTIONS[collection][2].replace(".icechunk", "_late.icechunk")
+
+
+def retry_unreadable(
+    repo,
+    collection: str,
+    late_repo=None,
+    store: Any | None = None,
+    entries_for: Any | None = None,
+    now: pd.Timestamp | None = None,
+) -> int:
+    """Try every ledgered granule again; one that is readable now goes to the late store.
+
+    The granule's row is appended to ``late_repo`` (arrival-time axis, with the day's ledger
+    ``revisions`` note) and the ledger entry gets ``resolved_at``; the main store's time axis
+    is never touched. A granule still refused has its attempts and ``last_seen`` updated.
+
+    Args:
+        repo: The index store.
+        collection: Collection key.
+        late_repo: The late store (defaults to :func:`late_prefix`).
+        store: Object store for reading the files (tests).
+        entries_for: ``entries_for(day)`` returning CMR entries of the day (tests).
+        now: The current time (for tests).
+
+    Returns:
+        Granules resolved.
+    """
+    import zarr
+
+    from planetary_datasets.common.period_index import append_late
+
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    resolved = 0
+    still: dict[str, dict] = {}
+    for granule, info in ledgered_granules(repo).items():
+        found = _shape_or_status(info["href"], collection, store)
+        if isinstance(found, int):
+            still[granule] = {
+                "href": info["href"],
+                "status": found,
+                "attempts": UNREADABLE_ATTEMPTS,
+            }
+            continue
+        day = pd.Timestamp(info["day"])
+        ds = index_day(day, collection, None if entries_for is None else entries_for(day))
+        row = ds.isel(time=np.flatnonzero(ds["granule"].values == granule))
+        if row.sizes["time"] == 0:
+            logger.warning(f"{collection} {granule}: readable, but CMR no longer lists it")
+            continue
+        for axis in range(3):
+            row[f"shape{axis}"] = ("time", np.array([found[axis]], dtype="int32"))
+        if late_repo is None:
+            from planetary_datasets.config import get_config
+
+            late_repo = get_config().icechunk_repo(late_prefix(collection))
+        append_late(
+            repo,
+            late_repo,
+            row,
+            info["day"],
+            day,
+            day + pd.Timedelta(days=1),
+            "granule",
+            f"{collection} late granule {granule}",
+            now=now,
+        )
+        session = repo.writable_session("main")
+        group = zarr.open_group(session.store, mode="a")
+        known = dict(group.attrs.get(UNREADABLE_ATTR, {}))
+        known[granule] = {**known[granule], "resolved_at": f"{now:%Y-%m-%dT%H:%M:%S}"}
+        group.attrs[UNREADABLE_ATTR] = known
+        session.commit(f"index: {granule} readable now; appended to the late store")
+        resolved += 1
+        logger.info(f"{collection} {granule}: readable now, added to the late store")
+    if still:
+        by_day = {}
+        for granule, info in still.items():
+            by_day.setdefault(ledgered_granules(repo)[granule]["day"], {})[granule] = info
+        for day, found in by_day.items():
+            _write_unreadable(repo, found, now, day)
+    return resolved
 
 
 def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
@@ -472,6 +658,8 @@ def verify_day(
 ) -> list[str]:
     """Granules the source lists for ``day`` that the store lacks (raise-worthy late arrivals).
 
+    Granules in the unreadable ledger are not "missing": see :func:`ledgered_granules`.
+
     Raises:
         ValueError: The day has not settled, so a missing granule may simply not be listed yet.
     """
@@ -484,7 +672,7 @@ def verify_day(
     except NoGranules:
         return []
     have, _ = stored_ids(repo, "granule", day, day + pd.Timedelta(days=1))
-    return sorted(set(ds["granule"].values.tolist()) - have)
+    return sorted(set(ds["granule"].values.tolist()) - have - set(ledgered_granules(repo, day)))
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -510,10 +698,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         # a restart inside stored days is fine (complete days cost nothing); starting before
         # the first unfinished day is what append_day refuses day by day
         logger.info(f"store holds rows to {pd.Timestamp(stored):%Y-%m-%d}; completed days skipped")
+    if not args.verify:
+        retry_unreadable(repo, args.collection)
     for day in pd.date_range(args.start, args.end, freq="D"):
         if args.verify:
             missing = verify_day(repo, day, args.collection)
-            logger.info(f"{args.collection} {day:%Y-%m-%d}: {len(missing)} missing {missing[:3]}")
+            ledgered = ledgered_granules(repo, day)
+            logger.info(
+                f"{args.collection} {day:%Y-%m-%d}: {len(missing)} missing {missing[:3]}; "
+                f"{len(ledgered)} unreadable (ledgered) {sorted(ledgered)[:3]}"
+            )
             continue
         added = append_day(repo, day, args.collection, workers=args.workers)
         logger.info(f"{args.collection} index {day:%Y-%m-%d}: {added}")
