@@ -5,7 +5,7 @@ CONUS NetCDF of the Precipitation Frequency Data Server grids (30 arc-second, 31
 the mean (point) estimate of the annual-maximum-series depth for 10 durations (1-168 h) and
 9 average recurrence intervals (2-1000 yr), in inches. The host supports HTTP range requests.
 
-Store ``bkr/noaa/atlas14_conus_virtual.icechunk``: a VirtualiZarr store whose chunks reference
+Store ``bkr/obs/hydrology/atlas14_conus_virtual.icechunk``: a VirtualiZarr store whose chunks reference
 that URL by byte range (no copy; the file is stable, last modified 2024-08). Each ARI slice is
 its own 49 x 111 x 1 HDF5 chunk (about 370 000 ranges), so reads are slow (a point about 2-4 s,
 a full CONUS grid about a minute). :func:`open_atlas14` opens it as ``precip_freq(duration, ari,
@@ -29,7 +29,7 @@ import numpy as np
 import xarray as xr
 
 SOURCE_URL = "https://hdsc.nws.noaa.gov/pub/hdsc/data/tx/NOAA_Atlas_14_CONUS.nc"
-VIRTUAL_STORE_PREFIX = "bkr/noaa/atlas14_conus_virtual.icechunk"
+VIRTUAL_STORE_PREFIX = "bkr/obs/hydrology/atlas14_conus_virtual.icechunk"
 HOST = "https://hdsc.nws.noaa.gov/"
 LICENSE = "US Government work, public domain (NOAA/NWS/OWP/HDSC)"
 ATTRIBUTION = "NOAA/NWS Office of Water Prediction, Hydrometeorological Design Studies Center"
