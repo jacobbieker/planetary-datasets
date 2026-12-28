@@ -4,6 +4,8 @@ Collections: MOD04_L2, MYD04_L2 and MCD19A2 (HDF4), and the VIIRS Deep Blue (``a
 Dark Target (``aerdt_*``) 6-minute swaths of Suomi NPP, NOAA-20 and NOAA-21 (netCDF4/HDF5,
 ~402 or 404 rows along track, so they cannot be stacked either). The VIIRS indexes are
 ``bkr/polar/viirs_aerdb_<platform>_index.icechunk`` and ``viirs_aerdt_<platform>_index.icechunk``;
+``aerdb_snpp_v2`` and ``aerdb_noaa20_v2`` index Deep Blue version 2, which CMR holds beside 2.1
+(each version its own store; AERDB SNPP 2.1 only starts 2026-06-12);
 ``open_granule(href, group=...)`` reads a granule, AERDT's ``geolocation_data`` and
 ``geophysical_data`` being groups.
 
@@ -99,6 +101,21 @@ for _product, _module, _reference in (
             _reference,
         )
         SUFFIXES[f"{_product}_{_platform}"] = ".nc"
+#: CMR holds AERDB SNPP version 2.1 only from 2026-06-12 (not from the platform's first day).
+_FIRST_V21 = {"aerdb_snpp": "2026-06-12"}
+for _key, _day in _FIRST_V21.items():
+    COLLECTIONS[_key] = (*COLLECTIONS[_key][:3], _day, COLLECTIONS[_key][4])
+#: Deep Blue version 2, which CMR holds beside 2.1 (SNPP from 2012-03-04, NOAA-20 from
+#: 2018-02-17). A version is its own index store: versions are never mixed on one time axis.
+for _platform, _day in (("snpp", "2012-03-04"), ("noaa20", "2018-02-17")):
+    COLLECTIONS[f"aerdb_{_platform}_v2"] = (
+        viirs_aerdb.PLATFORMS[_platform][0],
+        "2",
+        f"bkr/polar/viirs_aerdb_{_platform}_v2_index.icechunk",
+        _day,
+        "Latitude",
+    )
+    SUFFIXES[f"aerdb_{_platform}_v2"] = ".nc"
 LICENSE = (
     "NASA EOSDIS open data: freely, openly, and fully available to use without restrictions, "
     "provided that you cite the data; reading needs an Earthdata login"
@@ -107,7 +124,10 @@ _DOIS = {
     "mod04": "10.5067/MODIS/MOD04_L2.061",
     "myd04": "10.5067/MODIS/MYD04_L2.061",
     "mcd19a2": "10.5067/MODIS/MCD19A2.061",
-    **{key: f"10.5067/VIIRS/{COLLECTIONS[key][0]}.021" for key in SUFFIXES},
+    **{
+        key: f"10.5067/VIIRS/{COLLECTIONS[key][0]}.{'002' if COLLECTIONS[key][1] == '2' else '021'}"
+        for key in SUFFIXES
+    },
 }
 _TILE = re.compile(r"\.h(?P<h>\d{2})v(?P<v>\d{2})\.")
 WORKERS = 16
@@ -128,13 +148,29 @@ def attrs_for(collection: str) -> dict:
         "attribution": f"NASA {short_name} version {version}, doi:{doi}",
         "time_axis": "granule start, non-decreasing (MCD19A2 tiles of one day share a start); "
         "the key of a row is (time, granule)",
+        **(
+            {
+                "other_version": "AERDB version "
+                f"{'2.1' if version == '2' else '2'} of this platform is indexed in its own store "
+                f"({COLLECTIONS[_other(collection)][2]}); versions are never mixed on one axis"
+            }
+            if _other(collection) in COLLECTIONS
+            else {}
+        ),
         "collection_version": "as published by CMR: "
         + (
             "061"
             if collection == "mcd19a2"
-            else version if collection in SUFFIXES else "6.1 (Collection 6.1)"
+            else version
+            if collection in SUFFIXES
+            else "6.1 (Collection 6.1)"
         ),
     }
+
+
+def _other(collection: str) -> str:
+    """The key of the same Deep Blue platform's other version (``aerdb_snpp`` <-> ``_v2``)."""
+    return collection.removesuffix("_v2") if collection.endswith("_v2") else f"{collection}_v2"
 
 
 def _link(entry: dict[str, Any], suffix: str = ".hdf") -> str:
