@@ -1,11 +1,10 @@
 """Dagster asset for the NEXRAD Level II listing ledger.
 
-Each run lists the settled days after the ledger's last day and appends them in order; see
+Each run writes the settled calendar months after the ledger's last one, a month per commit,
+then reconciles the two newest months into the late store; see
 :mod:`planetary_datasets.providers.nexrad.ledger`. Tagged manual, so it runs only when
 launched until a schedule is turned on.
 """
-
-import datetime as dt
 
 import dagster as dg
 
@@ -19,8 +18,8 @@ from planetary_datasets.providers.nexrad import ledger
     description=(
         "Listing-only ledger of every NEXRAD Level II volume in s3://unidata-nexrad-level2 "
         "(site, volume time, suffix, size, modification time; 1991-06 on) in "
-        f"{ledger.PREFIX}. No volume is read or copied. Each run appends the settled days "
-        "after the last one listed."
+        f"{ledger.PREFIX}. No volume is read or copied. Each run appends the settled months "
+        "after the last one and reconciles the two newest into the late store."
     ),
     key_prefix=["precipradar"],
     compute_kind="python",
@@ -29,13 +28,19 @@ from planetary_datasets.providers.nexrad import ledger
     metadata={"store": dg.MetadataValue.text(ledger.PREFIX)},
 )
 def nexrad_level2_ledger(context: dg.AssetExecutionContext) -> dg.Output[int]:
-    """Append the settled days after the ledger's last day."""
+    """Write the settled months after the last one and reconcile the two newest."""
     from planetary_datasets.config import get_config
 
-    repo = get_config().icechunk_repo(ledger.PREFIX)
-    previous = ledger.last_day(repo)
-    start = previous + dt.timedelta(days=1) if previous else ledger.FIRST_DAY
-    end = dt.datetime.now(dt.timezone.utc).date()
-    rows = ledger.run(repo, start, end)
-    context.log.info(f"appended {rows} volumes after {previous}")
-    return dg.Output(rows, metadata={"rows": rows, "last_day": str(ledger.last_day(repo))})
+    cfg = get_config()
+    repo, late_repo = cfg.icechunk_repo(ledger.PREFIX), cfg.icechunk_repo(ledger.LATE_PREFIX)
+    out = ledger.catch_up(repo, late_repo, reconcile_months=2)
+    months = ledger.written_months(repo)
+    context.log.info(f"appended {out['rows']} volumes; late objects {out['late']}")
+    return dg.Output(
+        out["rows"],
+        metadata={
+            "rows": out["rows"],
+            "late": str(out["late"]),
+            "last_month": str(months[-1]) if months else "",
+        },
+    )
