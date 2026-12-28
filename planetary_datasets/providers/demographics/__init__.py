@@ -1,1 +1,1 @@
-"""Population and demographic stores."""
+"""Demographic and building-stock covariates."""
