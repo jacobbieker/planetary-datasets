@@ -335,14 +335,78 @@ def test_a_destination_with_other_data_is_refused(source, tmp_path):
 
 
 def test_destination_checks():
-    """Same store, or a prefix outside bkr/polar/, is refused."""
+    """Same, nested either way, or outside bkr/polar/ is refused."""
     rg.check_destination("bkr/polar/metop_mhs.icechunk", "bkr/polar/metop_mhs_v2.icechunk")
-    with pytest.raises(rg.RechunkRefused, match="is the source"):
-        rg.check_destination("bkr/polar/a.icechunk", "bkr/polar/a.icechunk")
+    for destination in ("bkr/polar/a.icechunk", "bkr/polar/a.icechunk/inner.icechunk", "bkr/polar"):
+        with pytest.raises(rg.RechunkRefused, match="is, contains or is inside"):
+            rg.check_destination("bkr/polar/a.icechunk", destination)
     with pytest.raises(rg.RechunkRefused, match="must be under"):
         rg.check_destination("bkr/polar/a.icechunk", "bkr/obs/b.icechunk")
     with pytest.raises(rg.RechunkRefused, match="must be under"):
         rg.check_destination("bkr/polar/a.icechunk", "nwp/b.icechunk")
+
+
+def test_local_destination_never_resolves_to_the_source(tmp_path):
+    """With a local store root the local destination may not be, hold or sit in the source."""
+
+    class Config:
+        use_local_store = True
+
+        @staticmethod
+        def local_store_path(prefix):
+            return tmp_path / "stores" / prefix
+
+    source = "bkr/polar/a.icechunk"
+    here = tmp_path / "stores" / source
+    for target in (
+        here,
+        here / "inner",
+        tmp_path / "stores",
+        tmp_path / "x" / ".." / "stores" / source,
+    ):
+        with pytest.raises(rg.RechunkRefused, match="local destination"):
+            rg.check_destination(source, "x", target, Config)
+    rg.check_destination(source, "x", tmp_path / "elsewhere", Config)
+
+
+def test_a_finished_copy_is_a_no_op_even_if_the_source_moved(source, tmp_path):
+    """A completed rerun returns before the source-tip check, pinned or not."""
+    src_repo, _ = source
+    dst_repo = _repo(tmp_path / "dst")
+    pinned = src_repo.lookup_branch("main")
+    first = rg.rechunk(src_repo, dst_repo, rg.Layout(4), code_sha="abc")
+    session = src_repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs["later"] = 1
+    session.commit("append")
+    assert rg.rechunk(src_repo, dst_repo, rg.Layout(4), code_sha="abc") == first
+    assert (
+        rg.rechunk(src_repo, dst_repo, rg.Layout(4), code_sha="abc", source_snapshot=pinned)
+        == first
+    )
+    with pytest.raises(rg.RechunkRefused, match="other arguments"):
+        rg.rechunk(src_repo, dst_repo, rg.Layout(2), code_sha="abc")
+
+
+def test_nan_attributes_compare_equal():
+    """NaN equals NaN at any depth of an attribute value; other differences still show."""
+    nan = float("nan")
+    assert rg._same_attrs({"a": [nan, 1.0], "b": {"c": nan}}, {"a": [nan, 1.0], "b": {"c": nan}})
+    assert not rg._same_attrs({"a": [nan]}, {"a": [1.0]})
+    assert not rg._same_attrs({"a": 1}, {"a": 1, "b": 2})
+
+
+def test_object_dtype_is_refused(tmp_path):
+    """Variable-length strings (object dtype) cannot be compared bit for bit, so are refused."""
+    with pytest.raises(rg.RechunkRefused, match="object"):
+        rg._same_bits(np.array(["a"], dtype=object), np.array(["a"], dtype=object))
+    repo, _ = _make_source(tmp_path)
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    names = root.create_array("label", shape=(150,), dtype=str, dimension_names=("time",))
+    names[:] = np.array(["a"] * 150, dtype=object)
+    session.commit("vlen")
+    with pytest.raises(rg.RechunkRefused, match="object dtype"):
+        rg.rechunk(repo, _repo(tmp_path / "dst"), rg.Layout(4), code_sha="abc")
 
 
 def test_layout_validation():
