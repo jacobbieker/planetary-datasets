@@ -22,8 +22,11 @@ market had hourly products, so each hourly price appears four times (once per qu
 from 2025-10-01 it has genuine 15-minute prices. The DE and DE-LU groups overlap from 2018-10:
 they hold the same price, while load and generation differ by Luxembourg.
 
-A month counts as written only when all of its 15-minute steps are stored; a partly written month is
-completed by writing just the missing steps.
+Each group has a dense, preallocated 15-minute ``time`` axis from the region's first month to
+``HORIZON`` (NaN until written) and an ``ingested`` int8 flag per step. A month is written into
+its own slot by index, so ``time`` stays sorted whatever order months arrive in, and a month
+counts as present only when all its steps are flagged; a gap is filled by writing just the
+steps not yet flagged, leaving stored values unchanged.
 """
 
 from __future__ import annotations
@@ -38,8 +41,13 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
-from planetary_datasets.common.download import get_with_retries
-from planetary_datasets.common.store import existing_times, missing_windows
+from planetary_datasets.common.download import get_json_with_retries
+from planetary_datasets.common.store import (
+    dense_grid,
+    ingested_times,
+    missing_windows,
+    write_dense_region,
+)
 
 BASE_URL = "https://www.smard.de/app/chart_data"
 USER_AGENT = "planetary-datasets (smard)"
@@ -85,13 +93,17 @@ SERIES = {
     5097: ("forecast_wind_pv", "Forecast generation: wind and photovoltaics", "MWh"),
     122: ("forecast_total", "Forecast generation: total", "MWh"),
 }
+#: End of the preallocated time axis; a month past it needs the axis extended first.
+HORIZON = "2030-01-01"
+#: Steps per chunk along time (one week of 15-minute steps).
+CHUNK_STEPS = 672
 #: Region -> first month with data.
 REGIONS = {"DE": "2015-01", "DE-LU": "2018-10"}
 
 
 def _get_json(url: str, session=None) -> dict | None:
     """GET ``url`` as JSON with retries; ``None`` on 404 (no such series or week)."""
-    resp = get_with_retries(
+    return get_json_with_retries(
         url,
         session=session,
         headers={"User-Agent": USER_AGENT},
@@ -102,7 +114,6 @@ def _get_json(url: str, session=None) -> dict | None:
         pause=_SLEEP_S,
         none_on_404=True,
     )
-    return None if resp is None else resp.json()
 
 
 def week_starts(filter_id: int, region: str, session=None) -> np.ndarray:
@@ -195,7 +206,7 @@ class SmardProvider(BaseProvider):
 
     def missing_timesteps(self, desired):
         """Partitions in ``desired`` whose month does not hold every 15-minute step yet."""
-        stored = existing_times(self.get_icechunk_repo(), append_dim="time", group=self.group)
+        stored = ingested_times(self.get_icechunk_repo(), self.group)
         return missing_windows(stored, desired, _month_window)
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
@@ -237,7 +248,7 @@ class SmardProvider(BaseProvider):
         return ds
 
     def run_partition(self, it, check_present: bool = True) -> bool:
-        """As the base, but an empty month is nothing to do and only missing steps are written."""
+        """Write a month into its slot of the dense grid; only steps not yet ingested change."""
         repo = self.get_icechunk_repo()
         if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
             return False
@@ -247,8 +258,7 @@ class SmardProvider(BaseProvider):
                 logger.info(f"{self.name}: nothing for {it}")
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
-            stored = existing_times(repo, append_dim="time", group=self.group)
-            ds = ds.sel(time=~ds.time.isin(stored.astype("datetime64[ns]")))
-            if ds.sizes["time"] == 0:
-                return False
-            return self.write_to_icechunk(self.store_for(ds, repo), self.prepare_names(ds, repo))
+            grid = dense_grid(REGIONS[self.region] + "-01", HORIZON, "15min")
+            message = f"Write {self.region} {pd.Timestamp(it):%Y-%m}"
+            written = write_dense_region(repo, ds, self.group, grid, CHUNK_STEPS, message)
+            return written > 0

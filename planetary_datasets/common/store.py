@@ -325,6 +325,126 @@ def missing_windows(stored: np.ndarray, desired, window) -> list:
     return out
 
 
+#: Name of the 0/1 flag that marks a step of a dense-grid group as written.
+INGESTED = "ingested"
+
+
+def dense_grid(start, end, step) -> pd.DatetimeIndex:
+    """The regular time grid ``[start, end)`` a dense group preallocates."""
+    return pd.date_range(start, end, freq=step, inclusive="left")
+
+
+def ingested_times(repo: icechunk.Repository, group: str) -> np.ndarray:
+    """Times of the steps already written to a dense-grid group (empty before the first write)."""
+    try:
+        ds = xr.open_zarr(
+            repo.readonly_session("main").store, group=group, consolidated=False, chunks=None
+        )
+    except STORE_READ_ERRORS:
+        return np.array([], dtype="datetime64[ns]")
+    if INGESTED not in ds:
+        return np.array([], dtype="datetime64[ns]")
+    return ds["time"].values[ds[INGESTED].values.astype(bool)]
+
+
+def _dense_template(ds: xr.Dataset, grid: pd.DatetimeIndex, chunk_steps: int) -> xr.Dataset:
+    """An all-NaN dataset on the whole ``grid`` with the variables and coordinates of ``ds``."""
+    import dask.array as da
+
+    variables = {}
+    for name, var in ds.data_vars.items():
+        shape = (grid.size, *var.shape[1:])
+        chunks = (chunk_steps, *var.shape[1:])
+        variables[name] = (var.dims, da.full(shape, np.nan, dtype=np.float32, chunks=chunks))
+    variables[INGESTED] = (
+        ("time",),
+        da.zeros(grid.size, dtype=np.int8, chunks=chunk_steps),
+    )
+    coords = {k: v for k, v in ds.coords.items() if k != "time"}
+    out = xr.Dataset(variables, coords={"time": grid, **coords}, attrs=ds.attrs)
+    for name in ds.data_vars:
+        out[name].attrs = ds[name].attrs
+    return out
+
+
+def write_dense_region(
+    repo: icechunk.Repository,
+    ds: xr.Dataset,
+    group: str,
+    grid: pd.DatetimeIndex,
+    chunk_steps: int,
+    message: str,
+    attempts: int = COMMIT_ATTEMPTS,
+) -> int:
+    """Write ``ds`` into its slot of a group whose time axis is the whole preallocated ``grid``.
+
+    The group is created on first use with every step NaN and ``ingested`` 0. ``ds`` must be a
+    contiguous run of ``grid`` with ``time`` as the first dimension of every variable; it is
+    written into those indices, so the time axis never changes and stays sorted whatever order
+    months arrive in. Steps already marked ``ingested`` keep their stored values; only the
+    others are written, and every step of ``ds`` is then marked ingested (a step upstream
+    leaves empty is a complete NaN step, not a hole).
+
+    Args:
+        repo: Target repository.
+        ds: Data on a contiguous slice of ``grid``.
+        group: Zarr group.
+        grid: The full preallocated grid.
+        chunk_steps: Chunk length along ``time`` when the group is created.
+        message: Commit message.
+        attempts: Retries for a commit that races another writer.
+
+    Returns:
+        The number of steps newly written (0 when all were already ingested).
+    """
+    if ds.sizes["time"] == 0:
+        return 0
+    positions = grid.get_indexer(pd.DatetimeIndex(ds["time"].values))
+    start, stop = int(positions[0]), int(positions[-1]) + 1
+    if (positions < 0).any() or not (np.diff(positions) == 1).all():
+        raise ValueError("dataset times must be a contiguous run of the preallocated grid")
+    for attempt in range(attempts):
+        session = repo.writable_session("main")
+        try:
+            existing = xr.open_zarr(session.store, group=group, consolidated=False, chunks=None)
+        except STORE_READ_ERRORS as exc:
+            if holds_data(repo, group, session=session):
+                raise StoreReadError(f"{group} holds data but could not be read: {exc}") from exc
+            template = _dense_template(ds, grid, chunk_steps)
+            with quiet_timedelta_decoding():
+                to_icechunk(template, session, group=group, encoding=build_encoding(template))
+            session.commit(f"Preallocate {group}", rebase_with=icechunk.ConflictDetector())
+            continue
+        have = existing[INGESTED].isel(time=slice(start, stop)).values.astype(bool)
+        if have.all():
+            return 0
+        out = ds.copy(deep=True)
+        for name in ds.data_vars:
+            kept = existing[name].isel(time=slice(start, stop)).values
+            mask = have.reshape((-1,) + (1,) * (kept.ndim - 1))
+            out[name] = (ds[name].dims, np.where(mask, kept, ds[name].values).astype(np.float32))
+        out[INGESTED] = (("time",), np.ones(stop - start, dtype=np.int8))
+        region = out.drop_vars([v for v in out.variables if "time" not in out[v].dims])
+        try:
+            with quiet_timedelta_decoding():
+                to_icechunk(
+                    region,
+                    session,
+                    group=group,
+                    region={"time": slice(start, stop)},
+                    safe_chunks=False,
+                )
+            session.commit(message, rebase_with=icechunk.ConflictDetector())
+        except RACE_ERRORS as exc:
+            if attempt == attempts - 1:
+                raise
+            logger.warning(f"write raced another writer ({type(exc).__name__}), retrying")
+            _backoff(attempt)
+            continue
+        return int((~have).sum())
+    raise RuntimeError("unreachable")
+
+
 def existing_times(
     repo: icechunk.Repository, append_dim: str = "time", group: str | None = None
 ) -> np.ndarray:
