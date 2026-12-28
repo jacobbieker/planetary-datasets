@@ -268,9 +268,13 @@ def test_open_repo_authorises_every_source_container(monkeypatch):
             seen.update(authorize_virtual_chunk_access)
             return "reopened"
 
-    monkeypatch.setattr(icechunk, "http_storage", lambda url: ("storage", url))
+    storages = []
+    monkeypatch.setattr(icechunk, "http_storage", lambda url: storages.append(url) or "http")
+    monkeypatch.setattr(icechunk, "s3_storage", lambda **kw: storages.append(kw["prefix"]) or "s3")
     monkeypatch.setattr(icechunk.Repository, "open", staticmethod(lambda storage: Repo()))
-    assert gc.open_repo("https://store.example/x") == "reopened"
+    assert gc.open_repo("fish-pace") == "reopened"
+    assert gc.open_repo() == "reopened"  # the default is the 202611 store in bkr
+    assert storages == [gc.STORE_URL, gc.BKR_PREFIX]
     assert set(seen) == {"https://s3.example/", "https://b.example/"}
     assert all(type(v) is type(icechunk.Credentials.HttpAccess()) for v in seen.values())
 
@@ -279,4 +283,72 @@ def test_open_repo_authorises_every_source_container(monkeypatch):
 
     monkeypatch.setattr(icechunk.Repository, "open", staticmethod(lambda storage: Bare()))
     with pytest.raises(RuntimeError, match="no virtual chunk containers"):
-        gc.open_repo("https://store.example/x", retries=1)
+        gc.open_repo("202611", retries=1, fallback=False)
+    with pytest.raises(ValueError, match="unknown store"):
+        gc.open_repo("202603")
+
+
+def test_probe_keys_follow_the_time_chunk_size():
+    """With two days per chunk the key's time index is the chunk's, not the day's."""
+    ds = xr.Dataset(
+        {"CHL": (("time", "lat", "lon"), np.zeros((6, 512, 512), "f4"))},
+        coords={"time": np.arange(6)},
+    )
+    ds["CHL"].encoding["chunks"] = (2, 256, 256)
+    key, (lat, lon) = gc._chunk_key(ds, 5, "CHL")
+    assert key == f"CHL/c/2/{lat.start // 256}/{lon.start // 256}"
+    assert gc._chunk_key(ds, 0, "CHL")[0].startswith("CHL/c/0/")
+    assert gc._chunk_key(ds, 1, "CHL")[0].startswith("CHL/c/0/")
+
+
+def fallback_setup(monkeypatch, primary_error, fish_pace_repo):
+    """Make the bkr store raise ``primary_error`` and the fish-pace store open as given."""
+    import icechunk
+
+    class Primary:
+        config = types.SimpleNamespace(virtual_chunk_containers={"https://s3.example/": object()})
+
+        def reopen(self, authorize_virtual_chunk_access):
+            return fish_pace_repo
+
+    def opener(storage):
+        if storage == "s3":
+            raise primary_error
+        return Primary()
+
+    monkeypatch.setattr(icechunk, "http_storage", lambda url: "http")
+    monkeypatch.setattr(icechunk, "s3_storage", lambda **kw: "s3")
+    monkeypatch.setattr(icechunk.Repository, "open", staticmethod(opener))
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+
+def test_open_repo_falls_back_to_fish_pace_with_a_warning_and_stale_days_still_raise(
+    repo, source, monkeypatch
+):
+    """A missing bkr store gives the old store and a warning; its stale days still raise."""
+    import icechunk
+    from loguru import logger
+
+    fallback_setup(monkeypatch, icechunk.RepositoryNotFoundError("gone"), repo)
+    make_stale(source, 1)
+    messages = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        ds = gc.open_globcolour()
+    finally:
+        logger.remove(sink)
+    assert any("falling back to the fish-pace store" in text for text in messages)
+    with pytest.raises(gc.StaleReference):
+        gc.read_box(ds, "CHL", "2026-01-31", "2026-02-01", west=9, south=-1, east=12, north=1)
+
+
+def test_open_repo_does_not_fall_back_on_other_errors(repo, monkeypatch):
+    """Anything but a missing store is raised; fallback=False raises the missing store as well."""
+    import icechunk
+
+    fallback_setup(monkeypatch, ConnectionError("down"), repo)
+    with pytest.raises(ConnectionError):
+        gc.open_repo("202611", retries=1)
+    fallback_setup(monkeypatch, icechunk.RepositoryNotFoundError("gone"), repo)
+    with pytest.raises(icechunk.RepositoryNotFoundError):
+        gc.open_repo("202611", retries=1, fallback=False)
