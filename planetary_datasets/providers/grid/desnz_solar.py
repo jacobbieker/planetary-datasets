@@ -28,8 +28,6 @@ import io
 import json
 import pathlib
 import re
-import urllib.error
-import urllib.request
 import zipfile
 from xml.etree import ElementTree as ET
 
@@ -39,7 +37,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
-from planetary_datasets.common.download import PERMANENT_ERRORS, with_retries
+from planetary_datasets.common.download import get_with_retries
 from planetary_datasets.common.store import holds_data
 
 PAGE_API = "https://www.gov.uk/api/content/government/statistics/energy-trends-section-6-renewables"
@@ -76,32 +74,15 @@ SIZE_BANDS = {
 
 
 def get_bytes(url: str, timeout: float = 300.0) -> bytes:
-    """Fetch ``url``; a 4xx raises, other failures are retried."""
-
-    def attempt() -> bytes:
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403, 404, 410):
-                raise FileNotFoundError(f"{url}: HTTP {exc.code}") from exc
-            raise
-
-    errors: list[BaseException] = []
-
-    def permanent(exc: BaseException) -> bool:
-        if isinstance(exc, PERMANENT_ERRORS):
-            errors.append(exc)
-            return True
-        return False
-
-    data = with_retries(attempt, url, retries=4, backoff=5.0, is_permanent=permanent)
-    if errors:
-        raise errors[0]
-    if data is None:  # pragma: no cover - permanent errors are re-raised above
-        raise FileNotFoundError(url)
-    return data
+    """Fetch ``url``; a 4xx raises FileNotFoundError, other failures are retried."""
+    return get_with_retries(
+        url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=timeout,
+        attempts=4,
+        error_wait=5.0,
+        missing_statuses=(401, 403, 404, 410),
+    ).content
 
 
 def workbook_url(page: dict) -> str | None:

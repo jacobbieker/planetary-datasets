@@ -58,6 +58,12 @@ VERSION = "2.1"
 def virtual_variables(path: pathlib.Path) -> dict[str, xr.Variable]:
     """Every array of the file as a virtual variable, dimensions named by length (``d404``).
 
+    Arrays of nested groups (AERDT's ``geolocation_data`` and ``geophysical_data``) are
+    flattened to their own names with the source group kept in the ``hdf_group`` attribute. A
+    flat file (AERDB v2.1) is unchanged: no group, no extra attribute. An array name that occurs
+    in two groups raises ``ValueError`` naming both: a hard error that aborts the day (never a
+    refused granule), because flattening would otherwise drop data.
+
     HDF5 files without dimension scales number dimensions per variable, so two variables'
     ``phony_dim_0`` can differ in length and cannot share one Dataset; each dimension is named
     by its length instead.
@@ -70,15 +76,31 @@ def virtual_variables(path: pathlib.Path) -> dict[str, xr.Variable]:
     registry = ObjectStoreRegistry({"file://": LocalStore()})
     store = vz.parsers.HDFParser()(f"file://{path}", registry)
     out = {}
-    for name, array in store._group.arrays.items():
-        dims = tuple(f"d{size}" for size in array.shape)
-        # Dimension names live on the variable; the array's own phony names would clash
-        # once a leading ``time`` axis is added.
-        unnamed = ManifestArray(
-            metadata=dataclasses.replace(array.metadata, dimension_names=None),
-            chunkmanifest=array.manifest,
-        )
-        out[name] = xr.Variable(dims, unnamed, dict(array.metadata.attributes))
+    where: dict[str, str] = {}
+
+    def walk(group, prefix: str) -> None:
+        for name, array in group.arrays.items():
+            if name in out:
+                raise ValueError(
+                    f"{path}: {name!r} appears in groups {where[name] or '/'!r} and "
+                    f"{prefix or '/'!r}; cannot flatten"
+                )
+            where[name] = prefix
+            dims = tuple(f"d{size}" for size in array.shape)
+            # Dimension names live on the variable; the array's own phony names would clash
+            # once a leading ``time`` axis is added.
+            unnamed = ManifestArray(
+                metadata=dataclasses.replace(array.metadata, dimension_names=None),
+                chunkmanifest=array.manifest,
+            )
+            attrs = dict(array.metadata.attributes)
+            if prefix:
+                attrs["hdf_group"] = prefix
+            out[name] = xr.Variable(dims, unnamed, attrs)
+        for name, sub in group.groups.items():
+            walk(sub, f"{prefix}/{name}" if prefix else name)
+
+    walk(store._group, "")
     return out
 
 
@@ -107,20 +129,25 @@ class ViirsAerdbProvider(EarthdataVirtualProvider):
         return out
 
 
-def _provider(platform: str) -> type[ViirsAerdbProvider]:
-    short_name, start = PLATFORMS[platform]
-    prefix = f"bkr/polar/viirs_aerdb_{platform}.icechunk"
+def _provider(
+    platform: str,
+    platforms: dict = PLATFORMS,
+    stem: str = "viirs_aerdb",
+    label: str = "Deep Blue",
+):
+    short_name, start = platforms[platform]
+    prefix = f"bkr/polar/{stem}_{platform}.icechunk"
     doi = f"10.5067/VIIRS/{short_name}.021"
     return type(
-        f"ViirsAerdb{platform.capitalize()}",
+        f"{stem.title().replace('_', '')}{platform.capitalize()}",
         (ViirsAerdbProvider,),
         {
-            "name": f"viirs_aerdb_{platform}",
+            "name": f"{stem}_{platform}",
             "store_prefix": prefix,
             "short_name": short_name,
             "start": start,
             "attrs": {
-                "title": f"{short_name} VIIRS Deep Blue aerosol L2 6-min swath 6 km (references)",
+                "title": f"{short_name} VIIRS {label} aerosol L2 6-min swath 6 km (references)",
                 "source": f"NASA Atmosphere SIPS {short_name} v{VERSION}, LAADS DAAC "
                 "(references; no data copied)",
                 "source_url": f"https://doi.org/{doi}",
