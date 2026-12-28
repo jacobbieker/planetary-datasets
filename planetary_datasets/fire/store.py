@@ -62,7 +62,7 @@ def write(
         return True
     ds = ds.drop_vars([v for v in _SCALARS if v in ds.variables])
     attrs = dict(ds.attrs)
-    kind = {"perimeters": "polygon", "firelines": "line"}.get(attrs.get("fire_schema"))
+    kind = {"perimeters": "polygon", "smoke": "polygon", "firelines": "line"}.get(attrs.get("fire_schema"))
     if kind:
         # The CF container's attributes, flattened (store attributes hold no mappings):
         # geometry_type, node_count, node_coordinates, part_node_count, interior_ring.

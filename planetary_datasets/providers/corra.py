@@ -341,7 +341,7 @@ class GPMCorraProvider(CorraProvider):
     product = "2B-GPM-CORRA"
     scan_mode = "KuGMI"
     gesdisc_collection = "GPM_L2/GPM_2BCMB.07"
-    store_prefix = "bkr/gpm/corra_gpm.icechunk"
+    store_prefix = "bkr/obs/gpm/corra_gpm.icechunk"
     start_date = pd.Timestamp("2014-03-09")
 
 
@@ -352,7 +352,7 @@ class TRMMCorraProvider(CorraProvider):
     product = "2B-TRMM-CORRA"
     scan_mode = "KuTMI"
     gesdisc_collection = "TRMM_L2/GPM_2BCMBTRMM.07"
-    store_prefix = "bkr/gpm/corra_trmm.icechunk"
+    store_prefix = "bkr/obs/gpm/corra_trmm.icechunk"
     start_date = pd.Timestamp("1997-12-08")
     end_date = pd.Timestamp("2015-04-01")
 
