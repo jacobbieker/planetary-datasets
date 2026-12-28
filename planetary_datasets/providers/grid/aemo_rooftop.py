@@ -24,6 +24,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import xarray as xr
+from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.store import existing_times, holds_data
@@ -62,7 +63,14 @@ def rooftop_dataset(start: pd.Timestamp, end: pd.Timestamp, rows: pd.DataFrame) 
         t=times.get_indexer(pd.DatetimeIndex(rows["time"])),
         r=rows["REGIONID"].map({r: i for i, r in enumerate(REGIONS)}),
         s=rows["TYPE"].str.lower().map({s: i for i, s in enumerate(SOURCES)}),
-    ).dropna(subset=["r", "s"])
+    )
+    unknown = rows[rows["r"].isna() | rows["s"].isna()]
+    if len(unknown):
+        seen = sorted(set(unknown["REGIONID"]) | set(unknown["TYPE"]))
+        logger.warning(
+            f"aemo rooftop: dropping {len(unknown)} row(s) with an unknown region or type: {seen[:10]}"
+        )
+    rows = rows.dropna(subset=["r", "s"])
     rows = rows[rows["t"] >= 0]
     # The table also keeps a row per revision; the latest LASTCHANGED wins.
     if "LASTCHANGED" in rows:
@@ -130,7 +138,8 @@ class AemoRooftopProvider(_AemoMonthly, BaseProvider):
         return out
 
     def process(self, input_files, it, temp_dir=None, **kwargs):
-        """Assemble the month; raise if a source covers under 99% of the intervals."""
+        """Assemble the month; raise if a region's measurement covers under 99% of the intervals; a thin satellite
+        series only logs a warning."""
         start, end = month_window(it)
         rows = self.load(
             input_files,
@@ -138,12 +147,21 @@ class AemoRooftopProvider(_AemoMonthly, BaseProvider):
             ["INTERVAL_DATETIME", "REGIONID", "POWER", "LASTCHANGED", "TYPE", "QI"],
         )
         ds = rooftop_dataset(start, end, rows)
-        have = int(np.isfinite(ds["power_mw"].values).any(axis=(1, 2)).sum())
-        if have < MIN_COVERAGE * ds.sizes["time"]:
-            raise IncompleteMonthError(
-                f"{self.name}: estimates cover {have} of {ds.sizes['time']} intervals "
-                f"of {start:%Y-%m}"
-            )
+        finite = np.isfinite(ds["power_mw"].values)
+        for region_index, region in enumerate(REGIONS):
+            for source_index, source in enumerate(SOURCES):
+                have = int(finite[:, region_index, source_index].sum())
+                if have >= MIN_COVERAGE * ds.sizes["time"]:
+                    continue
+                message = (
+                    f"{self.name}: {region} {source} covers {have} of {ds.sizes['time']} "
+                    f"intervals of {start:%Y-%m}"
+                )
+                if source == "satellite":
+                    # The satellite estimate has gaps of a few percent in some months.
+                    logger.warning(message)
+                else:
+                    raise IncompleteMonthError(message)
         return ds
 
 

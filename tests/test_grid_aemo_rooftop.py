@@ -89,3 +89,76 @@ def test_short_month_refused_and_group_written_beside_root(tmp_path, local_confi
     )
     assert stored.sizes["time"] == 29 * 48
     assert np.isfinite(stored["power_mw"].values).all()
+
+
+def test_thin_measurement_in_one_region_refused_but_thin_satellite_only_warns(tmp_path):
+    provider = rooftop.AemoRooftopProvider()
+    rows = all_rows()
+    thin_satellite = [r for r in rows if not (r[1] == "TAS1" and r[4] == "SATELLITE")]
+    assert provider.process([archive(tmp_path / "a.zip", thin_satellite)], START) is not None
+    thin_measurement = [r for r in rows if not (r[1] == "TAS1" and r[4] == "MEASUREMENT")]
+    with pytest.raises(rooftop.IncompleteMonthError, match="TAS1 measurement"):
+        provider.process([archive(tmp_path / "b.zip", thin_measurement)], START)
+
+
+def test_unknown_region_and_type_rows_dropped_with_a_warning(tmp_path):
+    from loguru import logger
+
+    messages = []
+    sink = logger.add(messages.append, level="WARNING")
+    rows = all_rows() + [(START + pd.Timedelta(30, "min"), "XX1", 1.0, "2024/03/01", "OTHER", 1)]
+    frame = rooftop.AemoRooftopProvider.load(
+        [archive(tmp_path / "u.zip", rows)],
+        "rooftop",
+        ["INTERVAL_DATETIME", "REGIONID", "POWER", "LASTCHANGED", "TYPE", "QI"],
+    )
+    ds = rooftop.rooftop_dataset(START, END, frame)
+    logger.remove(sink)
+    assert ds.sizes["region"] == 5
+    assert any("unknown region or type" in str(m) for m in messages)
+
+
+def test_rerun_returns_false_and_pre_2019_months_are_skipped(tmp_path, local_config, monkeypatch):
+    provider = rooftop.AemoRooftopProvider()
+    assert provider.fetch(pd.Timestamp("2018-12-01"), temp_dir=tmp_path) == []
+    full = archive(tmp_path / "f.zip", all_rows())
+    monkeypatch.setattr(provider, "fetch", lambda it, temp_dir=None, **kw: [full])
+    assert provider.run_partition(START) is True
+    assert provider.run_partition(START) is False
+
+
+def test_months_written_out_of_order_are_sorted_within_the_group(tmp_path, local_config):
+    provider = rooftop.AemoRooftopProvider()
+    repo = provider.get_icechunk_repo()
+    february = provider.process([archive(tmp_path / "feb.zip", all_rows(2.0))], START)
+    march_start, march_end = pd.Timestamp("2024-03-01"), pd.Timestamp("2024-04-01")
+    stamps = pd.date_range(march_start + pd.Timedelta(30, "min"), march_end, freq="30min")
+    march_rows = [
+        (t, r, 5.0, "2024/04/01 00:00:00", kind, 1)
+        for t in stamps
+        for r in rooftop.REGIONS
+        for kind in ("MEASUREMENT", "SATELLITE")
+    ]
+    path = tmp_path / "mar.zip"
+    march = rooftop.rooftop_dataset(
+        march_start,
+        march_end,
+        rooftop.AemoRooftopProvider.load(
+            [archive(path, march_rows)],
+            "rooftop",
+            ["INTERVAL_DATETIME", "REGIONID", "POWER", "LASTCHANGED", "TYPE", "QI"],
+        ),
+    )
+    assert provider.write_to_icechunk(repo, march)
+    assert provider.write_to_icechunk(repo, february)
+    assert provider.axis_sorted() is False
+    assert provider.sort_axis() is True
+    assert provider.axis_sorted() is True
+    stored = xr.open_zarr(
+        repo.readonly_session("main").store, group="rooftop_pv", consolidated=False
+    )
+    assert stored.indexes["time"].is_monotonic_increasing
+    first, last = stored.isel(time=0), stored.isel(time=-1)
+    assert float(first["power_mw"].sel(region="NSW1", source="measurement")) == 2.0
+    assert float(last["power_mw"].sel(region="NSW1", source="measurement")) == 5.0
+    assert provider.sort_axis() is False

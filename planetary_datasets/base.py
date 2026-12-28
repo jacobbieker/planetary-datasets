@@ -157,7 +157,9 @@ class BaseProvider(ABC):
         filling in. The data is correct either way; until :meth:`sort_axis` runs, a
         ``.sel`` over a *slice* of the store is unreliable.
         """
-        return axis_is_sorted(self.get_icechunk_repo(), append_dim=self.append_dim)
+        return axis_is_sorted(
+            self.get_icechunk_repo(), append_dim=self.append_dim, group=self.group
+        )
 
     def sort_axis(self) -> bool:
         """Put the store's append axis back in order. Returns True if it changed.
@@ -171,7 +173,9 @@ class BaseProvider(ABC):
         separate ``<name>-reorder`` asset, which shares the ingest's concurrency pool so
         the two cannot overlap, and which a human materialises when a backfill is done.
         """
-        return _sort_append_axis(self.get_icechunk_repo(), append_dim=self.append_dim)
+        return _sort_append_axis(
+            self.get_icechunk_repo(), append_dim=self.append_dim, group=self.group
+        )
 
     #: Mantissa bits to keep in floating point fields, or None to store them exactly. See
     #: :func:`~planetary_datasets.common.store.bitround`. Declared per provider because
