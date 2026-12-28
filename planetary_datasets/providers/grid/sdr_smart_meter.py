@@ -46,6 +46,7 @@ import pathlib
 import re
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 import zipfile
@@ -96,7 +97,11 @@ TIME_COLUMN = "data_collection_log_timestamp"
 POLL_SECONDS = 10.0
 JOB_TIMEOUT_SECONDS = 3600.0
 JOB_PREFIX = "pd-sdr"
+DOWNLOAD_URL = re.compile(r"https?://[^\s'\"/]*amazonaws\.com/[^\s'\"]*")
 LINK_QUERY = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*")
+SIGNED_QUERY = re.compile(
+    r"\?(?=(?:[^\s'\"]*(?:x-amz-|x-goog-signature|&sig=))|sig=)[^\s'\"]*", re.IGNORECASE
+)
 
 
 def store_prefix(dno: str) -> str:
@@ -127,12 +132,26 @@ def scrub(text: str, *secrets: str) -> str:
     for secret in (key, *secrets):
         if secret:
             text = text.replace(secret, "<redacted>")
-    return LINK_QUERY.sub(r"\1<redacted>", text)
+    text = DOWNLOAD_URL.sub("<redacted>", text)
+    return SIGNED_QUERY.sub("?<redacted>", LINK_QUERY.sub(r"\1<redacted>", text))
 
 
 def scrub_record(record) -> None:
-    """Loguru patcher: remove the key and presigned-link queries from every log message."""
+    """Loguru patcher: remove the key and download links from every log record.
+
+    The message is scrubbed. An attached exception is rendered to text with its type and
+    frames, scrubbed, and appended to the message; the exception object itself is dropped
+    so a sink's ``diagnose`` option cannot print the frames' local variables.
+    """
     record["message"] = scrub(record["message"])
+    error = record["exception"]
+    if error is not None:
+        rendered = "".join(traceback.format_exception(error.type, error.value, error.traceback))
+        record["message"] += "\n" + scrub(rendered).rstrip()
+        record["exception"] = None
+
+
+logger.configure(patcher=scrub_record)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -491,7 +510,6 @@ class SdrSmartMeterProvider(BaseProvider):
         self.client = client or SenseClient()
         self.table = ""
         self.partial = False
-        logger.configure(patcher=scrub_record)
 
     def group_for(self, it) -> str:
         """Zarr group of the month containing ``it``."""
@@ -529,7 +547,7 @@ class SdrSmartMeterProvider(BaseProvider):
                     raise RuntimeError(f"SENSE table {table} vanished during retry") from exc
         raise AssertionError("unreachable")
 
-    def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
+    def fetch(self, it, temp_dir: pathlib.Path, **kwargs) -> list[str]:
         """Download the month's table (the full one, else the partial); [] if neither exists."""
         month = pd.Timestamp(it).to_period("M").to_timestamp()
         for partial in (False, True):
@@ -602,8 +620,9 @@ class SdrSmartMeterProvider(BaseProvider):
         """
         repo = self.get_icechunk_repo()
         group = self.group_for(it)
-        session = repo.writable_session("main")
-        stored = xr.open_zarr(session.store, group=group, consolidated=False).attrs
+        stored = xr.open_zarr(
+            repo.readonly_session("main").store, group=group, consolidated=False
+        ).attrs
         if "repeats_rows" in stored or stored.get("source_partial"):
             return False
         with self.local_tempdir() as temp_dir:
@@ -612,6 +631,14 @@ class SdrSmartMeterProvider(BaseProvider):
                 return False
             processed = self.process(files, it, temp_dir)
         if processed.attrs["source_table"] != stored.get("source_table"):
+            return False
+        session = repo.writable_session("main")
+        current = xr.open_zarr(session.store, group=group, consolidated=False).attrs
+        if (
+            "repeats_rows" in current
+            or current.get("source_partial")
+            or current.get("source_table") != stored.get("source_table")
+        ):
             return False
         if processed.attrs["repeats_rows"]:
             repeats = stray_dataset(self.repeats, self.units)

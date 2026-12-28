@@ -62,3 +62,31 @@ def test_a_recent_hour_the_archive_lacks_is_retried_not_ledgered(monkeypatch, tm
     late = pd.Timestamp.now("UTC").tz_localize(None).floor("h") - pd.Timedelta(hours=3)
     assert stager.stage(late, tmp_path) is False
     assert stager.unavailable(tmp_path) == set()
+
+
+def test_each_written_hour_hands_its_freed_heap_back(monkeypatch, tmp_path):
+    """The staged loop runs partitions itself, so it must release as run_range does."""
+    hours = [pd.Timestamp("2025-05-13T07:00") + pd.Timedelta(h, "h") for h in range(3)]
+    events = []
+
+    class Writer(Provider):
+        archive_root = tmp_path
+
+        def missing_timesteps(self, times):
+            return list(times)
+
+        def run_partition(self, it, check_present=True):
+            events.append(("write", it))
+            if it == hours[1]:
+                raise RuntimeError("a bad hour")
+            return True
+
+        def discard_staged(self, it, settled):
+            pass
+
+    monkeypatch.setattr(catchup, "release_freed_memory", lambda **_: events.append("release"))
+    stager = catchup.OperaCatchUp(Writer(), days=0, freq="1h", workers=2)
+    monkeypatch.setattr(catchup.OperaCatchUp, "stage", lambda self, it, root: True)
+    assert stager.run(pd.DatetimeIndex(hours)) == 2
+    # A release after every hour, the failed one included.
+    assert events == [e for h in hours for e in (("write", h), "release")]

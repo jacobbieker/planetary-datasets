@@ -9,10 +9,15 @@ import dagster as dg
 import pandas as pd
 from dagster import AssetExecutionContext
 
+from planetary_datasets.common.store import latest_time
 from planetary_datasets.providers.ifs import (
     IFSAnalysisProvider,
     IFSRegriddedAnalysisProvider,
 )
+
+#: Most days a scheduled partition may run ahead of the store's last step. Appending further
+#: ahead would leave a hole that an append-only store cannot fill.
+MAX_DAYS_AHEAD = 3
 
 # ds113.1 on GDEX starts in 2016. The archive is published a day or more behind real
 # time, so end_offset=-1 holds back the most recent day as well as the current one.
@@ -24,6 +29,13 @@ def _materialize(context: AssetExecutionContext, provider) -> dg.MaterializeResu
     if it.tzinfo is not None:
         # The store's time coordinate is naive UTC, so partition keys must be too.
         it = it.tz_convert("UTC").tz_localize(None)
+
+    tip = latest_time(provider.get_icechunk_repo())
+    if tip is not None and it - tip > pd.Timedelta(days=MAX_DAYS_AHEAD):
+        raise RuntimeError(
+            f"{provider.name}: {it} is {(it - tip).days} days past the last stored step "
+            f"({tip}) of {provider.store_path}; backfill the gap in order first"
+        )
 
     partition = pd.DatetimeIndex([it])
     already_stored = not provider.missing_timesteps(partition)
@@ -76,10 +88,7 @@ def ifs_hres_analysis_regrid_1deg_asset(
     context: AssetExecutionContext,
 ) -> dg.MaterializeResult:
     """Append one day of IFS HRES analysis regridded to 1 degree."""
-    provider = IFSRegriddedAnalysisProvider(
-        grid=(1.0, 1.0),
-        store_prefix="ifs_ana/hres_analysis_1deg.icechunk",
-    )
+    provider = IFSRegriddedAnalysisProvider(grid=(1.0, 1.0))
     return _materialize(context, provider)
 
 
@@ -97,8 +106,5 @@ def ifs_hres_analysis_regrid_025deg_asset(
     context: AssetExecutionContext,
 ) -> dg.MaterializeResult:
     """Append one day of IFS HRES analysis regridded to 0.25 degrees."""
-    provider = IFSRegriddedAnalysisProvider(
-        grid=(0.25, 0.25),
-        store_prefix="ifs_ana/hres_analysis_025deg.icechunk",
-    )
+    provider = IFSRegriddedAnalysisProvider(grid=(0.25, 0.25))
     return _materialize(context, provider)
