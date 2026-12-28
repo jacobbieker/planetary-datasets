@@ -1138,8 +1138,10 @@ class NDBCProvider(BaseProvider):
     def __init_subclass__(cls, **kwargs):
         """Name a subclass and its store after its :attr:`kind`."""
         super().__init_subclass__(**kwargs)
-        cls.name = f"ndbc_{cls.kind}"
-        cls.store_prefix = store_prefix(cls.kind)
+        if "name" not in cls.__dict__:
+            cls.name = f"ndbc_{cls.kind}"
+        if "store_prefix" not in cls.__dict__:
+            cls.store_prefix = store_prefix(cls.kind)
 
     def missing_timesteps(self, desired) -> List[pd.Timestamp]:
         """Months not in the store's ledger."""
@@ -1330,6 +1332,22 @@ class NDBCSpectralProvider(NDBCProvider):
     kind = "spectral"
 
 
+#: First month of the spectral continuation: the old store's ledger marks 2021-01 onward
+#: written, but it holds no row after 2020-12-31 23:40.
+SPECTRAL_CONTINUATION_START = "2021-01-01"
+
+
+class NDBCSpectral2021Provider(NDBCSpectralProvider):
+    """The spectral months from 2021-01, in ``bkr/obs/ndbc_spectral_2021.icechunk``.
+
+    Same schema and reader (``open_ndbc("spectral", ..., repo=...)``) as the 1996-2020 store,
+    which is left as it is.
+    """
+
+    name = "ndbc_spectral_2021"
+    store_prefix = "bkr/obs/ndbc_spectral_2021.icechunk"
+
+
 PROVIDERS = {
     cls.kind: cls
     for cls in (
@@ -1418,7 +1436,9 @@ __all__ = [
     "NDBCDartProvider",
     "NDBCOceanProvider",
     "NDBCProvider",
+    "NDBCSpectral2021Provider",
     "NDBCSpectralProvider",
+    "SPECTRAL_CONTINUATION_START",
     "NDBCSradProvider",
     "NDBCStdmetProvider",
     "NDBCSuplProvider",
