@@ -146,3 +146,103 @@ def test_store_with_arrays_but_no_time_still_refuses(repo):
         append_point_observations(repo, _rows(["a"], [10]))
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert "time" not in root and root["other"].shape == (3,)
+
+
+def test_late_rows_raise_when_asked_and_are_counted_otherwise(local_config):
+    import numpy as np
+    import xarray as xr
+
+    from planetary_datasets.common.period_index import append_period
+
+    def rows(*names_and_days):
+        names, days = zip(*names_and_days, strict=True)
+        times = np.array([f"2026-12-{d:02d}T00:00:00" for d in days], "datetime64[ns]")
+        return xr.Dataset({"scene_id": ("time", np.array(names))}, coords={"time": times})
+
+    repo = local_config.icechunk_repo("test/late.icechunk")
+    end, first = pd.Timestamp("2027-01-01"), pd.Timestamp("2026-12-01")
+    now = pd.Timestamp("2026-12-15")
+    args = ("2026-12", end, "scene_id", "m")
+    assert append_period(repo, rows(("b", 10)), *args, period_start=first, now=now) == 1
+    older = rows(("a", 2), ("b", 10))
+    with pytest.raises(ValueError, match="older than the store's newest row"):
+        append_period(repo, older, *args, period_start=first, now=now, late="raise")
+    assert append_period(repo, older, *args, period_start=first, now=now) == 0
+
+
+def test_append_late_axis_is_arrival_and_notes_follow_the_data(repo, monkeypatch):
+    late = get_config().icechunk_repo("bkr/obs/test_period_late.icechunk")
+    start, end = pd.Timestamp("2026-12-01"), pd.Timestamp("2027-01-01")
+    now = pd.Timestamp("2027-01-10")
+    with pytest.raises(ValueError, match="never indexed"):
+        pi.append_late(repo, late, _rows(["z"], [5]), "2026-12", start, end, "scene", "m", now=now)
+    pi.append_period(repo, _rows(["a", "b"], [10, 20]), "2026-12", end, "scene", "m", now=now)
+    pi.append_period(
+        repo, _rows(["c"], [40000000]), "2027-01", pd.Timestamp("2027-02-01"), "scene", "m", now=now
+    )
+    seen = _rows(["a", "b", "z", "y"], [10, 20, 5, 3]).sortby("time")
+    args = ("2026-12", start, end, "scene")
+    assert pi.append_late(repo, late, seen, *args, "m", now=now) == 2
+    assert pi.append_late(repo, late, seen, *args, "m", now=now) == 0
+    later = now + pd.Timedelta(hours=1)
+    more = _rows(["a", "x"], [10, 7])
+    assert pi.append_late(repo, late, more, *args, "m", now=later) == 1
+    with pytest.raises(ValueError, match="clock went back"):
+        pi.append_late(repo, late, _rows(["w"], [8]), *args, "m", now=now)
+    entry = pi.read_ledger(repo)["2026-12"]
+    assert entry["rows"] == 2 and entry["revisions_total"] == 3
+    assert entry["revisions"] == [
+        {"at": str(np.datetime64(now, "s")), "added": 2},
+        {"at": str(np.datetime64(later, "s")), "added": 1},
+    ]
+    import zarr
+
+    group = zarr.open_group(late.readonly_session("main").store, mode="r")
+    assert (np.diff(group["time"][:]) >= 0).all()
+    assert group["period"][:].tolist() == ["2026-12"] * 3
+    assert pi.late_rows(late, "2026-12", "scene")[0] == ["y", "z", "x"]
+    assert pi.late_rows(late, "2027-01", "scene")[0] == []
+    monkeypatch.setattr(pi, "REVISIONS_KEPT", 1)
+    pi._sync_revisions(repo, late, "2026-12", "scene")  # already in step: nothing to do
+    assert "revisions_dropped" not in pi.read_ledger(repo)["2026-12"]
+    pi.append_late(repo, late, _rows(["v"], [6]), *args, "m", now=later + pd.Timedelta(hours=1))
+    entry = pi.read_ledger(repo)["2026-12"]
+    assert entry["revisions_dropped"] == 2 and entry["revisions_oldest_dropped"] == str(
+        np.datetime64(now, "s")
+    )
+    assert len(entry["revisions"]) == 1
+
+
+def test_a_crash_before_the_revision_note_is_caught_up(repo, monkeypatch):
+    late = get_config().icechunk_repo("bkr/obs/test_period_late2.icechunk")
+    start, end = pd.Timestamp("2026-12-01"), pd.Timestamp("2027-01-01")
+    now = pd.Timestamp("2027-01-10")
+    pi.append_period(repo, _rows(["a"], [10]), "2026-12", end, "scene", "m", now=now)
+    monkeypatch.setattr(pi, "_sync_revisions", lambda *a: (_ for _ in ()).throw(OSError("down")))
+    with pytest.raises(OSError):
+        pi.append_late(repo, late, _rows(["z"], [5]), "2026-12", start, end, "scene", "m", now=now)
+    assert "revisions_total" not in pi.read_ledger(repo)["2026-12"]
+    monkeypatch.undo()
+    assert (
+        pi.append_late(repo, late, _rows(["z"], [5]), "2026-12", start, end, "scene", "m", now=now)
+        == 0
+    )
+    assert pi.read_ledger(repo)["2026-12"]["revisions_total"] == 1
+
+
+def test_ledger_fields_survive_an_append_and_updates_refuse_unknown_periods(repo):
+    end = pd.Timestamp("2027-01-01")
+    early = pd.Timestamp("2026-12-10")
+    pi.append_period(repo, _rows(["a"], [10]), "2026-12", end, "scene", "m", now=early)
+    pi.update_ledger(repo, "2026-12", {"verified_at": "x"}, "v")
+    pi.append_period(repo, _rows(["a", "b"], [10, 20]), "2026-12", end, "scene", "m", now=early)
+    assert pi.read_ledger(repo)["2026-12"]["verified_at"] == "x"
+    with pytest.raises(ValueError, match="never indexed"):
+        pi.update_ledger(repo, "2020-01", {"a": 1}, "v")
+
+
+def test_update_ledger_refuses_a_store_that_does_not_exist(tmp_path, monkeypatch):
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "empty"))
+    empty = get_config().icechunk_repo("bkr/obs/test_none.icechunk")
+    with pytest.raises(ValueError, match="never indexed"):
+        pi.update_ledger(empty, "2026-12", {"a": 1}, "v")
