@@ -578,9 +578,11 @@ class FakeHttp:
     """A stand-in for ``HTTPStore`` that serves one body for any key."""
 
     def __init__(self, body: bytes, size: int | None = None):
+        """Serve ``body``, reporting ``size`` (its length by default) in the metadata."""
         self.body, self.size = body, len(body) if size is None else size
 
     def get(self, key: str):
+        """A reply with ``meta["size"]`` and ``bytes()``."""
         body, size = self.body, self.size
 
         class Reply:
