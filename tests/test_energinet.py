@@ -214,6 +214,6 @@ def test_refresh_recent_rechecks_only_the_last_months(monkeypatch):
     monkeypatch.setattr(
         p, "run_partition", lambda month, refresh=False, **k: seen.append((month, refresh)) or True
     )
-    assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == m.REVISION_MONTHS
+    assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == p.revision_months
     assert [x[0] for x in seen] == [pd.Timestamp(f"2026-{k}-01") for k in (9, 10, 11)]
     assert all(x[1] for x in seen)

@@ -124,5 +124,30 @@ def test_refresh_recent_last_months(monkeypatch):
     monkeypatch.setattr(
         p, "run_partition", lambda month, refresh=False, **k: seen.append(month) or True
     )
-    assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == m.REVISION_MONTHS
+    assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == p.revision_months
     assert seen == [pd.Timestamp(f"2026-{k}-01") for k in (9, 10, 11)]
+
+
+def test_timestamps_with_offsets_become_naive_utc():
+    assert m._utc("2026-01-01T01:00:00+01:00") == pd.Timestamp("2026-01-01 00:00")
+    assert m._utc("2026-01-01T00:00:00Z") == pd.Timestamp("2026-01-01 00:00")
+    assert m._utc("2026-01-01T00:00:00") == pd.Timestamp("2026-01-01 00:00")
+    series = m._utc(pd.Series(["2026-07-01T02:00:00+02:00", "2026-07-01T03:00:00+03:00"]))
+    assert list(series) == [pd.Timestamp("2026-07-01 00:00")] * 2
+    assert list(m._utc(pd.Series(["2026-07-01T00:00:00"]))) == [pd.Timestamp("2026-07-01 00:00")]
+    rows = _flow_rows()[:2]
+    rows[0]["start_time_utc"] = "2026-01-01T01:00:00+01:00"
+    rows[1]["start_time_utc"] = "2026-01-01T01:15:00+01:00"
+    ds = m.to_dataset(rows, "physical_flows", *JAN)
+    assert int(ds["power"].notnull().sum()) == 2
+    assert float(ds["power"].sel(link="SE3>SE4", time="2026-01-01 00:00")) == 100.5
+
+
+def test_svk_assets_are_discovered_like_the_others():
+    import importlib
+
+    from dags import loader
+
+    module = importlib.import_module("dags.assets.svk")
+    keys = {k.to_user_string() for a in loader._load_one_module(module, "svk") for k in a.keys}
+    assert keys == {"svk/svk_physical_flows", "svk/svk_afrr_capacity", "svk/svk_mfrr_capacity"}

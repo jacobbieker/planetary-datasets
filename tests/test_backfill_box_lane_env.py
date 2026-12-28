@@ -12,12 +12,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 WITH_ENV, WITHOUT_ENV = "ncep_upper_air", "uk_radar"
 
 
-def run(home: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
-    """Run ``_backfill_box.sh`` with ``HOME`` at ``home``."""
-    base = {k: v for k, v in os.environ.items() if k not in ("BOX_ROLE", "MALLOC_ARENA_MAX")}
+def run(home: pathlib.Path, *args: str, **env: str) -> subprocess.CompletedProcess:
+    """Run ``_backfill_box.sh`` with ``HOME`` at ``home`` and ``env`` set."""
+    base = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("BOX_ROLE", "MALLOC_ARENA_MAX", "LANE_ARENAS")
+    }
     return subprocess.run(
         ["bash", str(ROOT / "_backfill_box.sh"), *args],
-        env={**base, "HOME": str(home)},
+        env={**base, "HOME": str(home), **env},
         capture_output=True,
         text=True,
         timeout=60,
@@ -57,11 +61,19 @@ def seen_env(home: pathlib.Path, lane: str) -> str:
 
 
 def test_lane_env_reaches_only_its_own_lane(box):
-    """ncep_upper_air's python gets MALLOC_ARENA_MAX=2; another lane's does not."""
+    """ncep_upper_air's python gets its own MALLOC_ARENA_MAX=2; another lane the default 4."""
     proc = run(box, "start")
     assert proc.returncode == 0, proc.stderr
     assert seen_env(box, WITH_ENV) == "2"
+    assert seen_env(box, WITHOUT_ENV) == "4"
+
+
+def test_lane_arenas_can_be_set_or_left_to_glibc(box):
+    """LANE_ARENAS changes the default; set empty, glibc's own default is left alone."""
+    proc = run(box, "start", LANE_ARENAS="")
+    assert proc.returncode == 0, proc.stderr
     assert seen_env(box, WITHOUT_ENV) == "unset"
+    assert seen_env(box, WITH_ENV) == "2"
 
 
 def test_lane_env_stays_out_of_the_lane_loop():
