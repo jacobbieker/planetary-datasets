@@ -32,8 +32,9 @@ from zarr.core.sync import sync
 from planetary_datasets.common.densify import _marks_absence
 from planetary_datasets.common.store import _axis_arrays
 
-#: Chunk probes in flight at once, and chunk keys asked per request batch (a row stops at its
-#: first chunk). Unbounded, a 14,000-row axis stalls the store.
+#: ``store.exists`` calls in flight at once, and chunk keys asked per row before it checks
+#: whether any was found (a row stops at its first chunk). Unbounded, a 14,000-row axis stalls
+#: the store.
 PROBE_CONCURRENCY = 32
 PROBE_BATCH = 16
 
@@ -152,12 +153,18 @@ def check_monotone(history: _History, path: str, axis: int, probes: int = 64) ->
 def present_rows(store, path: str, shape: tuple[int, ...], chunks: tuple[int, ...], axis: int):
     """Rows along ``axis`` holding at least one chunk; a row with none reads as fill.
 
-    Every chunk along the other dimensions is probed, in one batch per row.
+    Every chunk along the other dimensions is probed, ``PROBE_BATCH`` keys at a time per row,
+    stopping at the row's first chunk. At most ``PROBE_CONCURRENCY`` ``exists`` calls are in
+    flight at any moment.
     """
     other = [range(-(-n // c)) for i, (n, c) in enumerate(zip(shape, chunks)) if i != axis]
     keys = list(itertools.product(*other))
 
     gate = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+    async def exists(name: str) -> bool:
+        async with gate:
+            return await store.exists(name)
 
     async def probe() -> list[int]:
         async def row_held(row: int) -> bool:
@@ -167,9 +174,8 @@ def present_rows(store, path: str, shape: tuple[int, ...], chunks: tuple[int, ..
                     index = list(key)
                     index.insert(axis, row)
                     names.append(f"{path}/c/" + "/".join(map(str, index)))
-                async with gate:
-                    if any(await asyncio.gather(*(store.exists(name) for name in names))):
-                        return True
+                if any(await asyncio.gather(*(exists(name) for name in names))):
+                    return True
             return False
 
         flags = await asyncio.gather(*(row_held(row) for row in range(shape[axis])))

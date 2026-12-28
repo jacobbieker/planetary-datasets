@@ -455,3 +455,61 @@ def test_present_rows_is_bounded_and_correct(tmp_path):
     for row in held:
         array[row, 36:] = 1.0  # only the last chunk of the row
     assert present_rows(session.store, "a", array.shape, array.chunks, 0) == held
+
+
+class _CountingStore:
+    """A store whose ``exists`` counts calls and the most that were in flight together."""
+
+    def __init__(self, present=lambda name: True):
+        self.calls = 0
+        self.now = 0
+        self.peak = 0
+        self.present = present
+
+    async def exists(self, name):
+        import asyncio
+
+        self.calls += 1
+        self.now += 1
+        self.peak = max(self.peak, self.now)
+        await asyncio.sleep(0.001)
+        self.now -= 1
+        return self.present(name)
+
+
+def test_probes_in_flight_are_bounded():
+    """No more than PROBE_CONCURRENCY exists calls run at once, however many rows."""
+    from planetary_datasets.common import pad_incomplete as module
+
+    store = _CountingStore(present=lambda name: False)
+    rows = module.present_rows(store, "a", (2000, 64), (1, 4), 0)
+    assert rows == [] and store.calls == 2000 * 16
+    assert 0 < store.peak <= module.PROBE_CONCURRENCY
+
+
+def test_a_row_stops_at_its_first_chunk():
+    """Rows that hold a chunk cost one batch, not one probe per chunk key."""
+    from planetary_datasets.common import pad_incomplete as module
+
+    store = _CountingStore()
+    rows = module.present_rows(store, "a", (50, 400), (1, 4), 0)
+    assert rows == list(range(50))
+    assert store.calls == 50 * module.PROBE_BATCH < 50 * 100
+
+
+def test_misplaced_chunks_fail_the_check_before_the_commit(tmp_path, monkeypatch):
+    """If the chunks do not sit where the plan says, nothing is committed."""
+    from planetary_datasets.common import pad_incomplete as module
+
+    repo = build(tmp_path / "s")
+    tip = repo.lookup_branch("main")
+    real = module.present_rows
+
+    def shifted(store, path, shape, chunks, axis):
+        rows = real(store, path, shape, chunks, axis)
+        return [r + 1 for r in rows if r + 1 < shape[axis]] if shape[axis] == 8 else rows
+
+    monkeypatch.setattr(module, "present_rows", shifted)
+    with pytest.raises(PadError, match="chunks sit at"):
+        pad_incomplete_axis(repo)
+    assert repo.lookup_branch("main") == tip
