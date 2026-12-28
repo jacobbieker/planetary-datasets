@@ -1,1 +1,1 @@
-"""Demographic and socio-economic covariates for demand modelling."""
+"""Demographic and building-stock covariates."""
