@@ -34,6 +34,15 @@ You will need to set the EUMETSAT API key and secret, and Hugging Face token for
 
 ### Using the datasets
 
+## Non-commercial opt-in stores
+
+Some stores carry a non-commercial licence and are never part of a default reader or bundle:
+
+- `bkr/obs/grid/redata_nc.icechunk` (Red Electrica de Espana REData, daily balance and demand,
+  `planetary_datasets.providers.redata`). Use only for information and research, not for
+  commercial purposes; credit REE as the source, keep the meaning of the data, and state the date
+  of the latest update (legal notice section 5.1).
+
 ## Citing
 
 If you find this library useful, it would be great if you could cite the repo! There is the cite button on the side. Or you can use the below.
