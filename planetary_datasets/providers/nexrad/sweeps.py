@@ -10,25 +10,32 @@ Layout::
 
     /volumes                      every ledger row of the site that was considered
         time, key, size, last_modified, status, problem, sweeps   (dimension volume)
-    /VCP-<vcp>/sweep_<NN>[_v<k>]  one group per elevation cut and layout
+    /sweep_<AA.AA>_<wf>[_v<k>]    one group per commanded cut (angle, waveform) and layout
         DBZH, VRADH, WRADH, ZDR, PHIDP, RHOHV, CCORH  (time, azimuth, range[_k])
                                   virtual, one chunk per sweep, codec nexrad-msg31-sweep
         time                      sweep start, milliseconds since 1970-01-01
         volume_time               the volume's time, seconds (the ledger's time)
         ray_azimuth, ray_elevation  (time, azimuth) degrees, rays sorted by azimuth
         ray_time                  (time, azimuth) milliseconds after ``time``
-        fixed_angle               (time) median ray elevation, degrees, as measured
+        fixed_angle               (time) the commanded elevation (Message 5), degrees
+        vcp, elevation_number     (time) the volume's VCP and the cut's number in it
         nyquist_velocity, unambiguous_range  (time)
         range[_k]                 gate centres, metres
 
-``NN`` is the cut's elevation number in its volume. A group holds one layout only: its
-attribute ``layout`` records the VCP, elevation number, ray count, azimuth resolution and,
-per moment, the gate count, first gate, gate spacing, word size, scale and offset. The
-measured elevation jitters by a tenth of a degree from volume to volume, so it is a value
-along ``time`` (``fixed_angle``), not part of the layout. A cut whose layout differs from
-every existing group of its name gets a new ``_v<k>`` group, so no axis mixes layouts or
-codings. Moment arrays carry ``scale_factor``/``add_offset`` and fill value 0, so xarray
-decodes them to physical values (reserved codes are masked by the codec).
+A sweep is filed by its commanded cut from the volume's Message 5: the elevation angle
+(``AA.AA`` degrees, to 0.01) and the waveform (``cs`` contiguous surveillance, ``cdw``/``cdx``
+contiguous Doppler with/without ambiguity resolution, ``batch``, ``spp`` staggered pulse
+pair; ``unknown`` with the measured angle to 0.1 when a volume has no Message 5). Elevation
+numbers are not used: with SAILS, MRLE and AVSET the same number holds different cuts from
+one volume to the next, and one cut (the 0.5 degree pair under SAILS) repeats within a
+volume, giving several rows per volume. The VCP is a value along ``time``. A group holds one
+layout only: its attribute ``layout`` records the cut, ray count, azimuth resolution and,
+per moment, the gate count, first gate, gate spacing, word size, scale and offset. A sweep
+whose layout differs (a sweep cut short, a changed range or coding) goes to a ``_v<k>``
+group, so no axis mixes layouts or codings. A volume one of whose sweeps would start before
+its group's newest sweep (a radar clock step) is recorded with that problem and skipped.
+Moment arrays carry ``scale_factor``/``add_offset`` and fill value 0, so xarray decodes them
+to physical values (reserved codes are masked by the codec).
 
 New volumes come in by :func:`forward`, which lists a radar's day prefixes directly; the
 ledger feeds the backfill (:func:`ingest`).
@@ -99,11 +106,26 @@ def skip_reason(suffix: str) -> str | None:
     return None
 
 
+def cut_of(sweep: l2.SweepIndex) -> tuple[float, str]:
+    """The commanded angle and waveform name of a sweep (measured angle if unknown)."""
+    if sweep.cut is None:
+        return round(float(np.median(sweep.elevation)), 1), "unknown"
+    waveform = l2.WAVEFORMS.get(sweep.cut.waveform, f"wf{sweep.cut.waveform}")
+    return round(sweep.cut.angle, 2), waveform
+
+
+def group_base(sweep: l2.SweepIndex) -> str:
+    """The group name of a sweep's cut, before any layout variant suffix."""
+    angle, waveform = cut_of(sweep)
+    return f"sweep_{angle:05.2f}_{waveform}"
+
+
 def layout_of(index: l2.VolumeIndex, sweep: l2.SweepIndex) -> dict:
     """The layout signature of one cut (see the module docstring)."""
+    angle, waveform = cut_of(sweep)
     return {
-        "vcp": int(index.vcp) if index.vcp is not None else -1,
-        "elevation_number": int(sweep.elevation_number),
+        "angle": angle,
+        "waveform": waveform,
         "rays": int(sweep.rays),
         "azimuth_resolution": int(sweep.azimuth_resolution),
         "moments": {
@@ -219,6 +241,8 @@ def _create_group(root, name: str, layout: dict, index: l2.VolumeIndex, site: st
         "ray_elevation": ("float32", ("time", "azimuth"), "degrees"),
         "ray_time": ("int32", ("time", "azimuth"), "milliseconds"),
         "fixed_angle": ("float32", ("time",), "degrees"),
+        "vcp": ("int16", ("time",), "1"),
+        "elevation_number": ("int16", ("time",), "1"),
         "nyquist_velocity": ("float32", ("time",), "m s-1"),
         "unambiguous_range": ("float32", ("time",), "m"),
     }
@@ -259,6 +283,8 @@ class _Pending:
     nyquist: list
     unambiguous: list
     fixed_angle: list
+    vcp: list
+    number: list
     refs: list  # (key, offset, length, last_modified)
 
 
@@ -309,6 +335,15 @@ def last_volume(repo) -> tuple[int, str] | None:
     return int(group["time"][count - 1]), str(group["key"][count - 1])
 
 
+def _newest_time(root, name: str) -> int:
+    """The start of the newest sweep in group ``name``, or :data:`TIME_FILL`."""
+    if name not in root:
+        return TIME_FILL
+    times = root[name]["time"]
+    count = int(times.shape[0])
+    return int(times[count - 1]) if count else TIME_FILL
+
+
 def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict:
     """Append one batch of indexed volumes (time ascending) in one commit.
 
@@ -330,6 +365,7 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
     last = last_volume(repo)
     pending: dict[str, _Pending] = {}
     sweep_counts = []
+    newest: dict[str, int] = {}
     for item in batch:
         vt = seconds(item.row.time)
         if last is not None and (vt, item.row.key) <= last:
@@ -337,15 +373,29 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
         last = (vt, item.row.key)
         count = 0
         if item.problem is None and item.index is not None:
+            planned = []
             for sweep in item.index.sweeps:
                 layout = layout_of(item.index, sweep)
-                base = f"VCP-{layout['vcp']}/sweep_{sweep.elevation_number:02d}"
-                name = _group_name(root, base, layout)
+                planned.append((sweep, layout, _group_name(root, group_base(sweep), layout)))
+            seen: dict[str, int] = {}
+            for sweep, _, name in planned:
+                start = int(sweep.time_ms.min())
+                if name not in newest:
+                    newest[name] = _newest_time(root, name)
+                floor = max(newest[name], seen.get(name, TIME_FILL))
+                if start < floor:
+                    item.problem = f"{name}: sweep at {start} ms starts before {floor} ms"
+                    break
+                seen[name] = start
+            if item.problem is not None:
+                planned = []
+            newest.update(seen)
+            for sweep, layout, name in planned:
                 if name not in root:
                     _create_group(root, name, layout, item.index, site)
                 order = np.argsort(sweep.azimuth, kind="stable")
                 start = int(sweep.time_ms.min())
-                entry = pending.setdefault(name, _Pending([], [], [], [], [], [], [], [], []))
+                entry = pending.setdefault(name, _Pending(*([] for _ in range(11))))
                 entry.times.append(start)
                 entry.volume_times.append(vt)
                 entry.azimuth.append(sweep.azimuth[order])
@@ -353,7 +403,11 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
                 entry.ray_time.append((sweep.time_ms[order] - start).astype("int32"))
                 entry.nyquist.append(sweep.nyquist_ms)
                 entry.unambiguous.append(sweep.unambiguous_range_m)
-                entry.fixed_angle.append(float(np.median(sweep.elevation)))
+                entry.fixed_angle.append(
+                    sweep.cut.angle if sweep.cut else float(np.median(sweep.elevation))
+                )
+                entry.vcp.append(item.index.vcp if item.index.vcp is not None else -1)
+                entry.number.append(sweep.elevation_number)
                 entry.refs.append(
                     (item.row.key, sweep.offset, sweep.length, item.row.last_modified)
                 )
@@ -375,6 +429,8 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
         group["nyquist_velocity"].append(np.array(entry.nyquist, dtype="float32"))
         group["unambiguous_range"].append(np.array(entry.unambiguous, dtype="float32"))
         group["fixed_angle"].append(np.array(entry.fixed_angle, dtype="float32"))
+        group["vcp"].append(np.array(entry.vcp, dtype="int16"))
+        group["elevation_number"].append(np.array(entry.number, dtype="int16"))
         moments = list(group.attrs["layout"]["moments"])
         for moment in moments:
             array = group[moment]

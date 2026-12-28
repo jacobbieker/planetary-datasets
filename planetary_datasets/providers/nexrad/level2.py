@@ -336,6 +336,36 @@ def register_codec():
 # The index of a volume: where each sweep's records are and what it holds.
 
 
+#: Message 5 waveform types (ICD 2620002, Table XI).
+WAVEFORMS = {1: "cs", 2: "cdw", 3: "cdx", 4: "batch", 5: "spp"}
+MSG5_HEADER = 22
+MSG5_CUT = 46
+
+
+@dataclass(frozen=True)
+class CutDefinition:
+    """One elevation cut of the volume coverage pattern, from Message 5."""
+
+    angle: float
+    waveform: int
+    channel_config: int
+    super_resolution: int
+
+
+def parse_msg5(body) -> tuple[int, list[CutDefinition]]:
+    """The VCP number and the cut definitions of a Message 5 ``body``."""
+    _, _, vcp, count = struct.unpack(">HHHH", body[:8])
+    cuts = []
+    for i in range(count):
+        start = MSG5_HEADER + MSG5_CUT * i
+        if start + MSG5_CUT > len(body):
+            break
+        cut = body[start : start + MSG5_CUT]
+        (code,) = struct.unpack(">H", cut[:2])
+        cuts.append(CutDefinition(code * 360.0 / 65536.0, cut[3], cut[2], cut[4]))
+    return vcp, cuts
+
+
 @dataclass
 class SweepIndex:
     """One elevation cut of a volume, as found by :func:`index_volume`."""
@@ -350,6 +380,7 @@ class SweepIndex:
     azimuth_resolution: int
     nyquist_ms: float
     unambiguous_range_m: float
+    cut: CutDefinition | None = None
 
     @property
     def rays(self) -> int:
@@ -368,6 +399,8 @@ class VolumeIndex:
     height_m: float | None
     sweeps: list[SweepIndex] = field(default_factory=list)
     problem: str | None = None
+    cuts: list[CutDefinition] = field(default_factory=list)
+    msg5_vcp: int | None = None
 
 
 def _vol_block(rad: Radial) -> tuple[int, float, float, float] | None:
@@ -419,7 +452,12 @@ def index_volume(raw: bytes) -> VolumeIndex:
         except (OSError, ValueError) as exc:
             out.problem = f"record at {offset}: {exc}"
             return out
-        radials = [radial(body) for kind, body in messages(record) if kind == 31]
+        radials = []
+        for kind, body in messages(record):
+            if kind == 31:
+                radials.append(radial(body))
+            elif kind == 5 and not out.cuts:
+                out.msg5_vcp, out.cuts = parse_msg5(body)
         if not radials:
             continue
         numbers = {r.elevation_number for r in radials}
@@ -468,6 +506,7 @@ def index_volume(raw: bytes) -> VolumeIndex:
                 azimuth_resolution=radials[0].azimuth_resolution,
                 nyquist_ms=nyquist,
                 unambiguous_range_m=unambiguous,
+                cut=out.cuts[number - 1] if 0 < number <= len(out.cuts) else None,
             )
         )
     if not out.sweeps:

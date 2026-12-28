@@ -65,9 +65,26 @@ def _radial(ms, azimuth, number, elevation, moments, vcp, rng):
     return bytes(12) + header + body, codes
 
 
-def _other_message(kind):
+def _other_message(kind, body=b""):
     header = struct.pack(">HBBHHIHH", 1208, 0, kind, 0, 0, 0, 1, 1)
-    return (bytes(12) + header).ljust(l2.SEGMENT, b"\0")
+    return (bytes(12) + header + body).ljust(l2.SEGMENT, b"\0")
+
+
+def _msg5(vcp, cuts):
+    """A Message 5 body defining each cut number's angle and waveform."""
+    table = {number: (angle, waveform) for number, angle, _, _, waveform in cuts}
+    count = max(table)
+    body = struct.pack(">HHHHH", 0, 2, vcp, count, 1) + bytes(12)
+    for number in range(1, count + 1):
+        angle, waveform = table.get(number, (0.0, 0))
+        code = round(angle * 65536 / 360)
+        body += struct.pack(">HBBB", code, 2, waveform, 11).ljust(46, b"\0")
+    return body
+
+
+def coded(angle):
+    """The angle as Message 5 codes it."""
+    return round(angle * 65536 / 360) * 360 / 65536
 
 
 def _record(payload):
@@ -75,14 +92,22 @@ def _record(payload):
     return struct.pack(">i", len(packed)) + packed
 
 
-def build_volume(cuts, vcp=212, seed=0, interleave=False):
-    """A synthetic Archive II volume and, per cut, the codes written, in file order."""
+def build_volume(cuts, vcp=212, seed=0, interleave=False, jitter=0.0, start_ms=START_MS):
+    """A synthetic Archive II volume and, per cut, the codes written, in file order.
+
+    ``cuts`` are ``(number, angle, rays, moments, waveform)``; the radials' measured
+    elevation is the angle plus ``jitter``.
+    """
     rng = np.random.default_rng(seed)
     out = b"AR2V0006.001" + struct.pack(">II", 20_000, 0) + b"KTLX"
-    out += _record(b"".join(_other_message(k) for k in (15, 13, 18, 3, 5, 2)))
+    metadata = [
+        _other_message(k, _msg5(vcp, cuts) if k == 5 else b"") for k in (15, 13, 18, 3, 5, 2)
+    ]
+    out += _record(b"".join(metadata))
     written, records = [], []
-    ms = START_MS
-    for number, elevation, rays, moments in cuts:
+    ms = start_ms
+    for number, angle, rays, moments, _ in cuts:
+        elevation = angle + jitter
         cut = {"azimuth": [], "codes": {name: [] for name in moments}}
         radials = []
         for ray in range(rays):
@@ -102,9 +127,9 @@ def build_volume(cuts, vcp=212, seed=0, interleave=False):
 
 
 CUTS = [
-    (1, 0.48, 720, {"REF": REF, "ZDR": ZDR, "CFP": CFP}),
-    (2, 0.48, 720, {"REF": REF}),
-    (3, 1.32, 360, {"REF": REF, "ZDR": ZDR}),
+    (1, 0.48, 720, {"REF": REF, "ZDR": ZDR, "CFP": CFP}, 1),
+    (2, 0.48, 720, {"REF": REF}, 2),
+    (3, 1.32, 360, {"REF": REF, "ZDR": ZDR}, 4),
 ]
 
 
@@ -136,6 +161,9 @@ def test_index_finds_every_sweep_as_one_span(volume):
     assert ends[-1] == len(raw)
     assert [s.offset for s in index.sweeps[1:]] == ends[:-1]
     first = index.sweeps[0]
+    assert (index.msg5_vcp, len(index.cuts)) == (212, 3)
+    assert first.cut.angle == pytest.approx(coded(0.48)) and first.cut.waveform == 1
+    assert [s.cut.waveform for s in index.sweeps] == [1, 2, 4]
     assert first.moments["ZDR"] == l2.MomentLayout(*ZDR)
     assert first.nyquist_ms == pytest.approx(28.60)
     assert first.unambiguous_range_m == pytest.approx(117_300.0)
@@ -275,7 +303,14 @@ def test_store_reads_back_the_written_values(site_repo):
     assert out == {"volumes": 4, "referenced": 2, "sweeps": 6, "refs": 12, "groups": 3}
     assert fetcher.calls == list(objects)[:2]
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    sweep = group["VCP-212/sweep_01"]
+    assert sorted(group.group_keys()) == [
+        "sweep_00.48_cdw",
+        "sweep_00.48_cs",
+        "sweep_01.32_batch",
+        "volumes",
+    ]
+    sweep = group["sweep_00.48_cs"]
+    assert list(sweep["vcp"][:]) == [212, 212] and list(sweep["elevation_number"][:]) == [1, 1]
     assert sweep["DBZH"].shape == (2, 720, 1832)
     assert sweep["ZDR"].shape == (2, 720, 1192)
     np.testing.assert_array_equal(sweep["DBZH"][1], _expected(written2[0], "REF", 1832, "uint8"))
@@ -295,7 +330,7 @@ def test_store_reads_back_the_written_values(site_repo):
 def test_a_layout_change_gets_its_own_group(site_repo):
     repo, root = site_repo
     first, _ = build_volume(CUTS[:1], seed=1)
-    other = [(1, 0.48, 720, {"REF": (1840, 2125, 250, 8, 2.0, 66.0)})]
+    other = [(1, 0.48, 720, {"REF": (1840, 2125, 250, 8, 2.0, 66.0)}, 1)]
     second, _ = build_volume(other, seed=2)
     objects = {
         "2025/06/15/KTLX/KTLX20250615_000000_V06": first,
@@ -305,8 +340,8 @@ def test_a_layout_change_gets_its_own_group(site_repo):
     batch = [sweeps.index_row(r, None, Fetcher(objects)) for r in _rows(objects)]
     sweeps.write_batch(repo, "KTLX", batch, "test")
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    assert group["VCP-212/sweep_01"]["DBZH"].shape == (1, 720, 1832)
-    assert group["VCP-212/sweep_01_v2"]["DBZH"].shape == (1, 720, 1840)
+    assert group["sweep_00.48_cs"]["DBZH"].shape == (1, 720, 1832)
+    assert group["sweep_00.48_cs_v2"]["DBZH"].shape == (1, 720, 1840)
 
 
 def test_a_short_read_is_recorded_not_referenced(site_repo):
@@ -328,8 +363,8 @@ def test_store_prefix_refuses_odd_sites():
 
 def test_elevation_jitter_stays_in_one_group(site_repo):
     repo, root = site_repo
-    first, _ = build_volume([(1, 0.44, 720, {"REF": REF})], seed=1)
-    second, _ = build_volume([(1, 0.56, 720, {"REF": REF})], seed=2)
+    first, _ = build_volume([(1, 0.48, 720, {"REF": REF}, 1)], seed=1, jitter=-0.04)
+    second, _ = build_volume([(1, 0.48, 720, {"REF": REF}, 1)], seed=2, jitter=0.08)
     objects = {
         "2025/06/15/KTLX/KTLX20250615_000000_V06": first,
         "2025/06/15/KTLX/KTLX20250615_000500_V06": second,
@@ -338,8 +373,35 @@ def test_elevation_jitter_stays_in_one_group(site_repo):
     batch = [sweeps.index_row(r, None, Fetcher(objects)) for r in _rows(objects)]
     sweeps.write_batch(repo, "KTLX", batch, "test")
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    assert "VCP-212/sweep_01_v2" not in group
-    np.testing.assert_allclose(group["VCP-212/sweep_01"]["fixed_angle"][:], [0.44, 0.56])
+    sweep = group["sweep_00.48_cs"]
+    assert "sweep_00.48_cs_v2" not in group
+    np.testing.assert_allclose(sweep["fixed_angle"][:], [coded(0.48)] * 2, rtol=1e-6)
+    np.testing.assert_allclose(sweep["ray_elevation"][:, 0], [0.44, 0.56], rtol=1e-6)
+
+
+def test_sweeps_are_filed_by_commanded_cut_not_number(site_repo):
+    repo, root = site_repo
+    sails = [
+        (1, 0.48, 720, {"REF": REF}, 1),
+        (2, 1.32, 360, {"REF": REF}, 4),
+        (3, 0.48, 720, {"REF": REF}, 1),
+    ]
+    plain = [(1, 0.48, 720, {"REF": REF}, 1), (3, 1.32, 360, {"REF": REF}, 4)]
+    objects = {
+        "2025/06/15/KTLX/KTLX20250615_000000_V06": build_volume(sails, seed=1)[0],
+        "2025/06/15/KTLX/KTLX20250615_000500_V06": build_volume(
+            plain, vcp=35, seed=2, start_ms=START_MS + 300_000
+        )[0],
+    }
+    _write_objects(root, objects)
+    batch = [sweeps.index_row(r, None, Fetcher(objects)) for r in _rows(objects)]
+    sweeps.write_batch(repo, "KTLX", batch, "test")
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    low, high = group["sweep_00.48_cs"], group["sweep_01.32_batch"]
+    assert list(low["elevation_number"][:]) == [1, 3, 1]
+    assert list(low["vcp"][:]) == [212, 212, 35]
+    assert (np.diff(low["time"][:]) > 0).all()
+    assert list(high["elevation_number"][:]) == [2, 3]
 
 
 def test_forward_indexes_settled_volumes_and_counts_late_ones(site_repo):
@@ -376,3 +438,20 @@ def test_forward_indexes_settled_volumes_and_counts_late_ones(site_repo):
     out = sweeps.forward("KTLX", repo=repo, now=later, lister=lister, fetcher=fetcher)
     assert (out["volumes"], out["late"]) == (1, 1)
     assert sweeps.last_volume(repo)[1] == keys[2]
+
+
+def test_a_volume_whose_sweeps_go_back_in_time_is_skipped(site_repo):
+    repo, root = site_repo
+    cut = [(1, 0.48, 720, {"REF": REF}, 1)]
+    objects = {
+        "2025/06/15/KTLX/KTLX20250615_000000_V06": build_volume(cut, start_ms=START_MS)[0],
+        "2025/06/15/KTLX/KTLX20250615_000500_V06": build_volume(cut, start_ms=START_MS - 1)[0],
+        "2025/06/15/KTLX/KTLX20250615_001000_V06": build_volume(cut, start_ms=START_MS + 1)[0],
+    }
+    _write_objects(root, objects)
+    batch = [sweeps.index_row(r, None, Fetcher(objects)) for r in _rows(objects)]
+    out = sweeps.write_batch(repo, "KTLX", batch, "test")
+    assert (out["referenced"], out["sweeps"]) == (2, 2)
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert list(group["volumes"]["status"][:]) == [0, 1, 0]
+    assert "starts before" in str(group["volumes"]["problem"][1])
