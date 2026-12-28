@@ -56,3 +56,12 @@ def test_read_merges_two_tiles(tmp_path):
     assert array.attrs["attribution"] == "Bayerische Vermessungsverwaltung - www.geodaten.bayern.de"
     with pytest.raises(ValueError, match="no Bavarian tiles"):
         dop.read(area, pd.DataFrame({"href": []}))
+
+
+def test_a_box_of_too_many_tiles_is_refused_before_any_request(monkeypatch):
+    def fail(url):
+        raise AssertionError("probed")
+
+    monkeypatch.setattr(dop, "url_status", fail)
+    with pytest.raises(ValueError, match="use a smaller box"):
+        dop.tiles((9.0, 47.5, 13.0, 50.0))
