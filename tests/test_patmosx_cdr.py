@@ -112,12 +112,48 @@ def test_list_files_groups_by_version_platform_node_and_keeps_newest():
     }
 
 
-def test_non_finite_attributes_become_strings():
+def test_non_finite_attributes_survive_the_write_and_masking_attrs_are_dropped(
+    tmp_path, local_config
+):
+    """A NaN attribute no longer breaks the write; NaN fill and bounds are dropped, not strings."""
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+
+    src = tmp_path / "src"
+    src.mkdir()
+    path = src / "patmosx_v06r00_NOAA-19_asc_d20200101_c20221117.nc"
+    fake_day(path, "2020-01-01", 0)
+    import netCDF4
+
+    with netCDF4.Dataset(path, "a") as nc:
+        nc.setncattr("bad_global", np.float32("nan"))
+        nc["tpw"].setncattr("valid_range", np.array([np.nan, 6000.0], dtype="f4"))
+        nc["tpw"].setncattr("note_inf", np.float32("inf"))
+        nc["tpw"].setncattr("scale_factor", np.float32(0.01))
+    registry = ObjectStoreRegistry({f"file://{src}": LocalStore(str(src))})
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(f"file://{src}/", icechunk.local_filesystem_store(str(src)))
+    )
+    repo = local_config.icechunk_repo("test/patmosx_nan.icechunk", config=config)
+    items = [(date(2020, 1, 1), f"file://{path}")]
+    assert pm.append_days(repo, GROUP, items, registry, workers=1) == 1
+    got = xr.open_zarr(
+        repo.readonly_session("main").store, group=pm.group_path(GROUP), consolidated=False
+    )
+    assert got.attrs["bad_global"] == "nan"
+    assert "valid_range" not in got["tpw"].attrs and got["tpw"].attrs["note_inf"] == "inf"
+
+
+def test_non_finite_values_helper():
     import numpy as np
 
     from planetary_datasets.providers.virtualized import patmosx_cdr as mod
 
     assert mod._json_safe(float("nan")) == "nan"
-    assert mod._json_safe(np.float32("inf")) == "inf"
+    assert mod._json_safe(np.float32("-inf")) == "-inf"
     assert mod._json_safe(np.array([1.0, np.nan])) == [1.0, "nan"]
-    assert mod._json_safe("x") == "x" and mod._json_safe(3) == 3
+    assert mod._safe_attrs({"_FillValue": np.nan, "valid_min": 0.0, "x": np.nan}) == {
+        "valid_min": 0.0,
+        "x": "nan",
+    }
