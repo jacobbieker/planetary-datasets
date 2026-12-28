@@ -70,27 +70,35 @@ PRIORITY: dict[str, tuple[str, ...]] = {
         "mastr_wind",
         "mastr_solar",
         "mastr_storage",
-        "osm_power_features",
         "global_renewables_watch",
         "kruitwagen_pv",
+        "osm_power_features",
     ),
     "DK": (
         "dk_ens_wind",
         "mastr_wind",
         "mastr_solar",
         "mastr_storage",
-        "osm_power_features",
         "global_renewables_watch",
         "kruitwagen_pv",
+        "osm_power_features",
     ),
     "GB": (
         "uk_repd",
-        "uk_pv_geo",
-        "osm_power_features",
         "global_renewables_watch",
         "kruitwagen_pv",
+        "uk_pv_geo",
+        "osm_power_features",
     ),
     "ROW": ("global_renewables_watch", "kruitwagen_pv", "osm_power_features"),
+}
+#: Licence notes of the sources whose terms restrict use; the others carry their own
+#: ``license`` attribute in their stores.
+LICENCE_NOTES = {
+    "uk_pv_geo": "ODbL 1.0 (share-alike on derived databases; (c) OpenStreetMap contributors)",
+    "osm_power_features": "ODbL 1.0 (share-alike on derived databases; (c) OpenStreetMap "
+    "contributors)",
+    "global_renewables_watch": "ambiguous licence, research use only",
 }
 #: Sources whose position/outline replaces a higher-priority asset's point when they match.
 LOCATION_FROM_DUPLICATES = ("uswtdb", "uspvdb")
@@ -748,6 +756,16 @@ def _to_dataset(dates, techs, grid, cells, cap, cnt, hists, labels, hist, source
         ds = ds.assign_coords({name: labels[var]})
         ds[f"capacity_mw_by_{var}"].attrs["units"] = "MW"
     ds.attrs["sources"] = ",".join(sources)
+    ds.attrs["source_licenses"] = "; ".join(
+        f"{name}: {LICENCE_NOTES.get(name, 'see the source store license attribute')}"
+        for name in sources
+    )
+    ds.attrs["license"] = (
+        "Derived from the listed sources; each source's licence applies to the capacities "
+        "taken from it (see source_licenses). Where ODbL sources are listed the result is a "
+        "derived database under the ODbL (share-alike, attribution to OpenStreetMap "
+        "contributors)."
+    )
     ds.attrs["note"] = (
         "installed capacity by commissioning/retirement date; deduplicated across sources"
     )

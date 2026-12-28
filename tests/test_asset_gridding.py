@@ -608,3 +608,19 @@ def test_read_register_picks_snapshots(local_config):
         "uk_repd", ["2020-01-01"], before_first="none", config=local_config
     ).empty
     assert len(r.read_register("uk_repd", config=local_config, columns=["capacity_mw"])) == 5
+
+
+def test_odbl_sources_rank_last_and_licences_are_recorded():
+    for order in g.PRIORITY.values():
+        listed = [x for x in order if x not in g.LICENCE_NOTES or x == "global_renewables_watch"]
+        odbl = [x for x in order if x in ("uk_pv_geo", "osm_power_features")]
+        assert order[len(order) - len(odbl) :] == tuple(odbl)
+        assert listed == [x for x in order if x not in odbl]
+    t = table(
+        "eia860",
+        [{"source_id": "a", "technology": "solar", "capacity_mw": 1.0, "lon": 0.5, "lat": 10.5}],
+        country="US",
+    )
+    ds = g.grid_regular({"eia860": t}, ["2020-01-01"], lon=[0.5, 1.5], lat=[10.5, 9.5])
+    assert "eia860: see the source store license attribute" in ds.attrs["source_licenses"]
+    assert "ODbL" in ds.attrs["license"]

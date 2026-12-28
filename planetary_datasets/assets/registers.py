@@ -1,4 +1,4 @@
-"""Normalisers and readers turning the ``bkr/energy`` asset registers into gridding tables.
+"""Normalisers and readers turning the ``bkr/obs/energy`` asset registers into gridding tables.
 
 Each ``normalise_*`` takes the raw table of one store (plain DataFrame / GeoDataFrame, column
 names as written by the providers) and returns the standard table of
@@ -588,7 +588,7 @@ def load_source(
     before_first: str = "earliest",
     **kwargs,
 ) -> pd.DataFrame:
-    """Read and normalise one ``bkr/energy`` source.
+    """Read and normalise one ``bkr/obs/energy`` source.
 
     Args:
         name: A key of :data:`NORMALISERS`, or ``global_renewables_watch_solar`` / ``_wind``.
