@@ -18,6 +18,14 @@ Collections (``bkr/geos/merra2_<short name>.icechunk``):
 * ``M2IMNXGAS``: monthly mean instantaneous 2-D aerosol optical depth analysis.
 * ``M2TMNXAER``: monthly means of ``M2T1NXAER``.
 
+Codec eras: ``M2IMNXGAS`` files change their compression from 2015-07 (shuffle and zlib are
+added), and one array cannot hold chunks of two codecs, so the series is two stores,
+``merra2_instM_2d_gas_nx.icechunk`` (1980-01 to 2015-06) and
+``merra2_instM_2d_gas_nx_2015on.icechunk`` (2015-07 on), with the same layout and variable names.
+Each store's attributes say the series continues in the other (:func:`link_eras`), and
+:func:`open_series` opens the collection as one dataset on ``time``. Another collection that
+hits the same split is added to ``ERAS``.
+
 Every variable of the file is kept, with the source fill value (``9.96921e+36``) untouched.
 The ``time`` axis is the file's own (minutes since the file's day, decoded to UTC);
 ``lat`` is -90 to 90 and ``lon`` -180 to 179.375, as published.
@@ -64,6 +72,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr
 
 from planetary_datasets.common.earthdata import EarthdataHttpStore, EarthdataS3, granules
 from planetary_datasets.providers.virtualized.earthdata_virtual import (
@@ -97,19 +106,55 @@ COLLECTIONS = {
     ),
     "M2TMNXAER": ("merra2_tavgM_2d_aer_nx", "tavgM_2d_aer_Nx", "monthly aerosol diagnostics means"),
 }
+#: Collections whose files change codec part-way: ``short name -> ((era, first month), ...)``.
+#: The first era keeps the collection's own store; each later one is ``<store>_<era>``.
+ERAS = {"M2IMNXGAS": (("2015on", "2015-07-01"),)}
 COORDS = ("lat", "lon", "lev")
 _UNITS = re.compile(r"minutes since (\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
 
 
-def store_prefix(short_name: str) -> str:
-    """Store location of a collection."""
-    return f"bkr/geos/{COLLECTIONS[short_name][0]}.icechunk"
+def store_prefix(short_name: str, era: str = "") -> str:
+    """Store location of a collection (and codec era; "" for the first)."""
+    return f"bkr/geos/{store_name(short_name, era)}.icechunk"
 
 
-def attrs(short_name: str) -> dict[str, str]:
-    """Global attributes of a collection's store."""
+def store_name(short_name: str, era: str = "") -> str:
+    """Store name of a collection and codec era ("" for the first)."""
+    return COLLECTIONS[short_name][0] + (f"_{era}" if era else "")
+
+
+def era_names(short_name: str) -> list[str]:
+    """The codec eras of a collection, the first (own store) as ``""``."""
+    return ["", *(era for era, _ in ERAS.get(short_name, ()))]
+
+
+def era_attrs(short_name: str, era: str = "") -> dict[str, str]:
+    """Attributes pointing from one era's store to its neighbours (none if the series is whole)."""
+    names = era_names(short_name)
+    if len(names) == 1:
+        return {}
+    index = names.index(era)
+    why = (
+        "the source files change their chunk compression part-way (shuffle and zlib are added), "
+        "which one array cannot hold; use planetary_datasets.providers.virtualized.merra2."
+        "open_series to read the whole series on time"
+    )
+    out = {}
+    if index + 1 < len(names):
+        first = dict(ERAS[short_name])[names[index + 1]]
+        out["series_continues_in"] = store_prefix(short_name, names[index + 1])
+        out["series_continues_from_month"] = first[:7]
+    if index > 0:
+        out["series_continues_from"] = store_prefix(short_name, names[index - 1])
+    out["series_split_reason"] = why
+    return out
+
+
+def attrs(short_name: str, era: str = "") -> dict[str, str]:
+    """Global attributes of a collection's store (with the pointer to the other era)."""
     _, stem, title = COLLECTIONS[short_name]
     return {
+        **era_attrs(short_name, era),
         "title": f"MERRA-2 {stem} ({short_name}) {title}, 0.5 x 0.625 degree (references)",
         "source": f"NASA GMAO MERRA-2 {short_name} v{VERSION}, GES DISC (references only)",
         "source_url": f"https://doi.org/10.5067/{DOIS[short_name]}",
@@ -160,13 +205,22 @@ class Merra2Provider(EarthdataVirtualProvider):
     start = START
     manifest_time_split = 366
     short_name: str
+    #: Codec era of the store ("" for the collection's own, first store).
+    era = ""
+    #: Last month the store holds, for a collection that continues in a later era's store.
+    until: str | None = None
 
     def __init_subclass__(cls, **kwargs):
-        """Derive the store name, prefix and attributes from the collection short name."""
+        """Derive the store name, prefix and attributes from the short name and codec era."""
         super().__init_subclass__(**kwargs)
-        cls.name = COLLECTIONS[cls.short_name][0]
-        cls.store_prefix = store_prefix(cls.short_name)
-        cls.attrs = attrs(cls.short_name)
+        cls.name = store_name(cls.short_name, cls.era)
+        cls.store_prefix = store_prefix(cls.short_name, cls.era)
+        cls.attrs = attrs(cls.short_name, cls.era)
+        eras = ERAS.get(cls.short_name, ())
+        if cls.era:
+            cls.start = dict(eras)[cls.era]
+        elif eras:
+            cls.until = (pd.Timestamp(eras[0][1]) - pd.offsets.MonthBegin(1)).strftime("%Y-%m-%d")
 
     def __init__(self, config=None, fetcher=None, access: str = "http"):
         """Build the provider.
@@ -191,6 +245,11 @@ class Merra2Provider(EarthdataVirtualProvider):
 
     def list_granules(self, day: pd.Timestamp) -> list[dict[str, Any]]:
         """CMR entries for ``day``; a monthly collection's one file for the day's month."""
+        if self.until and pd.Timestamp(day) > pd.Timestamp(self.until):
+            raise ValueError(
+                f"{day:%Y-%m}: after {self.until[:7]}, where {self.name}'s codec era ends; use "
+                f"era_provider({self.short_name!r}, day) or the main CLI, which routes it"
+            )
         if self.short_name not in MONTHLY:
             return super().list_granules(day)
         import requests
@@ -284,7 +343,67 @@ class M2TMNXAER(Merra2Provider):
     short_name = "M2TMNXAER"
 
 
+class M2IMNXGAS_2015on(Merra2Provider):  # noqa: N801 - the era is part of the store's name
+    """Monthly mean AOD analysis from 2015-07, after the files' codec change."""
+
+    short_name = "M2IMNXGAS"
+    era = "2015on"
+
+
 PROVIDERS = {cls.short_name: cls for cls in (M2I3NVAER, M2T1NXAER, M2T1NXADG, M2IMNXGAS, M2TMNXAER)}
+ERA_PROVIDERS = {("M2IMNXGAS", "2015on"): M2IMNXGAS_2015on}
+
+
+def era_provider(short_name: str, day, **kwargs) -> Merra2Provider:
+    """The provider whose codec era holds ``day`` (the collection's own when it has one era)."""
+    chosen = ""
+    for era, first in ERAS.get(short_name, ()):
+        if pd.Timestamp(day) >= pd.Timestamp(first):
+            chosen = era
+    cls = ERA_PROVIDERS[(short_name, chosen)] if chosen else PROVIDERS[short_name]
+    return cls(**kwargs)
+
+
+def link_eras(short_name: str, config=None) -> int:
+    """Record in every era's store attributes that the series continues in the others.
+
+    Idempotent; each change is a new commit. Existing stores need this once, because their
+    attributes were written before the split was known.
+
+    Returns:
+        Stores updated.
+    """
+    changed = 0
+    for era in era_names(short_name):
+        cls = PROVIDERS[short_name] if not era else ERA_PROVIDERS[(short_name, era)]
+        provider = cls(config=config)
+        wanted = era_attrs(short_name, era)
+        session = provider.get_icechunk_repo().writable_session("main")
+        root = zarr.open_group(session.store, mode="r+")
+        if all(root.attrs.get(k) == v for k, v in wanted.items()):
+            continue
+        root.attrs.update(wanted)
+        session.commit(f"{provider.name}: record that the series continues in another store")
+        changed += 1
+    return changed
+
+
+def open_series(short_name: str, config=None) -> xr.Dataset:
+    """The whole collection as one dataset on ``time``: the codec eras' stores concatenated.
+
+    Eras with no data yet are skipped. Variable names and layout are the same in every era.
+    """
+    parts = []
+    for era in era_names(short_name):
+        cls = PROVIDERS[short_name] if not era else ERA_PROVIDERS[(short_name, era)]
+        session = cls(config=config).get_icechunk_repo().readonly_session("main")
+        try:
+            parts.append(xr.open_zarr(session.store, consolidated=False, mask_and_scale=False))
+        except (zarr.errors.GroupNotFoundError, FileNotFoundError):
+            continue
+    if not parts:
+        raise FileNotFoundError(f"no store of {short_name} holds data yet")
+    return parts[0] if len(parts) == 1 else xr.concat(parts, dim="time", join="exact")
 
 
 def partition_days(short_name: str, start: str, end: str) -> pd.DatetimeIndex:
@@ -307,9 +426,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--end", required=True)
     parser.add_argument("--access", choices=ACCESS, default="http")
     args = parser.parse_args(argv)
-    provider = PROVIDERS[args.short_name](access=args.access)
     for day in partition_days(args.short_name, args.start, args.end):
-        provider.run_partition(day)
+        era_provider(args.short_name, day, access=args.access).run_partition(day)
+    if args.short_name in ERAS:
+        link_eras(args.short_name)
 
 
 if __name__ == "__main__":
