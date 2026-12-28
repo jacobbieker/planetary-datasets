@@ -18,6 +18,7 @@ Environment: ``rasterio``, ``pyarrow``, ``fsspec`` (HTTP) and ``pyproj``; no cre
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pathlib
 from collections.abc import Sequence
@@ -28,8 +29,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import rasterio
 import xarray as xr
-from pyproj import Transformer
 from rasterio.merge import merge
+from rasterio.warp import transform_bounds
 
 SOURCE_URL = "https://source.coop/tge-labs/aef"
 INDEX_URL = "https://data.source.coop/tge-labs/aef/v1/annual/aef_index.parquet"
@@ -55,13 +56,14 @@ def vrt_url(location: str) -> str:
     """The GDAL path of the bottom-up-correcting ``.vrt`` that belongs to an index ``location``.
 
     Index entries look like ``VRT://vsis3/us-west-2.opendata.source.coop/tge-labs/aef/...tiff``;
-    the anonymous HTTPS equivalent is read through ``/vsicurl/``. A local path (tests) is
-    returned unchanged.
+    the anonymous HTTPS equivalent is read through ``/vsicurl/``. A local path is returned
+    unchanged, or its sibling ``.vrt`` when one exists.
     """
     if location.startswith(S3_PREFIX):
         path = HTTPS_PREFIX + location[len(S3_PREFIX) :]
         return "/vsicurl/" + path.rsplit(".", 1)[0] + ".vrt"
-    return location
+    sibling = pathlib.Path(location).with_suffix(".vrt")
+    return str(sibling) if sibling.exists() else location
 
 
 def find_files(
@@ -70,6 +72,8 @@ def find_files(
     """Index rows for the files of ``year`` that intersect ``bbox`` (west, south, east, north).
 
     The index is read column by column, without geometry, and filtered on the WGS84 bounds.
+    A year that is not in the index at all raises ``ValueError`` naming the years it has; a year
+    with no file over the box returns an empty frame.
     """
     west, south, east, north = bbox
     if not (west < east and south < north):
@@ -82,6 +86,9 @@ def find_files(
         handle = open(index, "rb")
     with handle:
         table = pq.read_table(handle, columns=[*COLUMNS, "location"])
+    years = sorted(set(table["year"].to_pylist()))
+    if year not in years:
+        raise ValueError(f"year {year} is not in the index; it has {years}")
     keep = pc.and_(
         pc.equal(table["year"], year),
         pc.and_(
@@ -109,24 +116,21 @@ def read(
 
     One ``(band, y, x)`` float32 array per UTM zone the box touches, in that zone's CRS at 10 m,
     clipped to the box. ``band`` is ``A00`` to ``A63``. The array carries the licence and
-    attribution in ``attrs``. A box with no coverage returns an empty list.
+    attribution in ``attrs``. A box with no coverage returns an empty list; a year absent from the
+    index raises.
     """
     files = find_files(bbox, year, index)
     arrays = []
     for crs, group in files.groupby("crs"):
-        to_crs = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
         west, south, east, north = bbox
-        xs, ys = to_crs.transform([west, east, west, east], [south, south, north, north])
-        bounds = (min(xs), min(ys), max(xs), max(ys))
-        with rasterio.Env(**GDAL_ENV):
-            sources = [rasterio.open(vrt_url(loc)) for loc in group["location"]]
-            try:
-                data, transform = merge(
-                    sources, bounds=bounds, nodata=MASKED, dtype="int8", res=sources[0].res
-                )
-            finally:
-                for source in sources:
-                    source.close()
+        bounds = transform_bounds("EPSG:4326", crs, west, south, east, north, densify_pts=21)
+        with rasterio.Env(**GDAL_ENV), contextlib.ExitStack() as stack:
+            sources = [
+                stack.enter_context(rasterio.open(vrt_url(loc))) for loc in group["location"]
+            ]
+            data, transform = merge(
+                sources, bounds=bounds, nodata=MASKED, dtype="int8", res=sources[0].res
+            )
         height, width = data.shape[1:]
         x = transform.c + (np.arange(width) + 0.5) * transform.a
         y = transform.f + (np.arange(height) + 0.5) * transform.e
