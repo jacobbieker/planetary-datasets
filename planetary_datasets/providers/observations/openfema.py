@@ -313,6 +313,7 @@ class NfipClaimsProvider(_OpenFemaProvider):
             [*NFIP_CLAIMS_TEXT],
             NFIP_CLAIMS_BOOL,
             NFIP_CLAIMS_DATE,
+            # The v3 claim id is an integer (checked against the live API), so it is a number.
             ["id", *NFIP_CLAIMS_NUMBER],
             self.attrs(),
         )
