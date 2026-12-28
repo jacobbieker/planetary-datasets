@@ -149,6 +149,9 @@ class EarthdataVirtualProvider(BaseProvider):
     attrs: dict[str, str] = {}
     #: Largest chunk-manifest split along ``time``.
     manifest_time_split = 366
+    #: True where a store is deliberately filled out of order and sorted afterwards
+    #: (:func:`~planetary_datasets.common.store.sort_append_axis`).
+    append_any_order = False
 
     def __init__(
         self, config=None, fetcher: Callable[[str, pathlib.Path], pathlib.Path] | None = None
@@ -171,9 +174,9 @@ class EarthdataVirtualProvider(BaseProvider):
         """Virtual dataset of one local granule, with a leading ``time`` dimension."""
         raise NotImplementedError
 
-    def repository_config(self) -> icechunk.RepositoryConfig:
-        """The DAAC bucket as a virtual chunk container (no credentials) and split manifests."""
-        config = icechunk.RepositoryConfig(
+    def manifest_config(self) -> icechunk.RepositoryConfig:
+        """A repository configuration splitting manifests every ``manifest_time_split`` steps."""
+        return icechunk.RepositoryConfig(
             manifest=icechunk.config.ManifestConfig(
                 splitting=icechunk.config.ManifestSplittingConfig.from_dict(
                     {
@@ -186,6 +189,10 @@ class EarthdataVirtualProvider(BaseProvider):
                 )
             )
         )
+
+    def repository_config(self) -> icechunk.RepositoryConfig:
+        """The DAAC bucket as a virtual chunk container (no credentials) and split manifests."""
+        config = self.manifest_config()
         for bucket in HTTPS_HOSTS:
             config.set_virtual_chunk_container(
                 icechunk.VirtualChunkContainer(
@@ -327,7 +334,7 @@ class EarthdataVirtualProvider(BaseProvider):
         times = vds[self.append_dim].values
         if len(stored) and np.isin(times, stored).all():
             return 0
-        if len(stored) and times.min() <= stored.max():
+        if len(stored) and times.min() <= stored.max() and not self.append_any_order:
             raise GranuleRefused(
                 url,
                 f"{url} is older than the store's last time {stored.max()} and not in it; "
