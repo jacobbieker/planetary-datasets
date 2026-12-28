@@ -18,6 +18,11 @@ listed twice in a group keeps the file with the newest creation stamp. A ``preli
 that NOAA later replaces by a final one stays a reference to the preliminary object, which NOAA
 may delete; the final version then has its own group.
 
+Attributes: zarr metadata is JSON, so a non-finite float attribute is written as the string
+``"nan"``, ``"inf"`` or ``"-inf"``. The masking and bounding attributes (``_FillValue``,
+``missing_value``, ``valid_min``, ``valid_max``, ``valid_range``) are dropped when non-finite, as
+a string there would stop xarray masking.
+
 Licence: NOAA CDR Program open data policy (UseAgreement_01B-01a.pdf): "the CDR data sets are
 nonproprietary, publicly available, and no restrictions are placed upon their use". Cite
 Heidinger, A. K., M. J. Foster, A. Walther and X. Zhao, 2013: The Pathfinder Atmospheres
@@ -130,6 +135,41 @@ def open_one(url: str, registry) -> xr.Dataset:
     )
 
 
+#: Attributes xarray reads as numbers to mask or bound values. A non-finite one is dropped, not
+#: turned into a string: a string there stops xarray masking, and NaN needs no masking.
+NUMERIC_ATTRS = ("_FillValue", "missing_value", "valid_min", "valid_max", "valid_range")
+
+
+def _json_safe(value):
+    """Non-finite floats of ``value`` as the strings ``"nan"``, ``"inf"`` and ``"-inf"``.
+
+    Zarr metadata is JSON, which has no NaN or infinity.
+    """
+    import numpy as np
+
+    if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+        return str(float(value))
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [_json_safe(v) for v in np.asarray(value).tolist()]
+    return value
+
+
+def _safe_attrs(attrs: dict) -> dict:
+    """``attrs`` safe to write as zarr metadata.
+
+    Non-finite numeric masking attributes (:data:`NUMERIC_ATTRS`) are dropped; every other
+    non-finite value becomes a string by :func:`_json_safe`.
+    """
+    import numpy as np
+
+    out = {}
+    for key, value in attrs.items():
+        if key in NUMERIC_ATTRS and not np.all(np.isfinite(np.asarray(value, dtype="f8"))):
+            continue
+        out[key] = _json_safe(value)
+    return out
+
+
 def build_virtual_dataset(urls: Iterable[str], registry, group: Group, workers: int = 4):
     """The files of one group stacked on ``time``."""
     with warnings.catch_warnings():
@@ -144,6 +184,10 @@ def build_virtual_dataset(urls: Iterable[str], registry, group: Group, workers: 
         compat="override",
         combine_attrs="drop_conflicts",
     ).sortby("time")
+    for node in (ds, *ds.variables.values()):
+        safe = _safe_attrs(node.attrs)
+        node.attrs.clear()
+        node.attrs.update(safe)
     ds.attrs.update(
         {
             "title": "PATMOS-x AVHRR reflectance, brightness temperature and cloud CDR, "
