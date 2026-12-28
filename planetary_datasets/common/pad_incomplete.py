@@ -98,8 +98,21 @@ class _History:
         return self._length(index, path, axis)
 
     def first(self, predicate, start: int = 0) -> int:
-        """Smallest index at or after ``start`` where the monotone ``predicate`` is true."""
+        """Smallest index at or after ``start`` where the monotone ``predicate`` is true.
+
+        Searches outward from ``start`` in doubling steps before bisecting, so a change at or
+        just after ``start`` (the usual case when walking a store commit by commit) costs a
+        couple of snapshot reads rather than a full bisection.
+        """
         low, high = start, len(self)
+        step = 1
+        while low < high:
+            probe = min(low + step - 1, high - 1)
+            if predicate(probe):
+                high = probe
+                break
+            low = probe + 1
+            step *= 2
         while low < high:
             mid = (low + high) // 2
             if predicate(mid):
