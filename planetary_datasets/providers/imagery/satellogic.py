@@ -104,8 +104,8 @@ def search(
     never read, because a tile's footprint is the 384 m square whose upper-left corner is the
     ``region`` (UTM easting_northing in metres) in the zone's CRS, which is what the geometry
     holds. A tile is kept when it meets the box's bounding rectangle in the zone CRS, so one that
-    only grazes the rectangle can be included. The slice is cached in memory for the process. Returns one row per tile
-    with ``id``, ``zone``, ``crs``, ``date`` and ``href_toa``.
+    only grazes the rectangle can be included. The slice is cached in memory for the process.
+    Returns one row per tile with ``id``, ``zone``, ``crs``, ``date`` and ``href_toa``.
     """
     _cog.check_bbox(bbox)
     frame = index_slice(index, zones_for(bbox), start, end)
