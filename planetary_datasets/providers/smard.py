@@ -43,9 +43,12 @@ from loguru import logger
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
+    RefreshRecentMixin,
     dense_grid,
     ingested_times,
     missing_windows,
+    month_steps,
+    month_window,
     write_dense_region,
 )
 
@@ -169,18 +172,12 @@ def fetch_series(
     return series[~series.index.duplicated(keep="last")]
 
 
-def _window(start: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
-    a = pd.Timestamp(start)
-    return a, a + pd.offsets.MonthBegin(1)
-
-
 def _month_window(start) -> tuple[pd.Timestamp, pd.Timestamp, int]:
-    """The month at ``start``, its end, and the number of 15-minute steps it holds."""
-    a, b = _window(pd.Timestamp(start))
-    return a, b, int((b - a) / pd.Timedelta("15min"))
+    """The month at ``start``, its end, and the number of steps it holds."""
+    return month_steps(start, "15min")
 
 
-class SmardProvider(BaseProvider):
+class SmardProvider(RefreshRecentMixin, BaseProvider):
     """One month of one SMARD region per partition, written once complete.
 
     Args:
@@ -205,7 +202,7 @@ class SmardProvider(BaseProvider):
         start = pd.Timestamp(start or REGIONS[self.region] + "-01")
         end = pd.Timestamp(end) if end is not None else pd.Timestamp.now("UTC").tz_localize(None)
         return pd.DatetimeIndex(
-            [s for s in pd.date_range(start, end, freq="MS") if _window(s)[1] + LAG <= end]
+            [s for s in pd.date_range(start, end, freq="MS") if month_window(s)[1] + LAG <= end]
         )
 
     def missing_timesteps(self, desired):
@@ -213,21 +210,8 @@ class SmardProvider(BaseProvider):
         stored = ingested_times(self.get_icechunk_repo(), self.group)
         return missing_windows(stored, desired, _month_window)
 
-    def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
-        """Re-fetch the last ``months`` final months and apply upstream revisions.
-
-        Args:
-            now: Reference time, naive UTC (default: the current time).
-            months: How many of the most recent final months to recheck.
-
-        Returns:
-            The number of months in which something was written.
-        """
-        recent = self.partitions(end=now)[-months:]
-        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
-
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         grid = pd.date_range(a, b, freq="15min", inclusive="left")
         frame = pd.DataFrame(index=grid)
         with requests.Session() as session:

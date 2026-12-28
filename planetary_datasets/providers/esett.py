@@ -42,10 +42,13 @@ from loguru import logger
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
+    RefreshRecentMixin,
     add_group_count,
     dense_grid,
     ingested_times,
     missing_windows,
+    month_steps,
+    month_window,
     write_dense_region,
 )
 
@@ -154,17 +157,12 @@ def to_dataset(rows: list[dict], start, end, units: str) -> xr.Dataset:
     return ds
 
 
-def _window(start) -> tuple[pd.Timestamp, pd.Timestamp]:
-    a = pd.Timestamp(start)
-    return a, a + pd.offsets.MonthBegin(1)
-
-
 def _month_window(start) -> tuple[pd.Timestamp, pd.Timestamp, int]:
-    a, b = _window(start)
-    return a, b, int((b - a) / pd.Timedelta(STEP))
+    """The month at ``start``, its end, and the number of steps it holds."""
+    return month_steps(start, STEP)
 
 
-class EsettProvider(BaseProvider):
+class EsettProvider(RefreshRecentMixin, BaseProvider):
     """One month of one eSett endpoint, all areas, per partition, written once complete.
 
     Args:
@@ -193,7 +191,7 @@ class EsettProvider(BaseProvider):
         if self.spec["last"]:
             end = min(end, pd.Timestamp(self.spec["last"] + "-01") + pd.offsets.MonthBegin(1) + LAG)
         return pd.DatetimeIndex(
-            [s for s in pd.date_range(start, end, freq="MS") if _window(s)[1] + LAG <= end]
+            [s for s in pd.date_range(start, end, freq="MS") if month_window(s)[1] + LAG <= end]
         )
 
     def missing_timesteps(self, desired):
@@ -202,23 +200,13 @@ class EsettProvider(BaseProvider):
         return missing_windows(stored, desired, _month_window)
 
     def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
-        """Re-fetch the last ``months`` final months and apply upstream revisions.
-
-        Args:
-            now: Reference time, naive UTC (default: the current time).
-            months: How many of the most recent final months to recheck.
-
-        Returns:
-            The number of months in which something was written (0 for a closed group, whose
-            months are final).
-        """
+        """Recheck the last months; 0 for a closed group, whose months are final."""
         if self.spec["last"]:
             return 0
-        recent = self.partitions(end=now)[-months:]
-        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
+        return super().refresh_recent(now, months)
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         rows = []
         for code in MBAS.values():
             rows.extend(get_rows(self.spec["path"], code, a, b))
@@ -229,7 +217,7 @@ class EsettProvider(BaseProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         rows = json.loads(pathlib.Path(input_files[0]).read_text())
         ds = to_dataset(rows, a, b, self.spec["units"])
         ds.attrs.update(
