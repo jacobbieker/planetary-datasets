@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import logging
+import urllib.parse
 import traceback
 
 import numpy as np
@@ -184,3 +186,54 @@ def test_a_refused_token_endpoint_raises_a_clear_error(monkeypatch):
     monkeypatch.setattr(s1.urllib.request, "urlopen", refuse)
     with pytest.raises(RuntimeError, match="may now require an account"):
         s1.sas_token()
+
+
+def test_gdal_log_records_are_scrubbed_during_a_read(tmp_path, monkeypatch, caplog):
+    scene = s1.search(
+        box(), "2026-05-01", "2026-06-01", client=FakeClient([make_item(tmp_path)])
+    ).iloc[0]
+    url = "https://acct.blob.core.windows.net/c/x/iw-vv.rtc.tiff?st=2026&se=2027&sig=LOGSECRET%2F1"
+
+    def noisy(paths, *args, **kwargs):
+        logging.getLogger("rasterio._env").error("CPLE_HttpResponse: GET %s failed", url)
+        logging.getLogger("rasterio").warning("retry %s", url)
+        raise OSError("failed")
+
+    monkeypatch.setattr(s1._cog, "read_window", noisy)
+    with caplog.at_level(logging.DEBUG), pytest.raises(RuntimeError):
+        s1.read(box(), scene, sign=False)
+    assert "LOGSECRET" not in caplog.text and "sig=" not in caplog.text
+    assert "iw-vv.rtc.tiff" in caplog.text
+    assert not any(isinstance(f, s1._ScrubFilter) for f in logging.getLogger("rasterio").filters)
+
+
+def test_scrub_handles_blob_urls_and_encoded_tokens():
+    token = "st=2026-12-27T10:00:00Z&se=2026-12-28&sig=ABC/def+ghi="
+    s1._TOKENS[(s1.ACCOUNT, s1.CONTAINER)] = (token, 9e12)
+    encoded = urllib.parse.quote(token, safe="")
+    for text in (
+        f"x https://a.blob.core.windows.net/c/f.tiff?{token} y",
+        f"open failed: {encoded}",
+        f"https://a.blob.core.windows.net/c/f.tiff?{encoded}",
+        "fields sig%3DABC%2Fdef and st=2026",
+    ):
+        out = s1.scrub(text)
+        assert "ABC" not in out and "2026-12-27" not in out and "st=2026" not in out
+    assert s1.scrub("https://a.blob.core.windows.net/c/f.tiff?st=1&sig=2") == (
+        "https://a.blob.core.windows.net/c/f.tiff"
+    )
+
+
+def test_cache_is_capped_and_evicts_the_oldest(tmp_path):
+    client = FakeClient([make_item(tmp_path)])
+    ends = [f"{d:%Y-%m-%d}" for d in pd.date_range("2025-02-01", periods=s1.CACHE_MAX + 1)]
+    for end in ends:
+        s1.search(box(), "2025-01-01", end, client=client)
+    assert len(s1._SEARCHES) == s1.CACHE_MAX
+    assert (tuple(box()), "2025-01-01", "2025-02-01", 200) not in s1._SEARCHES
+
+
+def test_near_now_queries_are_not_stored(tmp_path):
+    end = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
+    s1.search(box(), "2026-12-01", end, client=FakeClient([make_item(tmp_path)]))
+    assert not s1._SEARCHES

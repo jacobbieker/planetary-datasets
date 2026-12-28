@@ -27,15 +27,19 @@ Environment: ``pystac-client`` and ``rasterio``; no credentials.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+import rasterio
 import xarray as xr
 from loguru import logger
 
@@ -57,7 +61,10 @@ TOKEN_MARGIN_S = 300.0
 CACHE_TTL_S = 900.0
 CACHE_MAX = 32
 FRESH_DAYS = 1
-SAS_FIELD = re.compile(r"(?<![A-Za-z])(sig|st|se|sp|sv|sr|skoid|sktid|skt|ske|sks|skv)=[^&\s'\"]+")
+SAS_FIELD = re.compile(
+    r"(?<![A-Za-z])(sig|st|se|sp|sv|sr|skoid|sktid|skt|ske|sks|skv)(=|%3[Dd])[^&\s'\"]+"
+)
+BLOB_URL = re.compile(r"(https?://[^\s'\"?]*\.blob\.core\.windows\.net/[^\s'\"?]*)\?[^\s'\"]*")
 
 _TOKENS: dict[tuple[str, str], tuple[str, float]] = {}
 _SEARCHES: dict[tuple, tuple[float, pd.DataFrame]] = {}
@@ -86,10 +93,43 @@ def sas_token(account: str = ACCOUNT, container: str = CONTAINER) -> str:
 
 
 def scrub(text: str) -> str:
-    """``text`` with SAS query fields (``sig=``, ``st=``, ``se=``...) and cached tokens removed."""
+    """``text`` without SAS tokens.
+
+    Drops the query string of any Azure blob URL, then any cached token (also percent-encoded or
+    decoded) and any remaining SAS field such as ``sig=`` or ``st=``.
+    """
+    text = BLOB_URL.sub(r"\1", text)
     for token, _ in _TOKENS.values():
-        text = text.replace(token, "<redacted>")
-    return SAS_FIELD.sub(r"\1=<redacted>", text)
+        for variant in {token, urllib.parse.quote(token, safe=""), urllib.parse.unquote(token)}:
+            if variant:
+                text = text.replace(variant, "<redacted>")
+    return SAS_FIELD.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+
+
+class _ScrubFilter(logging.Filter):
+    """Logging filter that removes SAS tokens from every record it sees."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Rewrite the record's message in place and keep it."""
+        record.msg = scrub(record.getMessage())
+        record.args = ()
+        return True
+
+
+@contextlib.contextmanager
+def quiet_gdal():
+    """GDAL debug output off and every ``rasterio`` log record scrubbed for the block."""
+    scrubber = _ScrubFilter()
+    names = ["rasterio"] + [n for n in logging.root.manager.loggerDict if n.startswith("rasterio.")]
+    loggers = [logging.getLogger(n) for n in names]
+    for logger_ in loggers:
+        logger_.addFilter(scrubber)
+    try:
+        with rasterio.Env(CPL_DEBUG="OFF", CPL_CURL_VERBOSE="NO"):
+            yield
+    finally:
+        for logger_ in loggers:
+            logger_.removeFilter(scrubber)
 
 
 def signed(href: str) -> str:
@@ -112,7 +152,7 @@ def search(
     ``href_<pol>`` per polarisation. Scenes without a ``proj:code`` or without any polarisation
     asset are skipped (counted in ``frame.attrs["skipped"]``). Each query is cached for
     ``CACHE_TTL_S`` seconds, at most ``CACHE_MAX`` queries are kept, and a query whose end is
-    within a day of now is never served from the cache, since new scenes keep arriving.
+    within a day of now is never cached or served from the cache, since new scenes keep arriving.
     ``client`` is a ``pystac_client.Client`` (made on demand). A copy is returned.
     """
     _cog.check_bbox(bbox)
@@ -163,9 +203,10 @@ def search(
     if rows:
         frame = frame.sort_values("datetime").reset_index(drop=True)
     frame.attrs["skipped"] = skipped
-    if len(_SEARCHES) >= CACHE_MAX:
-        _SEARCHES.pop(next(iter(_SEARCHES)))
-    _SEARCHES[key] = (now, frame)
+    if not fresh:
+        if len(_SEARCHES) >= CACHE_MAX:
+            _SEARCHES.pop(next(iter(_SEARCHES)))
+        _SEARCHES[key] = (now, frame)
     return frame.copy()
 
 
@@ -195,13 +236,14 @@ def read(
         href = scene[f"href_{band}"]
         failure = None
         try:
-            data, transform = _cog.read_window(
-                [signed(href) if sign else href],
-                bounds,
-                nodata=NODATA,
-                dtype="float32",
-                res=RESOLUTION,
-            )
+            with quiet_gdal():
+                data, transform = _cog.read_window(
+                    [signed(href) if sign else href],
+                    bounds,
+                    nodata=NODATA,
+                    dtype="float32",
+                    res=RESOLUTION,
+                )
         except Exception as exc:
             failure = f"{type(exc).__name__}: {scrub(str(exc))}"
         if failure is not None:
