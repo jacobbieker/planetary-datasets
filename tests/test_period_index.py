@@ -1,0 +1,117 @@
+"""Period appends that finish a partial period in order."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from planetary_datasets.common import period_index as pi
+from planetary_datasets.config import get_config
+
+
+def _rows(ids, seconds):
+    import xarray as xr
+
+    base = np.datetime64("2026-12-01T00:00:00", "ns")
+    return xr.Dataset(
+        {"scene": ("time", np.array(ids, dtype="<U8"))},
+        coords={"time": base + np.array(seconds, dtype="timedelta64[s]")},
+    )
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    return get_config().icechunk_repo("bkr/obs/test_period.icechunk")
+
+
+def test_partial_period_is_completed_in_order(repo):
+    end = pd.Timestamp("2027-01-01")
+    early = pd.Timestamp("2026-12-10")
+    assert (
+        pi.append_period(repo, _rows(["a", "b"], [10, 20]), "2026-12", end, "scene", "m", now=early)
+        == 2
+    )
+    assert pi.read_ledger(repo)["2026-12"]["complete"] is False
+    # same period again: a, b are known, c is new and newer, z is new but older than b
+    again = _rows(["a", "b", "c", "z"], [10, 20, 30, 15])
+    again = again.sortby("time")
+    assert pi.append_period(repo, again, "2026-12", end, "scene", "m", now=early) == 1
+    done = pi.append_period(
+        repo,
+        _rows(["a", "b", "c", "d"], [10, 20, 30, 40]),
+        "2026-12",
+        end,
+        "scene",
+        "m",
+        now=pd.Timestamp("2027-01-10"),
+    )
+    assert done == 1
+    entry = pi.read_ledger(repo)["2026-12"]
+    assert entry == {"rows": 4, "complete": True, "late": 1, "late_ids": ["z"]}
+    assert pi.append_period(repo, _rows(["e"], [50]), "2026-12", end, "scene", "m") == 0
+    import zarr
+
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert group["scene"][:].tolist() == ["a", "b", "c", "d"]
+    assert (np.diff(group["time"][:]) >= 0).all()
+
+
+def test_naive_and_aware_timestamps():
+    aware = pd.to_datetime(["2026-12-01T00:00:00+00:00"])
+    naive = pd.to_datetime(["2026-12-01T00:00:00"])
+    assert pi.to_naive_utc(aware)[0] == pi.to_naive_utc(naive)[0] == pd.Timestamp("2026-12-01")
+
+
+def test_a_period_written_before_the_ledger_is_adopted_not_duplicated(repo):
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    start, end = pd.Timestamp("2026-12-01"), pd.Timestamp("2027-01-01")
+    append_point_observations(repo, _rows(["a", "b"], [10, 20]), message="legacy")
+    assert pi.read_ledger(repo) == {}
+    added = pi.append_period(
+        repo,
+        _rows(["a", "b", "c"], [10, 20, 30]),
+        "2026-12",
+        end,
+        "scene",
+        "m",
+        period_start=start,
+        now=pd.Timestamp("2026-12-15"),
+    )
+    assert added == 1 and pi.read_ledger(repo)["2026-12"]["rows"] == 3
+
+
+def test_late_items_are_not_counted_again_on_a_rerun(repo):
+    end, live = pd.Timestamp("2027-01-01"), pd.Timestamp("2026-12-15")
+    pi.append_period(repo, _rows(["a", "b"], [10, 20]), "2026-12", end, "scene", "m", now=live)
+    again = _rows(["z", "a", "b"], [5, 10, 20])
+    for _ in range(3):
+        pi.append_period(repo, again, "2026-12", end, "scene", "m", now=live)
+    assert pi.read_ledger(repo)["2026-12"]["late"] == 1
+
+
+def test_a_crash_between_data_and_ledger_is_caught_up_without_duplicates(repo):
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    end = pd.Timestamp("2027-01-01")
+    append_point_observations(repo, _rows(["a", "b"], [10, 20]), message="data only")
+    assert pi.read_ledger(repo) == {}
+    added = pi.append_period(
+        repo,
+        _rows(["a", "b", "c"], [10, 20, 30]),
+        "2026-12",
+        end,
+        "scene",
+        "m",
+        now=pd.Timestamp("2026-12-15"),
+    )
+    assert added == 1 and pi.read_ledger(repo)["2026-12"]["rows"] == 3
+
+
+def test_empty_periods_are_recorded(repo):
+    end = pd.Timestamp("2026-12-02")
+    pi.record_empty(repo, "2026-12-01", end, now=pd.Timestamp("2026-12-01 12:00"))
+    assert pi.read_ledger(repo)["2026-12-01"]["complete"] is False
+    pi.record_empty(repo, "2026-12-01", end, now=pd.Timestamp("2026-12-20"))
+    assert pi.read_ledger(repo)["2026-12-01"]["complete"] is True
+    assert pi.append_period(repo, _rows(["a"], [10]), "2026-12-01", end, "scene", "m") == 0
