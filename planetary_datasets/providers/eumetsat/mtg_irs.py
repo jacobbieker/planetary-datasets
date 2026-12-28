@@ -418,6 +418,12 @@ class MtgIrsProvider(EumdacProvider):
             "platform": "MTG-S1",
             "instrument": "IRS",
             "source": f"EUMETSAT Data Store {self.collection_id}",
+            "institution": "EUMETSAT",
+            "license": (
+                "EUMETSAT Data Store rights NRTLicense, GeneralLicense; Recommended data "
+                "under the EUMETSAT Data Policy (collection metadata, retrieved 2026-12-25)"
+            ),
+            "attribution": "Contains modified EUMETSAT data (MTG-S1 IRS Level 1)",
         }
         # Spectra in quarter dwells; the per-pixel fields are ~100 kB a dwell, so whole.
         ds = ds.chunk({"time": 1, "y": -1, "x": -1})

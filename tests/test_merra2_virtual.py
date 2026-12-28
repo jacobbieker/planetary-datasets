@@ -1,0 +1,125 @@
+"""MERRA-2 aerosol references: synthetic granules, no network."""
+
+from __future__ import annotations
+
+import pathlib
+import shutil
+
+import h5py
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from planetary_datasets.providers.virtualized import earthdata_virtual as ev
+from planetary_datasets.providers.virtualized import merra2
+
+LEV, LAT, LON = 3, 4, 6
+KEY = "MERRA2/M2I3NVAER.5.12.4/{y}/{m}/MERRA2_400.inst3_3d_aer_Nv.{d}.nc4"
+
+
+def url_for(day: str) -> str:
+    """GES DISC download link of a day's file."""
+    y, m, _ = day.split("-")
+    return ev.GESDISC_DATA + KEY.format(y=y, m=m, d=day.replace("-", ""))
+
+
+def write_granule(path: pathlib.Path, day: str, offset: float = 0.0) -> None:
+    """A small file shaped like M2I3NVAER: netCDF4-style chunked gzip, minutes-since time."""
+    with h5py.File(path, "w") as f:
+        t = f.create_dataset("time", data=np.arange(0, 1440, 180, dtype="int32"))
+        t.attrs["units"] = f"minutes since {day} 00:00:00"
+        f.create_dataset("lev", data=np.arange(1, LEV + 1, dtype="float64"))
+        f.create_dataset("lat", data=np.linspace(-90, 90, LAT))
+        f.create_dataset("lon", data=np.linspace(-180, 179, LON))
+        for name in ("time", "lev", "lat", "lon"):
+            f[name].make_scale(name)
+        for name in ("DU001", "SO4"):
+            values = (
+                np.full((8, LEV, LAT, LON), offset, dtype="float32")
+                + np.arange(8)[:, None, None, None]
+            )
+            values[0, 0, 0, 0] = 9.96921e36  # source fill stays as published
+            dset = f.create_dataset(name, data=values, chunks=(1, 1, LAT, LON), compression="gzip")
+            for axis, scale in enumerate(("time", "lev", "lat", "lon")):
+                dset.dims[axis].attach_scale(f[scale])
+
+
+@pytest.fixture
+def provider(local_config, tmp_path, monkeypatch):
+    """The M2I3NVAER provider on a local store, listing two synthetic days."""
+    src = tmp_path / "src"
+    src.mkdir()
+    files = {}
+    for i, day in enumerate(["2024-06-01", "2024-06-02"]):
+        write_granule(src / f"{day}.nc4", day, offset=float(i))
+        files[url_for(day)] = src / f"{day}.nc4"
+
+    def fetch(url: str, directory: pathlib.Path) -> pathlib.Path:
+        dest = directory / url.rsplit("/", 1)[1]
+        shutil.copy(files[url], dest)
+        return dest
+
+    p = merra2.M2I3NVAER(config=local_config, fetcher=fetch)
+    monkeypatch.setattr(
+        p,
+        "list_granules",
+        lambda day: [{"links": [{"href": url_for(f"{day:%Y-%m-%d}")}]}]
+        if url_for(f"{day:%Y-%m-%d}") in files
+        else [],
+    )
+    return p
+
+
+def test_file_times_decode_minutes(tmp_path):
+    """The time axis is the file's minutes since its base date, in UTC."""
+    path = tmp_path / "g.nc4"
+    write_granule(path, "2024-06-01")
+    times = merra2.file_times(path)
+    assert times[0] == np.datetime64("2024-06-01T00:00", "ns")
+    assert times[-1] == np.datetime64("2024-06-01T21:00", "ns")
+    assert len(times) == 8
+
+
+def test_references_point_at_gesdisc_bucket_and_append(provider):
+    """References are the GES DISC bucket's, days append in order, repeats write nothing."""
+    assert provider.run_partition(pd.Timestamp("2024-06-01"))
+    assert provider.run_partition(pd.Timestamp("2024-06-02"))
+    assert not provider.run_partition(pd.Timestamp("2024-06-02"))
+    assert not provider.run_partition(pd.Timestamp("2024-06-03"))
+    repo = provider.get_icechunk_repo()
+    ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    times = ds.time.values
+    assert len(times) == 16 and (np.diff(times.astype("int64")) > 0).all()
+    assert ds.DU001.shape == (16, LEV, LAT, LON)
+    assert set(ds.data_vars) == {"DU001", "SO4"}
+    assert ds.attrs["doi"] == "10.5067/LTVB4GPCOTK2"
+    assert "restrictions" in ds.attrs["license"]
+    locations = set(repo.readonly_session("main").all_virtual_chunk_locations())
+    assert locations and all(
+        loc.startswith("s3://gesdisc-cumulus-prod-protected/MERRA2/M2I3NVAER.5.12.4/2024/06/")
+        for loc in locations
+    )
+
+
+def test_gesdisc_links():
+    """GES DISC ``/data/`` links map to the protected bucket and are picked from CMR links."""
+    bucket, key, s3 = ev.https_to_s3(url_for("2024-06-01"))
+    assert bucket == "gesdisc-cumulus-prod-protected"
+    assert s3 == f"s3://{bucket}/{key}" and key.startswith("MERRA2/M2I3NVAER.5.12.4/2024/06/")
+    entry = {
+        "links": [
+            {"href": "https://data.gesdisc.earthdata.nasa.gov/s3credentials"},
+            {"href": url_for("2024-06-01")},
+            {"href": f"s3://{bucket}/{key}"},
+        ]
+    }
+    assert ev.data_link(entry) == url_for("2024-06-01")
+
+
+def test_collections_have_distinct_stores_and_dois():
+    """Each collection has its own store under bkr/geos and a DOI."""
+    prefixes = {merra2.store_prefix(s) for s in merra2.COLLECTIONS}
+    assert len(prefixes) == len(merra2.COLLECTIONS)
+    assert all(p.startswith("bkr/geos/merra2_") for p in prefixes)
+    assert all(merra2.attrs(s)["doi"].startswith("10.5067/") for s in merra2.COLLECTIONS)

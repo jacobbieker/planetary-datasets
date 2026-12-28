@@ -151,7 +151,7 @@ def test_time_chunk_is_fixed_and_appends_are_aligned(local_config, tmp_path, mon
     """The first small partition does not set the chunk size, and a large append is aligned."""
     import zarr
 
-    monkeypatch.setattr(openfema.NfipClaimsProvider, "time_chunk", 4)
+    monkeypatch.setattr(openfema.NfipClaimsProvider, "chunk_rows", 4)
     provider = openfema.NfipClaimsProvider()
 
     def rows(year, n):

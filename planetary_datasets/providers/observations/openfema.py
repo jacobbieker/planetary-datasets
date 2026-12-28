@@ -214,7 +214,8 @@ class _OpenFemaProvider(PointObservationProvider):
 
     append_dim = "time"
     partition_freq = "YS"
-    time_chunk = TIME_CHUNK
+    chunk_rows = TIME_CHUNK
+    align_chunks = True
     #: ``/<version>/<entity>`` under :data:`API`.
     endpoint: str
     entity: str
