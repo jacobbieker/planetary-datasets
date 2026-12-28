@@ -40,7 +40,14 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.period_index import append_period, read_ledger, to_naive_utc
+from planetary_datasets.common.period_index import (
+    append_late,
+    append_period,
+    stored_id_set,
+    stored_ids,
+    to_naive_utc,
+    update_ledger,
+)
 from planetary_datasets.providers.imagery import _cog
 
 STAC_URL = "https://earth-search.aws.element84.com/v1"
@@ -48,6 +55,7 @@ COLLECTION = "sentinel-2-l2a"
 LICENSE = "Legal Notice on the Use of Copernicus Sentinel Data and Service Information"
 LICENSE_URL = "https://sentinels.copernicus.eu/documents/247904/690755/Sentinel_Data_Legal_Notice"
 STORE_PREFIX = "bkr/obs/sentinel2_l2a_index.icechunk"
+LATE_PREFIX = "bkr/obs/sentinel2_l2a_index_late.icechunk"
 INDEX_BANDS = ("B04", "SCL")
 RESOLUTION = 10.0
 ASSETS = {
@@ -196,6 +204,10 @@ SETTLE = pd.Timedelta(days=3)
 RETRY_ATTEMPTS = 4
 
 
+class NoScenes(Exception):
+    """The service lists no scene for the month (a real, reconciled zero)."""
+
+
 def _number(value) -> float:
     """``value`` as a float; a missing property becomes NaN."""
     return np.nan if value is None else float(value)
@@ -248,6 +260,10 @@ def footprint(geometry: dict | None, bbox=None) -> dict:
     rings = _rings(geometry)
     if not rings:
         box = [float(v) for v in bbox] if bbox else [np.nan] * 4
+        if len(box) == 6:  # a 3-D box: west, south, minimum, east, north, maximum
+            box = [box[0], box[1], box[3], box[4]]
+        if box[0] > box[2]:  # crosses the antimeridian: east goes into the +360 frame
+            box[2] += 360.0
         return {"box": tuple(box), "hull": [], "crosses": False, "polar": False}
     polar = False
     for ring in rings:
@@ -374,7 +390,7 @@ def index_month(
     count; any mismatch raises. Times are whole seconds. Links are the ``sentinel-cogs`` URLs
     of ``INDEX_BANDS``. Raises ``ValueError`` for a month without scenes.
     """
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     if client is None:
         from pystac_client import Client
@@ -382,19 +398,27 @@ def index_month(
         client = Client.open(STAC_URL)
     first = pd.Timestamp(year=year, month=month, day=1)
     days = list(pd.date_range(first, first + pd.offsets.MonthBegin(1), freq="D", inclusive="left"))
+    parts: list = [None] * len(days)
     with ThreadPoolExecutor(workers) as pool:
-        parts = list(pool.map(lambda day: _day_rows(client, day, page), days))
+        futures = {pool.submit(_day_rows, client, day, page): i for i, day in enumerate(days)}
+        try:
+            for future in as_completed(futures):
+                parts[futures[future]] = future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
     rows = [row for part in parts for row in part[0]]
     incomplete = sum(part[1] for part in parts)
     matched = sum(part[2] for part in parts)
     if not rows:
-        raise ValueError(f"no Sentinel-2 L2A scenes in {year}-{month:02d}")
+        raise NoScenes(f"no Sentinel-2 L2A scenes in {year}-{month:02d}")
     frame = pd.DataFrame(rows).sort_values(["datetime", "id"]).reset_index(drop=True)
     if frame["id"].duplicated().any():
         frame = frame.drop_duplicates("id").reset_index(drop=True)
     time_values = to_naive_utc(frame["datetime"]).dt.floor("s").to_numpy("datetime64[ns]")
-    corner_lon = np.full((len(frame), MAX_VERTICES), np.nan, "float32")
-    corner_lat = np.full((len(frame), MAX_VERTICES), np.nan, "float32")
+    corner_lon = np.full((len(frame), MAX_VERTICES), np.nan, "float64")
+    corner_lat = np.full((len(frame), MAX_VERTICES), np.nan, "float64")
     for i, (lons, lats) in enumerate(zip(frame["corner_lon"], frame["corner_lat"], strict=True)):
         corner_lon[i, : len(lons)], corner_lat[i, : len(lats)] = lons, lats
     ds = xr.Dataset(
@@ -464,7 +488,7 @@ def append_month(repo, year: int, month: int, client=None, now=None) -> int:
         return 0
     try:
         ds = index_month(year, month, client)
-    except ValueError:
+    except NoScenes:
         logger.info(f"sentinel2 l2a: no scenes in {year}-{month:02d}")
         return 0
     extra = {"incomplete": int(ds.attrs.pop("incomplete")), "matched": int(ds.attrs.pop("matched"))}
@@ -483,23 +507,84 @@ def append_month(repo, year: int, month: int, client=None, now=None) -> int:
     )
 
 
-def verify_month(repo, year: int, month: int, client=None) -> tuple[int, int]:
-    """``(stored, matched now)``: the month's stored scene count and the service's count today.
+def _service_ids(client, year: int, month: int) -> tuple[set[str], int]:
+    """``(ids, matched)`` the service lists for a month, with the box-free day queries."""
+    from concurrent.futures import ThreadPoolExecutor
 
-    A larger count today means scenes were published or reprocessed after the month was indexed.
-    """
+    first = pd.Timestamp(year=year, month=month, day=1)
+    days = list(pd.date_range(first, first + pd.offsets.MonthBegin(1), freq="D", inclusive="left"))
+    with ThreadPoolExecutor(6) as pool:
+        parts = list(pool.map(lambda day: _day_rows(client, day, 200), days))
+    return {row["id"] for part in parts for row in part[0]}, sum(part[2] for part in parts)
+
+
+def _open(client):
     if client is None:
         from pystac_client import Client
 
         client = Client.open(STAC_URL)
+    return client
+
+
+def verify_month(repo, late_repo, year: int, month: int, client=None, now=None) -> dict:
+    """Compare a month's stored scene ids (main and late stores) with the service's ids today.
+
+    Writes ``verified_at``, ``matched_now``, ``missing_ids_count`` (on the service, not stored:
+    published or reprocessed since indexing) and ``new_ids_count`` (stored, no longer on the
+    service: superseded, kept and only counted) to the month's ledger entry in a commit of its
+    own. Run it monthly; :func:`reconcile_month` stores the missing scenes.
+
+    Returns:
+        The fields written.
+    """
+    client = _open(client)
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
     first = pd.Timestamp(year=year, month=month, day=1)
     end = first + pd.offsets.MonthBegin(1)
-    interval = (
-        f"{first:%Y-%m-%dT00:00:00Z}/{end - pd.Timedelta(microseconds=1):%Y-%m-%dT%H:%M:%S.%fZ}"
+    service, matched = _service_ids(client, year, month)
+    if matched is None:
+        raise RuntimeError("the service did not report a scene count")
+    have = stored_ids(repo, "scene_id", first, end)[0] | stored_id_set(late_repo, "scene_id")
+    fields = {
+        "verified_at": str(now),
+        "matched_now": int(matched),
+        "missing_ids_count": len(service - have),
+        "new_ids_count": len(have - service),
+    }
+    update_ledger(repo, f"{year}-{month:02d}", fields, f"sentinel2 l2a verify {year}-{month:02d}")
+    return fields
+
+
+def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=None) -> int:
+    """Add the scenes of a complete month that the index lacks to the late store.
+
+    Scenes published or reprocessed after the month was indexed go into ``LATE_PREFIX`` in
+    arrival order with a ``revisions`` note on the month's ledger entry; nothing is dropped,
+    and ids that left the service stay in the index (see :func:`verify_month`). Readers take
+    the main and late stores together.
+
+    Returns:
+        Scenes added.
+    """
+    client = _open(client)
+    try:
+        ds = index_month(year, month, client)
+    except NoScenes:
+        return 0
+    first = pd.Timestamp(year=year, month=month, day=1)
+    ds.attrs.pop("incomplete", None)
+    ds.attrs.pop("matched", None)
+    return append_late(
+        repo,
+        late_repo,
+        ds,
+        f"{year}-{month:02d}",
+        first,
+        first + pd.offsets.MonthBegin(1),
+        "scene_id",
+        f"sentinel2 l2a late scenes {year}-{month:02d}",
+        now=now,
     )
-    matched = client.search(collections=[COLLECTION], datetime=interval).matched()
-    entry = read_ledger(repo).get(f"{year}-{month:02d}", {})
-    return int(entry.get("rows", 0)), int(matched)
 
 
 def _overlap(west: float, east: float, query_west: float, query_east: float) -> np.ndarray:
@@ -522,7 +607,8 @@ def from_index(
     A ``bbox`` with ``west > east`` crosses the antimeridian. Scenes are matched on their stored
     box (the hull vertices are in ``corner_lon``/``corner_lat``). Rows are the index's own
     columns, sorted by time, with ``start`` and ``end`` bounding the time and ``max_cloud`` the
-    cloud cover.
+    cloud cover (a scene without a cloud value passes). Pass the main and late stores combined
+    (``xr.concat`` along ``time``, then sort) to include reprocessed scenes.
     """
     west, south, east, north = (float(v) for v in bbox)
     if not (-90.0 <= south <= north <= 90.0):
@@ -533,7 +619,8 @@ def from_index(
     for lo, hi in spans:
         hit |= _overlap(box_west, box_east, lo, hi)
     hit &= (index["north"].values >= south) & (index["south"].values <= north)
-    hit &= index["cloud_cover"].values <= max_cloud
+    cloud = index["cloud_cover"].values
+    hit &= np.isnan(cloud) | (cloud <= max_cloud)
     times = index["time"].values
     if start is not None:
         hit &= times >= np.datetime64(pd.Timestamp(start))
@@ -545,7 +632,12 @@ def from_index(
 
 
 def main(argv=None) -> None:
-    """Append the index of every month from ``--start`` to ``--end`` (YYYY-MM), oldest first."""
+    """Append, verify or reconcile the index of every month from ``--start`` to ``--end``.
+
+    The default run appends settled months and MUST go oldest first on an empty store (a month
+    older than the store's newest row raises). ``--verify`` writes the id comparison to each
+    month's ledger entry; ``--reconcile`` adds scenes published since to the late store.
+    """
     import argparse
 
     from planetary_datasets.config import get_config
@@ -553,11 +645,21 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
+    parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--reconcile", action="store_true")
     args = parser.parse_args(argv)
     repo = get_config().icechunk_repo(STORE_PREFIX)
+    late_repo = get_config().icechunk_repo(LATE_PREFIX)
     for month in pd.period_range(args.start, args.end, freq="M"):
-        added = append_month(repo, month.year, month.month)
-        logger.info(f"sentinel2 l2a index {month}: {added} scene(s) added")
+        if args.verify:
+            fields = verify_month(repo, late_repo, month.year, month.month)
+            logger.info(f"sentinel2 l2a verify {month}: {fields}")
+        elif args.reconcile:
+            added = reconcile_month(repo, late_repo, month.year, month.month)
+            logger.info(f"sentinel2 l2a index {month}: {added} late scene(s) added")
+        else:
+            added = append_month(repo, month.year, month.month)
+            logger.info(f"sentinel2 l2a index {month}: {added} scene(s) added")
 
 
 if __name__ == "__main__":

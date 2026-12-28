@@ -83,6 +83,89 @@ def record_empty(
     session.commit(f"period ledger: {period} empty complete={entry['complete']}")
 
 
+REVISIONS_KEPT = 100
+
+
+def update_ledger(repo, period: str, fields: dict, message: str) -> None:
+    """Merge ``fields`` into the ledger entry of ``period`` in one commit of its own."""
+    import zarr
+
+    ledger = read_ledger(repo)
+    ledger[period] = {**ledger.get(period, {}), **fields}
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
+    session.commit(message)
+
+
+def stored_id_set(repo, id_variable: str) -> set:
+    """Every value of ``id_variable`` in a store (empty for a store that does not exist yet)."""
+    import zarr
+
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        return set(group[id_variable][:].tolist())
+    except (GroupNotFoundError, KeyError):
+        return set()
+
+
+def append_late(
+    repo,
+    late_repo,
+    ds: xr.Dataset,
+    period: str,
+    period_start: pd.Timestamp,
+    period_end: pd.Timestamp,
+    id_variable: str,
+    message: str,
+    now: pd.Timestamp | None = None,
+) -> int:
+    """Add the rows of an already indexed period that the source lists now and the index lacks.
+
+    A period is indexed once and its time axis stays ascending, so a row that appears
+    afterwards (a reprocessed scene) cannot go into the main store in order. It goes into
+    ``late_repo`` instead, append-only and in arrival order, and the period's ledger entry in
+    ``repo`` gets a ``revisions`` note (``{"at", "added"}``, the last ``REVISIONS_KEPT`` kept)
+    with the running ``revisions_total``, in a commit of its own. Nothing is dropped and nothing
+    is rewritten; a reader takes the main store and the late store together.
+
+    Args:
+        repo: The main index store (holds the ledger).
+        late_repo: The store of late rows (created on first use).
+        ds: The period's rows as the source lists them now.
+        period: Ledger key of the period.
+        period_start: First instant of the period.
+        period_end: First instant after the period.
+        id_variable: Per-row unique id.
+        message: Commit message of the append.
+        now: The current time (for tests).
+
+    Returns:
+        Late rows added.
+    """
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    have = stored_ids(repo, id_variable, period_start, period_end)[0]
+    have |= stored_id_set(late_repo, id_variable)
+    new = ~np.isin(ds[id_variable].values, list(have))
+    rows = int(new.sum())
+    if not rows:
+        return 0
+    append_point_observations(late_repo, ds.isel(time=np.flatnonzero(new)), message=message)
+    entry = read_ledger(repo).get(period, {})
+    notes = [*entry.get("revisions", []), {"at": str(now), "added": rows}]
+    update_ledger(
+        repo,
+        period,
+        {
+            "revisions": notes[-REVISIONS_KEPT:],
+            "revisions_total": int(entry.get("revisions_total", 0)) + rows,
+        },
+        f"period ledger: {period} {rows} late rows",
+    )
+    return rows
+
+
 def append_period(
     repo,
     ds: xr.Dataset,

@@ -168,3 +168,17 @@ def test_late_rows_raise_when_asked_and_are_counted_otherwise(local_config):
     with pytest.raises(ValueError, match="older than the store's newest row"):
         append_period(repo, older, *args, period_start=first, now=now, late="raise")
     assert append_period(repo, older, *args, period_start=first, now=now) == 0
+
+
+def test_append_late_adds_only_unknown_rows_and_notes_the_revision(repo, tmp_path, monkeypatch):
+    late = get_config().icechunk_repo("bkr/obs/test_period_late.icechunk")
+    start, end = pd.Timestamp("2026-12-01"), pd.Timestamp("2027-01-01")
+    now = pd.Timestamp("2027-01-10")
+    pi.append_period(repo, _rows(["a", "b"], [10, 20]), "2026-12", end, "scene", "m", now=now)
+    seen = _rows(["a", "b", "z"], [10, 20, 5])
+    assert pi.append_late(repo, late, seen, "2026-12", start, end, "scene", "m", now=now) == 1
+    assert pi.append_late(repo, late, seen, "2026-12", start, end, "scene", "m", now=now) == 0
+    entry = pi.read_ledger(repo)["2026-12"]
+    assert entry["rows"] == 2 and entry["revisions_total"] == 1
+    assert entry["revisions"] == [{"at": str(now), "added": 1}]
+    assert pi.stored_id_set(late, "scene") == {"z"}

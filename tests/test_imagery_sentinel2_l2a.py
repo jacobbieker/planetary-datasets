@@ -285,7 +285,6 @@ def test_a_scene_published_out_of_time_order_raises(local_config):
     repo = local_config.icechunk_repo("test/s2_late.icechunk")
     later = [index_item("B", at(20), 5.0)]
     assert l2a.append_month(repo, 2026, 12, IndexClient(later), now=NOW) == 1
-    assert l2a.verify_month(repo, 2026, 12, IndexClient(later)) == (1, 1)
     with pytest.raises(ValueError, match="older than the store's newest row"):
         l2a.append_period(
             repo,
@@ -364,5 +363,44 @@ def test_from_index_filters_by_box_time_cloud_and_across_the_antimeridian(monkey
     assert l2a.from_index(index, (30.0, 0.0, 31.0, 1.0)).empty
     assert l2a.from_index(index, (179.9, -16.8, -179.9, -16.2))["scene_id"].tolist() == ["F"]
     assert l2a.from_index(index, (-179.9, -16.8, -179.6, -16.2))["scene_id"].tolist() == ["F"]
-    with pytest.raises(ValueError):
+    with pytest.raises(l2a.NoScenes):
         l2a.index_month(2026, 12, IndexClient([]))
+
+
+def test_an_over_width_value_aborts_the_month_and_an_empty_month_is_skipped(local_config):
+    repo = local_config.icechunk_repo("test/s2_wide.icechunk")
+    wide = index_item("B" * 60, at(11), 5.0)
+    with pytest.raises(ValueError, match="longer than the 48 characters"):
+        l2a.append_month(repo, 2026, 12, IndexClient([wide]), now=NOW)
+    assert l2a.append_month(repo, 2026, 12, IndexClient([]), now=NOW) == 0
+
+
+def test_nan_cloud_passes_the_cloud_filter_and_boxes_normalise():
+    item = index_item("N", at(11), 5.0)
+    del item.properties["eo:cloud_cover"]
+    index = l2a.index_month(2026, 12, IndexClient([item]))
+    assert l2a.from_index(index, BOX, max_cloud=10.0)["scene_id"].tolist() == ["N"]
+    assert l2a.footprint(None, [179.0, 10.0, -179.0, 11.0])["box"] == (179.0, 10.0, 181.0, 11.0)
+    assert l2a.footprint(None, [1, 2, 0, 3, 4, 9])["box"] == (1.0, 2.0, 3.0, 4.0)
+
+
+def test_verify_and_reconcile_keep_scenes_published_later(local_config):
+    from planetary_datasets.common.period_index import read_ledger
+
+    repo = local_config.icechunk_repo("test/s2_rec.icechunk")
+    late = local_config.icechunk_repo("test/s2_rec_late.icechunk")
+    first = [index_item("B", at(11), 5.0), index_item("D", at(20), 5.0)]
+    assert l2a.append_month(repo, 2026, 12, IndexClient(first), now=NOW) == 2
+    now = [*first, index_item("A", at(3), 5.0)]
+    fields = l2a.verify_month(repo, late, 2026, 12, IndexClient(now), now=NOW)
+    assert fields["missing_ids_count"] == 1 and fields["new_ids_count"] == 0
+    assert fields["matched_now"] == 3
+    entry = read_ledger(repo)["2026-12"]
+    assert entry["missing_ids_count"] == 1 and entry["rows"] == 2
+    assert l2a.reconcile_month(repo, late, 2026, 12, IndexClient(now), now=NOW) == 1
+    assert l2a.reconcile_month(repo, late, 2026, 12, IndexClient(now), now=NOW) == 0
+    entry = read_ledger(repo)["2026-12"]
+    assert entry["revisions_total"] == 1 and entry["revisions"][0]["added"] == 1
+    # a scene that left the service stays stored and is only counted
+    gone = l2a.verify_month(repo, late, 2026, 12, IndexClient(first[:1]), now=NOW)
+    assert gone["new_ids_count"] == 2 and gone["missing_ids_count"] == 0
