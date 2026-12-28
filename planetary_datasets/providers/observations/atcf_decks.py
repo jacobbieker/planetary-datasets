@@ -2,12 +2,12 @@
 
 Two point stores, one row per ATCF line:
 
-``bkr/obs/tc/atcf_adecks.icechunk`` (:class:`ATCFADeckProvider`)
+``bkr/obs/tc/atcf_adecks_v2.icechunk`` (:class:`ATCFADeckProvider`)
     Every track and intensity forecast the NHC archives for a storm: the official forecast
     (``OFCL``), the consensus aids, dynamical and statistical models, and ``CARQ`` (the
     storm's own position and wind radii at the time each aid was run). ``time`` is the
     aid's initial time, ``tau`` the lead in hours, so valid time is ``time + tau``.
-``bkr/obs/tc/atcf_bdecks.icechunk`` (:class:`ATCFBDeckProvider`)
+``bkr/obs/tc/atcf_bdecks_v2.icechunk`` (:class:`ATCFBDeckProvider`)
     The working best track of each storm, including 34/50/64 kt wind radii, radius of
     maximum wind, and the outer closed isobar. ``time`` is the best-track time.
 
@@ -335,6 +335,7 @@ class _ATCFDeckProvider(PointObservationProvider):
     append_dim = "time"
     partition_freq = "MS"
     guard_memory = False
+    chunk_rows = 32768
     deck = ""
 
     def __init__(self, base: str = ARCHIVE_URL, current: Dict[str, str] | None = None, config=None):
@@ -397,7 +398,7 @@ class ATCFADeckProvider(_ATCFDeckProvider):
     """ATCF a-decks (forecast aids): ``time`` is the aid's initial time."""
 
     name = "atcf_adecks"
-    store_prefix = "bkr/obs/tc/atcf_adecks.icechunk"
+    store_prefix = "bkr/obs/tc/atcf_adecks_v2.icechunk"
     deck = "a"
 
 
@@ -405,5 +406,5 @@ class ATCFBDeckProvider(_ATCFDeckProvider):
     """ATCF b-decks (best tracks): ``time`` is the best-track time."""
 
     name = "atcf_bdecks"
-    store_prefix = "bkr/obs/tc/atcf_bdecks.icechunk"
+    store_prefix = "bkr/obs/tc/atcf_bdecks_v2.icechunk"
     deck = "b"

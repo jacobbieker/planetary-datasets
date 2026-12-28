@@ -86,12 +86,13 @@ def test_provider_round_trip(local_config, monkeypatch):
     provider = dk.ATCFADeckProvider(
         base="https://x/archive", current={"a": "https://x/live", "b": ""}
     )
-    assert provider.store_prefix == "bkr/obs/tc/atcf_adecks.icechunk"
-    assert dk.ATCFBDeckProvider.store_prefix == "bkr/obs/tc/atcf_bdecks.icechunk"
+    assert provider.store_prefix == "bkr/obs/tc/atcf_adecks_v2.icechunk"
+    assert dk.ATCFBDeckProvider.store_prefix == "bkr/obs/tc/atcf_bdecks_v2.icechunk"
     assert provider.run_partition(pd.Timestamp("2023-08-01"))
     assert provider.run_partition(pd.Timestamp("2024-01-01"))
     assert not provider.run_partition(pd.Timestamp("2023-08-01"))
     store = read_store(provider).load()
+    assert store["wind"].encoding["chunks"] == (dk.ATCFADeckProvider.chunk_rows,)
     assert store.sizes["time"] == 4  # the fake serves one blob for both years
     assert store["time"].values[-1] == np.datetime64("2024-01-02T12:00")
 
