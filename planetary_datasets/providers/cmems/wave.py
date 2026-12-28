@@ -79,7 +79,7 @@ class WaveRegion:
     @property
     def store_prefix(self) -> str:
         """Store location relative to the configured bucket."""
-        return f"bkr/cmems-wave/{self.key}.icechunk"
+        return f"bkr/marine/cmems_wave/{self.key}.icechunk"
 
 
 #: The regional wave products, keyed by short region name. Dataset ids and the first

@@ -10,11 +10,13 @@ import dagster as dg
 import pandas as pd
 from dagster import AssetExecutionContext
 
+from dags.factory import SCHEDULE_TAG
 from planetary_datasets.providers.glofas import (
     GloFASForecastProvider,
     GloFASHistoricalProvider,
     GloFASProvider,
     GloFASReforecastProvider,
+    GloFASThresholdsProvider,
 )
 
 forecast_partitions = dg.DailyPartitionsDefinition(
@@ -31,7 +33,7 @@ reforecast_partitions = dg.MonthlyPartitionsDefinition(
 
 historical_partitions = dg.MonthlyPartitionsDefinition(
     start_date=GloFASHistoricalProvider.start_date.strftime("%Y-%m-%d"),
-    end_offset=-2,
+    end_offset=-3,
 )
 
 COMMON_TAGS = {
@@ -99,4 +101,29 @@ def glofas_historical_asset(context: AssetExecutionContext) -> dg.MaterializeRes
     return _run(context, GloFASHistoricalProvider())
 
 
-assets = [glofas_forecast_asset, glofas_reforecast_asset, glofas_historical_asset]
+@dg.asset(
+    name="glofas_thresholds",
+    description=GloFASThresholdsProvider.__doc__,
+    key_prefix=["river"],
+    compute_kind="python",
+    metadata={"source": dg.MetadataValue.text("cems-auxiliary-data")},
+    tags={SCHEDULE_TAG: "manual"},
+)
+def glofas_thresholds_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
+    """GloFAS v5 return-period thresholds, written once."""
+    provider = GloFASThresholdsProvider()
+    written = provider.run_partition(pd.Timestamp("2026-01-01"))
+    return dg.MaterializeResult(
+        metadata={
+            "store": dg.MetadataValue.text(provider.store_path),
+            "written": dg.MetadataValue.bool(written),
+        }
+    )
+
+
+assets = [
+    glofas_forecast_asset,
+    glofas_reforecast_asset,
+    glofas_historical_asset,
+    glofas_thresholds_asset,
+]
