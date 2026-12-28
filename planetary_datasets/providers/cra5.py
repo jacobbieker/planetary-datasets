@@ -136,7 +136,7 @@ def download_hour(
         if response.status_code in (401, 403):
             raise Cra5FetchError(
                 f"{hf_path(stamp)}: HTTP {response.status_code}; Hugging Face refused access. "
-                "Log in with `hf auth login` (or set HF_TOKEN) and check the dataset is still public."
+                "Log in with `hf auth login` (or set HF_TOKEN) and check the dataset is public."
             )
         raise Cra5FetchError(f"{hf_path(stamp)}: HTTP {response.status_code}")
     raise Cra5FetchError(f"{hf_path(stamp)}: gave up after {attempts} attempts")
