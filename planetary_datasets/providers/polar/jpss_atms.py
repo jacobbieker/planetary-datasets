@@ -113,6 +113,8 @@ class JpssAtmsProvider(JpssProductProvider):
             process_workers: Processes reading granules with satpy. 1 reads them in this
                 process; backfills over many hours are CPU-bound and want more.
         """
+        if process_workers < 1:
+            raise ValueError("process_workers must be at least 1")
         self.process_workers = process_workers
         super().__init__(
             config=config,
