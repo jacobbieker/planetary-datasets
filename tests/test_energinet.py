@@ -287,3 +287,13 @@ def test_recent_empty_month_is_not_recorded(local_config, monkeypatch):
     monkeypatch.setattr(m, "get_records", lambda *a, **k: [])
     assert not p.run_partition(recent)
     assert "upstream_empty_months" not in _attrs(p)
+
+
+def test_source_lagging_a_few_days_gives_a_transient_upstream_end(local_config, monkeypatch):
+    p = m.EnerginetProvider("balance")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows_until("2026-01-29T12:00:00"))
+    assert p.run_partition(JAN[0])
+    assert _attrs(p)["upstream_end"] == "2026-01-29T12:00:00"
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows())
+    assert p.run_partition(JAN[0], refresh=True)
+    assert "upstream_end" not in _attrs(p)

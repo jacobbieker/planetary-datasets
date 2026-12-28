@@ -1,8 +1,15 @@
 """Month helpers shared by the grid providers."""
 
+import numpy as np
 import pandas as pd
+import xarray as xr
 
-from planetary_datasets.common.store import RefreshRecentMixin, month_steps, month_window
+from planetary_datasets.common.store import (
+    RefreshRecentMixin,
+    last_source_step,
+    month_steps,
+    month_window,
+)
 
 
 def test_month_window_handles_month_lengths_and_year_end():
@@ -47,3 +54,30 @@ def test_refresh_recent_months_argument_and_class_attribute():
     longer = Longer()
     longer.refresh_recent(now="2026-12-01")
     assert len(longer.calls) == 5
+
+
+def _store(values_until: int, ingested_until: int = 100) -> xr.Dataset:
+    time = pd.date_range("2026-01-01", periods=120, freq="1h")
+    data = np.full((120, 2), np.nan)
+    data[:values_until] = 1.0
+    flags = np.zeros(120, dtype="int8")
+    flags[:ingested_until] = 1
+    return xr.Dataset(
+        {"load": (("time", "area"), data), "ingested": (("time",), flags)}, coords={"time": time}
+    )
+
+
+def test_last_source_step_scans_the_tail_in_blocks():
+    ds = _store(values_until=11)
+    assert last_source_step(ds, block=7) == pd.Timestamp("2026-01-01 10:00")
+    assert last_source_step(_store(values_until=0)) is None
+
+
+def test_last_source_step_stops_at_the_known_step():
+    ds = _store(values_until=11)
+    known = pd.Timestamp("2026-01-03 00:00")
+    # Nothing is newer than ``known``, so the scan stops there and does not walk the tail to
+    # the older values.
+    assert last_source_step(ds, block=7, known=known) == known
+    longer = _store(values_until=80)
+    assert last_source_step(longer, block=7, known=known) == pd.Timestamp("2026-01-04 07:00")
