@@ -208,3 +208,13 @@ def test_every_run_partition_override_accepts_check_present():
     assert not offenders, "run_partition override(s) missing check_present:\n" + "\n".join(
         f"  {name}" for name in sorted(offenders)
     )
+
+
+def test_run_range_releases_freed_heap_after_each_partition(provider, monkeypatch):
+    """Every partition's freed heap goes back to the OS before the next starts."""
+    import planetary_datasets.base as base
+
+    calls = []
+    monkeypatch.setattr(base, "release_freed_memory", lambda **kw: calls.append(kw))
+    assert provider.run_range(THREE_HOURS) == 3
+    assert calls == [{"log": False}] * 3

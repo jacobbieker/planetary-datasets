@@ -51,6 +51,10 @@ HTTPS_HOSTS = {
     "asdc-prod-protected": "https://data.asdc.earthdata.nasa.gov",
     "gesdisc-cumulus-prod-protected": "https://data.gesdisc.earthdata.nasa.gov",
 }
+#: GES DISC serves its data under ``/data/<key>`` (not ``/<bucket>/<key>``); the same objects
+#: are ``s3://gesdisc-cumulus-prod-protected/<key>`` inside us-west-2.
+GESDISC_DATA = "https://data.gesdisc.earthdata.nasa.gov/data/"
+GESDISC_BUCKET = "gesdisc-cumulus-prod-protected"
 #: Granules read into the store per commit.
 BATCH = 8
 DATA_SUFFIXES = (".h5", ".he5", ".hdf", ".nc", ".nc4")
@@ -58,6 +62,9 @@ DATA_SUFFIXES = (".h5", ".he5", ".hdf", ".nc", ".nc4")
 
 def https_to_s3(url: str) -> tuple[str, str, str]:
     """``(bucket, key, s3 url)`` of a DAAC HTTPS data link."""
+    if url.startswith(GESDISC_DATA):
+        key = url[len(GESDISC_DATA) :]
+        return GESDISC_BUCKET, key, f"s3://{GESDISC_BUCKET}/{key}"
     for bucket, host in HTTPS_HOSTS.items():
         prefix = f"{host}/{bucket}/"
         if url.startswith(prefix):
@@ -73,7 +80,7 @@ def data_link(entry: dict[str, Any]) -> str:
         if (
             href.endswith(DATA_SUFFIXES)
             and href.startswith("http")
-            and "-protected/" in href
+            and ("-protected/" in href or href.startswith(GESDISC_DATA))
             and "/s3credentials" not in href
         ):
             return href
@@ -171,7 +178,8 @@ class EarthdataVirtualProvider(BaseProvider):
 
     def _download(self, url: str, directory: pathlib.Path) -> pathlib.Path:
         bucket, key, _ = https_to_s3(url)
-        store = EarthdataHttpStore(f"{HTTPS_HOSTS[bucket]}/{bucket}", self.config)
+        root = GESDISC_DATA.rstrip("/") if url.startswith(GESDISC_DATA) else None
+        store = EarthdataHttpStore(root or f"{HTTPS_HOSTS[bucket]}/{bucket}", self.config)
         dest = directory / key.rsplit("/", 1)[1]
         size = store.head(key)["size"]
         step = 64 << 20
