@@ -57,8 +57,7 @@ BASE_URL = "https://nemweb.com.au/Data_Archive/Wholesale_Electricity/MMSDM"
 SOURCE_URL = "https://nemweb.com.au/"
 LICENSE_URL = "https://www.aemo.com.au/privacy-and-legal-notices/copyright-permissions"
 LICENSE_TEXT = (
-    "AEMO Copyright Permissions Notice (paraphrased; the page could not be read, the user "
-    "of this store confirmed the terms on 2026-12-23): AEMO material may be used, copied and "
+    "AEMO Copyright Permissions Notice (paraphrased): AEMO material may be used, copied and "
     "reproduced, including for commercial purposes, provided AEMO is acknowledged as the "
     "source and the material is not presented as AEMO's endorsement or altered misleadingly. "
     "Read the notice at " + LICENSE_URL
@@ -299,7 +298,8 @@ def dispatch_dataset(
     n = len(times)
 
     def place(df, key, axis, columns, mode):
-        out = {name: np.full((n, len(axis)), np.nan, "float32") for name in columns}
+        kind = "float64" if columns is PRICE_COLUMNS else "float32"
+        out = {name: np.full((n, len(axis)), np.nan, kind) for name in columns}
         if not len(df):
             return out
         df = pick(df, ["SETTLEMENTDATE", key], mode)
@@ -309,7 +309,7 @@ def dispatch_dataset(
         ok = (i >= 0) & (i < n) & (j >= 0)
         df = numeric(df, [c for c, *_ in columns.values()])
         for name, (src, *_) in columns.items():
-            out[name][i[ok], j[ok]] = df[src].to_numpy("float32")[ok]
+            out[name][i[ok], j[ok]] = df[src].to_numpy(kind)[ok]
         return out
 
     data = {}
@@ -383,7 +383,8 @@ def predispatch_dataset(
         (frames[2], "INTERCONNECTORID", INTERCONNECTORS, PD_IC, "physical", "interconnector"),
     ):
         shape = (n, STEPS, len(axis))
-        arrays = {name: np.full(shape, np.nan, "float32") for name in cols}
+        kind = "float64" if cols is PD_PRICE else "float32"
+        arrays = {name: np.full(shape, np.nan, kind) for name in cols}
         if len(df) and n:
             df = pick(df, ["_run", "_step", key], mode)
             i = np.asarray(runs.get_indexer(pd.DatetimeIndex(df["_run"])))
@@ -392,7 +393,7 @@ def predispatch_dataset(
             ok = (i >= 0) & (j >= 0) & (s >= 0) & (s < STEPS)
             df = numeric(df, [c for c, *_ in cols.values()])
             for name, (src, *_) in cols.items():
-                arrays[name][i[ok], s[ok], j[ok]] = df[src].to_numpy("float32")[ok]
+                arrays[name][i[ok], s[ok], j[ok]] = df[src].to_numpy(kind)[ok]
         for name, array in arrays.items():
             data[name] = (("run", "step", dim), array)
     ds = xr.Dataset(

@@ -24,6 +24,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.common import naming
+from planetary_datasets.common.densify import axis_problems as _axis_problems
 from planetary_datasets.common.store import ALIGNMENT_COORDS, axis_is_sorted
 from planetary_datasets.common.store import (
     bitround_dataset as _bitround_dataset,
@@ -38,7 +39,7 @@ from planetary_datasets.common.store import (
     write_to_icechunk as _write_to_icechunk,
 )
 from planetary_datasets.config import Config, get_config
-from planetary_datasets.memory import memory_guard, require_dataset_fits
+from planetary_datasets.memory import memory_guard, release_freed_memory, require_dataset_fits
 from planetary_datasets.providers._timestamps import to_naive_utc
 
 
@@ -160,6 +161,14 @@ class BaseProvider(ABC):
         return axis_is_sorted(
             self.get_icechunk_repo(), append_dim=self.append_dim, group=self.group
         )
+
+    def axis_problems(self) -> List[str]:
+        """What is wrong with the store's append axis; empty when it is sound.
+
+        Run after every backfill: the axis must ascend without duplicates and every array
+        must span all of it (see :func:`planetary_datasets.common.densify.axis_problems`).
+        """
+        return _axis_problems(self.get_icechunk_repo(), append_dim=self.append_dim)
 
     def sort_axis(self) -> bool:
         """Put the store's append axis back in order. Returns True if it changed.
@@ -336,4 +345,7 @@ class BaseProvider(ABC):
                     written += 1
             except Exception as exc:  # noqa: BLE001 - one bad partition must not stop a backfill
                 logger.exception(f"{self.name}: partition {it} failed: {exc}")
+            # Hand the partition's freed heap back, so a range holds one partition's peak at
+            # a time rather than its largest for good.
+            release_freed_memory(log=False)
         return written

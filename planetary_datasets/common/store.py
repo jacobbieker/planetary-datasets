@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import json
 import random
 import time
 import warnings
@@ -43,6 +44,16 @@ COMMIT_ATTEMPTS = 5
 #: Start of the FutureWarning xarray raises when it decodes a timedelta variable - a
 #: forecast ``step`` axis, here - from its ``units`` attribute alone.
 _TIMEDELTA_DECODE_WARNING = "In a future version, xarray will not decode the variable"
+
+
+class MisalignedVariables(ValueError):
+    """An append would create a variable that spans only part of the append axis.
+
+    ``to_icechunk(append_dim=...)`` makes a variable the store does not hold yet as long as
+    the incoming partition only, so it ends up shorter than the axis and its rows sit at the
+    wrong steps (see :mod:`planetary_datasets.common.densify`). Adding a variable to a
+    populated store has to be a backfill over the whole axis, not an append.
+    """
 
 
 class StoreReadError(RuntimeError):
@@ -299,6 +310,285 @@ def bitround_dataset(ds: xr.Dataset, keepbits) -> xr.Dataset:
         rounded.attrs = {**ds[name].attrs, KEEPBITS_ATTR: bits}
         out[name] = rounded
     return out
+
+
+def missing_windows(stored: np.ndarray, desired, window) -> list:
+    """The ``desired`` partitions whose window is not completely present in ``stored``.
+
+    Args:
+        stored: Times already in the store, as from :func:`existing_times`.
+        desired: Partition keys.
+        window: Function mapping a key to ``(start, end, expected)``: the half-open time
+            window it covers (end exclusive) and how many stored times a complete one holds.
+
+    Returns:
+        The keys whose window holds fewer than ``expected`` stored times.
+    """
+    desired = list(desired)
+    if stored.size == 0:
+        return desired
+    out = []
+    for key in desired:
+        start, end, expected = window(key)
+        inside = (stored >= np.datetime64(start, "ns")) & (stored < np.datetime64(end, "ns"))
+        if int(inside.sum()) < expected:
+            out.append(key)
+    return out
+
+
+#: Name of the 0/1 flag that marks a step of a dense-grid group as written.
+INGESTED = "ingested"
+#: Entries of the group's ``revisions`` attribute that are kept; every revision is also in its
+#: commit message, and ``revisions_total`` counts all revised values ever.
+REVISIONS_KEPT = 100
+
+
+def dense_grid(start, end, step) -> pd.DatetimeIndex:
+    """The regular time grid ``[start, end)`` a dense group preallocates."""
+    return pd.date_range(start, end, freq=step, inclusive="left")
+
+
+def ingested_times(repo: icechunk.Repository, group: str) -> np.ndarray:
+    """Times of the steps already written to a dense-grid group (empty before the first write)."""
+    try:
+        ds = xr.open_zarr(
+            repo.readonly_session("main").store, group=group, consolidated=False, chunks=None
+        )
+    except STORE_READ_ERRORS:
+        return np.array([], dtype="datetime64[ns]")
+    if INGESTED not in ds:
+        return np.array([], dtype="datetime64[ns]")
+    return ds["time"].values[ds[INGESTED].values.astype(bool)]
+
+
+def _dense_template(ds: xr.Dataset, grid: pd.DatetimeIndex, chunk_steps: int) -> xr.Dataset:
+    """An all-NaN dataset on the whole ``grid`` with the variables and coordinates of ``ds``."""
+    import dask.array as da
+
+    variables = {}
+    for name, var in ds.data_vars.items():
+        shape = (grid.size, *var.shape[1:])
+        chunks = (chunk_steps, *var.shape[1:])
+        dtype = var.dtype if var.dtype.kind == "f" else np.float32
+        variables[name] = (var.dims, da.full(shape, np.nan, dtype=dtype, chunks=chunks))
+    variables[INGESTED] = (
+        ("time",),
+        da.zeros(grid.size, dtype=np.int8, chunks=chunk_steps),
+    )
+    coords = {k: v for k, v in ds.coords.items() if k != "time"}
+    out = xr.Dataset(variables, coords={"time": grid, **coords}, attrs=ds.attrs)
+    for name in ds.data_vars:
+        out[name].attrs = ds[name].attrs
+    out[INGESTED].attrs = {
+        "long_name": "step has been written from upstream",
+        "flag_values": np.array([0, 1], dtype="int8"),
+        "flag_meanings": "not_ingested ingested",
+        "comment": (
+            "Where 0, the data variables are NaN because the step is not ingested yet. Where 1, "
+            "a NaN means upstream had no value for that step."
+        ),
+    }
+    return out
+
+
+def add_group_count(repo: icechunk.Repository, group: str, attribute: str, count: int) -> None:
+    """Add ``count`` to the integer attribute ``attribute`` of ``group`` in a new commit.
+
+    Used to keep a running tally on the store (for example values that could not be parsed),
+    so that a problem is visible to a reader and not only in a log. A zero count does nothing.
+    """
+    if count <= 0:
+        return
+    for attempt in range(COMMIT_ATTEMPTS):
+        session = repo.writable_session("main")
+        zgroup = zarr.open_group(session.store, path=group, mode="r+")
+        zgroup.attrs[attribute] = int(zgroup.attrs.get(attribute, 0)) + int(count)
+        try:
+            message = f"Add {count} to {group} {attribute}"
+            session.commit(message, rebase_with=icechunk.ConflictDetector())
+            return
+        except RACE_ERRORS:
+            if attempt == COMMIT_ATTEMPTS - 1:
+                raise
+            _backoff(attempt)
+
+
+def month_window(start) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The calendar month beginning at ``start``: its first day and the first day after it."""
+    first = pd.Timestamp(start)
+    return first, first + pd.offsets.MonthBegin(1)
+
+
+def month_steps(start, step: str) -> tuple[pd.Timestamp, pd.Timestamp, int]:
+    """The month at ``start``, its end, and the number of ``step`` steps it holds."""
+    first, end = month_window(start)
+    return first, end, int((end - first) / pd.Timedelta(step))
+
+
+class RefreshRecentMixin:
+    """``refresh_recent`` for a provider with monthly ``partitions`` and ``run_partition``.
+
+    Attributes:
+        revision_months: How many of the most recent final months ``refresh_recent`` rechecks.
+    """
+
+    revision_months: int = 3
+
+    def refresh_recent(self, now=None, months: int | None = None) -> int:
+        """Re-fetch the last ``months`` final months and apply upstream revisions.
+
+        Args:
+            now: Reference time, naive UTC (default: the current time).
+            months: How many of the most recent final months to recheck (default:
+                ``revision_months``).
+
+        Returns:
+            The number of months in which something was written.
+        """
+        count = months if months is not None else self.revision_months
+        recent = self.partitions(end=now)[-count:]
+        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
+
+
+def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Half-open index ranges of the contiguous True runs of ``mask``."""
+    edges = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
+
+
+def write_dense_region(
+    repo: icechunk.Repository,
+    ds: xr.Dataset,
+    group: str,
+    grid: pd.DatetimeIndex,
+    chunk_steps: int,
+    message: str,
+    revise: bool = False,
+    attempts: int = COMMIT_ATTEMPTS,
+) -> int:
+    """Write ``ds`` into its slots of a group whose time axis is the whole preallocated ``grid``.
+
+    The group is created on first use with every step NaN and ``ingested`` 0. ``ds`` must be a
+    contiguous run of ``grid`` with ``time`` as the first dimension of every variable. It is
+    written by index, so the time axis never changes and stays sorted whatever order months
+    arrive in. Only the contiguous runs of steps that are not yet ``ingested`` are written; the
+    steps already ingested keep their values.
+
+    With ``revise`` the steps already ingested are compared with ``ds`` too, and where upstream
+    now gives a different value (a NaN upstream never overwrites a stored value) the new value
+    is written in the same commit, so the old value stays in the repository history. Each
+    revision is counted per variable in the commit message and appended to the group's
+    ``revisions`` attribute (a JSON list of ``{"at", "variable", "count", "first", "last"}``,
+    the last ``REVISIONS_KEPT`` entries) with the running ``revisions_total`` of revised values.
+
+    Args:
+        repo: Target repository.
+        ds: Data on a contiguous slice of ``grid``.
+        group: Zarr group.
+        grid: The full preallocated grid.
+        chunk_steps: Chunk length along ``time`` when the group is created.
+        message: Commit message.
+        revise: Apply upstream revisions of already ingested steps.
+        attempts: Retries for a commit that races another writer.
+
+    Returns:
+        The number of steps written (new steps plus revised ones; 0 when nothing changed).
+
+    Raises:
+        ValueError: If ``ds`` has times outside ``grid`` (the preallocated axis ends at
+            ``grid[-1]``; extend the horizon) or not a contiguous run of it.
+    """
+    if ds.sizes["time"] == 0:
+        return 0
+    positions = grid.get_indexer(pd.DatetimeIndex(ds["time"].values))
+    if (positions < 0).any():
+        raise ValueError(
+            f"times {pd.DatetimeIndex(ds['time'].values[positions < 0])[[0, -1]].tolist()} fall "
+            f"outside the preallocated grid {grid[0]} .. {grid[-1]}; extend the horizon"
+        )
+    if not (np.diff(positions) == 1).all():
+        raise ValueError("dataset times must be a contiguous run of the preallocated grid")
+    start, stop = int(positions[0]), int(positions[-1]) + 1
+    for attempt in range(attempts):
+        session = repo.writable_session("main")
+        try:
+            existing = xr.open_zarr(session.store, group=group, consolidated=False, chunks=None)
+        except STORE_READ_ERRORS as exc:
+            if holds_data(repo, group, session=session):
+                raise StoreReadError(f"{group} holds data but could not be read: {exc}") from exc
+            template = _dense_template(ds, grid, chunk_steps)
+            with quiet_timedelta_decoding():
+                to_icechunk(template, session, group=group, encoding=build_encoding(template))
+            session.commit(f"Preallocate {group}", rebase_with=icechunk.ConflictDetector())
+            continue
+        have = existing[INGESTED].isel(time=slice(start, stop)).values.astype(bool)
+        values, revised = {}, {}
+        changed_any = np.zeros(stop - start, dtype=bool)
+        for name in ds.data_vars:
+            kept = existing[name].isel(time=slice(start, stop)).values
+            new = ds[name].values.astype(kept.dtype)
+            mask = have.reshape((-1,) + (1,) * (kept.ndim - 1))
+            changed = np.zeros_like(new, dtype=bool)
+            if revise:
+                changed = mask & ~np.isnan(new) & ~(new == kept)
+            take_new = ~mask | changed
+            values[name] = np.where(take_new, new, kept)
+            step_changed = changed.reshape(changed.shape[0], -1).any(axis=1)
+            if step_changed.any():
+                revised[name] = step_changed
+                changed_any |= step_changed
+        write_mask = ~have | changed_any
+        if not write_mask.any():
+            return 0
+        out = ds.copy(deep=True)
+        for name, array in values.items():
+            out[name] = (ds[name].dims, array)
+        out[INGESTED] = (("time",), np.ones(stop - start, dtype=np.int8))
+        log = []
+        for name, step_changed in revised.items():
+            times = ds["time"].values[step_changed]
+            log.append(
+                {
+                    "variable": name,
+                    "count": int(step_changed.sum()),
+                    "first": str(pd.Timestamp(times[0])),
+                    "last": str(pd.Timestamp(times[-1])),
+                }
+            )
+        try:
+            for run_start, run_stop in _runs(write_mask):
+                part = out.isel(time=slice(run_start, run_stop))
+                part = part.drop_vars([v for v in part.variables if "time" not in part[v].dims])
+                with quiet_timedelta_decoding():
+                    to_icechunk(
+                        part,
+                        session,
+                        group=group,
+                        region={"time": slice(start + run_start, start + run_stop)},
+                        safe_chunks=False,
+                    )
+            commit_message = message
+            if log:
+                zgroup = zarr.open_group(session.store, path=group, mode="r+")
+                previous = json.loads(zgroup.attrs.get("revisions", "[]"))
+                stamped = [{**row, "at": pd.Timestamp.now("UTC").isoformat()} for row in log]
+                zgroup.attrs["revisions"] = json.dumps((previous + stamped)[-REVISIONS_KEPT:])
+                zgroup.attrs["revisions_total"] = int(zgroup.attrs.get("revisions_total", 0)) + sum(
+                    row["count"] for row in log
+                )
+                summary = "; ".join(
+                    f"{r['variable']}: {r['count']} ({r['first']}..{r['last']})" for r in log
+                )
+                commit_message = f"{message} [revised {summary}]"
+            session.commit(commit_message, rebase_with=icechunk.ConflictDetector())
+        except RACE_ERRORS as exc:
+            if attempt == attempts - 1:
+                raise
+            logger.warning(f"write raced another writer ({type(exc).__name__}), retrying")
+            _backoff(attempt)
+            continue
+        return int(write_mask.sum())
+    raise RuntimeError("unreachable")
 
 
 def existing_times(
@@ -999,6 +1289,18 @@ def _write_once(
             f"only in store: {sorted(only_old)}"
         )
         return False
+
+    new_variables = sorted(
+        str(name)
+        for name, variable in ds.data_vars.items()
+        if name not in existing.variables and append_dim in variable.dims
+    )
+    if new_variables:
+        raise MisalignedVariables(
+            f"{len(new_variables)} variable(s) are not in the store and would be created "
+            f"shorter than the {append_dim} axis, e.g. {new_variables[:3]}; backfill a new "
+            f"variable over the whole axis instead of appending it"
+        )
 
     ds, snapped = snap_coords_to(existing, ds, tuple(alignment_coords), coord_atol)
     if snapped:
