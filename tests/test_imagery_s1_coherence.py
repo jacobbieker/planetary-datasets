@@ -25,9 +25,12 @@ def test_arguments_and_limits_are_checked_before_any_request(monkeypatch):
     def fail(url):
         raise AssertionError(url)
 
-    monkeypatch.setattr(coh, "url_status", fail)
+    monkeypatch.setattr(coh._cog, "url_status", fail)
+    for metric in ("COH12", "rho", "tau", "rmse"):
+        with pytest.raises(ValueError, match="co-polarisations"):
+            coh.tiles((0, 0, 1, 1), "fall", "vh", metric)
     with pytest.raises(ValueError, match="co-polarisations"):
-        coh.tiles((0, 0, 1, 1), "fall", "vh", "COH12")
+        coh.tiles((0, 0, 1, 1), "fall", "hv", "tau")
     with pytest.raises(ValueError, match="not among"):
         coh.tiles((0, 0, 1, 1), "monsoon", "vv", "AMP")
     with pytest.raises(ValueError, match="smaller box"):
@@ -36,9 +39,9 @@ def test_arguments_and_limits_are_checked_before_any_request(monkeypatch):
 
 def test_probe_keeps_held_tiles_and_raises_on_other_statuses(monkeypatch):
     area = (1.5, 48.5, 2.5, 48.9)
-    monkeypatch.setattr(coh, "url_status", lambda url: 200 if "E002" in url else 404)
+    monkeypatch.setattr(coh._cog, "url_status", lambda url: 200 if "E002" in url else 404)
     assert list(coh.tiles(area, "fall", "vv", "AMP")["id"]) == ["N49E002"]
-    monkeypatch.setattr(coh, "url_status", lambda url: 500)
+    monkeypatch.setattr(coh._cog, "url_status", lambda url: 500)
     with pytest.raises(RuntimeError, match="unexpected status 500"):
         coh.tiles(area, "fall", "vv", "AMP")
 
@@ -49,7 +52,9 @@ def test_digital_number_conversions():
     # DN = 10 ** ((dB + 83) / 20): gamma0 of -10 dB is DN 10 ** (73 / 20)
     dn = np.array([round(10 ** (73 / 20))], dtype="uint16")
     assert coh.to_physical(dn, "AMP")[0] == pytest.approx(0.1, rel=0.01)
-    assert coh.to_physical(np.array([1500], dtype="uint16"), "tau")[0] == pytest.approx(1.5)
+    for metric in ("rho", "tau", "rmse"):
+        out = coh.to_physical(np.array([0, 650, 1500], dtype="uint16"), metric)
+        assert np.isnan(out[0]) and out[1:].tolist() == pytest.approx([0.65, 1.5])
 
 
 def test_read_mosaics_two_tiles_and_converts(tmp_path):
@@ -69,7 +74,23 @@ def test_read_mosaics_two_tiles_and_converts(tmp_path):
     assert array.dims == ("y", "x") and abs(float(array.x[1] - array.x[0]) - 1 / 1200) < 1e-9
     values = {round(float(v), 2) for v in np.unique(array.values[~np.isnan(array.values)])}
     assert values == {0.4, 0.8}
-    assert array.attrs["license"] == "CC-BY-4.0"
+    assert array.attrs["units"] == "1" and array.attrs["license"] == "CC-BY-4.0"
     assert "doi:10.1038/s41597-022-01189-6" in array.attrs["attribution"]
     with pytest.raises(ValueError, match="open ocean"):
         coh.read((1.9, 48.5, 2.1, 48.6), files.iloc[:0], "winter", "vv", "COH12")
+
+
+def test_tau_is_in_days_and_rho_rmse_are_dimensionless(tmp_path):
+    path = tmp_path / "t.tif"
+    with rasterio.open(
+        path, "w", driver="GTiff", width=1200, height=1200, count=1, dtype="uint16",
+        crs="EPSG:4326", transform=from_origin(1.0, 49.0, 1 / 1200, 1 / 1200), nodata=0,
+    ) as dst:  # fmt: skip
+        dst.write(np.full((1, 1200, 1200), 11300, dtype="uint16"))
+    files = pd.DataFrame({"href": [str(path)]})
+    box = (1.2, 48.5, 1.3, 48.6)
+    tau = coh.read(box, files, "summer", "vv", "tau")
+    assert float(tau.mean()) == pytest.approx(11.3) and tau.attrs["units"] == "days"
+    for metric in ("rho", "rmse"):
+        out = coh.read(box, files, "summer", "vv", metric)
+        assert float(out.mean()) == pytest.approx(11.3) and out.attrs["units"] == "1"

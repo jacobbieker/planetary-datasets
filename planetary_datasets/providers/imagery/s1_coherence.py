@@ -11,7 +11,9 @@ acquired 1 December 2019 to 30 November 2020, on 1 degree by 1 degree tiles of 1
 
 Tiles are named by their upper-left corner (``N49E002`` covers 48 to 49 N and 2 to 3 E) and files
 ``<TILE>_<season>_<pol>_<metric>.tif`` with seasons winter, spring, summer and fall (Northern
-Hemisphere names). Tiles over open ocean do not exist. Digital numbers are converted with the
+Hemisphere names). Tiles over open ocean do not exist. The decay model is
+gamma(t) = (1 - rho_inf) exp(-t / tau) + rho_inf with t the repeat interval in days, so tau is in days; rho, tau and rmse exist for the
+co-polarisations (vv, hh) only. Digital numbers are converted with the
 publication's Table 3; zero is nodata everywhere:
 
 =========  ======  =============================================================
@@ -19,8 +21,9 @@ metric     dtype   physical value
 =========  ======  =============================================================
 COHxx      uint8   coherence = DN / 100
 AMP        uint16  gamma0 (linear power) = 10 ** ((20 log10(DN) - 83) / 10)
-rho        uint16  asymptotic coherence = DN / 1000
-tau, rmse  uint16  decay time constant and fit rmse = DN / 1000
+rho        uint16  long-term coherence (rho_inf, 1) = DN / 1000
+tau        uint16  coherence decay time constant in days = DN / 1000
+rmse       uint16  rmse of the decay-model fit (coherence units, 1) = DN / 1000
 =========  ======  =============================================================
 
 Licence: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/), per the AWS Open Data registry
@@ -40,7 +43,6 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from planetary_datasets.common.download import url_status
 from planetary_datasets.providers.imagery import _cog
 
 BASE_URL = "https://sentinel-1-global-coherence-earthbigdata.s3.us-west-2.amazonaws.com/data/tiles"
@@ -53,6 +55,11 @@ COHERENCE_DAYS = (6, 12, 18, 24, 36, 48)
 METRICS = (*(f"COH{d:02d}" for d in COHERENCE_DAYS), "AMP", "rho", "tau", "rmse")
 LICENSE = "CC-BY-4.0"
 LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
+UNITS = {
+    "AMP": "linear power (gamma0)",
+    "tau": "days",
+    "1": "1",
+}
 SOURCE_URL = "https://registry.opendata.aws/ebd-sentinel-1-global-coherence-backscatter/"
 ATTRIBUTION = (
     "Contains modified Copernicus Sentinel data. Kellndorfer, J. et al., Global seasonal "
@@ -80,8 +87,11 @@ def _check(season: str, pol: str, metric: str) -> None:
             f"season {season!r}, pol {pol!r} or metric {metric!r} not among "
             f"{SEASONS}, {POLARISATIONS}, {METRICS}"
         )
-    if metric.startswith("COH") and pol not in ("vv", "hh"):
-        raise ValueError("coherence exists for the co-polarisations vv and hh only")
+    if metric != "AMP" and pol not in ("vv", "hh"):
+        raise ValueError(
+            f"{metric} exists for the co-polarisations vv and hh only, not {pol!r}; "
+            "only AMP has cross-polarisations"
+        )
 
 
 def to_physical(digital: np.ndarray, metric: str) -> np.ndarray:
@@ -111,11 +121,7 @@ def tiles(
     west, south, east, north = bbox
     lons = range(math.floor(west), math.ceil(east))
     lats = range(math.floor(south) + 1, math.ceil(north) + 1)
-    if len(lons) * len(lats) > MAX_TILES:
-        raise ValueError(
-            f"the box covers {len(lons) * len(lats)} tiles, more than the limit of "
-            f"{MAX_TILES}; use a smaller box"
-        )
+    _cog.check_tile_limit(len(lons) * len(lats), MAX_TILES)
     rows = [
         {"id": tile_id(lat, lon), "href": tile_href(lat, lon, season, pol, metric)}
         for lon in lons
@@ -124,11 +130,7 @@ def tiles(
     frame = pd.DataFrame(rows, columns=["id", "href"])
     if not check or frame.empty:
         return frame
-    status = frame["href"].map(url_status)
-    odd = status[~status.isin([200, 403, 404])]
-    if len(odd):
-        raise RuntimeError(f"unexpected status {odd.iloc[0]} for {frame['href'][odd.index[0]]}")
-    return frame[status == 200].reset_index(drop=True)
+    return _cog.probe_tiles(frame)
 
 
 def read(
@@ -160,7 +162,7 @@ def read(
             "polarisation": pol,
             "metric": metric,
             "period": "2019-12-01 to 2020-11-30",
-            "units": "linear power (gamma0)" if metric == "AMP" else "1",
+            "units": UNITS["AMP" if metric == "AMP" else "tau" if metric == "tau" else "1"],
             "license": LICENSE,
             "license_url": LICENSE_URL,
             "attribution": ATTRIBUTION,

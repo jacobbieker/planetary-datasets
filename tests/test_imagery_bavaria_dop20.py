@@ -9,6 +9,7 @@ import rasterio
 from pyproj import Transformer
 from rasterio.transform import from_origin
 
+from planetary_datasets.providers.imagery import _cog
 from planetary_datasets.providers.imagery import bavaria_dop20 as dop
 
 EAST, NORTH = 698000.0, 5331000.0
@@ -30,9 +31,9 @@ def test_tile_names_cover_the_box_across_a_tile_edge():
 
 def test_availability_probe_keeps_only_held_tiles(monkeypatch):
     area = box(EAST - 100, NORTH - 900, EAST + 100, NORTH - 700)
-    monkeypatch.setattr(dop, "url_status", lambda url: 200 if "32698_" in url else 404)
+    monkeypatch.setattr(_cog, "url_status", lambda url: 200 if "32698_" in url else 404)
     assert list(dop.tiles(area)["id"]) == ["32698_5330"]
-    monkeypatch.setattr(dop, "url_status", lambda url: 500)
+    monkeypatch.setattr(_cog, "url_status", lambda url: 500)
     with pytest.raises(RuntimeError, match="unexpected status 500"):
         dop.tiles(area)
 
@@ -62,6 +63,6 @@ def test_a_box_of_too_many_tiles_is_refused_before_any_request(monkeypatch):
     def fail(url):
         raise AssertionError("probed")
 
-    monkeypatch.setattr(dop, "url_status", fail)
+    monkeypatch.setattr(_cog, "url_status", fail)
     with pytest.raises(ValueError, match="use a smaller box"):
         dop.tiles((9.0, 47.5, 13.0, 50.0))
