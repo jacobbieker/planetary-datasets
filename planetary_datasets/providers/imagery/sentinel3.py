@@ -46,7 +46,12 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.period_index import append_period, to_naive_utc
+from planetary_datasets.common.period_index import (
+    append_period,
+    read_ledger,
+    record_empty,
+    to_naive_utc,
+)
 from planetary_datasets.providers.imagery.sentinel1_rtc import STAC_URL, sas_token, scrub
 
 PRODUCTS = {
@@ -147,10 +152,14 @@ def append_day(repo, product: str, day: pd.Timestamp, client=None, now=None) -> 
         Scenes added.
     """
     day = pd.Timestamp(day).normalize()
+    key = f"{day:%Y-%m-%d}"
+    if read_ledger(repo).get(key, {}).get("complete"):
+        return 0
     try:
         ds = index_day(product, day, client)
     except ValueError:
-        logger.info(f"sentinel3 {product}: no scenes on {day:%Y-%m-%d}")
+        logger.info(f"sentinel3 {product}: no scenes on {key}")
+        record_empty(repo, key, day + pd.Timedelta(days=1), now=now)
         return 0
     return append_period(
         repo,
@@ -237,9 +246,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     from planetary_datasets.config import get_config
 
     repo = get_config().icechunk_repo(store_prefix(args.product))
+    failed = []
     for day in pd.date_range(args.start, args.end, freq="D"):
-        added = append_day(repo, args.product, day)
+        try:
+            added = append_day(repo, args.product, day)
+        except Exception as exc:  # noqa: BLE001 - one failed day must not abort the range
+            logger.error(f"sentinel3 {args.product} {day:%Y-%m-%d} failed: {scrub(str(exc))}")
+            failed.append(day)
+            continue
         logger.info(f"sentinel3 {args.product} {day:%Y-%m-%d}: {added}")
+    if failed:
+        raise SystemExit(f"{len(failed)} day(s) failed: {[f'{d:%Y-%m-%d}' for d in failed]}")
 
 
 if __name__ == "__main__":

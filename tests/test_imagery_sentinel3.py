@@ -63,7 +63,11 @@ def test_partial_day_is_completed_in_order(tmp_path, local_config):
         s3.append_day(repo, "wst", day, Client([first, second]), now=pd.Timestamp("2026-12-30"))
         == 0
     )
-    assert read_ledger(repo)["2026-12-20"] == {"rows": 2, "complete": True, "late": 0}
+    assert read_ledger(repo)["2026-12-20"] == {
+        "rows": 2,
+        "complete": True,
+        "late": 0,
+    }
     assert s3.append_day(repo, "wst", pd.Timestamp("2026-12-21"), Client([])) == 0
 
 
@@ -95,3 +99,20 @@ def test_read_crops_to_a_box(tmp_path, monkeypatch):
     out = s3.read(ACCOUNT_URL.format("A"), bbox=(5, 2, 8, 4), variables=["sst"])
     assert dict(out.sizes) == {"nj": 3, "ni": 4}
     assert float(out["sst"].min()) == 7.0
+
+
+def test_empty_days_are_ledgered_and_failures_do_not_abort_the_range(local_config, monkeypatch):
+    repo = local_config.icechunk_repo("test/s3_empty.icechunk")
+    day = pd.Timestamp("2026-12-21")
+    assert s3.append_day(repo, "wst", day, Client([]), now=pd.Timestamp("2026-12-30")) == 0
+    assert read_ledger(repo)["2026-12-21"]["complete"] is True
+
+    def flaky(repo, product, day, **kwargs):
+        if day == pd.Timestamp("2026-12-22"):
+            raise RuntimeError("stac down")
+        return 1
+
+    monkeypatch.setattr("planetary_datasets.config.Config.icechunk_repo", lambda self, p: repo)
+    monkeypatch.setattr(s3, "append_day", flaky)
+    with pytest.raises(SystemExit, match="1 day"):
+        s3.main(["--product", "wst", "--start", "2026-12-21", "--end", "2026-12-23"])

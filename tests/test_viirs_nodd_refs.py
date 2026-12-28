@@ -169,3 +169,27 @@ def test_granules_starting_outside_the_day_are_left_out_and_recorded(archive, lo
     assert ds.sizes["granule"] == 1
     left = v._group_attrs(repo, "n21/lst")[v.LEFT_OUT_ATTR]
     assert list(left) == ["2026-12-20"] and "outside" in left["2026-12-20"][0]
+
+
+def test_a_real_open_error_in_write_day_leaves_the_store_unchanged(
+    archive, local_config, monkeypatch
+):
+    import zarr
+
+    lst_file(archive, "202612200000014")
+    lst_file(archive, "202612210000014")
+    v.write_day("n21", "lst", DAY, local_config)
+    repo = v.open_store(local_config, "n21")
+    tip = repo.lookup_branch("main")
+    ledger = v.written_days(repo, "n21/lst")
+
+    def broken(*args, **kwargs):
+        raise ConnectionError("store unreachable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(zarr, "open_group", broken)
+        with pytest.raises(ConnectionError):
+            v.write_day("n21", "lst", dt.date(2026, 12, 21), local_config)
+    repo = v.open_store(local_config, "n21")
+    assert repo.lookup_branch("main") == tip
+    assert v.written_days(repo, "n21/lst") == ledger == ["2026-12-20"]

@@ -285,10 +285,13 @@ def append_point_observations(
     append_dim: str = "time",
     message: str | None = None,
     clevel: int = 9,
+    chunk_rows: int | None = None,
 ) -> bool:
     """Create or append to a point store. Returns True when something was committed.
 
     ``clevel`` is the zstd level the arrays are created with (kept by later appends).
+    ``chunk_rows`` fixes the chunk length along the append dimension when the arrays are
+    created; without it a small first write sets a tiny chunk size for the whole store.
 
     Unlike the gridded writer this does *not* drop incoming rows whose timestamp is
     already stored; duplicate timestamps are expected and meaningful here. Callers are
@@ -325,8 +328,13 @@ def append_point_observations(
     count = ds.sizes[append_dim]
 
     if first_write:
+        encoding = build_encoding(ds, append_dim=append_dim, clevel=clevel)
+        if chunk_rows:
+            for name, variable in ds.variables.items():
+                if variable.dims == (append_dim,):
+                    encoding.setdefault(name, {})["chunks"] = (chunk_rows,)
         with quiet_timedelta_decoding():
-            to_icechunk(ds, session, encoding=build_encoding(ds, append_dim=append_dim, clevel=clevel))
+            to_icechunk(ds, session, encoding=encoding)
         write_time_markers(session, ds, append_dim)
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
@@ -508,6 +516,8 @@ class PointObservationProvider(BaseProvider):
     partition_freq: str = "h"
     #: zstd level the store's arrays are created with; lower is much cheaper for dense floats.
     clevel: int = 9
+    #: Chunk length along the append dimension, fixed when the store is created.
+    chunk_rows: int | None = None
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The half-open ``[start, end)`` window covered by partition ``it``."""
@@ -536,6 +546,7 @@ class PointObservationProvider(BaseProvider):
             append_dim=self.append_dim,
             message=f"{self.name}: {count} observations from {first}",
             clevel=self.clevel,
+            chunk_rows=self.chunk_rows,
         )
 
     def local_dir(self, *parts: str) -> pathlib.Path:
