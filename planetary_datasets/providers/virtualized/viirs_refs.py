@@ -25,9 +25,11 @@ attributes are the ledger fields (``source_key``, ``source_url``,
 (:mod:`planetary_datasets.providers.polar.modis_aerosol_index`) stays the ledger and time lookup.
 
 Reading the referenced bytes needs an Earthdata login, from anywhere: Icechunk's HTTP client
-cannot follow the Earthdata Login redirect, so a reader opens the repository with a container
-whose store carries the user's Earthdata bearer token header (``icechunk.http_store(headers=
-{"authorization": "Bearer <token>"})``); the stored container config holds no credential.
+cannot follow the Earthdata Login redirect, so every reader brings its own Earthdata bearer
+token (a "Generate Token" on the Earthdata profile page, valid about 60 days) and opens the
+repository with :func:`open_reader`, which reads it from a file (``$EARTHDATA_TOKEN_FILE`` or
+``~/.config/woof-creds/earthdata_token``) and puts it in the HTTP client headers of that handle
+only. The stored container config holds no credential.
 Building the references reads each granule once over HTTPS with the login of ``~/.netrc`` (never
 stored or logged) and a generic user agent. Memory: a worker holds one file (about 6 MB) and
 its in-memory copy, dropped after parsing.
@@ -43,6 +45,8 @@ AERDT_L2_VIIRS_<PLATFORM>.021 for Dark Target).
 from __future__ import annotations
 
 import argparse
+import os
+import pathlib
 import re
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -108,6 +112,55 @@ def open_repo(stream: str, create: bool = True):
         store_prefix(stream),
         virtual_buckets=f"{HTTPS_HOSTS['prod-lads']}/prod-lads",
         create=create,
+    )
+
+
+TOKEN_ENV = "EARTHDATA_TOKEN_FILE"
+DEFAULT_TOKEN_FILE = "~/.config/woof-creds/earthdata_token"
+
+
+def read_token(path: str | os.PathLike | None = None) -> str:
+    """The Earthdata bearer token, read from ``path``, ``$EARTHDATA_TOKEN_FILE`` or the default.
+
+    The token is read here, at the edge, and goes only into the HTTP client headers of the
+    reader's own session: never into the repository config, attributes or messages.
+
+    Raises:
+        FileNotFoundError: No token file (the message names the path, never a token).
+    """
+    location = pathlib.Path(path or os.environ.get(TOKEN_ENV) or DEFAULT_TOKEN_FILE).expanduser()
+    if not location.is_file():
+        raise FileNotFoundError(f"Earthdata token file not found: {location}")
+    return location.read_text().strip()
+
+
+def open_reader(stream: str, token_path: str | os.PathLike | None = None):
+    """The store of a stream opened for reading chunks, with the user's Earthdata token.
+
+    The stored container config carries no credential, so each reader supplies its own token
+    here: the container is replaced, for this handle only, by an HTTP store sending
+    ``Authorization: Bearer <token>``. Works from anywhere (Mac, pb, GCP).
+    """
+    import icechunk
+
+    from planetary_datasets.config import get_config
+
+    prefix = f"{HTTPS_HOSTS['prod-lads']}/prod-lads/"
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(
+            url_prefix=prefix,
+            store=icechunk.http_store(
+                headers={"authorization": f"Bearer {read_token(token_path)}"}
+            ),
+        )
+    )
+    return icechunk.Repository.open(
+        get_config().icechunk_storage(store_prefix(stream)),
+        config=config,
+        authorize_virtual_chunk_access=icechunk.containers_credentials(
+            {prefix: icechunk.Credentials.HttpAccess()}
+        ),
     )
 
 
@@ -247,6 +300,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     repo = open_repo(args.stream, create=args.verify is None)
     if args.verify is not None:
+        repo = open_reader(args.stream)
         result = verify(repo, args.verify, fetch=fetch_laads_key, depth=4)
         logger.info(f"viirs refs verify: {result}")
         raise SystemExit(1 if result["mismatches"] else 0)

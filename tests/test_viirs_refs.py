@@ -195,3 +195,36 @@ def test_streams_cover_both_products_and_versions():
     assert (
         viirs_refs.store_prefix("aerdb_noaa20") == "bkr/polar/viirs_aerdb_noaa20_virtual.icechunk"
     )
+
+
+def test_the_token_is_read_from_a_file_or_the_environment_and_never_stored(
+    local_config, tmp_path, monkeypatch
+):
+    """The reader puts the token in its own client headers only; the stored config has none."""
+    import icechunk
+
+    token = tmp_path / "token"
+    token.write_text("secret-token\n")
+    assert viirs_refs.read_token(token) == "secret-token"
+    monkeypatch.setenv(viirs_refs.TOKEN_ENV, str(token))
+    assert viirs_refs.read_token() == "secret-token"
+    monkeypatch.delenv(viirs_refs.TOKEN_ENV)
+    monkeypatch.setattr(viirs_refs, "DEFAULT_TOKEN_FILE", str(tmp_path / "absent"))
+    with pytest.raises(FileNotFoundError) as error:
+        viirs_refs.read_token()
+    assert "secret-token" not in str(error.value)
+    seen = {}
+    real = icechunk.http_store
+    monkeypatch.setattr(
+        icechunk, "http_store", lambda **kwargs: seen.update(kwargs) or real(**kwargs)
+    )
+    viirs_refs.open_repo("aerdb_noaa20")
+    reader = viirs_refs.open_reader("aerdb_noaa20", token)
+    assert seen["headers"] == {"authorization": "Bearer secret-token"}
+    assert reader is not None
+    from planetary_datasets.config import get_config
+
+    plain = icechunk.Repository.open(
+        get_config().icechunk_storage(viirs_refs.store_prefix("aerdb_noaa20"))
+    )
+    assert "secret-token" not in str(plain.config)
