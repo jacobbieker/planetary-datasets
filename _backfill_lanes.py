@@ -235,6 +235,9 @@ EARTHCARE_LANES = {
         "ATL_FM__2A",
     ),
     "cpr_l2": ("CPR_CD__2A", "CPR_CLD_2A", "CPR_FMR_2A", "CPR_TC__2A", "AM__ACD_2B", "AM__CTH_2B"),
+    "bbr": ("BBR_NOM_1B", "BBR_SNG_1B"),
+    "flux": ("BMA_FLX_2B", "BM__RAD_2B"),
+    "jaxa_l2": ("CPR_APC_2A", "AC__CLP_2B", "ATL_CLA_2A"),
 }
 
 
@@ -243,7 +246,7 @@ EARTHCARE_LANES = {
 #: box's address: at 48 and 16 (272 streams over nine lanes) it answered more 429s than
 #: there were downloads (2026-11-19), and gave up on about half the frames after every
 #: retry, so the lanes stay under about the 136 streams it was actually serving.
-EARTHCARE_L1 = ("atl_nom", "msi_nom", "msi_rgr", "cpr_aux")
+EARTHCARE_L1 = ("atl_nom", "msi_nom", "msi_rgr", "cpr_aux", "bbr")
 EARTHCARE_L1_WORKERS = 24
 EARTHCARE_L2_WORKERS = 8
 
@@ -633,6 +636,7 @@ def main(argv) -> int:
 
     import planetary_datasets
     from planetary_datasets.common.known_bad import known_bad
+    from planetary_datasets.memory import release_freed_memory
 
     dask.config.set(scheduler="threads", num_workers=args.threads)
     provider = lane.provider()
@@ -718,6 +722,7 @@ def main(argv) -> int:
                     if stager:
                         provider.discard_staged(it, settled=did_write)
                 except Exception as exc:  # noqa: BLE001 - one bad partition must not stop the rest
+                    release_freed_memory(log=False)
                     failed += 1
                     consecutive += 1
                     print(
@@ -731,6 +736,11 @@ def main(argv) -> int:
                         return EXIT_FAILURE_STREAK
                     continue
                 consecutive = 0
+                if did_write:
+                    # glibc keeps a partition's freed heap in its arenas; without this a
+                    # lane holds its largest partition's peak for good (EarthCARE 13-17 GB,
+                    # AVHRR 18-21 GB on 2026-12-28).
+                    release_freed_memory(log=False)
                 written += did_write
                 empty += not did_write
                 print(
