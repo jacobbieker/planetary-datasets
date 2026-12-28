@@ -142,7 +142,7 @@ def test_block_store_round_trip_rerun_and_blocks_written_out_of_order(local_conf
     assert np.isnan(float(ds["central_duration_s"].isel(eclipse=0)))
     assert "pages_unavailable" not in ds.attrs
 
-    # An earlier block written afterwards lands last; the reorder asset sorts the axis.
+    # An earlier block written afterwards lands last; reorder_store sorts the axis.
     serve(
         monkeypatch,
         {

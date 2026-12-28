@@ -1,8 +1,9 @@
 """Dagster asset for the NASA Besselian elements of solar eclipses, 1901-2100.
 
 One partition per 50-year block of ``bkr/obs/astronomy/solar_eclipse_besselian.icechunk``.
-Blocks may be written in any order; the factory's ``-reorder`` asset puts the eclipse axis
-back in ascending order afterwards. Manual only: the catalogue is fixed.
+Blocks may be written in any order; afterwards sort the eclipse axis with the manual
+``reorder_store`` asset (dags/assets/maintenance.py), ``store_prefix`` set to
+``bkr/obs/astronomy/solar_eclipse_besselian.icechunk``. Manual only: the catalogue is fixed.
 """
 
 import dagster as dg
