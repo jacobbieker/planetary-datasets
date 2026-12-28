@@ -74,10 +74,19 @@ def test_last_source_step_scans_the_tail_in_blocks():
 
 
 def test_last_source_step_stops_at_the_known_step():
-    ds = _store(values_until=11)
-    known = pd.Timestamp("2026-01-03 00:00")
-    # Nothing is newer than ``known``, so the scan stops there and does not walk the tail to
-    # the older values.
+    known = pd.Timestamp("2026-01-02 16:00")
+    ds = _store(values_until=41)
+    # Nothing is newer than ``known`` and it still has a value: it is returned without
+    # looking below it.
     assert last_source_step(ds, block=7, known=known) == known
     longer = _store(values_until=80)
     assert last_source_step(longer, block=7, known=known) == pd.Timestamp("2026-01-04 07:00")
+
+
+def test_last_source_step_falls_back_when_the_known_step_was_revised_to_nan():
+    ds = _store(values_until=11)
+    known = pd.Timestamp("2026-01-03 00:00")
+    ds["load"].loc[{"time": known}] = np.nan
+    assert last_source_step(ds, block=7, known=known) == pd.Timestamp("2026-01-01 10:00")
+    ds["load"].loc[{"time": known}] = 2.0
+    assert last_source_step(ds, block=7, known=known) == known

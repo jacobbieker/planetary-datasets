@@ -458,28 +458,39 @@ def last_source_step(
 
     Reads the ``ingested`` flags first and then scans backwards from the last ingested step in
     blocks of ``block`` steps, so it touches only the tail of the store. With ``known`` (the
-    last source step found earlier) the scan stops there and returns it when nothing is newer,
-    so a source that stopped long ago does not rescan its whole NaN tail on every run.
+    last source step found earlier) the scan stops there and returns it when nothing is newer
+    and ``known`` still holds a value, so a source that stopped long ago does not rescan its
+    whole NaN tail on every run. If the value at ``known`` has since been revised to NaN, the
+    scan continues below it.
     """
     ingested = np.flatnonzero(ds[INGESTED].values.astype(bool))
     if ingested.size == 0:
         return None
-    stop = int(ingested[-1]) + 1
     names = [name for name in ds.data_vars if name != INGESTED]
-    floor = 0
-    if known is not None and known in ds.indexes["time"]:
-        floor = int(ds.indexes["time"].get_loc(known))
-    while stop > floor:
-        start = max(floor, stop - block)
-        part = ds.isel(time=slice(start, stop))
-        present = np.zeros(stop - start, dtype=bool)
-        for name in names:
-            values = part[name].values
-            present |= ~np.isnan(values.reshape(values.shape[0], -1)).all(axis=1)
-        if present.any():
-            return pd.Timestamp(part["time"].values[np.flatnonzero(present)[-1]])
-        stop = start
-    return known if floor else None
+
+    def scan(low: int, high: int) -> pd.Timestamp | None:
+        while high > low:
+            start = max(low, high - block)
+            part = ds.isel(time=slice(start, high))
+            present = np.zeros(high - start, dtype=bool)
+            for name in names:
+                values = part[name].values
+                present |= ~np.isnan(values.reshape(values.shape[0], -1)).all(axis=1)
+            if present.any():
+                return pd.Timestamp(part["time"].values[np.flatnonzero(present)[-1]])
+            high = start
+        return None
+
+    stop = int(ingested[-1]) + 1
+    if known is None or known not in ds.indexes["time"]:
+        return scan(0, stop)
+    floor = int(ds.indexes["time"].get_loc(known))
+    found = scan(floor + 1, stop)
+    if found is not None:
+        return found
+    if floor < stop and scan(floor, floor + 1) is not None:
+        return known
+    return scan(0, min(floor, stop))
 
 
 #: A NaN tail shorter than this (hourly data on a finer grid ends up to an hour early) is not
