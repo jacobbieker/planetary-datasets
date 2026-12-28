@@ -403,6 +403,35 @@ def add_group_count(repo: icechunk.Repository, group: str, attribute: str, count
             _backoff(attempt)
 
 
+def month_window(start) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The calendar month beginning at ``start``: its first day and the first day after it."""
+    first = pd.Timestamp(start)
+    return first, first + pd.offsets.MonthBegin(1)
+
+
+def month_steps(start, step: str) -> tuple[pd.Timestamp, pd.Timestamp, int]:
+    """The month at ``start``, its end, and the number of ``step`` steps it holds."""
+    first, end = month_window(start)
+    return first, end, int((end - first) / pd.Timedelta(step))
+
+
+class RefreshRecentMixin:
+    """``refresh_recent`` for a provider with monthly ``partitions`` and ``run_partition``."""
+
+    def refresh_recent(self, now=None, months: int = 3) -> int:
+        """Re-fetch the last ``months`` final months and apply upstream revisions.
+
+        Args:
+            now: Reference time, naive UTC (default: the current time).
+            months: How many of the most recent final months to recheck.
+
+        Returns:
+            The number of months in which something was written.
+        """
+        recent = self.partitions(end=now)[-months:]
+        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
+
+
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     """Half-open index ranges of the contiguous True runs of ``mask``."""
     edges = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
