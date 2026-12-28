@@ -1,8 +1,8 @@
 """Dagster assets for eSett Open Data (CC0), one per endpoint group.
 
 Each writes one group of ``bkr/obs/grid/esett.icechunk``. Monthly partitions, written three
-days after the month ends; each run also rechecks the last ``REVISION_MONTHS`` months and applies
-upstream revisions (the old values stay in history). See
+days after the month ends; the run of the newest month also rechecks the last
+``REVISION_MONTHS`` months and applies upstream revisions (the old values stay in history). See
 :mod:`planetary_datasets.providers.esett`.
 """
 
@@ -34,7 +34,10 @@ def _build(dataset: str) -> dg.AssetsDefinition:
         )
         provider = EsettProvider(dataset)
         written = provider.run_partition(start)
-        revised_months = provider.refresh_recent()
+        # Revisions are rechecked once per scheduled run (the newest month), not once for every
+        # partition of a backfill.
+        newest = provider.partitions()
+        revised_months = provider.refresh_recent() if len(newest) and start == newest[-1] else 0
         return dg.MaterializeResult(
             metadata={
                 "window_start": dg.MetadataValue.text(str(start)),

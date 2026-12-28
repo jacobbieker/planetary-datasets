@@ -93,3 +93,56 @@ def test_refresh_recent_rechecks_only_the_last_months(monkeypatch):
     )
     assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == m.REVISION_MONTHS
     assert [x[0] for x in seen] == [pd.Timestamp(f"2026-{k}-01") for k in (9, 10, 11)]
+
+
+def test_values_stored_exactly_as_float64():
+    rows = _rows(areas=("FI",))[:3]
+    rows[0]["total"] = 314.343892
+    rows[1]["total"] = -110.86554
+    ds = m.to_dataset(rows, *JAN, "MWh")
+    assert ds["total"].dtype == "float64"
+    assert float(ds["total"].sel(mba="FI").isel(time=0)) == 314.343892
+    assert float(ds["total"].sel(mba="FI").isel(time=4)) == -110.86554
+
+
+def test_non_numeric_values_are_counted(local_config, monkeypatch):
+    rows = _rows(areas=("FI",))
+    rows[0]["total"] = "n/a"
+    rows[1]["total"] = None
+    messages = []
+    sink = m.logger.add(messages.append, level="WARNING")
+    ds = m.to_dataset(rows, *JAN, "MWh")
+    m.logger.remove(sink)
+    assert ds.attrs["coerced_to_nan"] == 1 and any("non-numeric" in str(x) for x in messages)
+    p = m.EsettProvider("consumption")
+    _stub(monkeypatch, rows)
+    assert p.run_partition(JAN[0])
+    assert _open(p).attrs["coerced_to_nan"] == len(m.MBAS)  # the stub serves rows per area
+
+
+def test_dst_change_utc_stamps_land_on_the_right_steps():
+    march = (pd.Timestamp("2026-03-01"), pd.Timestamp("2026-04-01"))
+    utc = pd.date_range(*march, freq="1h", inclusive="left")
+    rows = [
+        {
+            "timestamp": f"{t.tz_localize('UTC').tz_convert('Europe/Stockholm'):%Y-%m-%dT%H:%M:%S}",
+            "timestampUTC": f"{t:%Y-%m-%dT%H:%M:%S}Z",
+            "mba": "SE3",
+            "total": float(i),
+        }
+        for i, t in enumerate(utc)
+    ]
+    ds = m.to_dataset(rows, *march, "MWh")
+    series = ds["total"].sel(mba="SE3")
+    assert int(series.notnull().sum()) == len(utc) == 31 * 24
+    # Spring forward on 2026-03-29 at 01:00 UTC: local 02:00 does not exist, nothing is lost.
+    before = series.sel(time="2026-03-29T00:00")
+    after = series.sel(time="2026-03-29T01:00")
+    assert float(after) - float(before) == 1.0
+    assert ds["time"].to_index().is_monotonic_increasing and ds["time"].to_index().is_unique
+
+
+def test_closed_group_is_never_refreshed():
+    p = m.EsettProvider.__new__(m.EsettProvider)
+    p.spec = m.DATASETS["prices_two_price"]
+    assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == 0

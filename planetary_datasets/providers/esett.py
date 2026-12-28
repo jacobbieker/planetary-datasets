@@ -23,10 +23,15 @@ before the Nordic move to 15-minute settlement, land on the :00 steps and the re
 sorted in any order and a partial month is completed in place. ``run_partition(..., refresh=True)``
 applies upstream revisions in a new commit (see ``write_dense_region``). Months are written once
 complete (three days after the end).
+
+Values are stored as float64, exactly as published (up to six decimals; float32 would not keep
+them). Values that are not numeric are set to NaN, logged, and counted in the group attribute
+``coerced_to_nan`` (absent when there were none). Signs are not changed (:data:`SIGN_CONVENTION`).
 """
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import List
 
@@ -37,6 +42,7 @@ from loguru import logger
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
+    add_group_count,
     dense_grid,
     ingested_times,
     missing_windows,
@@ -84,6 +90,14 @@ DATASETS = {
     "consumption": dict(path="EXP15/Consumption", first="2017-07", last=None, units="MWh"),
     "production": dict(path="EXP16/Volumes", first="2017-07", last=None, units="MWh"),
 }
+#: eSett publishes no sign documentation on opendata.esett.com or in its API; values are passed
+#: through unchanged. Observed in the data: consumption (EXP15) is published negative, production
+#: (EXP16) positive.
+SIGN_CONVENTION = (
+    "Values are stored exactly as published by eSett Oy (opendata.esett.com), whose API documents "
+    "no sign convention: imbalance volumes (EXP13/EXP09) keep the source sign, consumption "
+    "(EXP15) is published negative and production (EXP16) positive; no sign is changed."
+)
 _NOT_VALUES = {"timestamp", "timestampUTC", "mba"}
 
 
@@ -111,10 +125,14 @@ def to_dataset(rows: list[dict], start, end, units: str) -> xr.Dataset:
     """Rows of all areas to a dataset on ``(time, mba)`` over ``[start, end)``."""
     df = pd.DataFrame(rows)
     if df.empty:
-        return xr.Dataset()
+        return xr.Dataset(attrs={"coerced_to_nan": 0})
     df["time"] = pd.to_datetime(df["timestampUTC"], utc=True).dt.tz_convert(None)
     values = [c for c in df.columns if c not in _NOT_VALUES | {"time"}]
-    df[values] = df[values].apply(pd.to_numeric, errors="coerce").astype("float32")
+    numeric = df[values].apply(pd.to_numeric, errors="coerce").astype("float64")
+    coerced = int((numeric.isna() & df[values].notna()).to_numpy().sum())
+    if coerced:
+        logger.warning(f"eSett: {coerced} non-numeric values set to NaN")
+    df[values] = numeric
     duplicated = df.duplicated(["time", "mba"], keep=False)
     if duplicated.any():
         differing = int(
@@ -129,9 +147,10 @@ def to_dataset(rows: list[dict], start, end, units: str) -> xr.Dataset:
         df = df.drop_duplicates(["time", "mba"], keep="last")
     grid = pd.date_range(start, end, freq=STEP, inclusive="left")
     ds = xr.Dataset.from_dataframe(df.set_index(["time", "mba"])[values])
-    ds = ds.reindex(time=grid, mba=list(MBAS)).astype("float32")
+    ds = ds.reindex(time=grid, mba=list(MBAS)).astype("float64")
     for name in values:
         ds[name].attrs["units"] = units
+    ds.attrs["coerced_to_nan"] = coerced
     return ds
 
 
@@ -190,8 +209,11 @@ class EsettProvider(BaseProvider):
             months: How many of the most recent final months to recheck.
 
         Returns:
-            The number of months in which something was written.
+            The number of months in which something was written (0 for a closed group, whose
+            months are final).
         """
+        if self.spec["last"]:
+            return 0
         recent = self.partitions(end=now)[-months:]
         return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
 
@@ -202,13 +224,13 @@ class EsettProvider(BaseProvider):
             rows.extend(get_rows(self.spec["path"], code, a, b))
         if not rows:
             return []
-        path = pathlib.Path(temp_dir) / f"{self.dataset}_{a:%Y%m}.parquet"
-        pd.DataFrame(rows).to_parquet(path)
+        path = pathlib.Path(temp_dir) / f"{self.dataset}_{a:%Y%m}.json"
+        path.write_text(json.dumps(rows))
         return [str(path)]
 
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
         a, b = _window(pd.Timestamp(it))
-        rows = pd.read_parquet(input_files[0]).to_dict("records")
+        rows = json.loads(pathlib.Path(input_files[0]).read_text())
         ds = to_dataset(rows, a, b, self.spec["units"])
         ds.attrs.update(
             title=f"eSett Open Data {self.spec['path']}",
@@ -218,6 +240,8 @@ class EsettProvider(BaseProvider):
             license_url=LICENSE_URL,
             attribution=ATTRIBUTION,
             time_convention="UTC; start of the settlement period",
+            sign_convention=SIGN_CONVENTION,
+            dtype_note="float64: values are stored as published (up to 6 decimals)",
             mba_codes=", ".join(f"{n}={c}" for n, c in MBAS.items()),
         )
         return ds
@@ -237,9 +261,11 @@ class EsettProvider(BaseProvider):
                 logger.info(f"{self.name}: nothing for {it}")
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
+            coerced = int(ds.attrs.pop("coerced_to_nan", 0))
             grid = dense_grid(self.spec["first"] + "-01", HORIZON, STEP)
             message = f"Write {self.dataset} {pd.Timestamp(it):%Y-%m}"
             written = write_dense_region(
                 repo, ds, self.group, grid, CHUNK_STEPS, message, revise=refresh
             )
+            add_group_count(repo, self.group, "coerced_to_nan", coerced)
             return written > 0

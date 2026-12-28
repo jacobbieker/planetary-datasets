@@ -359,7 +359,8 @@ def _dense_template(ds: xr.Dataset, grid: pd.DatetimeIndex, chunk_steps: int) ->
     for name, var in ds.data_vars.items():
         shape = (grid.size, *var.shape[1:])
         chunks = (chunk_steps, *var.shape[1:])
-        variables[name] = (var.dims, da.full(shape, np.nan, dtype=np.float32, chunks=chunks))
+        dtype = var.dtype if var.dtype.kind == "f" else np.float32
+        variables[name] = (var.dims, da.full(shape, np.nan, dtype=dtype, chunks=chunks))
     variables[INGESTED] = (
         ("time",),
         da.zeros(grid.size, dtype=np.int8, chunks=chunk_steps),
@@ -378,6 +379,28 @@ def _dense_template(ds: xr.Dataset, grid: pd.DatetimeIndex, chunk_steps: int) ->
         ),
     }
     return out
+
+
+def add_group_count(repo: icechunk.Repository, group: str, attribute: str, count: int) -> None:
+    """Add ``count`` to the integer attribute ``attribute`` of ``group`` in a new commit.
+
+    Used to keep a running tally on the store (for example values that could not be parsed),
+    so that a problem is visible to a reader and not only in a log. A zero count does nothing.
+    """
+    if count <= 0:
+        return
+    for attempt in range(COMMIT_ATTEMPTS):
+        session = repo.writable_session("main")
+        zgroup = zarr.open_group(session.store, path=group, mode="r+")
+        zgroup.attrs[attribute] = int(zgroup.attrs.get(attribute, 0)) + int(count)
+        try:
+            message = f"Add {count} to {group} {attribute}"
+            session.commit(message, rebase_with=icechunk.ConflictDetector())
+            return
+        except RACE_ERRORS:
+            if attempt == COMMIT_ATTEMPTS - 1:
+                raise
+            _backoff(attempt)
 
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -455,14 +478,14 @@ def write_dense_region(
         values, revised = {}, {}
         changed_any = np.zeros(stop - start, dtype=bool)
         for name in ds.data_vars:
-            new = ds[name].values.astype(np.float32)
             kept = existing[name].isel(time=slice(start, stop)).values
+            new = ds[name].values.astype(kept.dtype)
             mask = have.reshape((-1,) + (1,) * (kept.ndim - 1))
             changed = np.zeros_like(new, dtype=bool)
             if revise:
                 changed = mask & ~np.isnan(new) & ~(new == kept)
             take_new = ~mask | changed
-            values[name] = np.where(take_new, new, kept).astype(np.float32)
+            values[name] = np.where(take_new, new, kept)
             step_changed = changed.reshape(changed.shape[0], -1).any(axis=1)
             if step_changed.any():
                 revised[name] = step_changed
