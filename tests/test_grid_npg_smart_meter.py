@@ -60,6 +60,10 @@ def test_urls_and_time_parsing():
     )
     times = npg.parse_time(pd.Series(["01/07/2025", "01/07/2025 00:30:00"]))
     assert list(times) == [pd.Timestamp("2025-07-01 00:00"), pd.Timestamp("2025-07-01 00:30")]
+    mixed = npg.parse_time(pd.Series(["2023-11-01 00:00:00.000", "2023-11-01 00:30:00"]))
+    assert list(mixed) == [pd.Timestamp("2023-11-01 00:00"), pd.Timestamp("2023-11-01 00:30")]
+    with pytest.raises(ValueError):
+        npg.parse_time(pd.Series(["yesterday"]))
 
 
 def test_dense_layout_na_and_attrs(tmp_path):

@@ -110,10 +110,19 @@ def get_file(url: str, dest: pathlib.Path, timeout: float = 900.0) -> pathlib.Pa
 
 
 def parse_time(stamps: pd.Series) -> pd.Series:
-    """UTC times from ``dd/mm/YYYY`` (midnight) and ``dd/mm/YYYY HH:MM:SS`` stamps."""
+    """UTC times from the stamp styles of the exports.
+
+    ``dd/mm/YYYY`` (midnight) and ``dd/mm/YYYY HH:MM:SS`` in most months; the first month,
+    November 2023, uses ISO ``YYYY-mm-dd HH:MM:SS[.fff]``. Anything else raises.
+    """
     text = stamps.astype(str)
-    text = text.where(text.str.contains(" "), text + " 00:00:00")
-    return pd.to_datetime(text, format="%d/%m/%Y %H:%M:%S")
+    iso = text.str.match(r"^\d{4}-\d{2}-\d{2}")
+    out = pd.Series(pd.NaT, index=text.index, dtype="datetime64[ns]")
+    day_first = text[~iso]
+    day_first = day_first.where(day_first.str.contains(" "), day_first + " 00:00:00")
+    out[~iso] = pd.to_datetime(day_first, format="%d/%m/%Y %H:%M:%S")
+    out[iso] = pd.to_datetime(text[iso], format="ISO8601")
+    return out
 
 
 def read_csv(path: str | pathlib.Path, level: str) -> pd.DataFrame:
