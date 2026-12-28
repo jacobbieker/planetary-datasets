@@ -163,6 +163,10 @@ PRODUCTS = {
 PRODUCTS.update(
     {code: Product(code, PRODUCTS[code].collection, start) for code, start in EARLY_START.items()}
 )
+#: Products ingested when ``products`` is not given. The later additions (:data:`EARLY_START`)
+#: are left out, so a deployment that builds the provider without ``products`` does not start
+#: backfilling them; name them in ``products`` (the backfill lanes do) to ingest them.
+DEFAULT_PRODUCTS = tuple(code for code in PRODUCTS if code not in EARLY_START)
 
 #: Days after a day ends before it is recorded complete and no longer listed.
 SETTLE_DAYS = 3
@@ -466,12 +470,13 @@ class EarthCAREProvider(BaseProvider):
 
         Args:
             config: Override the process-wide configuration.
-            products: Product codes to ingest; all of :data:`PRODUCTS` by default.
+            products: Product codes to ingest; :data:`DEFAULT_PRODUCTS` by default (the later
+                additions in :data:`EARLY_START` must be named).
             download_workers: Concurrent downloads from MAAP. Each stream is slow (about
                 0.5 MB/s), so throughput comes from running many.
         """
         super().__init__(config=config)
-        codes = list(products) if products is not None else list(PRODUCTS)
+        codes = list(products) if products is not None else list(DEFAULT_PRODUCTS)
         unknown = set(codes) - set(PRODUCTS)
         if unknown:
             raise ValueError(f"unknown EarthCARE products: {sorted(unknown)}")
@@ -704,6 +709,7 @@ class EarthCAREProvider(BaseProvider):
 
 
 __all__ = [
+    "DEFAULT_PRODUCTS",
     "EarthCAREProvider",
     "PRODUCTS",
     "Product",

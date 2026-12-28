@@ -483,3 +483,15 @@ def test_a_batch_holds_no_more_frame_data_than_the_bound(provider, monkeypatch):
     # Two frames to write, each just under the bound: one batch of both, and no more.
     assert [len(b) for b in batches] == [2]
     assert all(sum(b[:-1]) < earthcare.BATCH_BYTES for b in batches)
+
+
+def test_default_products_leave_out_the_later_additions(local_config):
+    from planetary_datasets.providers.polar.earthcare import DEFAULT_PRODUCTS, EARLY_START
+
+    assert not set(DEFAULT_PRODUCTS) & set(EARLY_START)
+    assert set(DEFAULT_PRODUCTS) | set(EARLY_START) == set(PRODUCTS)
+    assert [p.code for p in EarthCAREProvider(config=local_config).products] == list(
+        DEFAULT_PRODUCTS
+    )
+    named = EarthCAREProvider(config=local_config, products=["BBR_NOM_1B"])
+    assert [p.code for p in named.products] == ["BBR_NOM_1B"]
