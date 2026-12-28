@@ -47,6 +47,11 @@ PAYLOAD_WIDTH = 2_621_440
 HOURS_PER_PARTITION = 168
 MAX_WORKERS = 8
 
+#: Plausible size of one hour. Upstream spans 2,307,016-2,539,292 bytes; this leaves
+#: margin and still rejects an error page or a truncated body.
+MIN_FILE_BYTES = 1_000_000
+MAX_FILE_BYTES = PAYLOAD_WIDTH
+
 ATTRIBUTION = (
     "CRA5 dataset (CC BY 4.0): Han, T., Chen, Z., Guo, S., Xu, W., Bai, L. Climate science "
     "data can be compressed efficiently by dual-stage extreme compression with a "
@@ -97,6 +102,9 @@ def download_hour(
     Raises:
         Cra5FetchError: Missing upstream (404) or still failing after ``attempts``.
     """
+    stamp = pd.Timestamp(stamp)
+    if not FIRST_HOUR <= stamp <= LAST_HOUR or stamp != stamp.floor("h"):
+        raise Cra5FetchError(f"{stamp} is not an hour in the archive ({FIRST_HOUR} to {LAST_HOUR})")
     http = session or requests
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     for attempt in range(attempts):
@@ -108,6 +116,12 @@ def download_hour(
             time.sleep(wait)
             continue
         if response.status_code == 200:
+            size = len(response.content)
+            if not MIN_FILE_BYTES <= size <= MAX_FILE_BYTES:
+                raise Cra5FetchError(
+                    f"{hf_path(stamp)}: {size} bytes is outside the expected "
+                    f"{MIN_FILE_BYTES}-{MAX_FILE_BYTES}"
+                )
             return response.content
         if response.status_code == 404:
             raise Cra5FetchError(f"{hf_path(stamp)} is not in the dataset")
@@ -119,6 +133,11 @@ def download_hour(
             logger.warning(f"cra5 {stamp}: HTTP {response.status_code}, retry in {wait:.0f}s")
             time.sleep(min(wait, 600))
             continue
+        if response.status_code in (401, 403):
+            raise Cra5FetchError(
+                f"{hf_path(stamp)}: HTTP {response.status_code}; Hugging Face refused access. "
+                "Log in with `hf auth login` (or set HF_TOKEN) and check the dataset is still public."
+            )
         raise Cra5FetchError(f"{hf_path(stamp)}: HTTP {response.status_code}")
     raise Cra5FetchError(f"{hf_path(stamp)}: gave up after {attempts} attempts")
 
@@ -248,8 +267,10 @@ class Cra5Reader:
         self.hf_fallback = hf_fallback
         self._dataset: xr.Dataset | None = None
         self._times: np.ndarray | None = None
+        self._nbytes: np.ndarray | None = None
 
     def _open(self) -> xr.Dataset | None:
+        """Open the mirror once, caching the time index and lengths; None when absent."""
         if self._dataset is not None:
             return self._dataset
         import icechunk
@@ -269,32 +290,40 @@ class Cra5Reader:
             if not icechunk.Repository.exists(storage):
                 return None
             session = icechunk.Repository.open(storage).readonly_session("main")
-            self._dataset = xr.open_zarr(session.store, consolidated=False)
-        except Exception as exc:  # noqa: BLE001 - an unreachable mirror falls back to HF
+            dataset = xr.open_zarr(session.store, consolidated=False)
+            self._times = dataset["time"].values
+            self._nbytes = dataset["nbytes"].values
+        except Exception as exc:  # noqa: BLE001
+            if not self.hf_fallback:
+                raise
             logger.warning(f"cra5 mirror unavailable ({type(exc).__name__}: {exc})")
             return None
-        self._times = self._dataset["time"].values
-        return self._dataset
+        self._dataset = dataset
+        return dataset
+
+    def _row(self, stamp: pd.Timestamp) -> int | None:
+        """Row of ``stamp`` in the mirror, or None. Uses the cached sorted-or-not time axis."""
+        if self._open() is None:
+            return None
+        index = np.flatnonzero(self._times == np.datetime64(stamp))
+        return int(index[0]) if index.size else None
 
     def has(self, stamp: pd.Timestamp) -> bool:
         """True when the mirror holds ``stamp``."""
-        ds = self._open()
-        return ds is not None and bool(np.isin(np.datetime64(pd.Timestamp(stamp)), self._times))
+        return self._row(pd.Timestamp(stamp)) is not None
 
     def read_bytes(self, stamp: pd.Timestamp) -> bytes:
-        """The original ``.bin`` bytes for one hour.
+        """The original ``.bin`` bytes for one hour, reading a single chunk.
 
         Raises:
-            Cra5FetchError: The hour is in neither the mirror nor (when enabled) Hugging Face.
+            Cra5FetchError: The hour is in neither the mirror nor (when enabled) Hugging Face,
+                or is outside the archive range.
         """
         stamp = pd.Timestamp(stamp)
-        ds = self._open()
-        if ds is not None:
-            index = np.flatnonzero(self._times == np.datetime64(stamp))
-            if index.size:
-                row = int(index[0])
-                length = int(ds["nbytes"].values[row])
-                return ds["payload"][row, :length].values.tobytes()
+        row = self._row(stamp)
+        if row is not None:
+            length = int(self._nbytes[row])
+            return self._dataset["payload"].isel(time=row, byte=slice(0, length)).values.tobytes()
         if not self.hf_fallback:
             raise Cra5FetchError(f"{stamp} is not in the mirror")
         return download_hour(stamp, token=hf_token())
@@ -304,8 +333,8 @@ class Cra5Reader:
 
         Needs the authors' ``cra5`` package and their pretrained weights, which this
         project neither ships nor depends on; install and licence-check them yourself. The
-        result is the authors' normalised reconstruction, a lossy ERA5 (268 channels on
-        721 x 1440); de-normalising is theirs to do.
+        result is the authors' normalised reconstruction, a lossy ERA5 on the
+        authors' grid and channel set (see their README); de-normalising is theirs to do.
 
         Raises:
             Cra5DecoderMissing: ``cra5`` is not importable.

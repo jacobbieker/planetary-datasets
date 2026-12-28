@@ -24,6 +24,7 @@ def blob(stamp: pd.Timestamp) -> bytes:
 
 @pytest.fixture
 def provider(local_config, monkeypatch):
+    monkeypatch.setattr(cra5, "hf_token", lambda: None)
     monkeypatch.setattr(cra5, "download_hour", lambda stamp, session=None, **kw: blob(stamp))
     return Cra5Provider(config=local_config, hours_per_partition=6, workers=2, width=WIDTH)
 
@@ -73,6 +74,7 @@ def test_reader_without_fallback_raises_for_a_missing_hour(local_config):
 
 
 def test_reader_falls_back_to_hf(local_config, monkeypatch):
+    monkeypatch.setattr(cra5, "hf_token", lambda: None)
     monkeypatch.setattr(cra5, "download_hour", lambda stamp, session=None, **kw: b"hf")
     assert Cra5Reader(config=local_config).read_bytes(START) == b"hf"
 
@@ -82,3 +84,74 @@ def test_decode_without_the_authors_package_is_a_clear_error(local_config, monke
     monkeypatch.setitem(sys.modules, "cra5", None)
     with pytest.raises(Cra5DecoderMissing, match="does not ship"):
         Cra5Reader(config=local_config).decode(START)
+
+
+class FakeResponse:
+    def __init__(self, status, content=b"", headers=None):
+        self.status_code = status
+        self.content = content
+        self.headers = headers or {}
+
+
+class FakeSession:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = 0
+
+    def get(self, url, **kwargs):
+        self.calls += 1
+        return self.responses.pop(0)
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    waited = []
+    monkeypatch.setattr(cra5.time, "sleep", waited.append)
+    return waited
+
+
+GOOD = b"x" * 2_400_000
+
+
+def test_download_retries_429_honouring_retry_after(sleeps):
+    session = FakeSession(FakeResponse(429, headers={"Retry-After": "7"}), FakeResponse(200, GOOD))
+    assert cra5.download_hour(START, session) == GOOD
+    assert sleeps == [7.0]
+
+
+def test_download_404_is_not_retried(sleeps):
+    session = FakeSession(FakeResponse(404))
+    with pytest.raises(cra5.Cra5FetchError, match="not in the dataset"):
+        cra5.download_hour(START, session)
+    assert session.calls == 1
+
+
+def test_download_403_names_the_access_problem(sleeps):
+    with pytest.raises(cra5.Cra5FetchError, match="refused access"):
+        cra5.download_hour(START, FakeSession(FakeResponse(403)))
+
+
+def test_download_gives_up_after_attempts(sleeps):
+    session = FakeSession(*[FakeResponse(503)] * 3)
+    with pytest.raises(cra5.Cra5FetchError, match="gave up after 3"):
+        cra5.download_hour(START, session, attempts=3)
+    assert session.calls == 3
+
+
+def test_download_rejects_an_implausible_size(sleeps):
+    with pytest.raises(cra5.Cra5FetchError, match="outside the expected"):
+        cra5.download_hour(START, FakeSession(FakeResponse(200, b"<html>")))
+
+
+def test_download_rejects_hours_outside_the_archive(sleeps):
+    with pytest.raises(cra5.Cra5FetchError, match="not an hour in the archive"):
+        cra5.download_hour(pd.Timestamp("2024-01-01T00:00"), FakeSession())
+
+
+def test_unreachable_mirror_error_is_not_hidden_without_fallback(local_config, monkeypatch):
+    def boom(self, prefix):
+        raise OSError("mirror down")
+
+    monkeypatch.setattr(type(local_config), "icechunk_storage", boom)
+    with pytest.raises(OSError, match="mirror down"):
+        Cra5Reader(config=local_config, hf_fallback=False).read_bytes(START)
