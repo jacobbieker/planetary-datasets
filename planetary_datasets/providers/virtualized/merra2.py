@@ -119,7 +119,9 @@ COLLECTIONS = {
 ERAS = {"M2IMNXGAS": (("2015on", "2015-07-01"),)}
 FINGERPRINT_ATTR = "codec_fingerprint"
 #: Global attributes that describe one file (the store keeps those of the newest granule), so
-#: they differ between the eras without the series differing.
+#: they differ between the eras without the series differing. ``Filename`` is among them, so
+#: :func:`open_series` checks its production stream (``MERRA2_<stream>.``) separately; the
+#: series reports these from the newest era.
 GRANULE_ATTRS = frozenset(
     {
         "Comment",
@@ -523,6 +525,12 @@ def link_eras(short_name: str, config=None) -> int:
     return changed
 
 
+def _stream(filename: Any) -> str | None:
+    """The MERRA-2 production stream of a file name (``MERRA2_400.`` -> ``400``), if it has one."""
+    found = re.match(r"MERRA2_(\d{3})\.", str(filename))
+    return found[1] if found else None
+
+
 def open_series(short_name: str, config=None) -> xr.Dataset:
     """The whole collection as one dataset on ``time``: the codec eras' stores concatenated.
 
@@ -566,7 +574,11 @@ def open_series(short_name: str, config=None) -> xr.Dataset:
         theirs = {k: v for k, v in first.attrs.items() if k not in pointer}
         if ours != theirs:
             raise ValueError(f"{label}: global attributes differ from the first era's")
+    streams = {_stream(part.attrs.get("Filename")) for part in parts} - {None}
+    if len(streams) > 1:
+        raise ValueError(f"{short_name}: the eras come from different MERRA-2 streams {streams}")
     series = xr.concat(parts, dim="time", join="exact")
+    series.attrs.update({k: parts[-1].attrs[k] for k in GRANULE_ATTRS if k in parts[-1].attrs})
     if not bool((np.diff(series.time.values.astype("int64")) > 0).all()):
         raise ValueError(f"{short_name}: time is not strictly increasing across eras")
     return series
