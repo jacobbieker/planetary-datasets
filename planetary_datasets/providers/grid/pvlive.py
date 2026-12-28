@@ -42,12 +42,14 @@ LICENSE_TEXT = (
     "without notice. (Sheffield Solar PV_Live Terms & Conditions, https://api.pvlive.uk/tandc)"
 )
 ATTRIBUTION = (
-    "PV_Live by Sheffield Solar, University of Sheffield (https://www.solar.sheffield.ac.uk/pvlive/), "
-    "CC BY 4.0; raw PV generation data from PassivSystems; developed in collaboration with NESO"
+    "PV_Live by Sheffield Solar, University of Sheffield "
+    "(https://www.solar.sheffield.ac.uk/pvlive/), CC BY 4.0; raw PV generation data from "
+    "PassivSystems; developed in collaboration with NESO"
 )
 CAVEAT = (
     "Research opt-in dataset: the provider describes PV_Live as live research whose estimates may "
-    "be inaccurate and whose service may change or disappear; not part of default readers or schedules."
+    "be inaccurate and whose service may change or disappear; not part of default readers "
+    "or schedules."
 )
 USER_AGENT = "planetary-datasets (pvlive)"
 FIRST_YEAR = "2010-01-01"
@@ -175,7 +177,9 @@ def to_dataset(
             "region_name": ("region", np.array([names.get(r, "") for r in REGIONS], dtype="<U40")),
         },
         attrs={
-            "title": "Sheffield Solar PV_Live GB solar PV outturn estimates (national, DNO region, GSP)",
+            "title": (
+                "Sheffield Solar PV_Live GB solar PV outturn estimates (national, DNO region, GSP)"
+            ),
             "source": "University of Sheffield, Sheffield Solar PV_Live API",
             "source_url": SOURCE_URL,
             "license": LICENSE_TEXT,
@@ -184,8 +188,12 @@ def to_dataset(
             "citation": ATTRIBUTION,
             "research_opt_in": "true",
             "caveat": CAVEAT,
-            "time_convention": "start of the half hour, UTC (the API labels the end of the half hour)",
-            "revisions": "PV_Live re-estimates past values; this store keeps the values as first ingested",
+            "time_convention": (
+                "start of the half hour, UTC (the API labels the end of the half hour)"
+            ),
+            "revisions": (
+                "PV_Live re-estimates past values; this store keeps the values as first ingested"
+            ),
         },
     )
 
@@ -255,6 +263,7 @@ class PVLiveProvider(BaseProvider):
         first = int(np.argmax(present)) if present.any() else len(present)
         if not present.any() or not present[first:].all():
             raise IncompleteYearError(
-                f"{self.name}: national series has gaps or stops short in {start:%Y-%m-%d}..{end:%Y-%m-%d}"
+                f"{self.name}: national series has gaps or stops short in "
+                f"{start:%Y-%m-%d}..{end:%Y-%m-%d}"
             )
         return ds
