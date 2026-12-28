@@ -462,8 +462,8 @@ def link_eras(short_name: str, config=None) -> int:
 
     Writes the pointer attributes, the codec fingerprint of the store's arrays and a ``revisions``
     entry (the repository convention). Idempotent; each change is one commit. Existing stores
-    need this once, because they were written before the split was known. Until every era store holds data
-    nothing is written and no store is created.
+    need this once, because they were written before the split was known. Until every era store
+    holds data nothing is written and no store is created.
 
     Returns:
         Stores updated.
