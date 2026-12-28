@@ -100,7 +100,14 @@ def build(names, fetch, workers: int = 16) -> xr.Dataset:
             "points": ("project", np.array(cols["points"], dtype="int64")),
             **{
                 k: ("project", np.array(cols[k], dtype="float64"), {"units": u})
-                for k, u in (("west", "degrees_east"), ("south", "degrees_north"), ("east", "degrees_east"), ("north", "degrees_north"), ("zmin", "m"), ("zmax", "m"))
+                for k, u in (
+                    ("west", "degrees_east"),
+                    ("south", "degrees_north"),
+                    ("east", "degrees_east"),
+                    ("north", "degrees_north"),
+                    ("zmin", "m"),
+                    ("zmax", "m"),
+                )
             },
         },
         attrs={
