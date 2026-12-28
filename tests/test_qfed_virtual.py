@@ -568,6 +568,116 @@ def test_open_remote_backs_off_and_then_raises(local_config, monkeypatch):
         raise OSError("slow down")
 
     monkeypatch.setattr(vz, "open_virtual_dataset", boom)
+    monkeypatch.setattr("obstore.store.HTTPStore.from_url", lambda *a, **k: FakeHttp(b"x"))
     with pytest.raises(OSError, match="slow down"):
         p.open_remote(qfed.file_url("bc", dt.date(2025, 12, 30)))
     assert all(b <= p <= 1.5 * b for p, b in zip(pauses, (5, 10, 20))) and len(pauses) == 3
+
+
+class FakeHttp:
+    """A stand-in for ``HTTPStore`` that serves one body for any key."""
+
+    def __init__(self, body: bytes, size: int | None = None):
+        """Serve ``body``, reporting ``size`` (its length by default) in the metadata."""
+        self.body, self.size = body, len(body) if size is None else size
+
+    def get(self, key: str):
+        """A reply with ``meta["size"]`` and ``bytes()``."""
+        body, size = self.body, self.size
+
+        class Reply:
+            meta = {"size": size}
+
+            def bytes(self):
+                return body
+
+        return Reply()
+
+
+def write_nc4(directory: pathlib.Path) -> bytes:
+    """A small compressed, chunked netCDF4-style file with the QFED variable names."""
+    import h5py
+
+    path = directory / "f.nc4"
+    with h5py.File(path, "w") as f:
+        scales = {
+            "time": f.create_dataset("time", data=np.array([720.0])),
+            "lat": f.create_dataset("lat", data=np.linspace(-89.95, 89.95, 40)),
+            "lon": f.create_dataset("lon", data=np.linspace(-179.95, 179.95, 80)),
+        }
+        for name, scale in scales.items():
+            scale.make_scale(name)
+        for name in ("biomass", "biomass_gl", "biomass_xf"):
+            data = f.create_dataset(
+                name,
+                data=np.random.default_rng(1).random((1, 40, 80), dtype="float32"),
+                chunks=(1, 20, 40),
+                compression="gzip",
+            )
+            for axis, scale in enumerate(scales.values()):
+                data.dims[axis].attach_scale(scale)
+    return path.read_bytes()
+
+
+def test_the_memory_path_makes_the_same_references_as_a_plain_store(tmp_path, monkeypatch):
+    """Same URL, same chunks: paths, offsets and lengths equal for every variable."""
+    import virtualizarr as vz
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+
+    url = qfed.file_url("bc", dt.date(2025, 12, 30))
+    key = url.removeprefix(qfed.HOST).lstrip("/")
+    body = write_nc4(tmp_path)
+    target = tmp_path / "served" / key
+    target.parent.mkdir(parents=True)
+    target.write_bytes(body)
+
+    plain = vz.open_virtual_dataset(
+        url,
+        registry=ObjectStoreRegistry({qfed.HOST: LocalStore(str(tmp_path / "served"))}),
+        parser=vz.parsers.HDFParser(),
+        loadable_variables=["lat", "lon", "time"],
+    )
+    monkeypatch.setattr("obstore.store.HTTPStore.from_url", lambda *a, **k: FakeHttp(body))
+    memory = qfed.QfedProvider().open_remote(url)
+    assert set(plain.data_vars) == set(memory.data_vars) == {"biomass", "biomass_gl", "biomass_xf"}
+    for name in plain.data_vars:
+        assert plain[name].data.manifest.dict() == memory[name].data.manifest.dict()
+        assert len(memory[name].data.manifest.dict()) == 4
+        assert all(c["path"] == url for c in memory[name].data.manifest.dict().values())
+
+
+def test_an_oversized_file_is_refused_before_it_is_parsed(local_config, monkeypatch):
+    """A body over the cap raises naming the URL, without a retry or a parse."""
+    import virtualizarr as vz
+
+    url = qfed.file_url("bc", dt.date(2025, 12, 30))
+    pauses = []
+
+    def never(*args, **kwargs):
+        raise AssertionError("parsed")
+
+    monkeypatch.setattr(vz, "open_virtual_dataset", never)
+    monkeypatch.setattr(
+        "obstore.store.HTTPStore.from_url",
+        lambda *a, **k: FakeHttp(b"x", size=qfed.MAX_FILE_BYTES + 1),
+    )
+    with pytest.raises(qfed.FileTooLarge, match="qfed2.emis_bc.061.20251230.nc4"):
+        qfed.QfedProvider(config=local_config, sleep=pauses.append).open_remote(url)
+    assert pauses == []
+
+
+def test_the_fetch_sets_a_timeout(local_config, monkeypatch):
+    """The HTTP client is built with an explicit timeout."""
+    import virtualizarr as vz
+
+    seen = {}
+
+    def from_url(url, **kwargs):
+        seen.update(kwargs)
+        return FakeHttp(b"x")
+
+    monkeypatch.setattr("obstore.store.HTTPStore.from_url", from_url)
+    monkeypatch.setattr(vz, "open_virtual_dataset", lambda *a, **k: xr.Dataset())
+    qfed.QfedProvider(config=local_config).open_remote(qfed.file_url("bc", dt.date(2025, 12, 30)))
+    assert seen["client_options"] == {"timeout": qfed.TIMEOUT}

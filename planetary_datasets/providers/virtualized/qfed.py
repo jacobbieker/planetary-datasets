@@ -96,6 +96,16 @@ CONNECTIONS = 12
 #: Days whose files are opened ahead of the one being committed.
 LOOKAHEAD = 2
 RETRIES = 4
+#: Per-request timeout of the archive fetches, and the largest archive file read into memory
+#: (they are under 1 MB; anything near the cap is not a QFED file).
+TIMEOUT = "60s"
+MAX_FILE_BYTES = 64 * 1024 * 1024
+
+
+class FileTooLarge(Exception):
+    """An archive file is bigger than any QFED file should be; it is not read."""
+
+
 UNPUBLISHED_ATTR = "unpublished_ranges"
 REVISIONS_ATTR = "revisions"
 #: Different days a partial rolling day may be seen before the run raises.
@@ -265,20 +275,34 @@ class QfedProvider(EarthdataVirtualProvider):
     # ------------------------------------------------------------------ reading
 
     def open_remote(self, url: str) -> xr.Dataset:
-        """One file's virtual dataset, read by byte range anonymously, retried with backoff."""
+        """One file's virtual dataset, retried with backoff.
+
+        An archive file is under a megabyte and the HDF parser reads all of it, in several round
+        trips. The file is fetched whole in one request instead (``CONNECTIONS`` of those run in
+        parallel, where the parser's own reads would not overlap) and parsed from memory, so the
+        references still name the NCCS URL.
+        """
         import virtualizarr as vz
         from obspec_utils.registry import ObjectStoreRegistry
-        from obstore.store import HTTPStore
+        from obstore.store import HTTPStore, MemoryStore
 
-        registry = ObjectStoreRegistry({HOST: HTTPStore.from_url(HOST)})
+        key = url.removeprefix(HOST).lstrip("/")
         for attempt in range(1, RETRIES + 1):
             try:
+                reply = HTTPStore.from_url(HOST, client_options={"timeout": TIMEOUT}).get(key)
+                size = reply.meta["size"]
+                if size > MAX_FILE_BYTES:
+                    raise FileTooLarge(f"{url} is {size} bytes, over the {MAX_FILE_BYTES} cap")
+                memory = MemoryStore()
+                memory.put(key, reply.bytes())
                 return vz.open_virtual_dataset(
                     url,
-                    registry=registry,
+                    registry=ObjectStoreRegistry({HOST: memory}),
                     parser=vz.parsers.HDFParser(),
                     loadable_variables=["lat", "lon", "time"],
                 )
+            except FileTooLarge:
+                raise
             except Exception as exc:  # noqa: BLE001 - back off on any transfer error
                 if attempt == RETRIES:
                     raise
