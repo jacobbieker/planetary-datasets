@@ -112,3 +112,67 @@ def test_provider_appends_day_and_clips(tmp_path, monkeypatch):
     assert ds.sizes["time"] == 180 and (np.diff(ds.time.values.astype("int64")) >= 0).all()
     assert ds.time.values[-1] == np.datetime64("2026-12-28T00:01:20")
     assert provider.fetch(pd.Timestamp("2025-07-29")) == []
+
+
+def _serve(monkeypatch, tarball, available):
+    monkeypatch.setattr(
+        mod, "url_status", lambda url: 200 if any(a in url for a in available) else 404
+    )
+    monkeypatch.setattr(
+        mod, "download_ranged", lambda url, dest, **kw: __import__("shutil").copy(tarball, dest)
+    )
+
+
+def test_access_errors_are_not_missing_days(monkeypatch):
+    monkeypatch.setattr(mod, "url_status", lambda url: 403)
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        GnssRoCdaacProvider().fetch(pd.Timestamp("2026-12-27"))
+
+
+def test_missing_product_is_skipped_not_an_error(monkeypatch):
+    monkeypatch.setattr(mod, "url_status", lambda url: 404)
+    assert GnssRoCdaacProvider().fetch(pd.Timestamp("2026-12-27")) == []
+
+
+def test_planetiq_noisy_window_is_flagged_per_profile():
+    noisy = mod.read_cdaac_profile(_atm_prf("GN04.2026.361.03.07.G05"), 0, "nrt", "planetiq")
+    assert "artificial noise" not in noisy["meta"]["data_use_license"]  # 2026 is after the window
+    raw = _atm_prf("GN04.2025.100.03.07.G05")
+    path = pathlib.Path(tempfile.mkdtemp()) / "x.nc"
+    path.write_bytes(raw)
+    with netCDF4.Dataset(path, "a") as nc:
+        nc.year = np.int32(2025)
+        nc.month = np.int32(1)
+    flagged = mod.read_cdaac_profile(path.read_bytes(), 0, "nrt", "planetiq")
+    assert "artificial noise" in flagged["meta"]["data_use_license"]
+    other = mod.read_cdaac_profile(path.read_bytes(), 0, "nrt", "cosmic2")
+    assert "artificial noise" not in other["meta"]["data_use_license"]
+
+
+def test_metop_refresh_appends_in_order_dedups_and_stops_at_a_gap(tmp_path, monkeypatch):
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    monkeypatch.setattr(mod, "START", pd.Timestamp("2026-12-26"))
+    tarball = tmp_path / "t.tar.gz"
+    stamp = "MTPB.2026.360.03.07.G05"
+    _tar(tarball, {"a_nc": _atm_prf(stamp, day=26), "dup_nc": _atm_prf(stamp, day=26)})
+    _serve(monkeypatch, tarball, ["2026/360", "2026/361"])
+    provider = mod.GnssRoCdaacMetopProvider()
+    monkeypatch.setattr(
+        provider, "complete", lambda day, today=None: day < pd.Timestamp("2026-12-27")
+    )
+    assert mod.refresh_metop(pd.Timestamp("2026-12-28"), provider) == [pd.Timestamp("2026-12-26")]
+    ds = read_store(provider)
+    assert len(set(ds.profile_id.values)) == 1 and set(ds.mission.values) == {"metop"}
+    assert provider.get_icechunk_repo()  # the same store again
+    assert mod.refresh_metop(pd.Timestamp("2026-12-28"), provider) == []  # nothing new, no rewrite
+    assert mod._last_day(provider) == pd.Timestamp("2026-12-26")
+    monkeypatch.setattr(provider, "complete", lambda day, today=None: True)
+    _tar(tarball, {"a_nc": _atm_prf("MTPB.2026.361.03.07.G05", day=27)})
+    # the next call continues after the last day, never rewrites 12-26
+    monkeypatch.setattr(mod, "url_status", lambda url: 200 if "2026/361" in url else 404)
+    assert mod.refresh_metop(pd.Timestamp("2026-12-27"), provider) == [pd.Timestamp("2026-12-27")]
+    ledger = provider.get_icechunk_repo()
+    import zarr
+
+    root = zarr.open_group(ledger.readonly_session("main").store, mode="r")
+    assert set(root.attrs[mod.LEDGER_ATTR]) == {"2026-12-26", "2026-12-27"}

@@ -10,10 +10,19 @@ Products read (``https://data.cosmic.ucar.edu/gnss-ro/``):
 
 - ``cosmic2/nrt/level2``: COSMIC-2, about 1.7 GB and 4,800 profiles a day, within hours.
 - ``planetiq/noaa/nrt/level2``: PlanetiQ (NOAA data buy), the same layout. The 2024-09-18 to
-  2025-09-18 delivery has artificial noise added by PlanetiQ (see the CDAAC README), so the
-  profile is kept as published and the date is recorded in the store attributes.
+  2025-09-18 delivery has artificial noise added by PlanetiQ (see the CDAAC README). Profiles
+  stay as published, but every PlanetiQ profile in that window is flagged in its own
+  ``data_use_license`` value and the window is in the dataset attributes
+  (:data:`PLANETIQ_NOISY`).
 - ``metopb|metopc/postProc/level2``: Metop-B and C GRAS reprocessed by CDAAC, small (about
-  30 MB a day) and months behind real time.
+  30 MB a day) and months behind real time. Because a day's Metop profiles arrive long after
+  the same day's COSMIC-2 profiles, and the point store's time axis may only grow forward, they
+  go to their own store, ``bkr/obs/gnss_ro_metop_v2.icechunk`` (:class:`GnssRoCdaacMetopProvider`).
+  :func:`refresh_metop` appends days in order and stops at the first day whose Metop-B and
+  Metop-C tarballs are not both published yet (a day older than :data:`STALE_DAYS` is taken
+  with what exists), so no day is skipped and none is written twice. The products ingested
+  per day are kept in the store attribute ``products_by_day``. The first 14 days (2025-07-30
+  to 2025-08-12) were written to ``gnss_ro_v2`` before this split and are in both stores.
 
 Rows are written in the column layout of :class:`GnssRoProvider`, so they append to the same
 store. Columns the CDAAC file does not carry (geopotential, optimized bending angle) are NaN,
@@ -38,7 +47,6 @@ from __future__ import annotations
 import pathlib
 import re
 import tarfile
-from typing import List
 
 import numpy as np
 import pandas as pd
@@ -60,7 +68,13 @@ PRODUCTS = {
     "metopb_postproc": ("metopb/postProc/level2", "postProc", "metop"),
     "metopc_postproc": ("metopc/postProc/level2", "postProc", "metop"),
 }
-DEFAULT_PRODUCTS = tuple(PRODUCTS)
+NRT_PRODUCTS = ("cosmic2_nrt", "planetiq_nrt")
+METOP_PRODUCTS = ("metopb_postproc", "metopc_postproc")
+#: PlanetiQ delivery with artificial noise added (CDAAC README), flagged per profile.
+PLANETIQ_NOISY = (pd.Timestamp("2024-09-18"), pd.Timestamp("2025-09-18"))
+#: A Metop day older than this many days is taken with the products that exist.
+STALE_DAYS = 120
+METOP_STORE_PREFIX = "bkr/obs/gnss_ro_metop_v2.icechunk"
 #: First day the AWS archive no longer covers.
 START = pd.Timestamp("2025-07-30")
 CITATION = (
@@ -74,6 +88,15 @@ _STAMP = re.compile(r"^(?P<rx>[A-Z0-9]{4})\.\d{4}\.\d{3}\.\d\d\.\d\d\.(?P<tx>\w+
 _COSMIC2 = re.compile(r"^C2E(\d)$")
 _METOP = re.compile(r"^MTP([ABC])$")
 KM = 1000.0
+#: Store attribute mapping each ingested day to the products it holds.
+LEDGER_ATTR = "products_by_day"
+
+
+NOISE_NOTE = "; PlanetiQ profile of the 2024-09-18..2025-09-18 delivery with artificial noise added"
+
+
+def _noisy(time: pd.Timestamp) -> bool:
+    return PLANETIQ_NOISY[0] <= time < PLANETIQ_NOISY[1]
 
 
 def receiver_of(stamp: str, mission: str) -> tuple[str, str]:
@@ -148,7 +171,8 @@ def read_cdaac_profile(raw: bytes, spacing_m: float, tag: str, mission: str) -> 
             "receiver": receiver,
             "transmitter": transmitter,
             "processing_center": "ucar",
-            "data_use_license": LICENSE,
+            "data_use_license": LICENSE
+            + (NOISE_NOTE if mission == "planetiq" and _noisy(stamp_time) else ""),
             "profile_id": f"cdaac_{mission}_ucar_{tag}_{stamp}",
             "setting": 1 if int(nc.getncattr("irs")) == 1 else 0,
             "reference_latitude": float(nc.getncattr("lat")),
@@ -179,9 +203,12 @@ class GnssRoCdaacProvider(GnssRoProvider):
 
     name = "gnss-ro-cdaac"
     #: Product keys of :data:`PRODUCTS` read by default.
-    products: tuple[str, ...] = DEFAULT_PRODUCTS
-    #: Parallel range requests per tarball (CDAAC serves about 250 kB/s per connection).
+    products: tuple[str, ...] = NRT_PRODUCTS
+    #: Parallel range requests per tarball. CDAAC serves about 250 kB/s per connection, so 32
+    #: connections of 8 MiB pieces (:attr:`piece_size`) bring a 1.7 GB day in about a minute.
     connections = 32
+    #: Bytes per range request.
+    piece_size = 8 << 20
 
     @staticmethod
     def tarball_url(product: str, day: pd.Timestamp) -> str:
@@ -190,7 +217,7 @@ class GnssRoCdaacProvider(GnssRoProvider):
         doy = f"{day.dayofyear:03d}"
         return f"{ROOT}/{path}/{day.year}/{doy}/atmPrf_{tag}_{day.year}_{doy}.tar.gz"
 
-    def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
+    def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """The tarball URLs CDAAC has for the day (HTTP 200), nothing before :data:`START`."""
         start, _ = self.partition_bounds(it)
         if start < START:
@@ -201,13 +228,15 @@ class GnssRoCdaacProvider(GnssRoProvider):
             status = url_status(url)
             if status == 200:
                 urls.append(url)
-            elif status not in (404, 403, 410):
-                raise RuntimeError(f"{self.name}: HTTP {status} listing {url}")
+            elif status not in (404, 410):
+                # 404/410 mean the day is not published (yet); anything else, 403 included,
+                # is an access problem that must not look like a missing day.
+                raise RuntimeError(f"{self.name}: HTTP {status} for {url}")
         return urls
 
     def process(
         self,
-        input_files: List[str],
+        input_files: list[str],
         it: pd.Timestamp,
         temp_dir: pathlib.Path | None = None,
         **kwargs,
@@ -221,7 +250,7 @@ class GnssRoCdaacProvider(GnssRoProvider):
             _, tag, mission = missions[url]
             dest = scratch / pathlib.PurePosixPath(url).name
             got = download_ranged(
-                url, dest, connections=self.connections, piece_size=8 << 20, overwrite=True
+                url, dest, connections=self.connections, piece_size=self.piece_size, overwrite=True
             )
             if got is None:
                 raise RuntimeError(f"{self.name}: {url} listed but not downloadable")
@@ -230,7 +259,13 @@ class GnssRoCdaacProvider(GnssRoProvider):
             finally:
                 dest.unlink(missing_ok=True)
             logger.info(f"{self.name}: {url.rsplit('/', 1)[-1]} -> {len(profiles)} profiles so far")
-        in_window = [p for p in profiles if start <= p["time"] < end]
+        seen: set[str] = set()
+        in_window = []
+        for profile in profiles:
+            pid = profile["meta"]["profile_id"]
+            if start <= profile["time"] < end and pid not in seen:
+                seen.add(pid)
+                in_window.append(profile)
         if not in_window:
             raise ValueError(f"no radio-occultation profiles in {start} .. {end}")
         ds = profiles_to_dataset(in_window)
@@ -240,7 +275,106 @@ class GnssRoCdaacProvider(GnssRoProvider):
             attribution=CITATION,
             data_use_license=LICENSE,
         )
+        self.products_written = [
+            p for p in self.products if self.tarball_url(p, start) in input_files
+        ]
         return ds.chunk({"time": ds.sizes["time"]})
 
+    def write_to_icechunk(self, repo, processed: xr.Dataset) -> bool:
+        """Append the day, then record the products it holds in ``products_by_day``."""
+        import zarr
 
-__all__ = ["GnssRoCdaacProvider", "read_cdaac_profile", "receiver_of", "iter_tarball"]
+        before = _ledger(repo)  # a write replaces the store attributes, so read it first
+        written = super().write_to_icechunk(repo, processed)
+        if written:
+            day = pd.Timestamp(processed["time"].values.min()).normalize().strftime("%Y-%m-%d")
+            session = repo.writable_session("main")
+            root = zarr.open_group(session.store, mode="r+")
+            ledger = dict(before)
+            ledger[day] = sorted({*ledger.get(day, []), *self.products_written})
+            root.attrs[LEDGER_ATTR] = ledger
+            session.commit(f"{self.name}: products ingested on {day}: {ledger[day]}")
+        return written
+
+
+class GnssRoCdaacMetopProvider(GnssRoCdaacProvider):
+    """Metop-B and C reprocessed profiles, in ``bkr/obs/gnss_ro_metop_v2.icechunk``."""
+
+    name = "gnss-ro-cdaac-metop"
+    store_prefix = METOP_STORE_PREFIX
+    products = METOP_PRODUCTS
+
+    def complete(self, day: pd.Timestamp, today: pd.Timestamp | None = None) -> bool:
+        """Whether the day's Metop products are all published (or the day is stale)."""
+        today = today or pd.Timestamp.now().normalize()
+        have = [url_status(self.tarball_url(p, day)) == 200 for p in self.products]
+        return all(have) or (any(have) and (today - day).days > STALE_DAYS)
+
+
+def refresh_metop(end: pd.Timestamp, provider: GnssRoCdaacMetopProvider | None = None) -> list:
+    """Append Metop days in order up to ``end``; stop at the first day not published yet.
+
+    The next day is the one after the store's last day (or :data:`START`), so no day is
+    skipped and none is written twice. Returns the days written.
+    """
+    provider = provider or GnssRoCdaacMetopProvider()
+    written = []
+    last = _last_day(provider)
+    day = START if last is None else last + pd.Timedelta(days=1)
+    while day <= pd.Timestamp(end).normalize():
+        if not provider.complete(day):
+            logger.info(f"{provider.name}: {day:%Y-%m-%d} not complete yet; stopping")
+            break
+        if provider.run_partition(day, check_present=False):
+            written.append(day)
+        day += pd.Timedelta(days=1)
+    return written
+
+
+def _ledger(repo) -> dict:
+    """The ``products_by_day`` store attribute (empty for a store without it)."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return {}
+    return dict(root.attrs.get(LEDGER_ATTR, {}))
+
+
+def _last_day(provider: GnssRoCdaacProvider) -> pd.Timestamp | None:
+    ledger = _ledger(provider.get_icechunk_repo())
+    return pd.Timestamp(max(ledger)) if ledger else None
+
+
+__all__ = [
+    "GnssRoCdaacProvider",
+    "GnssRoCdaacMetopProvider",
+    "refresh_metop",
+    "read_cdaac_profile",
+    "receiver_of",
+    "iter_tarball",
+]
+
+
+def main(argv=None) -> None:
+    """Command line: ``START END`` appends NRT days; ``--metop END`` refreshes the Metop store."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("start", nargs="?")
+    parser.add_argument("end")
+    parser.add_argument("--metop", action="store_true", help="refresh the Metop store up to END")
+    args = parser.parse_args(argv)
+    if args.metop:
+        days = refresh_metop(pd.Timestamp(args.end))
+        logger.info(f"gnss-ro-cdaac-metop: {len(days)} day(s) appended")
+        return
+    provider = GnssRoCdaacProvider()
+    for day in pd.date_range(args.start, args.end):
+        logger.info(f"{day:%Y-%m-%d}: {'written' if provider.run_partition(day) else 'nothing'}")
+
+
+if __name__ == "__main__":
+    main()
