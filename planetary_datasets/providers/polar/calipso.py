@@ -90,6 +90,10 @@ CLAY_PROFILE = (
 ATTRS = {
     "source": "NASA CALIPSO CALIOP L2 V4-51, ASDC",
     "source_url": "https://asdc.larc.nasa.gov/project/CALIPSO",
+    "attribution": "NASA Langley Research Center Atmospheric Science Data Center (ASDC)",
+    "citation": "NASA/LARC/SD/ASDC, CALIPSO Lidar Level 2 Version 4-51 (CALIOP), "
+    "doi:10.5067/CALIOP/CALIPSO/CAL_LID_L2_VFM-Standard-V4-51 and "
+    "doi:10.5067/CALIOP/CALIPSO/CAL_LID_L2_05kmCLay-Standard-V4-51",
     "license": (
         "NASA EOSDIS open data: data use and citation guidance at "
         "https://www.earthdata.nasa.gov/engage/open-data-services-software-policies/data-use-guidance "
