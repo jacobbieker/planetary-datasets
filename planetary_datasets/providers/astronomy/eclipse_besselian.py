@@ -20,9 +20,9 @@ folders. ``besselian_coefficients`` has dims
 ``a = sum(a_n * t**n)`` with ``t`` in hours from ``t0_tdt`` (TDT); orders a page does not give
 are NaN. ``delta_t_s`` converts between TDT and UT.
 
-Licence: NASA GSFC eclipse web site, "Permission is freely granted to reproduce this data when
-accompanied by an acknowledgment: "Eclipse Predictions by Fred Espenak, NASA's GSFC""
-(each eclipse page; NASA copyright information: https://eclipse.gsfc.nasa.gov/SEpubs/copyright.html).
+Licence: NASA GSFC eclipse web site. Each page states: "Permission is freely granted to
+reproduce this data when accompanied by an acknowledgment: Eclipse Predictions by Fred Espenak,
+NASA's GSFC". NASA copyright information: https://eclipse.gsfc.nasa.gov/SEpubs/copyright.html
 
 Environment: none.
 """
@@ -52,7 +52,7 @@ PERMISSION = (
     "Permission is freely granted to reproduce this data when accompanied by an acknowledgment"
 )
 LICENSE_TEXT = (
-    f'NASA GSFC eclipse web site: "{PERMISSION}: "{ACKNOWLEDGEMENT}"" (NASA material is not'
+    f'NASA GSFC eclipse web site: {PERMISSION}: "{ACKNOWLEDGEMENT}" (NASA material is not'
     " protected by copyright unless noted; https://eclipse.gsfc.nasa.gov/SEpubs/copyright.html)"
 )
 STORE_PREFIX = "bkr/obs/astronomy/solar_eclipse_besselian.icechunk"
@@ -424,14 +424,3 @@ class SolarEclipseBesselianProvider(BaseProvider):
             parse_page(pathlib.Path(p).read_text(), pathlib.Path(p).stem) for p in input_files
         ]
         return to_dataset(parsed)
-
-    def write_to_icechunk(self, repo, processed):
-        """Write the block, then put the eclipse axis back in order.
-
-        Blocks may be written in any order; the sort follows each write so the axis is always
-        ascending. It remaps chunk references only, and this store has a single writer.
-        """
-        written = super().write_to_icechunk(repo, processed)
-        if written and not self.axis_sorted():
-            self.sort_axis()
-        return written

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pathlib
 
 import numpy as np
 import pandas as pd
@@ -87,11 +86,11 @@ def catalogue(*names):
 
 def test_exact_attribution_matches_the_page_and_licence_attrs():
     text = eb.plain(page("SE2026Aug12T"))
-    assert f'"{eb.ACKNOWLEDGEMENT}"' in text
-    assert (
-        eb.PERMISSION in text.replace("\n", " ").replace("  ", " ")
-        or "Permission is freely" in text
-    )
+    flat = " ".join(text.split())
+    match = re.search(r'(Permission is freely granted.*?acknowledgment):\s*"(.+?)"', flat)
+    assert match
+    assert match.group(1) == eb.PERMISSION
+    assert match.group(2) == eb.ACKNOWLEDGEMENT
     assert eb.ACKNOWLEDGEMENT == "Eclipse Predictions by Fred Espenak, NASA's GSFC"
     ds = eb.to_dataset([eb.parse_page(page("SE2026Aug12T"), "SE2026Aug12T")])
     assert ds.attrs["attribution"] == ds.attrs["citation"] == eb.ACKNOWLEDGEMENT
@@ -141,7 +140,7 @@ def test_block_store_round_trip_rerun_and_blocks_written_out_of_order(local_conf
     assert np.isnan(float(ds["central_duration_s"].isel(eclipse=0)))
     assert "pages_unavailable" not in ds.attrs
 
-    # An earlier block written afterwards lands before them and the axis is sorted again.
+    # An earlier block written afterwards lands last; the reorder asset sorts the axis.
     serve(
         monkeypatch,
         {
@@ -150,6 +149,8 @@ def test_block_store_round_trip_rerun_and_blocks_written_out_of_order(local_conf
         },
     )
     assert provider.run_partition(pd.Timestamp("1927-01-01")) is True
+    assert not provider.axis_sorted()
+    provider.sort_axis()
     ds = xr.open_zarr(
         provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
     )
