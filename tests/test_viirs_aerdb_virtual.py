@@ -43,10 +43,8 @@ def write_granule(path: pathlib.Path, offset: float, rows: int = ROWS) -> None:
         f.create_dataset("Land_Bands", data=np.array([412.0, 488.0, 670.0], dtype="float32"))
 
 
-@pytest.fixture
-def provider(local_config, tmp_path, monkeypatch):
-    """The NOAA-20 provider on a local store with two synthetic granules in one day."""
-    stamps = ["2024-06-01T00:00", "2024-06-01T00:06"]
+def make_provider(local_config, tmp_path, monkeypatch, stamps):
+    """The NOAA-20 provider on a local store with one synthetic granule per stamp."""
     files = {}
     for i, stamp in enumerate(stamps):
         path = tmp_path / f"{i}.nc"
@@ -66,6 +64,14 @@ def provider(local_config, tmp_path, monkeypatch):
     monkeypatch.setattr(p, "list_granules", lambda day: entries)
     p._fetcher_files = [files[url_for(s)] for s in stamps]
     return p
+
+
+@pytest.fixture
+def provider(local_config, tmp_path, monkeypatch):
+    """The NOAA-20 provider on a local store with two synthetic granules in one day."""
+    return make_provider(
+        local_config, tmp_path, monkeypatch, ["2024-06-01T00:00", "2024-06-01T00:06"]
+    )
 
 
 def test_granules_become_time_steps_with_fills_untouched(provider):
@@ -236,22 +242,65 @@ def test_granules_are_fetched_in_parallel_and_committed_in_order(provider):
     assert peak == 2
 
 
-def test_a_failing_fetch_raises_and_commits_nothing_after_it(provider):
-    """Any fetch error stops the run loudly; granules before it stay, none after are written."""
-    inner = provider._fetcher
+def test_a_failing_fetch_raises_and_commits_nothing_after_it(local_config, tmp_path, monkeypatch):
+    """The middle fetch fails while a later one finishes first: nothing after it is written."""
+    import threading
+    import time
+
+    stamps = [f"2024-06-01T00:{m:02d}" for m in (0, 6, 12, 18)]
+    p = make_provider(local_config, tmp_path, monkeypatch, stamps)
+    inner = p._fetcher
+    later_done = threading.Event()
 
     def fetch(url, directory):
         if url.endswith("0006.021.2025000000000.nc"):
+            later_done.wait(5)
             raise OSError("boom")
+        out = inner(url, directory)
+        if url.endswith(("0012.021.2025000000000.nc", "0018.021.2025000000000.nc")):
+            later_done.set()
+            time.sleep(0.05)
+        return out
+
+    p._fetcher = fetch
+    with pytest.raises(OSError, match="boom"):
+        p.run_partition(pd.Timestamp("2024-06-01"))
+    assert later_done.is_set()
+    root = xr.open_zarr(p.get_icechunk_repo().readonly_session("main").store, consolidated=False)
+    assert root.sizes["time"] == 1
+    assert "refused_granules" not in root.attrs
+
+
+def test_fetching_is_a_sliding_window_not_submit_all(local_config, tmp_path, monkeypatch):
+    """No more than ``prefetch`` granules are in flight or waiting to be committed."""
+    import threading
+    import time
+
+    stamps = [f"2024-06-01T{h:02d}:00" for h in range(8)]
+    p = make_provider(local_config, tmp_path, monkeypatch, stamps)
+    p.prefetch = 2
+    inner, started, lock = p._fetcher, [], threading.Lock()
+
+    def fetch(url, directory):
+        with lock:
+            started.append(url)
+        time.sleep(0.02)
         return inner(url, directory)
 
-    provider._fetcher = fetch
-    with pytest.raises(OSError, match="boom"):
-        provider.run_partition(pd.Timestamp("2024-06-01"))
-    ds = xr.open_zarr(
-        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
-    )
-    assert ds.sizes["time"] == 1
+    commits = []
+    real_commit = p._commit
+
+    def commit(vds, url):
+        with lock:
+            commits.append(len(started))
+        time.sleep(0.05)
+        return real_commit(vds, url)
+
+    p._fetcher = fetch
+    monkeypatch.setattr(p, "_commit", commit)
+    p.run_partition(pd.Timestamp("2024-06-01"))
+    # when commit k+1 (1-based) begins, at most k + prefetch granules have started
+    assert all(n <= k + 1 + 2 for k, n in enumerate(commits))
 
 
 def test_flat_aerdb_file_gets_no_group_attribute(provider):

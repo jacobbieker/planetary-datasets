@@ -29,11 +29,16 @@ Subclasses set :attr:`short_name`, :attr:`version` and :attr:`bucket` and implem
 
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import tempfile
+import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any, Callable, List
+from urllib.parse import urlparse
 
 import icechunk
 import numpy as np
@@ -84,7 +89,11 @@ def data_link(entry: dict[str, Any]) -> str:
         if (
             href.endswith(DATA_SUFFIXES)
             and href.startswith("http")
-            and ("-protected/" in href or "/prod-lads/" in href or href.startswith(GESDISC_DATA))
+            and (
+                "-protected/" in href
+                or "/prod-lads/" in href
+                or href.startswith(GESDISC_DATA)
+            )
             and "/s3credentials" not in href
         ):
             return href
@@ -117,6 +126,27 @@ def virtual_dataset(path: pathlib.Path, **kwargs) -> xr.Dataset:
     return vz.open_virtual_dataset(f"file://{path}", registry=registry, parser=parser, **kwargs)
 
 
+_HOST_SLOTS: dict[str, threading.BoundedSemaphore] = {}
+_HOST_SLOTS_LOCK = threading.Lock()
+
+
+@contextmanager
+def host_slot(url: str):
+    """Hold one of at most ``EARTHDATA_HOST_CONNECTIONS`` (default 8) slots for ``url``'s host.
+
+    The limit is shared by every provider in the process, so several providers (or threads)
+    cannot together open more than that many fetches to one DAAC host. Separate processes,
+    such as parallel Dagster partitions, each have their own limit and add up.
+    """
+    host = urlparse(url).netloc or "unknown"
+    with _HOST_SLOTS_LOCK:
+        slot = _HOST_SLOTS.setdefault(
+            host, threading.BoundedSemaphore(int(os.environ.get("EARTHDATA_HOST_CONNECTIONS", "8")))
+        )
+    with slot:
+        yield
+
+
 class GranuleRefused(Exception):
     """One granule cannot join the store (out of order, or a different shape)."""
 
@@ -145,9 +175,11 @@ class EarthdataVirtualProvider(BaseProvider):
     #: Global attributes of the store.
     attrs: dict[str, str] = {}
     #: Largest chunk-manifest split along ``time``.
-    #: Granules fetched and opened at once while a day is referenced (committed in order).
-    prefetch = 12
     manifest_time_split = 366
+    #: Granules fetched and opened ahead of the one being committed (``EARTHDATA_PREFETCH``).
+    #: Parallel Dagster partitions each run their own pool, so the process-wide host cap below
+    #: applies per process only: N partition processes can open ``N x`` the cap connections.
+    prefetch = int(os.environ.get("EARTHDATA_PREFETCH", "8"))
 
     def __init__(
         self, config=None, fetcher: Callable[[str, pathlib.Path], pathlib.Path] | None = None
@@ -253,9 +285,18 @@ class EarthdataVirtualProvider(BaseProvider):
         try:
             # Granules are fetched and opened ``prefetch`` at a time but committed in order:
             # references append in ascending time, and a day is mostly waiting on the network.
+            self.get_icechunk_repo()  # opened once here, not racily from the workers
+            pending: deque = deque()
+            todo = iter(entries)
             with ThreadPoolExecutor(self.prefetch) as pool:
-                futures = [pool.submit(self._prepare, entry, scratch) for entry in entries]
-                for future in futures:
+
+                def refill() -> None:
+                    while len(pending) < self.prefetch and (entry := next(todo, None)):
+                        pending.append(pool.submit(self._guarded, entry, scratch))
+
+                refill()
+                while pending:
+                    future = pending.popleft()
                     try:
                         prepared = future.result()
                         written += 0 if prepared is None else self._commit(*prepared)
@@ -263,9 +304,10 @@ class EarthdataVirtualProvider(BaseProvider):
                         logger.error(f"{self.name}: {err}")
                         refused[err.url] = str(err)
                     except BaseException:
-                        for pending in futures:
-                            pending.cancel()
+                        for later in pending:
+                            later.cancel()
                         raise
+                    refill()
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         if refused:
@@ -290,6 +332,17 @@ class EarthdataVirtualProvider(BaseProvider):
         known = json.loads(root.attrs.get("refused_granules", "{}"))
         root.attrs["refused_granules"] = json.dumps({**known, **refused}, sort_keys=True)
         session.commit(f"{self.name}: record {len(refused)} refused granule(s)")
+
+    def _guarded(
+        self, entry: dict[str, Any], scratch: pathlib.Path
+    ) -> tuple[xr.Dataset, str] | None:
+        """:meth:`_prepare` inside the process-wide slot of the granule's host."""
+        try:
+            link = data_link(entry)
+        except Exception:  # noqa: BLE001 - no link: nothing to fetch, let _prepare decide
+            link = ""
+        with host_slot(link):
+            return self._prepare(entry, scratch)
 
     def _prepare(
         self, entry: dict[str, Any], scratch: pathlib.Path
