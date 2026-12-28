@@ -937,6 +937,7 @@ def write_group(
         ledger,
         mark_written,
     )
+    from planetary_datasets.memory import release_freed_memory
     from planetary_datasets.providers.observations import wis2_qc
 
     group = instrument.group
@@ -1019,6 +1020,9 @@ def write_group(
         written += ds.sizes["observation"]
         _unspool(spooled)
         batch, values_in_batch, spooled = [], 0, []
+        del ds
+        # Up to WRITE_THREADS groups append at once, each batch allocating and freeing GBs.
+        release_freed_memory(collect=False, log=False)
 
     for file, rows in sorted(keep.items()):
         arrays = _load(paths[file])
@@ -1187,6 +1191,7 @@ def write_product_group(
         ledger,
         mark_written,
     )
+    from planetary_datasets.memory import release_freed_memory
     from planetary_datasets.providers.observations import wis2_qc
 
     group = product.group
@@ -1212,6 +1217,9 @@ def write_product_group(
                 observed.append(data["time"])
         stored |= _stored_identities_at(repo, node_path, np.concatenate(observed))
     keep = _earliest_copies(paths, stored, group, counts)
+    del stored
+    # The sort's temporaries (~10 GB for OLCI's ~250 million rows) go back before batching.
+    release_freed_memory(collect=False, log=False)
     if keep is None:
         return 0
     _unspool(p for i, p in enumerate(paths) if i not in keep)
@@ -1233,6 +1241,9 @@ def write_product_group(
         written += ds.sizes["observation"]
         _unspool(spooled)
         batch, values_in_batch, spooled = [], 0, []
+        del ds
+        # Up to WRITE_THREADS groups append at once, each batch allocating and freeing GBs.
+        release_freed_memory(collect=False, log=False)
 
     for file, rows in sorted(keep.items()):
         arrays = _load(paths[file])
