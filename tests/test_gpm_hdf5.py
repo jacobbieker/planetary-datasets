@@ -84,5 +84,5 @@ def test_direct_reader_appends_days_across_chunk_boundaries(local_config):
 
 
 def test_dpr_provider_has_its_own_store(local_config):
-    assert corra.DPRProvider(config=local_config).store_prefix == "bkr/gpm/dpr_2a.icechunk"
+    assert corra.DPRProvider(config=local_config).store_prefix == "bkr/obs/gpm/dpr_2a.icechunk"
     assert corra.PROVIDERS["gpm-dpr"] is corra.DPRProvider

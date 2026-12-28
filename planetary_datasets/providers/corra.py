@@ -484,7 +484,7 @@ class GPMCorraProvider(CorraProvider):
     scan_mode = "KuGMI"
     gesdisc_collection = "GPM_L2/GPM_2BCMB.07"
     doi = "10.5067/GPM/DPRGMI/CMB/2B/07"
-    store_prefix = "bkr/gpm/corra_gpm.icechunk"
+    store_prefix = "bkr/obs/gpm/corra_gpm.icechunk"
     start_date = pd.Timestamp("2014-03-09")
     hdf5_group = "KuGMI"
     hdf5_variables = CORRA_VARIABLES
@@ -498,7 +498,7 @@ class TRMMCorraProvider(CorraProvider):
     scan_mode = "KuTMI"
     gesdisc_collection = "TRMM_L2/GPM_2BCMBTRMM.07"
     doi = "10.5067/GPM/PRTMI/TRMM/2B/07"
-    store_prefix = "bkr/gpm/corra_trmm.icechunk"
+    store_prefix = "bkr/obs/gpm/corra_trmm.icechunk"
     start_date = pd.Timestamp("1997-12-08")
     end_date = pd.Timestamp("2015-04-01")
     hdf5_group = "KuTMI"
@@ -537,7 +537,7 @@ class DPRProvider(CorraProvider):
     scan_mode = "FS"
     gesdisc_collection = "GPM_L2/GPM_2ADPR.07"
     doi = "10.5067/GPM/DPR/GPM/2A/07"
-    store_prefix = "bkr/gpm/dpr_2a.icechunk"
+    store_prefix = "bkr/obs/gpm/dpr_2a.icechunk"
     start_date = pd.Timestamp("2014-03-09")
     hdf5_group = "FS"
     hdf5_variables = DPR_VARIABLES
