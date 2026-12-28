@@ -1,6 +1,8 @@
 """The GEOS-CF v2 forecast copier, against a local tree laid out like the NCCS portal."""
 
+import dataclasses
 import datetime as dt
+import pathlib
 
 import numpy as np
 import pandas as pd
@@ -354,7 +356,7 @@ def test_a_truncated_body_is_retried_and_tries_are_limited(tmp_path):
     always = Session([Reply(503) for _ in range(40)])
     with pytest.raises(OSError):
         c.fetch("https://x/g", tmp_path / "g", session=always, sleep=slept.append)
-    assert always.gets <= c.MAX_TRIES * c.MAX_TRIES
+    assert always.gets == c.MAX_TRIES  # the cap is on attempts in all, not nested
     with pytest.raises(FileNotFoundError):
         c.fetch("https://x/h", tmp_path / "h", session=Session([Reply(404)]), sleep=slept.append)
 
@@ -366,3 +368,133 @@ def test_a_size_that_differs_from_head_is_a_truncation(tmp_path):
         head=Reply(200, headers={"Content-Length": "4"}),
     )
     assert c.fetch("https://x/f", tmp_path / "f", session=session, sleep=lambda s: None) == 4
+
+
+def test_a_truncated_body_honours_retry_after(tmp_path):
+    """A truncated body is retried after at least the Retry-After the server sent."""
+    slept = []
+    short = Reply(200, b"ab", declared=4, headers={"Retry-After": "90"})
+    session = Session([short, Reply(200, b"abcd")])
+    assert c.fetch("https://x/f", tmp_path / "f", session=session, sleep=slept.append) == 4
+    assert slept and slept[0] >= 90
+
+
+def test_every_batch_waits_for_memory_and_an_unmeasurable_machine_is_warned_about(
+    portal, repo, tmp_path, monkeypatch
+):
+    """The memory wait runs before each batch; no measurement is logged, not silent."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    calls = []
+    monkeypatch.setattr(c, "wait_for_memory", lambda *a, **k: calls.append(1) or True)
+    c.run(p, repo, tmp_path / "s", today=FIRST, now=NOW)
+    assert len(calls) >= 24 // c.BATCH_FILES
+    monkeypatch.undo()
+    monkeypatch.setattr(c, "memory_free_percent", lambda: None)
+    messages = []
+    from loguru import logger
+
+    handle = logger.add(messages.append, level="WARNING")
+    try:
+        assert c.wait_for_memory()
+    finally:
+        logger.remove(handle)
+    assert any("cannot be measured" in str(m) for m in messages)
+
+
+def test_a_readback_mismatch_keeps_the_file_and_is_retried(portal, repo, tmp_path, monkeypatch):
+    """A lead that reads back wrong is kept for diagnosis, not counted, and written again."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    real = c.write_field
+    state = {"bad": True}
+
+    def corrupt(array, index, values):
+        if state["bad"] and index[:2] == (0, 2):
+            values = values + 1
+        real(array, index, values)
+
+    monkeypatch.setattr(c, "write_field", corrupt)
+    scratch = tmp_path / "s"
+    stats = c.run(p, repo, scratch, today=FIRST, now=NOW)
+    assert stats["failed"] == 1 and stats["copied"] == 0
+    entry = group_of(repo).attrs[c.COPIED_ATTR]["20261220_09z"]
+    assert "150" not in entry["leads"] and not entry["complete"]
+    assert entry["mismatches"][0]["lead"] == 150
+    assert pathlib.Path(entry["mismatches"][0]["kept_file"]).exists()
+    state["bad"] = False
+    stats = c.run(p, repo, scratch, today=FIRST, now=NOW)
+    assert stats["failed"] == 0 and stats["copied"] == 1
+    entry = group_of(repo).attrs[c.COPIED_ATTR]["20261220_09z"]
+    assert entry["complete"] and all(lead["verified"] for lead in entry["leads"].values())
+
+
+def test_the_exit_code_is_nonzero_after_a_mismatch(portal, local_config, tmp_path, monkeypatch):
+    """The command exits non-zero when a readback failed."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    real = c.write_field
+    monkeypatch.setattr(c, "write_field", lambda a, i, v: real(a, i, v + 1))
+    code = c.main(
+        [
+            "--portal",
+            p.root,
+            "--first-day",
+            FIRST.isoformat(),
+            "--since",
+            FIRST.isoformat(),
+            "--scratch",
+            str(tmp_path / "s"),
+        ]
+    )
+    assert code == 1
+
+
+def test_a_crash_between_the_data_commit_and_the_readback_is_verified_on_resume(
+    portal, repo, tmp_path, monkeypatch
+):
+    """Leads left unverified are downloaded again and checked on the next pass."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    real = c._record_readback
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("crash after the data commit")
+
+    monkeypatch.setattr(c, "_record_readback", crash)
+    assert c.run(p, repo, tmp_path / "s", today=FIRST, now=NOW)["failed"] == 1
+    entry = group_of(repo).attrs[c.COPIED_ATTR]["20261220_09z"]
+    assert entry["leads"] and not any(lead["verified"] for lead in entry["leads"].values())
+    monkeypatch.setattr(c, "_record_readback", real)
+    stats = c.run(p, repo, tmp_path / "s", today=FIRST, now=NOW)
+    assert stats["failed"] == 0
+    entry = group_of(repo).attrs[c.COPIED_ATTR]["20261220_09z"]
+    assert entry["complete"] and all(lead["verified"] for lead in entry["leads"].values())
+
+
+def test_an_all_missing_first_batch_creates_the_group_and_keeps_its_ledger(portal, repo, tmp_path):
+    """When a new group's first batch is all 404, the lost leads survive the next batch."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    tasks, _ = c.observe(p, FIRST, FIRST)
+    task = next(t for t in tasks if t.collection == MET)
+    files = sorted(task.files, key=c.lead_minutes)
+    broken = tuple(
+        dataclasses.replace(f, url=f.url + ".gone") if i < c.BATCH_FILES else f
+        for i, f in enumerate(files)
+    )
+    task = dataclasses.replace(task, files=broken)
+    c.copy_run(repo, task, tmp_path / "s", length=1)
+    group = group_of(repo)
+    assert "init_time" in group and group.attrs["license"] and group.attrs["citation"]
+    entry = group.attrs[c.COPIED_ATTR]["20261220_09z"]
+    lost = [c.lead_minutes(f) for f in files[: c.BATCH_FILES]]
+    assert entry["lost_leads"] == sorted(lost) and len(entry["leads"]) == 20
+    assert entry["complete"] and all(lead["verified"] for lead in entry["leads"].values())
+
+
+def test_root_attrs_carry_the_provenance(repo):
+    """The store root has the licence, citation, copy date and URL pattern."""
+    attrs = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs
+    for key in ("license", "citation", "copy_date_first", "source_url_pattern", "era"):
+        assert attrs[key]

@@ -221,26 +221,41 @@ def retry_after(response) -> float | None:
     return max((when - dt.datetime.now(when.tzinfo)).total_seconds(), 0.0)
 
 
-def _http_get(session, url: str, sleep: Callable[[float], None], **kwargs):
-    """GET with retries on 429, 5xx, no status and timeouts; any other status is returned."""
-    import requests
+class Retry(Exception):
+    """A failure worth another try, with the pause its server asked for, if any."""
 
+    def __init__(self, message: str, pause: float | None = None):
+        """Record why, and the ``Retry-After`` pause in seconds."""
+        super().__init__(message)
+        self.pause = pause
+
+
+def with_retries(url: str, call: Callable[[], object], sleep: Callable[[float], None]):
+    """Run ``call`` at most :data:`MAX_TRIES` times in all, pausing between tries.
+
+    ``call`` raises :class:`Retry` for a failure worth another try (429, 5xx, no status, a
+    timeout, a truncated body); anything else propagates. The pause is jittered exponential
+    backoff, capped, and at least the ``Retry-After`` the server sent.
+
+    Raises:
+        OSError: when every try failed.
+    """
     for attempt in range(MAX_TRIES):
-        pause = None
         try:
-            response = session.get(url, timeout=(30, 300), **kwargs)
-            if response.status_code == 429 or response.status_code >= 500:
-                pause = retry_after(response)
-                error = f"HTTP {response.status_code}"
-                response.close()
-            else:
-                return response
-        except requests.RequestException as exc:
-            error = repr(exc)
-        if attempt == MAX_TRIES - 1:
-            raise OSError(f"{url}: {error} after {MAX_TRIES} tries")
-        sleep(backoff(attempt, pause))
+            return call()
+        except Retry as failure:
+            if attempt == MAX_TRIES - 1:
+                raise OSError(f"{url}: {failure} after {MAX_TRIES} tries") from failure
+            sleep(backoff(attempt, failure.pause))
     raise AssertionError("unreachable")
+
+
+def _check_status(response) -> None:
+    """Raise :class:`Retry` for a 429 or 5xx reply."""
+    if response.status_code == 429 or response.status_code >= 500:
+        pause = retry_after(response)
+        response.close()
+        raise Retry(f"HTTP {response.status_code}", pause)
 
 
 def listing(portal: Portal, path: str, session=None, sleep=time.sleep) -> tuple[str, list[str]]:
@@ -261,8 +276,17 @@ def listing(portal: Portal, path: str, session=None, sleep=time.sleep) -> tuple[
 
     session = session or requests.Session()
     session.headers["User-Agent"] = USER_AGENT
+
+    def call():
+        try:
+            response = session.get(url, timeout=(30, 300))
+        except requests.RequestException as exc:
+            raise Retry(repr(exc)) from exc
+        _check_status(response)
+        return response
+
     try:
-        response = _http_get(session, url, sleep)
+        response = with_retries(url, call, sleep)
     except OSError:
         return "unknown", []
     if response.status_code != 200:
@@ -347,7 +371,10 @@ def wait_for_memory(floor: int = MEMORY_FLOOR, patience: float = 600.0, pause: f
     deadline = time.monotonic() + patience
     while True:
         free = memory_free_percent()
-        if free is None or free >= floor:
+        if free is None:
+            logger.warning("free memory cannot be measured here; the floor is not enforced")
+            return True
+        if free >= floor:
             return True
         if time.monotonic() >= deadline:
             return False
@@ -358,9 +385,9 @@ def wait_for_memory(floor: int = MEMORY_FLOOR, patience: float = 600.0, pause: f
 def fetch(url: str, to: pathlib.Path, session=None, sleep=time.sleep) -> int:
     """Download ``url`` (or copy a ``file://`` one) to ``to``; returns its size in bytes.
 
-    Retries 429, 5xx, no status and timeouts with jittered, capped exponential backoff that
-    honours ``Retry-After``, at most :data:`MAX_TRIES` times. A body shorter than its
-    ``Content-Length`` or than the size a HEAD reports is a truncation and is retried.
+    Retries 429, 5xx, no status, timeouts and truncated bodies (shorter than the
+    ``Content-Length`` or than the size a HEAD reports) with jittered, capped exponential
+    backoff that honours ``Retry-After``, :data:`MAX_TRIES` attempts in all.
 
     Raises:
         FileNotFoundError: on 404.
@@ -374,32 +401,34 @@ def fetch(url: str, to: pathlib.Path, session=None, sleep=time.sleep) -> int:
 
     session = session or requests.Session()
     session.headers["User-Agent"] = USER_AGENT
-    for attempt in range(MAX_TRIES):
+
+    def call() -> int:
         try:
             head = session.head(url, timeout=(30, 120), allow_redirects=True)
             if head.status_code == 404:
                 raise FileNotFoundError(url)
+            _check_status(head)
             expected = int(head.headers.get("Content-Length", -1)) if head.ok else -1
-            response = _http_get(session, url, sleep, stream=True)
+            response = session.get(url, timeout=(30, 300), stream=True)
             if response.status_code == 404:
                 raise FileNotFoundError(url)
+            _check_status(response)
             if response.status_code != 200:
                 raise OSError(f"{url}: HTTP {response.status_code}")
             declared = int(response.headers.get("Content-Length", expected))
             with response, open(to, "wb") as out:
                 for block in response.iter_content(1 << 20):
                     out.write(block)
-            size = to.stat().st_size
-            if size != declared or (expected >= 0 and size != expected):
-                raise OSError(f"{url}: truncated ({size} of {max(declared, expected)} bytes)")
-            return size
-        except FileNotFoundError:
-            raise
-        except (requests.RequestException, OSError) as exc:
-            if attempt == MAX_TRIES - 1:
-                raise OSError(f"{url}: {exc} after {MAX_TRIES} tries") from exc
-            sleep(backoff(attempt))
-    raise AssertionError("unreachable")
+        except requests.RequestException as exc:
+            raise Retry(repr(exc)) from exc
+        size = to.stat().st_size
+        if size != declared or (expected >= 0 and size != expected):
+            raise Retry(
+                f"truncated ({size} of {max(declared, expected)} bytes)", retry_after(response)
+            )
+        return size
+
+    return with_retries(url, call, sleep)
 
 
 # ----------------------------------------------------------------------------- the store
@@ -426,6 +455,8 @@ def open_repo(prefix: str = STORE_PREFIX, first_day: dt.date = DEFAULT_SINCE):
                 "license": LICENSE,
                 "license_note": LICENSE_NOTE,
                 "citation": CITATION,
+                "copy_date_first": dt.datetime.now(dt.timezone.utc).date().isoformat(),
+                "source_url_pattern": source_url_pattern(),
                 "description": (
                     "Copied bytes of the first 24 h of leads of each 09Z v2 forecast run, "
                     "which bridge to the next analysis, on a dense daily init_time axis. aqc "
@@ -480,10 +511,42 @@ def _json(value):
     return value
 
 
-def ensure_group(session, collection: Collection, sample: pathlib.Path, length: int):
+def source_url_pattern(collection: str = "<collection>") -> str:
+    """Where a file of the run is on the portal."""
+    return (
+        f"{PORTAL}/v2/fcst/Y%Y/M%m/D%d/GEOS.cf.fcst.{collection}."
+        f"%Y%m%d_{RUN_HOUR:02d}z+<valid %Y%m%d_%H%M>z.R<revision>.nc4"
+    )
+
+
+def group_attrs(collection: Collection) -> dict:
+    """The descriptive attributes of a collection's group."""
+    return {
+        "collection": collection.name,
+        "source": f"{PORTAL}/v2/fcst/",
+        "source_url_pattern": source_url_pattern(collection.name),
+        "license": LICENSE,
+        "license_note": LICENSE_NOTE,
+        "citation": CITATION,
+        "copy_date_first": dt.datetime.now(dt.timezone.utc).date().isoformat(),
+        COPIED_ATTR: {},
+    }
+
+
+def _set_missing(group, attrs: dict) -> None:
+    """Set the attributes the group does not have yet; never change one it has."""
+    new = {k: v for k, v in attrs.items() if k not in group.attrs}
+    if new:
+        group.attrs.update(new)
+
+
+def ensure_group(session, collection: Collection, sample: pathlib.Path | None, length: int):
     """The collection's group of the session, created from ``sample`` or grown to ``length``.
 
     Everything is read from the writable session, so the check and the write see one state.
+    Without a ``sample`` (a first batch the portal had already deleted) the group is created
+    with its attributes only, its arrays following from the first file that is read. Attributes
+    already on the group, the ledger above all, are never overwritten.
     """
     import xarray as xr
     import zarr
@@ -492,8 +555,11 @@ def ensure_group(session, collection: Collection, sample: pathlib.Path, length: 
     first_day = first_day_of(zarr.open_group(session.store, mode="r"))
     steps = step_minutes(collection)
     group = zarr.open_group(session.store, path=collection.short, mode="a")
+    _set_missing(group, group_attrs(collection))
     if "init_time" in group:
         grow_group(group, first_day, steps, length)
+        return group
+    if sample is None:
         return group
     with xr.open_dataset(
         sample, engine="h5netcdf", decode_times=False, mask_and_scale=False
@@ -557,21 +623,6 @@ def ensure_group(session, collection: Collection, sample: pathlib.Path, length: 
                 attributes=attrs,
             )
     _coordinates(group, first_day, steps, 0, length)
-    group.attrs.update(
-        {
-            "collection": collection.name,
-            "source": f"{PORTAL}/v2/fcst/",
-            "source_url_pattern": (
-                f"{PORTAL}/v2/fcst/Y%Y/M%m/D%d/GEOS.cf.fcst.{collection.name}."
-                f"%Y%m%d_{RUN_HOUR:02d}z+<valid %Y%m%d_%H%M>z.R<revision>.nc4"
-            ),
-            "license": LICENSE,
-            "license_note": LICENSE_NOTE,
-            "citation": CITATION,
-            "copy_date_first": dt.datetime.now(dt.timezone.utc).date().isoformat(),
-            COPIED_ATTR: {},
-        }
-    )
     return group
 
 
@@ -663,28 +714,85 @@ def _names_of(group) -> dict[str, str]:
     return {a.attrs["source_name"]: n for n, a in group.arrays() if "source_name" in a.attrs}
 
 
+def _record_readback(
+    repo, collection: Collection, task: Task, paths: dict, diagnostics: pathlib.Path
+) -> tuple[int, int]:
+    """Read the written leads back from the store, compare them to ``paths``, and record it.
+
+    A lead that matches is marked verified. One that does not is taken out of the run's
+    ``leads`` (so the next pass writes it again), listed under ``mismatches``, its run is no
+    longer complete, and its downloaded file is moved to ``diagnostics`` instead of deleted.
+
+    Returns:
+        The leads that matched and the leads that did not.
+    """
+    import icechunk
+    import zarr
+
+    steps = [int(s) for s in step_minutes(collection)]
+    check = zarr.open_group(repo.readonly_session("main").store, path=collection.short, mode="r")
+    names = _names_of(check)
+    row = (
+        task.day - first_day_of(zarr.open_group(repo.readonly_session("main").store, mode="r"))
+    ).days
+    ok = {
+        f: _verify_file(check, collection, path, row, steps.index(lead_minutes(f)), names)
+        for f, path in paths.items()
+    }
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, path=collection.short, mode="a")
+    ledger = json.loads(json.dumps(dict(group.attrs[COPIED_ATTR])))
+    entry = ledger[task.key]
+    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    for f, good in ok.items():
+        lead = str(lead_minutes(f))
+        if good:
+            entry["leads"][lead].update(verified=True, readback="ok")
+            continue
+        entry["leads"].pop(lead, None)
+        kept = diagnostics / collection.short / task.key / paths[f].name
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(paths[f], kept)
+        entry.setdefault("mismatches", []).append(
+            {"lead": int(lead), "at": stamp, "kept_file": str(kept)}
+        )
+        entry["complete"] = False
+        logger.error(f"{collection.short} {task.key} lead {lead}: readback mismatch; kept {kept}")
+    group.attrs[COPIED_ATTR] = ledger
+    session.commit(
+        f"geos_cf_v2_fcst_copy/{collection.short}: {task.key} readback",
+        rebase_with=icechunk.ConflictDetector(),
+    )
+    return sum(ok.values()), len(ok) - sum(ok.values())
+
+
 def copy_run(repo, task: Task, scratch: pathlib.Path, length: int, workers: int = 2) -> dict:
     """Copy one run, a batch of files at a time. Returns ``{"bytes", "verified", "failed"}``.
 
-    Each batch is downloaded, written into the run's row of the dense axis, committed with
-    its ledger entry, read back from the store against the downloads and only then deleted;
-    the ledger is then marked verified in a second commit.
+    Leads left unverified by an earlier pass that stopped between a data commit and its
+    readback are first downloaded again and checked against the store. Then each batch is
+    downloaded, written into the run's row of the dense axis, committed with its ledger entry,
+    read back from the store against the downloads and only then deleted (a mismatch is kept
+    under ``scratch/diagnostics`` and the lead is written again next pass); the ledger is
+    marked verified in a second commit.
     """
     import icechunk
     import zarr
 
     collection = Collection(STREAM, task.collection)
     steps = [int(s) for s in step_minutes(collection)]
-    done = set(copied(repo, collection.short).get(task.key, {}).get("leads", {}))
-    todo = [f for f in task.files if str(lead_minutes(f)) not in done]
     stats = {"bytes": 0, "verified": 0, "failed": 0}
     work = scratch / task.collection / task.key
-    for lo in range(0, max(len(todo), 1), BATCH_FILES):
-        batch = todo[lo : lo + BATCH_FILES]
-        if not wait_for_memory():
-            raise MemoryError("free memory stayed under the floor")
+    diagnostics = scratch / "diagnostics"
+    entry = copied(repo, collection.short).get(task.key, {})
+    leads = entry.get("leads", {})
+    unverified = [
+        f for f in task.files if not leads.get(str(lead_minutes(f)), {"verified": True})["verified"]
+    ]
+
+    def download(files):
         shutil.rmtree(work, ignore_errors=True)
-        paths = {f: work / urllib.parse.unquote(f.url.rsplit("/", 1)[1]) for f in batch}
+        paths = {f: work / urllib.parse.unquote(f.url.rsplit("/", 1)[1]) for f in files}
 
         def get(f):
             try:
@@ -693,17 +801,34 @@ def copy_run(repo, task: Task, scratch: pathlib.Path, length: int, workers: int 
                 return None
 
         with ThreadPoolExecutor(workers) as pool:
-            sizes = dict(zip(batch, pool.map(get, batch)))
+            sizes = dict(zip(files, pool.map(get, files)))
+        return paths, sizes
+
+    for lo in range(0, len(unverified), BATCH_FILES):
+        if not wait_for_memory():
+            raise MemoryError("free memory stayed under the floor")
+        paths, sizes = download(unverified[lo : lo + BATCH_FILES])
+        present = {f: p for f, p in paths.items() if sizes[f] is not None}
+        if present:
+            good, bad = _record_readback(repo, collection, task, present, diagnostics)
+            stats["verified"] += good
+            stats["failed"] += bad
+        shutil.rmtree(work, ignore_errors=True)
+
+    leads = copied(repo, collection.short).get(task.key, {}).get("leads", {})
+    todo = [f for f in task.files if str(lead_minutes(f)) not in leads]
+    for lo in range(0, max(len(todo), 1), BATCH_FILES):
+        batch = todo[lo : lo + BATCH_FILES]
+        if not wait_for_memory():
+            raise MemoryError("free memory stayed under the floor")
+        paths, sizes = download(batch)
         got = [f for f in batch if sizes[f] is not None]
         gone = [lead_minutes(f) for f in batch if sizes[f] is None]
         session = repo.writable_session("main")
         # Everything below reads the writable session, so a row is never judged on stale data.
         first_day = first_day_of(zarr.open_group(session.store, mode="r"))
         row = (task.day - first_day).days
-        if got:
-            group = ensure_group(session, collection, paths[got[0]], length)
-        else:
-            group = zarr.open_group(session.store, path=collection.short, mode="a")
+        group = ensure_group(session, collection, paths[got[0]] if got else None, length)
         names = _names_of(group)
         for f in got:
             _write_file(group, collection, paths[f], row, steps.index(lead_minutes(f)), names)
@@ -720,28 +845,13 @@ def copy_run(repo, task: Task, scratch: pathlib.Path, length: int, workers: int 
             f"geos_cf_v2_fcst_copy/{collection.short}: {task.key} +{len(got)} file(s)",
             rebase_with=icechunk.ConflictDetector(),
         )
-        check = zarr.open_group(
-            repo.readonly_session("main").store, path=collection.short, mode="r"
-        )
-        ok = {
-            f: _verify_file(check, collection, paths[f], row, steps.index(lead_minutes(f)), names)
-            for f in got
-        }
-        session = repo.writable_session("main")
-        group = zarr.open_group(session.store, path=collection.short, mode="a")
-        ledger = json.loads(json.dumps(dict(group.attrs[COPIED_ATTR])))
-        for f, good in ok.items():
-            lead = ledger[task.key]["leads"][str(lead_minutes(f))]
-            lead["verified"] = bool(good)
-            lead["readback"] = "ok" if good else "mismatch"
-        group.attrs[COPIED_ATTR] = ledger
-        session.commit(
-            f"geos_cf_v2_fcst_copy/{collection.short}: {task.key} readback",
-            rebase_with=icechunk.ConflictDetector(),
-        )
-        stats["bytes"] += sum(sizes[f] for f in got)
-        stats["verified"] += sum(ok.values())
-        stats["failed"] += len(ok) - sum(ok.values())
+        if got:
+            good, bad = _record_readback(
+                repo, collection, task, {f: paths[f] for f in got}, diagnostics
+            )
+            stats["verified"] += good
+            stats["failed"] += bad
+            stats["bytes"] += sum(sizes[f] for f in got)
         shutil.rmtree(work, ignore_errors=True)
     return stats
 
@@ -849,7 +959,9 @@ def run(
     started = time.monotonic()
     for task in tasks:
         short = Collection(STREAM, task.collection).short
-        if copied(repo, short).get(task.key, {}).get("complete"):
+        entry = copied(repo, short).get(task.key, {})
+        unverified = any(not lead["verified"] for lead in entry.get("leads", {}).values())
+        if entry.get("complete") and not unverified:
             continue
         if dry_run:
             logger.info(f"would copy {task.collection} {task.key}: {len(task.files)} files")
@@ -868,6 +980,8 @@ def run(
             stats["failed"] += 1
             continue
         stats["failed"] += result["failed"]
+        if result["failed"]:
+            continue
         stats["copied"] += 1
         stats["bytes"] += result["bytes"]
         logger.info(f"{task.collection} {task.key}: {result['bytes'] / 1e6:.0f} MB, {result}")
@@ -901,7 +1015,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=args.dry_run,
     )
     logger.info(f"pass done: {stats}")
-    return 0
+    return 1 if stats["failed"] else 0
 
 
 if __name__ == "__main__":
