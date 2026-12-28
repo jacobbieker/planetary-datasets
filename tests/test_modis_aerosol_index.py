@@ -607,3 +607,66 @@ def test_append_day_retries_a_commit_conflict_three_times(local_config, fake_sha
     with pytest.raises(Conflict):
         m.append_day(repo2, "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00")], now=NOW)
     assert len(calls) == 3
+
+
+def write_viirs(directory: pathlib.Path) -> pathlib.Path:
+    """A tiny VIIRS-style netCDF4 granule: ``Latitude`` at the root and the AERDT groups."""
+    import h5py
+
+    directory.mkdir()
+    path = directory / "tiny.nc"
+    latitude = np.arange(24, dtype="float32").reshape(4, 6) * 0.5
+    with h5py.File(path, "w") as f:
+        f.create_dataset("Latitude", data=latitude, chunks=(2, 3))
+        f.create_dataset("geolocation_data/latitude", data=latitude, chunks=(2, 3))
+        f.create_dataset("geophysical_data/aod", data=latitude + 1, chunks=(2, 3))
+    return path
+
+
+def test_viirs_collections_are_indexed_like_modis():
+    """Each platform of AERDB and AERDT has its own index store, link suffix and reference."""
+    for product, reference in (("aerdb", "Latitude"), ("aerdt", "geolocation_data/latitude")):
+        for platform in ("snpp", "noaa20", "noaa21"):
+            key = f"{product}_{platform}"
+            short, version, prefix, first, ref = m.COLLECTIONS[key]
+            assert short == f"{product.upper()}_L2_VIIRS_{platform.upper()}" and version == "2.1"
+            assert prefix == f"bkr/polar/viirs_{key}_index.icechunk"
+            assert ref == reference and m.SUFFIXES[key] == ".nc" and pd.Timestamp(first)
+            assert m.attrs_for(key)["doi"] == f"10.5067/VIIRS/{short}.021"
+    assert "mod04" not in m.SUFFIXES
+
+
+def test_viirs_index_rows_use_the_nc_suffix():
+    """The granule name drops ``.nc`` and the href is the https ``.nc`` link."""
+    stem = "AERDB_L2_VIIRS_SNPP.A2024153.0000.021.2024153123456"
+    cmr_entry = {
+        "producer_granule_id": f"{stem}.nc",
+        "time_start": "2024-06-01T00:00:00.000Z",
+        "time_end": "2024-06-01T00:06:00.000Z",
+        "granule_size": "30",
+        "polygons": [["10 20 10 30 20 30 20 20 10 20"]],
+        "links": [
+            {"href": f"{HOST}/AERDB_L2_VIIRS_SNPP/{stem}.nc", "rel": "x/data#"},
+            {"href": f"{HOST}/AERDB_L2_VIIRS_SNPP/{stem}.nc.md5", "rel": "x/data#"},
+        ],
+    }
+    ds = m.index_day(pd.Timestamp("2024-06-01"), "aerdb_snpp", entries=[cmr_entry])
+    assert ds.granule.values[0] == stem
+    assert ds.href.values[0] == f"{HOST}/AERDB_L2_VIIRS_SNPP/{stem}.nc"
+
+
+@pytest.mark.parametrize(
+    ("collection", "group"),
+    [("aerdb_snpp", None), ("aerdt_noaa20", "geolocation_data")],
+)
+def test_viirs_shape_and_reader(tmp_path, collection, group):
+    """Shapes and arrays of a netCDF4 granule come through the HDF5 parser by byte range."""
+    write_viirs(tmp_path / "nc")
+    href = "https://example.test/nc/tiny.nc"
+    store = LocalStore(str(tmp_path))
+    assert m.reference_shape(href, collection, store) == (4, 6, -1)
+    ds = m.open_granule(href, store=store, group=group)
+    name = "latitude" if group else "Latitude"
+    np.testing.assert_array_equal(
+        ds[name].values, np.arange(24, dtype="float32").reshape(4, 6) * 0.5
+    )
