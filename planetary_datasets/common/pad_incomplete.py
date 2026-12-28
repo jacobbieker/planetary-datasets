@@ -17,6 +17,7 @@ and is named in the ``revisions`` attribute.
 
 from __future__ import annotations
 
+import datetime
 import json
 from typing import Any
 
@@ -24,9 +25,10 @@ import icechunk
 import numpy as np
 import zarr
 from loguru import logger
+from zarr.core.sync import sync
 
 from planetary_datasets.common.densify import _marks_absence
-from planetary_datasets.common.store import _axis_arrays, record_revision
+from planetary_datasets.common.store import _axis_arrays
 
 #: Name of the per-step flag array the repair adds.
 COMPLETE = "complete"
@@ -105,6 +107,37 @@ class _History:
         return low
 
 
+def check_monotone(history: _History, path: str, axis: int, probes: int = 64) -> None:
+    """Refuse when the sampled history shows the array or the axis shrinking.
+
+    The bisection in :func:`locate_rows` is only valid while both lengths never decrease, so
+    an array that caught up (an earlier densify or pad) or was cut back is refused rather than
+    located wrongly.
+
+    Raises:
+        PadError: A sampled length is lower than an older one.
+    """
+    indexes = sorted({round(i * (len(history) - 1) / probes) for i in range(probes + 1)})
+    array_seen = axis_seen = 0
+    for j in indexes:
+        array_now = history.array_length(j, path, axis)
+        axis_now = history.axis_length(j, path)
+        if array_now < array_seen or axis_now < axis_seen:
+            raise PadError(f"{path}: length shrinks in the history (snapshot {history.ids[j]})")
+        array_seen, axis_seen = array_now, axis_now
+
+
+def present_rows(store, path: str, shape: tuple[int, ...], axis: int) -> list[int]:
+    """Rows along ``axis`` that hold a chunk (other indices at 0); absent rows read as fill."""
+    found = []
+    for row in range(shape[axis]):
+        index = ["0"] * len(shape)
+        index[axis] = str(row)
+        if sync(store.exists(f"{path}/c/" + "/".join(index))):
+            found.append(row)
+    return found
+
+
 def locate_rows(history: _History, path: str, axis: int) -> list[int]:
     """The axis step each row of ``path`` was written for, from the store's history.
 
@@ -159,36 +192,47 @@ def pad_incomplete_axis(
     message: str | None = None,
     commit: bool = True,
     branch: str = "main",
+    values: bool = True,
 ) -> tuple[icechunk.Session, dict[str, Any]]:
     """Give every array the full axis and flag the steps a short array lacks, in a new commit.
+
+    The padding, the ``complete`` flag and the ``revisions`` entry are one commit. Before it,
+    every row that moved is read back from the new session and compared with the snapshot being
+    corrected, and every vacated or padded position is checked to hold no chunk; any mismatch
+    raises and nothing is committed.
 
     Args:
         repo: The store. Nothing else may be writing to it.
         append_dim: The append dimension, chunked one step per chunk in every short array.
         message: Commit message.
-        commit: Commit the result. With False the session is returned uncommitted (a dry run).
+        commit: Commit the result. With False nothing is written or staged: the plan is
+            computed and returned (a dry run).
         branch: Branch to read and commit to.
+        values: Compare the values of moved rows before committing (False on a metadata
+            copy, which holds no chunks to read; positions are still checked).
 
     Returns:
         The session, and a summary: ``snapshot`` (the one corrected), ``steps``, ``short``
-        (array -> original length), ``incomplete`` (steps where an array that exists is
-        missing), ``late`` (array -> first step it holds) and ``padded`` (False when the store
-        was already dense, in which case nothing is committed).
+        (array -> original length), ``rows`` (array -> axis step of each row, as a list),
+        ``incomplete`` (steps where an array that exists is missing), ``late`` (array -> first
+        step it holds), ``padded`` (False when the store was already dense or a dry run) and
+        ``snapshot_after`` (set once committed).
 
     Raises:
-        PadError: An array is longer than the axis, a short array cannot take padding without
-            looking like data, is chunked several steps per chunk, or its rows cannot be placed
-            from the history.
+        PadError: An array is longer than the axis or holds no rows, a short array cannot take
+            padding without looking like data, is chunked several steps per chunk, its rows
+            cannot be placed from the history, or the check before the commit fails.
     """
     session = repo.writable_session(branch)
     corrected = session.snapshot_id
-    group = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    group = zarr.open_group(session.store, mode="r+" if commit else "r", zarr_format=3)
     total = int(group[append_dim].shape[0])
     arrays = [(p, a, ax) for p, a, ax in _axis_arrays(group, append_dim) if p != append_dim]
     summary: dict[str, Any] = {
         "snapshot": corrected,
         "steps": total,
         "short": {},
+        "rows": {},
         "incomplete": 0,
         "late": {},
         "padded": False,
@@ -199,51 +243,57 @@ def pad_incomplete_axis(
     short = [(p, a, ax) for p, a, ax in arrays if a.shape[ax] < total]
     if not short:
         return session, summary
+    if COMPLETE in group:
+        raise PadError(f"{COMPLETE!r} already exists")
     for path, array, axis in short:
+        if array.shape[axis] == 0:
+            raise PadError(f"{path} holds no rows; its steps cannot be placed")
         if not _marks_absence(array):
             raise PadError(f"{path} has fill value {array.fill_value!r}, which real data can take")
         if array.chunks[axis] != 1:
             raise PadError(f"{path} holds {array.chunks[axis]} steps per chunk")
     history = _History(repo, branch, append_dim)
-    present = np.zeros(total, dtype=bool)
     complete = np.ones(total, dtype=bool)
-    placed = {}
     for path, array, axis in short:
+        check_monotone(history, path, axis)
         rows = locate_rows(history, path, axis)
-        if len(rows) != array.shape[axis] or (rows and rows[-1] >= total):
+        if len(rows) != array.shape[axis] or rows[-1] >= total or rows != sorted(set(rows)):
             raise PadError(f"{path}: {len(rows)} rows located for {array.shape[axis]}")
-        placed[path] = rows
-        present[:] = False
+        present = np.zeros(total, dtype=bool)
         present[rows] = True
-        complete[int(rows[0]) :] &= present[int(rows[0]) :]
+        complete[rows[0] :] &= present[rows[0] :]
+        summary["rows"][path] = rows
         summary["short"][path] = array.shape[axis]
         if rows[0]:
             summary["late"][path] = int(rows[0])
     summary["incomplete"] = int((~complete).sum())
-    if COMPLETE in group:
-        raise PadError(f"{COMPLETE!r} already exists")
+    if not commit:
+        return session, summary
+    before = zarr.open_group(
+        repo.readonly_session(snapshot_id=corrected).store, mode="r", zarr_format=3
+    )
     for path, array, axis in short:
-        rows = placed[path]
+        rows = summary["rows"][path]
         shape = list(array.shape)
         shape[axis] = total
-        length = array.shape[axis]
-        array.attrs["rows_before_pad"] = length
+        array.attrs["rows_before_pad"] = array.shape[axis]
         array.resize(tuple(shape))
-        moves = {src: dst for src, dst in enumerate(rows) if src != dst}
-        if not moves:
+        forward_map = dict(enumerate(rows))
+        backward_map = {dst: src for src, dst in forward_map.items()}
+        if all(src == dst for src, dst in forward_map.items()):
             continue
 
-        def forward(coord, axis=axis, moves=moves):
+        def forward(coord, axis=axis, forward_map=forward_map):
             coord = list(coord)
-            target = moves.get(coord[axis])
-            if target is None:
+            target = forward_map.get(coord[axis])
+            if target is None or target == coord[axis]:
                 return None
             coord[axis] = target
             return coord
 
-        def backward(coord, axis=axis, moves={d: s for s, d in moves.items()}):
+        def backward(coord, axis=axis, backward_map=backward_map):
             coord = list(coord)
-            source = moves.get(coord[axis])
+            source = backward_map.get(coord[axis])
             if source is None:
                 return None
             coord[axis] = source
@@ -271,14 +321,69 @@ def pad_incomplete_axis(
             "late_variables": json.dumps(summary["late"]),
         }
     )
+    change = (
+        f"padded {len(short)} array(s) to all {total} {append_dim} steps and added "
+        f"{COMPLETE!r} ({summary['incomplete']} incomplete step(s)); nothing truncated; "
+        f"corrects snapshot {corrected}"
+    )
+    revisions = json.loads(group.attrs.get("revisions", "[]"))
+    revisions.append(
+        {
+            "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
+            "change": change,
+            "from_snapshot": corrected,
+        }
+    )
+    group.attrs["revisions"] = json.dumps(revisions)
+    problems = check_padding(session.store, before, summary, append_dim, values)
+    if problems:
+        raise PadError("; ".join(problems[:5]))
+    summary["snapshot_after"] = session.commit(
+        message or f"Pad {len(short)} short array(s): correct snapshot {corrected}"
+    )
     summary["padded"] = True
-    if commit:
-        session.commit(message or f"Pad {len(short)} short array(s): correct snapshot {corrected}")
-        change = (
-            f"padded {len(short)} array(s) to all {total} {append_dim} steps and added "
-            f"{COMPLETE!r} ({summary['incomplete']} incomplete step(s)); nothing truncated; "
-            f"corrects snapshot {corrected}"
-        )
-        record_revision(repo, change)
-        logger.info(change)
+    logger.info(change)
     return session, summary
+
+
+def check_padding(
+    store, before: zarr.Group, summary: dict[str, Any], append_dim: str, values: bool = True
+) -> list[str]:
+    """Compare a padded ``store`` with the ``before`` group it corrects, row by row.
+
+    The rows are found from where chunks now sit, not from the history: the i-th row holding a
+    chunk must be the i-th row of the old array. Every row that moved is compared in full (when
+    ``values``), and every other position must hold no chunk, so it reads as fill.
+
+    Returns:
+        One sentence per mismatch, empty when the store matches.
+    """
+    after = zarr.open_group(store, mode="r", zarr_format=3)
+    problems = []
+    for path, length in summary["short"].items():
+        new, old = after[path], before[path]
+        axis = new.metadata.dimension_names.index(append_dim)
+        if new.shape[axis] != summary["steps"]:
+            problems.append(f"{path}: length {new.shape[axis]}, expected {summary['steps']}")
+            continue
+        held = present_rows(store, path, new.shape, axis)
+        expected = summary["rows"][path]
+        if len(held) == length and held != expected:
+            problems.append(f"{path}: chunks sit at steps {held[:3]}.., expected {expected[:3]}..")
+            continue
+        if len(held) != length:
+            problems.append(f"{path}: {len(held)} rows hold chunks, {length} before")
+            continue
+        if not values:
+            continue
+        for src, dst in enumerate(held):
+            if src == dst:
+                continue
+            index = [slice(None)] * new.ndim
+            index[axis] = src
+            want = old[tuple(index)]
+            index[axis] = dst
+            if not np.array_equal(want, new[tuple(index)], equal_nan=True):
+                problems.append(f"{path}: row {src} differs at step {dst}")
+                break
+    return problems
