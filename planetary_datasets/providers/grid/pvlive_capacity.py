@@ -30,6 +30,7 @@ import io
 import json
 import pathlib
 import re
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -128,13 +129,24 @@ def get_bytes(url: str, timeout: float = TIMEOUT) -> bytes:
     return data
 
 
-def parse_index(html: str) -> dict[str, dict[str, str]]:
-    """The release index embedded in the capacity page: ``{release: {file name: url}}``."""
-    start = html.find('{"')
-    if start < 0:
-        raise ValueError("no release index in the capacity page")
-    index, _ = json.JSONDecoder().raw_decode(html[start:])
-    return {r: files for r, files in index.items() if RELEASE.match(r)}
+def parse_index(text: str) -> dict[str, dict[str, str]]:
+    """The release index the capacity endpoint serves as JSON: ``{release: {file name: url}}``.
+
+    Raises:
+        ValueError: The body is not a JSON object or holds no ``YYYYMMDD`` release keys.
+    """
+    try:
+        index = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"the capacity endpoint did not return JSON: {exc}") from exc
+    releases = (
+        {r: files for r, files in index.items() if RELEASE.match(r) and isinstance(files, dict)}
+        if isinstance(index, dict)
+        else {}
+    )
+    if not releases:
+        raise ValueError("no YYYYMMDD release keys in the capacity index")
+    return releases
 
 
 def classify(files: dict[str, str]) -> dict[str, dict]:
@@ -191,6 +203,9 @@ def _dense(
     out: dict[str, np.ndarray] = {}
     month_index = months.get_indexer(pd.to_datetime(df["install_month"]))
     key_index = pd.Index(keys).get_indexer(df[key])
+    identity = [key, "install_month", *(["system_size"] if size else [])]
+    if df.duplicated(identity).any():
+        raise ValueError(f"duplicate {identity} rows in the capacity table")
     keep = (month_index >= 0) & (key_index >= 0)
     shape = (len(keys), len(months)) + ((len(size),) if size else ())
     if size:

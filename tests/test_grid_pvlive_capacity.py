@@ -45,6 +45,44 @@ def test_size_table_with_swapped_header_is_repaired():
     assert df["dc_capacity_mwp"].iloc[0] == 1.0
 
 
+def test_index_must_be_json_with_release_keys():
+    with pytest.raises(ValueError):
+        cap.parse_index("<html>not json</html>")
+    with pytest.raises(ValueError):
+        cap.parse_index(json.dumps({"other": {}}))
+
+
+def test_duplicate_rows_refused():
+    dup = gz(
+        "GSPs,install_month,dc_capacity_mwp,system_count,sm_count,cumul_capacity_mwp\n"
+        "AAA,2020-01-01,1.0,5,0,1.0\nAAA,2020-01-01,2.0,6,0,3.0\n"
+    )
+    tables = {"gsp": cap.read_csv(GSP), "gsp_month": cap.read_csv(dup)}
+    with pytest.raises(ValueError, match="duplicate"):
+        cap.build_gsp(tables, pd.Timestamp("2026-11-06"), None)
+
+
+def test_llsoa_store_round_trip(local_config, monkeypatch):
+    names = {
+        "a_capacity_by_llsoa.csv.gz": LLSOA,
+        "a_capacity_by_llsoa_and_month.csv.gz": LLSOA_MONTH,
+    }
+    index = json.dumps({"20261106": {n: f"mem://{n}" for n in names}}).encode()
+    monkeypatch.setattr(
+        cap,
+        "get_bytes",
+        lambda url, timeout=0: index if url == cap.INDEX_URL else names[url.removeprefix("mem://")],
+    )
+    provider = cap.PVLiveCapacityProvider(level="llsoa")
+    assert provider.run_partition(pd.Timestamp("2026-11-06")) is True
+    assert provider.run_partition(pd.Timestamp("2026-11-06")) is False
+    session = provider.get_icechunk_repo().readonly_session("main")
+    ds = xr.open_zarr(session.store, group="release_20261106/llsoa", consolidated=False)
+    assert list(ds["llsoa"].values) == ["E01", "E02", "E03"]
+    assert float(ds["dc_capacity_mwp_month"].sel(llsoa="E03").values[0, -1]) == pytest.approx(0.2)
+    assert float(ds["dc_capacity_mwp_total"].sel(llsoa="E01").values[0]) == pytest.approx(0.5)
+
+
 def test_blank_size_class_is_unknown():
     blank = gz(
         "GSPs,system_size,install_month,dc_capacity_mwp,system_count,cumul_capacity_mwp\n"
@@ -66,7 +104,7 @@ def test_index_parsed_from_page_and_sitelist_ignored():
         "x_capacity_by_llsoa.csv.gz": "u2",
         "x_neso_partially_aggregated_sitelist_by_20260209_GSP_25MWp_threshold.csv.gz": "u3",
     }
-    page = "<html>" + json.dumps({"20261106": files, "other": {}}) + "</html>"
+    page = json.dumps({"20261106": files, "other": {}})
     index = cap.parse_index(page)
     assert list(index) == ["20261106"]
     tables = cap.classify(index["20261106"])
@@ -121,7 +159,7 @@ def test_group_name_and_store_roundtrip_per_release(local_config, monkeypatch):
         cap,
         "get_bytes",
         lambda url, timeout=0: (
-            ("<x>" + json.dumps({"20260506": payload, "20261106": payload}) + "</x>").encode()
+            json.dumps({"20260506": payload, "20261106": payload}).encode()
             if url == cap.INDEX_URL
             else names[url.removeprefix("mem://")][1]
         ),
