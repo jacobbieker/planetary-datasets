@@ -97,7 +97,7 @@ def test_read_empty_and_bad_resolution(tree):
 def test_to_dataset_units_power_and_metadata(tree):
     """To dataset units power and metadata."""
     df = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", mask_bad=False, root=tree)
-    ds = uk_pv.to_dataset(df, uk_pv.metadata(root=tree))
+    ds = uk_pv.to_dataset(df, uk_pv.metadata(root=tree), resolution="30_minutely")
     assert ds.generation_Wh.dims == ("time", "ss_id")
     assert ds.generation_Wh.sel(ss_id=2, time="2020-06-01 01:00").item() == 201.0
     assert ds.power_W.sel(ss_id=2, time="2020-06-01 01:00").item() == 402.0
@@ -114,3 +114,118 @@ def test_metadata_times_are_naive_utc(tree):
     meta = uk_pv.metadata(root=tree)
     assert meta.loc[1, "kWp"] == 3.5
     assert meta["start_datetime_GMT"].dt.tz is None
+
+
+class FakeFs:
+    """Minimal fsspec-like filesystem for the non-local branch."""
+
+    def __init__(self, listing=(), error=None):
+        """Create with a fixed listing, or an error to raise on every call."""
+        self.listing = list(listing)
+        self.error = error
+
+    def find(self, path):
+        """Return the fixed listing, or raise."""
+        if self.error:
+            raise self.error
+        return self.listing
+
+    def cat_file(self, path):
+        """Raise the configured error."""
+        raise self.error
+
+
+def test_empty_listing_raises_with_guidance():
+    """An empty Hub listing means no access, not no data."""
+    with pytest.raises(uk_pv.HubAccessError, match="hf auth login"):
+        uk_pv.partitions("30_minutely", fs=FakeFs())
+
+
+def test_gated_and_forbidden_errors_are_translated():
+    """GatedRepoError and 401/403 become guidance; other errors pass through."""
+    import httpx
+    from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
+
+    request = httpx.Request("GET", "https://huggingface.co/x")
+    for status in (401, 403):
+        err = HfHubHTTPError("denied", response=httpx.Response(status, request=request))
+        with pytest.raises(uk_pv.HubAccessError, match="terms"):
+            uk_pv.partitions("30_minutely", fs=FakeFs(error=err))
+    gated = GatedRepoError("gated", response=httpx.Response(403, request=request))
+    with pytest.raises(uk_pv.HubAccessError):
+        uk_pv.metadata(fs=FakeFs(error=gated))
+    with pytest.raises(RuntimeError):
+        uk_pv.partitions("30_minutely", fs=FakeFs(error=RuntimeError("boom")))
+
+
+def test_fake_fs_listing_prunes_months():
+    """The fsspec ``find`` branch filters by month path."""
+    names = [f"r/30_minutely/year=2020/month={m:02d}/data.parquet" for m in (4, 5, 6, 7)]
+    got = uk_pv.partitions("30_minutely", "2020-06-10", "2020-06-20", root="r", fs=FakeFs(names))
+    assert [g.split("/")[-2] for g in got] == ["month=05", "month=06"]
+
+
+def test_midnight_on_the_first_is_found_in_previous_month_file(tmp_path):
+    """A 00:00 stamp on the 1st stored in the previous month's file is not missed."""
+    write_month(
+        tmp_path,
+        "30_minutely",
+        2020,
+        5,
+        [(1, "2020-05-31 23:30", 1.0), (1, "2020-06-01 00:00", 2.0)],
+    )
+    write_month(tmp_path, "30_minutely", 2020, 6, [(1, "2020-06-01 00:30", 3.0)])
+    (tmp_path / "bad_data.csv").write_text("ss_id,start_datetime_GMT,end_datetime_GMT,reason\n")
+    df = uk_pv.read("30_minutely", "2020-06-01", "2020-06-01 00:30", root=str(tmp_path))
+    assert df["generation_Wh"].tolist() == [2.0, 3.0]
+
+
+def test_naive_timestamp_files_are_handled(tmp_path):
+    """Files with tz-naive datetime_GMT filter and come back as naive UTC."""
+    d = tmp_path / "30_minutely" / "year=2020" / "month=06"
+    d.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "ss_id": np.array([1, 1], dtype="int32"),
+            "datetime_GMT": pd.to_datetime(["2020-06-01 00:30", "2020-06-01 01:00"]),
+            "generation_Wh": np.array([1.0, 2.0], dtype="float32"),
+        }
+    ).to_parquet(d / "data.parquet")
+    (tmp_path / "bad_data.csv").write_text("ss_id,start_datetime_GMT,end_datetime_GMT,reason\n")
+    df = uk_pv.read("30_minutely", "2020-06-01 01:00", root=str(tmp_path))
+    assert df["generation_Wh"].tolist() == [2.0]
+
+
+def test_five_minute_caveat_and_resolution_check(tree):
+    """5-minute power carries the caveat and no period-mean claim; resolution is validated."""
+    five = uk_pv.to_dataset(uk_pv.read("5_minutely", root=tree), resolution="5_minutely")
+    assert "instantaneous" in five.power_W.attrs["comment"]
+    assert "instantaneous" in five.attrs["caveat"]
+    assert "cell_methods" not in five.generation_Wh.attrs
+    thirty = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", mask_bad=False, root=tree)
+    with pytest.raises(ValueError, match="spacing"):
+        uk_pv.to_dataset(thirty, resolution="5_minutely")
+    with pytest.raises(TypeError):
+        uk_pv.to_dataset(thirty)
+
+
+def test_duplicates_keep_last_and_bad_mask_only_for_requested_ids(tree):
+    """Duplicate (ss_id, time) rows do not break the pivot; masking is per system."""
+    df = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", ss_ids=[1], root=tree)
+    assert set(df.ss_id) == {1} and len(df) == 4
+    dup = pd.concat([df, df.assign(generation_Wh=-5.0).iloc[:1]])
+    ds = uk_pv.to_dataset(dup, resolution="30_minutely")
+    assert ds.generation_Wh.sel(ss_id=1, time=df["datetime_GMT"].iloc[0]).item() == -5.0
+
+
+def test_drop_implausible_is_opt_in(tree):
+    """Negative values and rows above kWp * 750 are dropped only on request."""
+    frame = pd.DataFrame(
+        {
+            "ss_id": [1, 1, 1, 9],
+            "datetime_GMT": pd.to_datetime(["2020-06-01"] * 4),
+            "generation_Wh": np.array([100.0, -1.0, 3.5 * 750 + 1, 5000.0], dtype="float32"),
+        }
+    )
+    out = uk_pv.drop_implausible(frame, uk_pv.metadata(root=tree))
+    assert out["generation_Wh"].tolist() == [100.0, 5000.0]
