@@ -1,0 +1,261 @@
+r"""VIIRS Deep Blue and Dark Target aerosol (L2, LAADS) as chunk references, one group per granule.
+
+The granules of the NASA Atmosphere SIPS VIIRS aerosol products (``AERDB_L2_VIIRS_*``,
+``AERDT_L2_VIIRS_*``; SNPP, NOAA-20, NOAA-21) are not copied. Each file's HDF5 chunks are
+referenced in place at ``s3://prod-lads/...`` (the LAADS DAAC bucket) with
+:mod:`planetary_datasets.providers.virtualized.tropomi_refs`'s per-file machinery. The files
+cannot share an array: granules differ in along-track length (402 and 404 lines alternate, and
+truncated ones are shorter) and the HDF5 chunk shape follows it.
+
+One store per product, platform and product version (``viirs_<product>_<platform>[_v2]``, see
+:data:`STREAMS`; version 2 and 2.1 are never mixed), at
+``bkr/polar/viirs_<stream>_virtual.icechunk``, with the layout::
+
+    /<year>/<month>/<day>/<HHMM>/<every group of the file, same paths>
+
+``HHMM`` is the granule start (UTC). A granule of a later production run under the same
+start (a reprocessing) is written as ``<HHMM>_<production>``. Every group and dataset of the
+file is written with all of its attributes, string and compact-layout datasets are inlined, and
+anything that cannot be referenced or inlined is refused (see ``tropomi_refs``). The node
+attributes are the ledger fields (``source_key``, ``source_url``, ``source_https``,
+``start_time``, ``end_time``, ``granule``, ``production``, ``short_name``, ``version``,
+``size_bytes``) and ``file_attrs`` holds the file's root attributes. The href index
+(:mod:`planetary_datasets.providers.polar.modis_aerosol_index`) stays the ledger and time lookup.
+
+Reading the referenced bytes needs an Earthdata login: the S3 keys from
+``https://data.laadsdaac.earthdatacloud.nasa.gov/s3credentials`` (``~/.netrc`` login) work
+inside us-west-2 only. Building the references reads each granule once over HTTPS with the
+login of ``~/.netrc`` (never stored or logged) and a generic user agent. Memory: a worker holds
+one file (about 6 MB) and its in-memory copy, dropped after parsing.
+
+Licence: NASA EOSDIS open data, free to use with citation (NASA Atmosphere SIPS, doi
+10.5067/VIIRS/AERDB_L2_VIIRS_<PLATFORM>.021 and .002 for Deep Blue version 2,
+AERDT_L2_VIIRS_<PLATFORM>.021 for Dark Target).
+
+    python -m planetary_datasets.providers.virtualized.viirs_refs --stream aerdb_noaa20 \
+        --start 2024-06-01 --end 2024-06-01
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import pandas as pd
+from loguru import logger
+
+from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
+from planetary_datasets.common.store import add_revision
+from planetary_datasets.providers.polar.modis_aerosol_index import COLLECTIONS, LICENSE
+from planetary_datasets.providers.virtualized.earthdata_virtual import HTTPS_HOSTS, https_to_s3
+from planetary_datasets.providers.virtualized.tropomi_refs import (
+    MAX_WORKERS,
+    STRUCTURAL,
+    granule_groups,
+    stored_groups,
+    verify,
+    write_granule,
+)
+
+REGION = "us-west-2"
+USER_AGENT = "planetary-datasets/viirs-refs"
+#: Streams: ``<product>_<platform>[_v2]`` -> (CMR short name, version, first day).
+STREAMS = {
+    key: (value[0], value[1], value[3])
+    for key, value in COLLECTIONS.items()
+    if key.startswith(("aerdb_", "aerdt_"))
+}
+_NAME = re.compile(r"\.A(?P<year>\d{4})(?P<doy>\d{3})\.(?P<hhmm>\d{4})\.\d{3}\.(?P<production>\d+)\.")
+Fetch = Callable[[str], bytes]
+
+
+def store_prefix(stream: str) -> str:
+    """Store prefix of one stream."""
+    return f"bkr/polar/viirs_{stream}_virtual.icechunk"
+
+
+def group_path(start: pd.Timestamp, production: str | None = None) -> str:
+    """``<year>/<month>/<day>/<HHMM>``, suffixed ``_<production>`` for a later production run."""
+    name = f"{start:%H%M}" if production is None else f"{start:%H%M}_{production}"
+    return f"{start:%Y}/{start:%m}/{start:%d}/{name}"
+
+
+_STORES: dict[str, EarthdataHttpStore] = {}
+
+
+def fetch_laads(href: str) -> bytes:
+    """The whole granule at an HTTPS data link, with the Earthdata login of ``~/.netrc``."""
+    bucket, key, _ = https_to_s3(href)
+    store = _STORES.setdefault(bucket, EarthdataHttpStore(HTTPS_HOSTS[bucket]))
+    store._session().headers["User-Agent"] = USER_AGENT
+    path = f"{bucket}/{key}"
+    return bytes(store.get_range(path, start=0, end=store.head(path)["size"]))
+
+
+def open_repo(stream: str, create: bool = True):
+    """The store of a stream; its chunks are ``s3://prod-lads`` references read with the
+    reader's own credentials (the container is not forced anonymous)."""
+    from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
+
+    return open_virtual_repo(
+        store_prefix(stream),
+        virtual_buckets="s3://prod-lads",
+        source_region=REGION,
+        create=create,
+        anonymous_s3=False,
+    )
+
+
+def append_day(
+    repo,
+    stream: str,
+    day: pd.Timestamp,
+    *,
+    fetch: Fetch = fetch_laads,
+    entries: Iterable[dict] | None = None,
+    workers: int = 4,
+) -> int:
+    """Write the day's granules of a stream that the store lacks, as one commit.
+
+    A commit that conflicts with another writer raises (``icechunk.ConflictError``) and the
+    day stays pending, so a rerun writes it.
+
+    Returns:
+        Granule groups written.
+    """
+    import zarr
+
+    short_name, version, _ = STREAMS[stream]
+    day = pd.Timestamp(day).normalize()
+    if entries is None:
+        entries = granules(short_name, version, day, day + pd.Timedelta(days=1))
+    rows = []
+    for entry in entries:
+        href = _data_href(entry)
+        bucket, key, url = https_to_s3(href)
+        found = _NAME.search(key)
+        start = pd.Timestamp(entry["time_start"]).tz_convert(None)
+        rows.append(
+            {
+                "href": href,
+                "key": f"{bucket}/{key}",
+                "url": url,
+                "start": start,
+                "end": pd.Timestamp(entry.get("time_end") or entry["time_start"]).tz_convert(None),
+                "granule": entry.get("title", key.rsplit("/", 1)[-1]),
+                "production": found["production"] if found else "",
+            }
+        )
+    rows.sort(key=lambda r: (r["start"], r["production"], r["key"]))
+    if not rows:
+        logger.info(f"viirs refs {stream} {day:%Y-%m-%d}: no granules")
+        return 0
+    taken = stored_groups(repo, 4)
+    stored = {}
+    if taken:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        stored = {p: root[p].attrs.get("source_key") for p in taken}
+    todo, seen = [], dict(stored)
+    for row in rows:
+        if row["key"] in seen.values():
+            continue
+        path = group_path(row["start"])
+        if path in seen:
+            path = group_path(row["start"], row["production"])
+        if path in seen:
+            raise RuntimeError(f"{path} already holds {seen[path]}, not {row['key']}")
+        seen[path] = row["key"]
+        todo.append((row, path))
+    if not todo:
+        return 0
+
+    def load(item):
+        return granule_groups(item[0]["url"], fetch(item[0]["href"]))
+
+    with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
+        parsed = list(pool.map(load, todo))
+    session = repo.writable_session("main")
+    for (row, path), granule in zip(todo, parsed, strict=True):
+        write_granule(session, path, granule)
+        zarr.open_group(session.store, mode="a")[path].attrs.update(
+            {
+                "file_attrs": granule.group_attrs[""],
+                "source_key": row["key"],
+                "source_url": row["url"],
+                "source_https": row["href"],
+                "start_time": f"{row['start']:%Y-%m-%dT%H:%M:%S}",
+                "end_time": f"{row['end']:%Y-%m-%dT%H:%M:%S}",
+                "granule": row["granule"],
+                "production": row["production"],
+                "short_name": short_name,
+                "version": version,
+            }
+        )
+    if not taken:
+        root = zarr.open_group(session.store, mode="a")
+        doi = f"10.5067/VIIRS/{short_name}.{'002' if version == '2' else '021'}"
+        root.attrs.update(
+            {
+                "title": f"{short_name} version {version} chunk references",
+                "source": f"s3://prod-lads/{short_name}/ (LAADS DAAC; references, no data copied)",
+                "doi": doi,
+                "license": LICENSE,
+                "attribution": f"NASA Atmosphere SIPS, {short_name} version {version}, "
+                f"LAADS DAAC, doi:{doi}",
+                "layout": "one node per granule: <year>/<month>/<day>/<HHMM>/<every group>",
+                "not_copied_attributes": ", ".join(STRUCTURAL),
+                "reading": "chunks are s3://prod-lads references: read in us-west-2 with the "
+                "S3 credentials of an Earthdata login (https://data.laadsdaac.earthdatacloud."
+                "nasa.gov/s3credentials)",
+            }
+        )
+        add_revision(root, "created", repo.lookup_branch("main"))
+    session.commit(f"viirs refs {stream} {day:%Y-%m-%d}: {len(todo)} granules")
+    return len(todo)
+
+
+def _data_href(entry: dict[str, Any]) -> str:
+    """The granule's LAADS HTTPS data link."""
+    from planetary_datasets.providers.virtualized.earthdata_virtual import data_link
+
+    return data_link(entry)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Write the references of every day from ``--start`` to ``--end``, oldest first."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--stream", choices=sorted(STREAMS), required=True)
+    parser.add_argument("--start")
+    parser.add_argument("--end")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--verify", type=int, metavar="PER_MONTH", help="read back and stop")
+    args = parser.parse_args(argv)
+    repo = open_repo(args.stream, create=args.verify is None)
+    if args.verify is not None:
+        result = verify(repo, args.verify, fetch=fetch_laads_key, depth=4)
+        logger.info(f"viirs refs verify: {result}")
+        raise SystemExit(1 if result["mismatches"] else 0)
+    failed = []
+    for day in pd.date_range(args.start, args.end, freq="D"):
+        try:
+            added = append_day(repo, args.stream, day, workers=args.workers)
+        except Exception as exc:  # noqa: BLE001 - one failed day must not abort the range
+            logger.error(f"viirs refs {args.stream} {day:%Y-%m-%d} failed: {exc}")
+            failed.append(day)
+            continue
+        logger.info(f"viirs refs {args.stream} {day:%Y-%m-%d}: {added}")
+    if failed:
+        raise SystemExit(f"{len(failed)} day(s) failed: {[f'{d:%Y-%m-%d}' for d in failed]}")
+
+
+def fetch_laads_key(key: str) -> bytes:
+    """The granule of a ``prod-lads/<key>`` source key (as stored in ``source_key``)."""
+    bucket, _, rest = key.partition("/")
+    return fetch_laads(f"{HTTPS_HOSTS[bucket]}/{bucket}/{rest}")
+
+
+if __name__ == "__main__":
+    main()

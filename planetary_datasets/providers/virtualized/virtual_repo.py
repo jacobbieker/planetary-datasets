@@ -109,6 +109,7 @@ def open_virtual_repo(
     create: bool = True,
     extra_splits: Mapping[str, int] | None = None,
     path_splits: Mapping[str, Mapping[str, int]] | None = None,
+    anonymous_s3: bool = True,
 ) -> "icechunk.Repository":
     """Open or create the virtual-reference store at ``prefix``.
 
@@ -140,6 +141,9 @@ def open_virtual_repo(
             ``split_dim`` default, which covers every other array. A store whose groups
             append at different rates (a group per collection) sizes each group's splits
             this way.
+        anonymous_s3: Whether ``s3://`` containers are read unsigned. Pass False for a source
+            bucket whose readers bring their own credentials (an Earthdata Cloud bucket), so
+            the stored container config does not force unsigned requests.
 
     Returns:
         An open repository, ready to append to.
@@ -182,7 +186,7 @@ def open_virtual_repo(
     for url_prefix in url_prefixes:
         repo_config.set_virtual_chunk_container(
             icechunk.VirtualChunkContainer(
-                url_prefix=url_prefix, store=_container_store(url_prefix, source_region)
+                url_prefix=url_prefix, store=_container_store(url_prefix, source_region, anonymous_s3)
             ),
         )
     virtual_credentials = icechunk.containers_credentials(
@@ -213,7 +217,7 @@ def _as_url_prefix(bucket: str) -> str:
     return url if url.endswith("/") else f"{url}/"
 
 
-def _container_store(url_prefix: str, source_region: str):
+def _container_store(url_prefix: str, source_region: str, anonymous_s3: bool = True):
     """The object store a virtual chunk container reads: S3, HTTP(S) or a local directory."""
     import icechunk
 
@@ -223,7 +227,7 @@ def _container_store(url_prefix: str, source_region: str):
         return icechunk.local_filesystem_store(url_prefix.removeprefix("file://"))
     if url_prefix.startswith("gs://"):
         return icechunk.gcs_store()
-    return icechunk.s3_store(region=source_region, anonymous=True)
+    return icechunk.s3_store(region=source_region, anonymous=anonymous_s3)
 
 
 def _container_credentials(url_prefix: str):
