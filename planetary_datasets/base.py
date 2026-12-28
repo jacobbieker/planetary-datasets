@@ -38,7 +38,7 @@ from planetary_datasets.common.store import (
     write_to_icechunk as _write_to_icechunk,
 )
 from planetary_datasets.config import Config, get_config
-from planetary_datasets.memory import memory_guard, require_dataset_fits
+from planetary_datasets.memory import memory_guard, release_freed_memory, require_dataset_fits
 from planetary_datasets.providers._timestamps import to_naive_utc
 
 
@@ -332,4 +332,7 @@ class BaseProvider(ABC):
                     written += 1
             except Exception as exc:  # noqa: BLE001 - one bad partition must not stop a backfill
                 logger.exception(f"{self.name}: partition {it} failed: {exc}")
+            # Hand the partition's freed heap back, so a range holds one partition's peak at
+            # a time rather than its largest for good.
+            release_freed_memory(log=False)
         return written
