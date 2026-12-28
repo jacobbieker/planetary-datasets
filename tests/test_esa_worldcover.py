@@ -35,7 +35,7 @@ def test_tile_names():
 
 def test_tiles_in_bbox_cover_box():
     got = set(wc.tiles_in_bbox(-1, 50, 4, 52))
-    assert got == {(48, -3), (48, 0), (48, 3), (51, -3), (51, 0), (51, 3)} or (51, 0) in got
+    assert got == {(48, -3), (48, 0), (48, 3), (51, -3), (51, 0), (51, 3)}
     assert all(isinstance(a, int) for t in got for a in t)
 
 

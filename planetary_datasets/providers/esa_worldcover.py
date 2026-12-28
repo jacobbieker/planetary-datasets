@@ -145,7 +145,9 @@ def run(
     ppd: int = PIXELS_PER_DEGREE,
     chunk: int = CHUNK,
 ) -> int:
-    """Create the store if empty, then write every tile of ``bbox`` for ``years``; commits per tile batch."""
+    """Create the store if empty, then write each tile of ``bbox`` for ``years``, per tile batch."""
+    from rasterio.errors import RasterioIOError
+
     from planetary_datasets.common.store import has_committed_data
 
     all_years = tuple(VERSIONS)
@@ -164,7 +166,7 @@ def run(
             la, lo, y = job
             try:
                 return write_tile(store, la, lo, y, base + tile_name(la, lo, y), all_years, ppd)
-            except Exception as e:  # ocean tiles do not exist
+            except RasterioIOError as e:  # ocean tiles do not exist; anything else must fail
                 logger.info(f"skip {tile_name(la, lo, y)}: {type(e).__name__}")
                 return 0
 
