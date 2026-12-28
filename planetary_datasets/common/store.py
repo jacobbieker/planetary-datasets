@@ -1097,6 +1097,42 @@ def sort_append_axis(
     raise RuntimeError("unreachable")
 
 
+def record_revision(
+    repo: icechunk.Repository,
+    change: str,
+    attrs: Mapping[str, object] | None = None,
+    attempts: int = COMMIT_ATTEMPTS,
+) -> str:
+    """Commit root attributes and append ``change`` to the ``revisions`` attribute.
+
+    An attribute-only commit: no data moves and the earlier state stays in history. Each
+    revision records its date, what changed and the snapshot it was made from. A commit that
+    races another writer is redone from the new tip.
+
+    Returns:
+        The new snapshot id.
+    """
+    for attempt in range(attempts):
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+        revisions = list(root.attrs.get("revisions", []))
+        revisions.append(
+            {
+                "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
+                "change": change,
+                "from_snapshot": session.snapshot_id,
+            }
+        )
+        root.attrs.update({**(attrs or {}), "revisions": revisions})
+        try:
+            return session.commit(f"revision: {change}"[:200])
+        except RACE_ERRORS:
+            if attempt == attempts - 1:
+                raise
+            _backoff(attempt)
+    raise RuntimeError("unreachable")
+
+
 def write_to_icechunk(
     repo: icechunk.Repository,
     ds: xr.Dataset,
