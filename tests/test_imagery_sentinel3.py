@@ -67,7 +67,6 @@ def test_partial_day_is_completed_in_order(tmp_path, local_config):
         "rows": 2,
         "complete": True,
         "late": 0,
-        "late_ids": [],
     }
     assert s3.append_day(repo, "wst", pd.Timestamp("2026-12-21"), Client([])) == 0
 
