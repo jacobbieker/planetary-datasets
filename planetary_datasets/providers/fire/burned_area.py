@@ -400,9 +400,9 @@ def _listed_cmr(cmr: tuple[str, str], start: pd.Timestamp, end: pd.Timestamp) ->
 
 def _listed_stac(collection: str | None, start: pd.Timestamp, end: pd.Timestamp) -> dict:
     """One paged search per year, slowly, as Planetary Computer rate-limits searches."""
-    import pystac_client
+    from planetary_datasets.common.stac_client import open_client
 
-    catalog = pystac_client.Client.open(STAC_API)
+    catalog = open_client(STAC_API)
     months: dict[pd.Timestamp, dict] = {}
     for year in range(start.year, end.year + 1):
         lo, hi = (

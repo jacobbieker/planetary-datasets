@@ -82,9 +82,9 @@ def band_names(bands: Iterable[str]) -> list[str]:
 
 
 def _open_catalog(url: str = STAC_URL):
-    import pystac_client
+    from planetary_datasets.common.stac_client import open_client
 
-    return pystac_client.Client.open(url, headers={"User-Agent": USER_AGENT})
+    return open_client(url, headers={"User-Agent": USER_AGENT})
 
 
 def _utc(value: str | pd.Timestamp) -> pd.Timestamp:

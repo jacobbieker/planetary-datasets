@@ -274,3 +274,45 @@ def test_clients_carry_a_timeout_and_a_read_timeout_is_retried(monkeypatch):
     monkeypatch.setattr(_stac.time, "sleep", lambda seconds: None)
     items = [item("a", at(5))]
     assert _stac.confirmed_items(Flaky(items, error=ReadTimeout()), "c", *MONTH).items
+
+
+def test_every_default_client_path_goes_through_open_client(monkeypatch):
+    calls = []
+
+    def fake(url, headers=None):
+        calls.append((url, headers))
+        raise RuntimeError("stop")
+
+    from planetary_datasets.providers.geo import sentinel2_stac
+    from planetary_datasets.providers.imagery import landsat_c2l2, sentinel2_l2a
+
+    for module in (landsat_c2l2, sentinel2_l2a):
+        monkeypatch.setattr(module, "open_client", fake)
+    with pytest.raises(RuntimeError, match="stop"):
+        landsat_c2l2.index_month(2026, 12)
+    with pytest.raises(RuntimeError, match="stop"):
+        landsat_c2l2.search((0, 0, 1, 1), "2026-12-01", "2026-12-02")
+    with pytest.raises(RuntimeError, match="stop"):
+        sentinel2_l2a.index_month(2026, 12)
+    from planetary_datasets.common import stac_client
+
+    seen = {}
+    monkeypatch.setattr(
+        "pystac_client.Client.open",
+        classmethod(lambda cls, url, **kwargs: seen.update(kwargs) or "client"),
+    )
+    assert sentinel2_stac._open_catalog("https://x.test") == "client"
+    assert seen["timeout"] == stac_client.STAC_TIMEOUT
+    assert seen["headers"] == {"User-Agent": sentinel2_stac.USER_AGENT}
+
+
+def test_a_persistent_read_timeout_ends_in_the_bounded_error(monkeypatch):
+    from requests.exceptions import ReadTimeout
+
+    sleeps = []
+    monkeypatch.setattr(_stac.time, "sleep", sleeps.append)
+    service = Flaky([item("a", at(5))], fail=999, error=ReadTimeout())
+    with pytest.raises(RuntimeError, match="failed 4 times") as caught:
+        _stac.confirmed_items(service, "c", *MONTH)
+    assert isinstance(caught.value.__cause__, ReadTimeout)
+    assert len(service.calls) == 4 and len(sleeps) == 3

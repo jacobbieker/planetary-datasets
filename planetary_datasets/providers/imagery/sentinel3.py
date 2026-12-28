@@ -99,9 +99,9 @@ def _row(item) -> dict:
 def index_day(product: str, day: pd.Timestamp, client=None, page: int = 1000) -> xr.Dataset:
     """Every scene of ``product`` starting on ``day`` (UTC), sorted by start, whole seconds."""
     if client is None:
-        import pystac_client
+        from planetary_datasets.common.stac_client import open_client
 
-        client = pystac_client.Client.open(STAC_URL)
+        client = open_client(STAC_URL)
     day = pd.Timestamp(day).normalize()
     last = day + pd.Timedelta(days=1, seconds=-1)
     found = client.search(
