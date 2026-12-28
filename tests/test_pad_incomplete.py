@@ -382,3 +382,25 @@ def test_metadata_only_copy_passes_positions(tmp_path, monkeypatch):
     assert not (tmp_path / "copy" / "store" / "chunks").exists()
     monkeypatch.setattr(sys, "argv", ["x", "--apply", "--dir", str(tmp_path / "copy"), "store"])
     assert _script().main() == 0
+
+
+def test_first_finds_the_smallest_true_index_with_few_probes():
+    """The outward search agrees with a bisection and touches few indexes near the start."""
+    from planetary_datasets.common.pad_incomplete import _History
+
+    class Fake(_History):
+        def __init__(self, n):
+            self.ids = list(range(n))
+
+    for n, change in [(1, 0), (10, 0), (10, 3), (1000, 1), (1000, 700), (1000, 999)]:
+        probes = []
+
+        def predicate(i, change=change, probes=probes):
+            probes.append(i)
+            return i >= change
+
+        assert Fake(n).first(predicate, start=0) == change
+    probes = []
+    assert Fake(1000).first(lambda i: probes.append(i) or i >= 501, start=500) == 501
+    assert len(probes) <= 3
+    assert Fake(10).first(lambda i: False, start=4) == 10
