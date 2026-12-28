@@ -553,8 +553,8 @@ def test_an_append_that_writes_nothing_is_not_recorded(local_config):
     assert pi.read_ledger(repo) == before
 
 
+def test_a_raising_session_hook_commits_nothing(local_config):
     """The hook runs just before the commit: if it raises, rows and ledger stay out."""
-    """The hook runs on the session just before the commit: if it raises, rows and ledger stay out."""
     from planetary_datasets.common import period_index as pi
 
     repo = local_config.icechunk_repo("test/period_hook.icechunk")
