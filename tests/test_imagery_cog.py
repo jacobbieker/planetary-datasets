@@ -66,3 +66,29 @@ def test_read_window_merges_files_and_closes_them_when_one_fails(tmp_path):
             nodata=-1,
             dtype="int16",
         )
+
+
+def test_read_index_filters_prune_row_groups_and_rows(tmp_path, monkeypatch):
+    zones = ["A"] * 3 + ["B"] * 3 + ["C"] * 3
+    table = pa.table({"zone": zones, "n": list(range(9)), "x": [float(i) for i in range(9)]})
+    pq.write_table(table, tmp_path / "i.parquet", row_group_size=3)
+    read = []
+    original = pq.ParquetFile.read_row_groups
+
+    def spy(self, row_groups, *args, **kwargs):
+        read.append(list(row_groups))
+        return original(self, row_groups, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_groups", spy)
+    got = _cog.read_index(
+        tmp_path / "i.parquet", ["x"], filters=[("zone", "in", ["B"]), ("n", ">=", 4)]
+    )
+    assert read == [[1]]
+    assert got.column_names == ["x"] and got["x"].to_pylist() == [4.0, 5.0]
+    read.clear()
+    assert (
+        _cog.read_index(tmp_path / "i.parquet", ["x"], filters=[("zone", "in", ["Z"])]).num_rows
+        == 0
+    )
+    assert read == []
+    assert _cog.read_index(tmp_path / "i.parquet", ["x"]).num_rows == 9
