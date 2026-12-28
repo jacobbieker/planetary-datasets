@@ -2,7 +2,7 @@
 
 One asset per region, each writing one group of ``bkr/obs/grid/smard.icechunk``. Monthly
 partitions, written three days after the month ends; each run also rechecks the last
-``REVISION_MONTHS`` months and applies upstream revisions (the old values stay in history). See
+``revision_months`` months and applies upstream revisions (the old values stay in history). See
 :mod:`planetary_datasets.providers.smard`.
 """
 
@@ -28,7 +28,7 @@ def _build(region: str) -> dg.AssetsDefinition:
         )
         provider = SmardProvider(region)
         written = provider.run_partition(start)
-        # SMARD revises recent months: recheck the last REVISION_MONTHS on every run.
+        # SMARD revises recent months: recheck the last ``revision_months`` on every run.
         revised_months = provider.refresh_recent()
         return dg.MaterializeResult(
             metadata={

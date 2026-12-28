@@ -416,19 +416,27 @@ def month_steps(start, step: str) -> tuple[pd.Timestamp, pd.Timestamp, int]:
 
 
 class RefreshRecentMixin:
-    """``refresh_recent`` for a provider with monthly ``partitions`` and ``run_partition``."""
+    """``refresh_recent`` for a provider with monthly ``partitions`` and ``run_partition``.
 
-    def refresh_recent(self, now=None, months: int = 3) -> int:
+    Attributes:
+        revision_months: How many of the most recent final months ``refresh_recent`` rechecks.
+    """
+
+    revision_months: int = 3
+
+    def refresh_recent(self, now=None, months: int | None = None) -> int:
         """Re-fetch the last ``months`` final months and apply upstream revisions.
 
         Args:
             now: Reference time, naive UTC (default: the current time).
-            months: How many of the most recent final months to recheck.
+            months: How many of the most recent final months to recheck (default:
+                ``revision_months``).
 
         Returns:
             The number of months in which something was written.
         """
-        recent = self.partitions(end=now)[-months:]
+        count = months if months is not None else self.revision_months
+        recent = self.partitions(end=now)[-count:]
         return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
 
 

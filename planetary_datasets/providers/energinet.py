@@ -54,10 +54,6 @@ LICENSE = (
 LICENSE_URL = "https://www.energidataservice.dk/terms-and-conditions"
 ATTRIBUTION = "Source: Energinet (www.energidataservice.dk)"
 LAG = pd.Timedelta("3D")
-#: Months re-fetched on every scheduled run to pick up upstream revisions. Energinet corrects
-#: settled values for a while after first publication (no formal lag is documented), so the last
-#: three months are rechecked.
-REVISION_MONTHS = 3
 #: End of the preallocated time axis; a month past it needs the axis extended first.
 HORIZON = "2030-01-01"
 AREAS = ["DK1", "DK2"]
@@ -157,6 +153,11 @@ class EnerginetProvider(RefreshRecentMixin, BaseProvider):
     Args:
         dataset: Key of :data:`DATASETS`.
     """
+
+    #: Months re-fetched on every scheduled run to pick up upstream revisions. Energinet corrects
+    #: settled values for a while after first publication (no formal lag is documented), so the last
+    #: three months are rechecked.
+    revision_months = 3
 
     name = "energinet"
     append_dim = "time"
