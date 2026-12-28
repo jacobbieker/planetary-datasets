@@ -153,9 +153,7 @@ def test_out_of_order_granule_fails_loudly(provider, monkeypatch, tmp_path):
     assert root.sizes["time"] == 2
 
 
-def test_truncated_granule_is_refused_and_the_day_continues(
-    local_config, tmp_path, monkeypatch
-):
+def test_truncated_granule_is_refused_and_the_day_continues(local_config, tmp_path, monkeypatch):
     """A granule with another along-track length is refused; later granules still go in."""
     stamps = ["2024-06-01T00:00", "2024-06-01T00:06", "2024-06-01T00:12"]
     files = {}
@@ -205,3 +203,51 @@ def test_run_range_raises_after_refusals(provider, monkeypatch, tmp_path):
     monkeypatch.setattr(provider, "missing_timesteps", lambda ts: list(ts))
     with pytest.raises(ev.GranulesRefused):
         provider.run_range(pd.DatetimeIndex([pd.Timestamp("2024-06-01")]))
+
+
+def test_granules_are_fetched_in_parallel_and_committed_in_order(provider):
+    """A slow first granule does not reorder the commits; fetches overlap."""
+    import threading
+    import time
+
+    inner = provider._fetcher
+    running, peak, lock = 0, 0, threading.Lock()
+
+    def fetch(url, directory):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        if url.endswith("0000.021.2025000000000.nc"):
+            time.sleep(0.5)
+        try:
+            return inner(url, directory)
+        finally:
+            with lock:
+                running -= 1
+
+    provider._fetcher = fetch
+    assert provider.run_partition(pd.Timestamp("2024-06-01"))
+    ds = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+    assert bool((ds.time.values[1:] > ds.time.values[:-1]).all()) and ds.sizes["time"] == 2
+    assert peak == 2
+
+
+def test_a_failing_fetch_raises_and_commits_nothing_after_it(provider):
+    """Any fetch error stops the run loudly; granules before it stay, none after are written."""
+    inner = provider._fetcher
+
+    def fetch(url, directory):
+        if url.endswith("0006.021.2025000000000.nc"):
+            raise OSError("boom")
+        return inner(url, directory)
+
+    provider._fetcher = fetch
+    with pytest.raises(OSError, match="boom"):
+        provider.run_partition(pd.Timestamp("2024-06-01"))
+    ds = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    )
+    assert ds.sizes["time"] == 1

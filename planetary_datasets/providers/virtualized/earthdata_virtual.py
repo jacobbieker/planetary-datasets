@@ -32,6 +32,7 @@ from __future__ import annotations
 import pathlib
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, List
 
 import icechunk
@@ -83,11 +84,7 @@ def data_link(entry: dict[str, Any]) -> str:
         if (
             href.endswith(DATA_SUFFIXES)
             and href.startswith("http")
-            and (
-                "-protected/" in href
-                or "/prod-lads/" in href
-                or href.startswith(GESDISC_DATA)
-            )
+            and ("-protected/" in href or "/prod-lads/" in href or href.startswith(GESDISC_DATA))
             and "/s3credentials" not in href
         ):
             return href
@@ -148,6 +145,8 @@ class EarthdataVirtualProvider(BaseProvider):
     #: Global attributes of the store.
     attrs: dict[str, str] = {}
     #: Largest chunk-manifest split along ``time``.
+    #: Granules fetched and opened at once while a day is referenced (committed in order).
+    prefetch = 12
     manifest_time_split = 366
 
     def __init__(
@@ -252,12 +251,21 @@ class EarthdataVirtualProvider(BaseProvider):
         written = 0
         refused: dict[str, str] = {}
         try:
-            for entry in entries:
-                try:
-                    written += self._add(entry, scratch)
-                except GranuleRefused as err:
-                    logger.error(f"{self.name}: {err}")
-                    refused[err.url] = str(err)
+            # Granules are fetched and opened ``prefetch`` at a time but committed in order:
+            # references append in ascending time, and a day is mostly waiting on the network.
+            with ThreadPoolExecutor(self.prefetch) as pool:
+                futures = [pool.submit(self._prepare, entry, scratch) for entry in entries]
+                for future in futures:
+                    try:
+                        prepared = future.result()
+                        written += 0 if prepared is None else self._commit(*prepared)
+                    except GranuleRefused as err:
+                        logger.error(f"{self.name}: {err}")
+                        refused[err.url] = str(err)
+                    except BaseException:
+                        for pending in futures:
+                            pending.cancel()
+                        raise
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         if refused:
@@ -283,18 +291,28 @@ class EarthdataVirtualProvider(BaseProvider):
         root.attrs["refused_granules"] = json.dumps({**known, **refused}, sort_keys=True)
         session.commit(f"{self.name}: record {len(refused)} refused granule(s)")
 
-    def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+    def _prepare(
+        self, entry: dict[str, Any], scratch: pathlib.Path
+    ) -> tuple[xr.Dataset, str] | None:
+        """The granule's references and link, or ``None`` if the store already holds it.
+
+        Runs in a worker thread: fetching and opening are the slow part, writing is not done here.
+        """
         if self.already_stored(entry):
-            return 0
+            return None
         url = data_link(entry)
         _, _, s3_url = https_to_s3(url)
         path = self._fetcher(url, scratch)
         try:
             vds = self.open_granule(path, entry)
-            vds = to_s3_paths(vds, path, s3_url)
-            return self._commit(vds, url)
+            return to_s3_paths(vds, path, s3_url), url
         finally:
             path.unlink(missing_ok=True)
+
+    def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+        """Prepare and commit one granule (1 if written)."""
+        prepared = self._prepare(entry, scratch)
+        return 0 if prepared is None else self._commit(*prepared)
 
     def _check_shapes(self, vds: xr.Dataset, url: str) -> None:
         """Refuse a granule whose arrays differ in shape from the stored ones."""

@@ -245,13 +245,13 @@ class Merra2Provider(EarthdataVirtualProvider):
         ds["time"].encoding = {}
         return ds
 
-    def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+    def _prepare(self, entry: dict[str, Any], scratch: pathlib.Path):
         if self.access == "download":
-            return super()._add(entry, scratch)
+            return super()._prepare(entry, scratch)
         if self.already_stored(entry):
-            return 0
+            return None
         url = data_link(entry)
-        return self._commit(self.open_remote(url), url)
+        return self.open_remote(url), url
 
 
 class M2I3NVAER(Merra2Provider):
