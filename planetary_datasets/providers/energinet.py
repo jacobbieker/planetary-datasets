@@ -34,7 +34,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
-from planetary_datasets.common.download import get_with_retries
+from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
     dense_grid,
     ingested_times,
@@ -94,7 +94,7 @@ def get_records(dataset_id: str, field: str, start, end, session=None) -> list[d
         "sort": f"{field} asc",
         "timezone": "utc",
     }
-    resp = get_with_retries(
+    body = get_json_with_retries(
         f"{BASE_URL}/{dataset_id}",
         session=session,
         params=params,
@@ -105,7 +105,7 @@ def get_records(dataset_id: str, field: str, start, end, session=None) -> list[d
         pause=_SLEEP_S,
         wait_hint=_throttle_wait,
     )
-    return resp.json()["records"]
+    return body["records"]
 
 
 def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
@@ -213,10 +213,15 @@ class EnerginetProvider(BaseProvider):
         )
         return ds
 
-    def run_partition(self, it, check_present: bool = True) -> bool:
-        """Write a month into its slot of the dense grid; only steps not yet ingested change."""
+    def run_partition(self, it, check_present: bool = True, refresh: bool = False) -> bool:
+        """Write a month into its slot of the dense grid.
+
+        Only steps not yet ingested are written. With ``refresh`` the month is fetched again
+        even if complete and upstream revisions of stored steps are applied in a new commit
+        (the old values stay in history; see :func:`write_dense_region`).
+        """
         repo = self.get_icechunk_repo()
-        if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
+        if check_present and not refresh and not self.missing_timesteps(pd.DatetimeIndex([it])):
             return False
         with self.local_tempdir() as temp_dir:
             files = self.fetch(it, temp_dir=temp_dir)
@@ -228,4 +233,6 @@ class EnerginetProvider(BaseProvider):
             grid = dense_grid(self.spec["first"] + "-01", HORIZON, step)
             chunk = 10080 if step == "1min" else 672
             message = f"Write {self.dataset} {pd.Timestamp(it):%Y-%m}"
-            return write_dense_region(repo, ds, self.group, grid, chunk, message) > 0
+            return (
+                write_dense_region(repo, ds, self.group, grid, chunk, message, revise=refresh) > 0
+            )

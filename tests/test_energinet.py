@@ -154,3 +154,54 @@ def test_throttle_hint():
     R.text = "busy"
     assert m._throttle_wait(R()) is None
     assert np.isfinite(1.0)
+
+
+def test_malformed_json_is_retried(monkeypatch):
+    from planetary_datasets.common import download
+
+    monkeypatch.setattr(download.time, "sleep", lambda s: None)
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, good):
+            self.good = good
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            if not self.good:
+                raise ValueError("bad json")
+            return {"records": [{"a": 1}]}
+
+    class Session:
+        calls = 0
+
+        def get(self, url, **kwargs):
+            self.calls += 1
+            return Resp(self.calls > 1)
+
+    session = Session()
+    assert m.get_records("X", "HourUTC", *JAN, session=session) == [{"a": 1}]
+    assert session.calls == 2
+
+
+def test_refresh_applies_revision_and_keeps_history(local_config, monkeypatch):
+    p = m.EnerginetProvider("balance")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows())
+    assert p.run_partition(JAN[0])
+    before = p.get_icechunk_repo().lookup_branch("main")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows(extra={"TotalLoad": 6.0}))
+    assert not p.run_partition(JAN[0])
+    assert p.run_partition(JAN[0], refresh=True)
+    now = _month(_open(p))["TotalLoad"].sel(area="DK1").dropna("time")
+    assert (now == 6.0).all()
+    old = xr.open_zarr(
+        p.get_icechunk_repo().readonly_session(snapshot_id=before).store,
+        group=p.group,
+        consolidated=False,
+    )
+    assert (_month(old)["TotalLoad"].sel(area="DK1").dropna("time") == 5.0).all()
+    assert "TotalLoad" in _open(p).attrs["revisions"]
+    assert not p.run_partition(JAN[0], refresh=True)
