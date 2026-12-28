@@ -20,7 +20,7 @@ reads the per-tile start, end and count from ``acq_dates.parquet`` (tiles withou
 none).
 
 Relation to the ETH canopy height. The ETH global canopy top height 2020 (Lang et al. 2023, 10 m,
-a copy of which is in ``bkr/landcover/eth_canopy_height_2020.icechunk``) is another model on
+a copy of which is in ``bkr/obs/landcover/eth_canopy_height_2020.icechunk``) is another model on
 another date and grid (10 m, EPSG:4326, 255 nodata). CHMv2 is 1.19 m, with per-tile imagery dates
 spread over several years rather than a single year, and is read in place. They are two products,
 not versions of one, so neither replaces the other. Meta also publishes 10 m aggregates of CHMv2

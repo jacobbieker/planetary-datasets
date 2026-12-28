@@ -38,7 +38,7 @@ BUCKET = "noaa-ufs-gefsv13replay"
 SOURCE_ZARR = f"gs://{BUCKET}/ufs-hr1/0.25-degree/03h-freq/zarr/fv3.zarr"
 #: Prefix the references point at (anonymous Google Cloud Storage).
 GCS_BUCKET = f"gs://{BUCKET}/"
-STORE_PREFIX = "bkr/nwp/virtualized/ufs_replay_gefsv13.icechunk"
+STORE_PREFIX = "bkr/ifs/virtualized/ufs_replay_gefsv13.icechunk"
 START = pd.Timestamp("1993-12-31")
 COMMIT_ATTEMPTS = 5
 #: Manifest split along ``time``, counted in chunks (one chunk per three-hourly step): 2,920
