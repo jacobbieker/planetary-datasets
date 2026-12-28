@@ -28,17 +28,7 @@ from loguru import logger
 from planetary_datasets.common.dataset import coords_match, snap_coords_to
 
 # Coordinates that must line up with the existing store or an append will corrupt it.
-# ``pressure_level`` and ``model_level`` are what the naming tables rename ``level`` and
-# ``isobaricInhPa`` to; leaving them out let a reversed level axis append under the stored labels.
-ALIGNMENT_COORDS = (
-    "latitude",
-    "longitude",
-    "level",
-    "isobaricInhPa",
-    "pressure_level",
-    "model_level",
-    "height",
-)
+ALIGNMENT_COORDS = ("latitude", "longitude", "level", "isobaricInhPa", "height")
 
 # Errors that mean "this store has nothing in it yet" when the repository is also empty.
 STORE_READ_ERRORS = (ValueError, KeyError, FileNotFoundError, icechunk.IcechunkError)
@@ -1107,34 +1097,40 @@ def sort_append_axis(
     raise RuntimeError("unreachable")
 
 
-def axis_lengths(group: zarr.Group, append_dim: str) -> dict[str, int]:
-    """Length along ``append_dim`` of every array in ``group`` that spans it."""
-    return {path: array.shape[axis] for path, array, axis in _axis_arrays(group, append_dim)}
-
-
 def record_revision(
-    repo: icechunk.Repository, change: str, attrs: Mapping[str, object] | None = None
+    repo: icechunk.Repository,
+    change: str,
+    attrs: Mapping[str, object] | None = None,
+    attempts: int = COMMIT_ATTEMPTS,
 ) -> str:
     """Commit root attributes and append ``change`` to the ``revisions`` attribute.
 
     An attribute-only commit: no data moves and the earlier state stays in history. Each
-    revision records its date, what changed and the snapshot it was made from.
+    revision records its date, what changed and the snapshot it was made from. A commit that
+    races another writer is redone from the new tip.
 
     Returns:
         The new snapshot id.
     """
-    session = repo.writable_session("main")
-    root = zarr.open_group(session.store, mode="r+", zarr_format=3)
-    revisions = list(root.attrs.get("revisions", []))
-    revisions.append(
-        {
-            "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
-            "change": change,
-            "from_snapshot": session.snapshot_id,
-        }
-    )
-    root.attrs.update({**(attrs or {}), "revisions": revisions})
-    return session.commit(f"revision: {change}"[:200])
+    for attempt in range(attempts):
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+        revisions = list(root.attrs.get("revisions", []))
+        revisions.append(
+            {
+                "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
+                "change": change,
+                "from_snapshot": session.snapshot_id,
+            }
+        )
+        root.attrs.update({**(attrs or {}), "revisions": revisions})
+        try:
+            return session.commit(f"revision: {change}"[:200])
+        except RACE_ERRORS:
+            if attempt == attempts - 1:
+                raise
+            _backoff(attempt)
+    raise RuntimeError("unreachable")
 
 
 def write_to_icechunk(
@@ -1310,15 +1306,6 @@ def _write_once(
             f"{len(new_variables)} variable(s) are not in the store and would be created "
             f"shorter than the {append_dim} axis, e.g. {new_variables[:3]}; backfill a new "
             f"variable over the whole axis instead of appending it"
-        )
-
-    root = zarr.open_group(session.store, mode="r", zarr_format=3)
-    lengths = axis_lengths(root[group] if group else root, append_dim)
-    if len(set(lengths.values())) > 1:
-        raise StoreReadError(
-            f"arrays of the store differ in length along {append_dim} "
-            f"({sorted(set(lengths.values()))[:4]}); refusing to append on top of a partial "
-            "write. Repair it first."
         )
 
     ds, snapped = snap_coords_to(existing, ds, tuple(alignment_coords), coord_atol)

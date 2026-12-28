@@ -43,7 +43,7 @@ from planetary_datasets.common.dataset import (
     sort_vertical_coords,
 )
 from planetary_datasets.common.download import cleanup_files, download_one
-from planetary_datasets.common.store import STORE_READ_ERRORS
+from planetary_datasets.common.store import ALIGNMENT_COORDS, STORE_READ_ERRORS
 from planetary_datasets.config import Config
 
 GDEX_BASE_URL = "https://data.gdex.ucar.edu/d113001"
@@ -265,23 +265,43 @@ HRES_LICENCE = {
 }
 
 
-def check_level_order(ds: xr.Dataset, level_dim: str = "pressure_level") -> None:
+def check_level_order(
+    ds: xr.Dataset, level_dim: str = "pressure_level", points: int = 64
+) -> None:
     """Raise when geopotential does not fall with pressure along ``level_dim``.
 
     A pressure-level axis can arrive in either order and a descending slab appended under
-    ascending labels is silent; geopotential must rise as pressure falls, so its global
-    mean at the first and last level shows which way the data runs.
+    ascending labels is silent; geopotential must rise as pressure falls. Reads the first
+    and last level at one time step and an evenly spaced sample of points, ignoring NaN,
+    so the check costs a few kilobytes rather than two full levels.
+
+    Args:
+        ds: Dataset about to be written.
+        level_dim: The pressure axis.
+        points: How many grid points to sample.
 
     Raises:
         ValueError: The data runs the other way to the labels.
     """
     name = next((n for n in ("geopotential", "z") if n in ds.data_vars), None)
-    if name is None or level_dim not in ds[name].dims or ds[level_dim].size < 2:
+    if name is None:
+        logger.warning("level-order check skipped: the dataset has no geopotential")
+        return
+    if level_dim not in ds[name].dims or ds[level_dim].size < 2:
         return
     labels = ds[level_dim].values
     ends = ds[name].isel({level_dim: [0, -1]})
-    other = [d for d in ends.dims if d != level_dim]
-    first, last = (float(v) for v in ends.mean(other).values.ravel()[:2])
+    for dim in ends.dims:
+        if dim not in (level_dim, "time"):
+            step = max(ends.sizes[dim] // int(np.sqrt(points)), 1)
+            ends = ends.isel({dim: slice(step // 2, None, step)})
+    if "time" in ends.dims:
+        ends = ends.isel(time=0)
+    values = ends.transpose(level_dim, ...).values.reshape(2, -1)
+    if np.isnan(values).all(axis=1).any():
+        logger.warning(f"level-order check skipped: {name} is all NaN at an end level")
+        return
+    first, last = (float(v) for v in np.nanmean(values, axis=1))
     if (first > last) != bool(labels[0] < labels[-1]):
         raise ValueError(
             f"{name} at {level_dim}={labels[0]:g} is {first:.0f} and at {labels[-1]:g} is "
@@ -359,9 +379,13 @@ class IFSAnalysisProvider(BaseProvider):
     #: written chunk by chunk, so the whole-dataset size check does not apply.
     guard_memory = False
 
-    #: The store is kept in time order; a missing day is filled by region write, not append.
+    #: The store is kept in time order, so an append of a day before the last stored one is
+    #: refused (logged at error level, and the Dagster asset then fails). A hole in the dense
+    #: grid is filled by ``write_dense_region`` into its existing slot, which does not go
+    #: through this path.
     require_monotonic = True
     licence = HRES_LICENCE
+    alignment_coords = (*ALIGNMENT_COORDS, "pressure_level")
 
     def __init__(
         self,
@@ -534,8 +558,10 @@ class IFSAnalysisProvider(BaseProvider):
             order = np.argsort(have)
             positions = order[np.searchsorted(have, want, sorter=order).clip(0, len(have) - 1)]
             if not np.array_equal(have[positions], want):
-                # Different values, not a different order: let the alignment guard refuse it.
-                continue
+                raise ValueError(
+                    f"{self.store_path}: {axis} differs from the store's in values, not just "
+                    f"order; refusing to write it under the stored labels"
+                )
             processed = processed.isel({axis: positions})
             if processed.chunks:
                 processed = processed.chunk({axis: -1})
