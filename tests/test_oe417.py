@@ -44,6 +44,9 @@ def test_parse_2023_layout_skips_banner_rows_and_keeps_unknowns():
     assert ev.loc[0, "time"] == pd.Timestamp("2023-01-01 00:06")
     assert ev.loc[0, "restoration_time"] == pd.Timestamp("2023-01-01 03:57")
     assert ev.loc[1, "time"] == pd.Timestamp("2023-01-02 00:00")
+    # the reporter wrote "Unknown" as the clock: midnight is a placeholder and is flagged
+    assert ev["time_clock_known"].tolist() == [True, False]
+    assert ev["restoration_clock_known"].tolist() == [True, True]
     assert np.isnan(ev.loc[1, "demand_loss_mw"]) and ev.loc[1, "customers_affected"] == 3509
     assert ev.loc[1, "event_type"] == "Severe Weather"
 

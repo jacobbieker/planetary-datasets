@@ -11,7 +11,9 @@ partition; a year is ingested once, after it ends, since the current year's work
 changing.
 
 Times are local clock times as the reporter wrote them (events span every US time zone and
-the form does not record which), so ``time`` and ``restoration_time`` are not UTC. Columns
+the form does not record which), so ``time`` and ``restoration_time`` are not UTC. Where the
+reporter gave a date but no readable clock (``Unknown``), the stored time is midnight of that
+date and ``time_clock_known`` / ``restoration_clock_known`` are 0. Columns
 absent from a year's layout (``alert_criteria`` before 2015, ``nerc_region`` from 2024) are
 empty strings; unknown demand loss and customer counts are NaN. The wording of
 ``event_type`` and ``alert_criteria`` changed over the years and is kept as reported.
@@ -105,6 +107,16 @@ def _stamp(date: pd.Series, clock: pd.Series | None) -> pd.Series:
     return day + delta.fillna(pd.Timedelta(0))
 
 
+def _clock_known(clock: pd.Series | None, index) -> pd.Series:
+    """True where the clock text parses; where it does not, ``_stamp`` stores midnight."""
+    if clock is None:
+        return pd.Series(False, index=index)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        text = clock.astype(str).str.strip().str.replace(r"^\d{4}-\d\d-\d\d ", "", regex=True)
+        return pd.to_datetime(text, errors="coerce", format="mixed").notna()
+
+
 def parse_summary(raw: pd.DataFrame) -> pd.DataFrame:
     """Parse one sheet read with ``header=None`` into a tidy event table.
 
@@ -144,6 +156,11 @@ def parse_summary(raw: pd.DataFrame) -> pd.DataFrame:
         {
             "time": began,
             "restoration_time": restored,
+            "time_clock_known": _clock_known(col("began_time"), body.index),
+            "restoration_clock_known": _clock_known(
+                col("restored_time") if "restored_date" in found else col("restoration"),
+                body.index,
+            ),
             "area_affected": text("area_affected"),
             "nerc_region": text("nerc_region"),
             "alert_criteria": text("alert_criteria"),
@@ -167,6 +184,11 @@ def to_dataset(events: pd.DataFrame) -> xr.Dataset:
     ds = xr.Dataset(
         {
             "restoration_time": ("time", events["restoration_time"].to_numpy("datetime64[ns]")),
+            "time_clock_known": ("time", events["time_clock_known"].to_numpy("int8")),
+            "restoration_clock_known": (
+                "time",
+                events["restoration_clock_known"].to_numpy("int8"),
+            ),
             "area_affected": ("time", events["area_affected"].to_numpy(object)),
             "nerc_region": ("time", events["nerc_region"].to_numpy(object)),
             "alert_criteria": ("time", events["alert_criteria"].to_numpy(object)),
@@ -178,6 +200,11 @@ def to_dataset(events: pd.DataFrame) -> xr.Dataset:
     )
     ds["demand_loss_mw"].attrs = {"long_name": "demand loss", "units": "MW"}
     ds["customers_affected"].attrs = {"long_name": "customers affected", "units": "1"}
+    for name in ("time_clock_known", "restoration_clock_known"):
+        ds[name].attrs = {
+            "long_name": "1 where the clock time was reported, 0 where only the date was "
+            "(the stored time is then midnight of that date)"
+        }
     ds.attrs = {
         "title": "DOE OE-417 electric emergency incident and disturbance reports",
         "source": "DOE CESER OE-417 annual summaries",
