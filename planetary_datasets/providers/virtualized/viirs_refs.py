@@ -2,7 +2,9 @@ r"""VIIRS Deep Blue and Dark Target aerosol (L2, LAADS) as chunk references, one
 
 The granules of the NASA Atmosphere SIPS VIIRS aerosol products (``AERDB_L2_VIIRS_*``,
 ``AERDT_L2_VIIRS_*``; SNPP, NOAA-20, NOAA-21) are not copied. Each file's HDF5 chunks are
-referenced in place at ``s3://prod-lads/...`` (the LAADS DAAC bucket) with
+referenced in place at their LAADS DAAC HTTPS URLs
+(``https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads/...``, which serves byte ranges: 206
+with ``Accept-Ranges: bytes``, after the Earthdata Login redirect) with
 :mod:`planetary_datasets.providers.virtualized.tropomi_refs`'s per-file machinery. The files
 cannot share an array: granules differ in along-track length (402 and 404 lines alternate, and
 truncated ones are shorter) and the HDF5 chunk shape follows it.
@@ -17,16 +19,18 @@ One store per product, platform and product version (``viirs_<product>_<platform
 start (a reprocessing) is written as ``<HHMM>_<production>``. Every group and dataset of the
 file is written with all of its attributes, string and compact-layout datasets are inlined, and
 anything that cannot be referenced or inlined is refused (see ``tropomi_refs``). The node
-attributes are the ledger fields (``source_key``, ``source_url``, ``source_https``,
+attributes are the ledger fields (``source_key``, ``source_url``,
 ``start_time``, ``end_time``, ``granule``, ``production``, ``short_name``, ``version``,
 ``size_bytes``) and ``file_attrs`` holds the file's root attributes. The href index
 (:mod:`planetary_datasets.providers.polar.modis_aerosol_index`) stays the ledger and time lookup.
 
-Reading the referenced bytes needs an Earthdata login: the S3 keys from
-``https://data.laadsdaac.earthdatacloud.nasa.gov/s3credentials`` (``~/.netrc`` login) work
-inside us-west-2 only. Building the references reads each granule once over HTTPS with the
-login of ``~/.netrc`` (never stored or logged) and a generic user agent. Memory: a worker holds
-one file (about 6 MB) and its in-memory copy, dropped after parsing.
+Reading the referenced bytes needs an Earthdata login, from anywhere: Icechunk's HTTP client
+cannot follow the Earthdata Login redirect, so a reader opens the repository with a container
+whose store carries the user's Earthdata bearer token header (``icechunk.http_store(headers=
+{"authorization": "Bearer <token>"})``); the stored container config holds no credential.
+Building the references reads each granule once over HTTPS with the login of ``~/.netrc`` (never
+stored or logged) and a generic user agent. Memory: a worker holds one file (about 6 MB) and
+its in-memory copy, dropped after parsing.
 
 Licence: NASA EOSDIS open data, free to use with citation (NASA Atmosphere SIPS, doi
 10.5067/VIIRS/AERDB_L2_VIIRS_<PLATFORM>.021 and .002 for Deep Blue version 2,
@@ -60,7 +64,6 @@ from planetary_datasets.providers.virtualized.tropomi_refs import (
     write_granule,
 )
 
-REGION = "us-west-2"
 USER_AGENT = "planetary-datasets/viirs-refs"
 #: Streams: ``<product>_<platform>[_v2]`` -> (CMR short name, version, first day).
 STREAMS = {
@@ -98,19 +101,13 @@ def fetch_laads(href: str) -> bytes:
 
 
 def open_repo(stream: str, create: bool = True):
-    """The store of a stream.
-
-    Its chunks are ``s3://prod-lads`` references read with the reader's own credentials (the
-    container is not forced anonymous).
-    """
+    """The store of a stream, its chunks the LAADS HTTPS URLs (no credential in the config)."""
     from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
     return open_virtual_repo(
         store_prefix(stream),
-        virtual_buckets="s3://prod-lads",
-        source_region=REGION,
+        virtual_buckets=f"{HTTPS_HOSTS['prod-lads']}/prod-lads",
         create=create,
-        anonymous_s3=False,
     )
 
 
@@ -136,7 +133,7 @@ def append_day(
         fetch: Whole granule bytes of an HTTPS data link.
         entries: CMR entries of the day (listed from CMR when omitted).
         workers: Concurrent fetches (at most ``MAX_WORKERS``).
-        chunk_url: Maps a granule's ``s3://`` URL to where the references point (tests).
+        chunk_url: Maps a granule's HTTPS URL to where the references point (tests).
 
     Returns:
         Granule groups written.
@@ -150,14 +147,14 @@ def append_day(
     rows = []
     for entry in entries:
         href = _data_href(entry)
-        bucket, key, url = https_to_s3(href)
+        bucket, key, _ = https_to_s3(href)
         found = _NAME.search(key)
         start = pd.Timestamp(entry["time_start"]).tz_convert(None)
         rows.append(
             {
                 "href": href,
                 "key": f"{bucket}/{key}",
-                "url": url,
+                "url": href,
                 "start": start,
                 "end": pd.Timestamp(entry.get("time_end") or entry["time_start"]).tz_convert(None),
                 "granule": entry.get("title", key.rsplit("/", 1)[-1]),
@@ -201,7 +198,6 @@ def append_day(
                 "file_attrs": granule.group_attrs[""],
                 "source_key": row["key"],
                 "source_url": row["url"],
-                "source_https": row["href"],
                 "start_time": f"{row['start']:%Y-%m-%dT%H:%M:%S}",
                 "end_time": f"{row['end']:%Y-%m-%dT%H:%M:%S}",
                 "granule": row["granule"],
@@ -216,16 +212,16 @@ def append_day(
         root.attrs.update(
             {
                 "title": f"{short_name} version {version} chunk references",
-                "source": f"s3://prod-lads/{short_name}/ (LAADS DAAC; references, no data copied)",
+                "source": f"{HTTPS_HOSTS['prod-lads']}/prod-lads/{short_name}/ (LAADS DAAC; "
+                "references, no data copied)",
                 "doi": doi,
                 "license": LICENSE,
                 "attribution": f"NASA Atmosphere SIPS, {short_name} version {version}, "
                 f"LAADS DAAC, doi:{doi}",
                 "layout": "one node per granule: <year>/<month>/<day>/<HHMM>/<every group>",
                 "not_copied_attributes": ", ".join(STRUCTURAL),
-                "reading": "chunks are s3://prod-lads references: read in us-west-2 with the "
-                "S3 credentials of an Earthdata login (https://data.laadsdaac.earthdatacloud."
-                "nasa.gov/s3credentials)",
+                "reading": "chunks are HTTPS URLs on LAADS: open the repository with a "
+                "container store carrying your Earthdata bearer token header",
             }
         )
         add_revision(root, "created", repo.lookup_branch("main"))

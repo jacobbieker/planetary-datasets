@@ -85,7 +85,7 @@ def run(repo, base, entries, files):
         fetch=files.__getitem__,
         entries=entries,
         workers=1,
-        chunk_url=lambda url: url.replace("s3://", f"file://{base}/"),
+        chunk_url=lambda url: url.replace(f"{HOST.rsplit('/', 1)[0]}/", f"file://{base}/"),
     )
 
 
@@ -114,7 +114,7 @@ def test_ragged_granules_are_day_groups_and_a_reprocessing_is_suffixed(local_con
     assert root["2018/01/05/0036/Latitude"].shape == (12, 4)
     node = root["2018/01/05/0036"]
     assert node.attrs["source_key"].startswith("prod-lads/AERDB_L2_VIIRS_NOAA20/")
-    assert node.attrs["source_url"].startswith("s3://prod-lads/")
+    assert node.attrs["source_url"].startswith(HOST)
     assert node.attrs["start_time"] == "2018-01-05T00:36:00"
     assert node.attrs["file_attrs"]["orbit"] == "12"
     assert node.attrs["version"] == "2.1"
