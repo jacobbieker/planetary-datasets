@@ -30,20 +30,21 @@ def footprint(west, north, size=384.0):
 
 def write_index(path):
     rows = [
-        (JSON, "30N", "2022-09-15", footprint(WEST, NORTH)),
-        (JSON.replace("500000_5700500", "500384_5700500"), "30N", "2022-09-15",
-         footprint(WEST + 384, NORTH)),
-        (JSON.replace("2022-09-15", "2022-11-01"), "30N", "2022-11-01", footprint(WEST, NORTH)),
-    ]  # fmt: skip
+        (JSON, "30N", "2022-09-15", "500000_5700500"),
+        (JSON.replace("500000_5700500", "500384_5700500"), "30N", "2022-09-15", "500384_5700500"),
+        (JSON.replace("2022-09-15", "2022-11-01"), "30N", "2022-11-01", "500000_5700500"),
+        (JSON.replace("30N", "31N"), "31N", "2022-09-15", "500000_5700500"),
+    ]
     table = pa.table(
         {
             "json_path": [r[0] for r in rows],
             "zone": [r[1] for r in rows],
+            "region": [r[3] for r in rows],
             "date": pa.array([pd.Timestamp(r[2]) for r in rows], pa.timestamp("ns")),
-            "geometry": [shapely.to_wkb(r[3]) for r in rows],
+            "geometry": [b"unused"] * len(rows),
         }
     )
-    pq.write_table(table, path)
+    pq.write_table(table, path, row_group_size=2)
 
 
 def test_zone_and_href():
@@ -58,8 +59,14 @@ def test_zone_and_href():
         sat.tile_href(JSON, "RAW")
 
 
+def test_zones_for_includes_neighbours_and_hemispheres():
+    assert sat.zones_for((-0.5, 51.0, 0.5, 52.0)) == ["29N", "30N", "31N", "32N"]
+    assert sat.zones_for((-0.5, -1.0, 0.5, 1.0))[:2] == ["29N", "29S"]
+
+
 def test_search_filters_by_box_and_dates(tmp_path):
     write_index(tmp_path / "i.parquet")
+    sat._SLICES.clear()
     inside = footprint(WEST + 100, NORTH - 100, 50).bounds
     rows = sat.search(inside, "2022-09-01", "2022-09-30", index=str(tmp_path / "i.parquet"))
     assert len(rows) == 1 and rows.loc[0, "crs"] == ZONE
@@ -68,6 +75,20 @@ def test_search_filters_by_box_and_dates(tmp_path):
     assert sat.search(inside, "2023-01-01", "2023-02-01", index=str(tmp_path / "i.parquet")).empty
     with pytest.raises(ValueError):
         sat.search((2.0, 1.0, 1.0, 2.0), "2022-09-01", "2022-09-30")
+
+
+def test_repeat_search_uses_the_in_process_cache(tmp_path, monkeypatch):
+    write_index(tmp_path / "i.parquet")
+    sat._SLICES.clear()
+    inside = footprint(WEST + 100, NORTH - 100, 50).bounds
+    first = sat.search(inside, "2022-09-01", "2022-09-30", index=str(tmp_path / "i.parquet"))
+
+    def fail(*args, **kwargs):
+        raise AssertionError("index read again")
+
+    monkeypatch.setattr(sat._cog, "read_index", fail)
+    again = sat.search(inside, "2022-09-01", "2022-09-30", index=str(tmp_path / "i.parquet"))
+    assert first.equals(again)
 
 
 def test_read_merges_tiles_masks_nodata_and_scales(tmp_path):

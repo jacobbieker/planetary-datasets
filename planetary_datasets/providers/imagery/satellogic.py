@@ -5,7 +5,8 @@ holds about 7 million 384 x 384 px, 1 m tiles of Satellogic NewSat L1 imagery (r
 and near-infrared, July to December 2022, worldwide but patchy) as Cloud-Optimized GeoTIFFs, one
 top-of-atmosphere (``_TOA``, uint16) and one 8-bit ``_VISUAL`` file per tile and date. Nothing is
 copied. The bucket ships its own footprint index, ``colab/satellogic-earthview-items.parquet``
-(path, UTM zone, region, date and a footprint polygon per tile); :func:`search` filters it and
+(path, UTM zone, region, date and a footprint polygon per tile); :func:`search` filters it (only
+the columns and row groups it needs are fetched) and
 :func:`read` range-reads only the pixels of the box from the tile COGs.
 
 The TOA files record no scale. Their values (0 to about 2700 over Hawaii) fit reflectance
@@ -17,7 +18,7 @@ Satellogic, processor, producer and licensor; hosted by the AWS Open Data Sponso
 Attribution carried on the arrays: "Satellogic EarthView (CC BY 4.0), hosted by the AWS Open Data
 Sponsorship Program". The user decided to use this set for pre-training only.
 
-Environment: ``rasterio``, ``pyarrow``, ``fsspec`` and ``shapely``; no credentials.
+Environment: ``rasterio``, ``pyarrow`` and ``fsspec``; no credentials.
 """
 
 from __future__ import annotations
@@ -26,8 +27,6 @@ from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
-import pyarrow.compute as pc
-import shapely
 import xarray as xr
 
 from planetary_datasets.providers.imagery import _cog
@@ -58,33 +57,78 @@ def tile_href(json_path: str, product: str = "TOA") -> str:
     return f"{BASE_URL}/{head}/{stem}_{product}.tif"
 
 
+TILE_M = 384.0
+_SLICES: dict[tuple, pd.DataFrame] = {}
+
+
+def zones_for(bbox: Sequence[float]) -> list[str]:
+    """Index zone labels (``04N``...) a tile meeting ``bbox`` can be filed under.
+
+    The UTM zones spanned by the box plus one neighbour either side (tiles near a zone edge can
+    belong to the next zone), in the hemispheres the box touches.
+    """
+    west, south, east, north = bbox
+    first = max(1, int((west + 180) // 6))
+    last = min(60, int((east + 180) // 6) + 1 + 1)
+    letters = ("N" if north >= 0 else "") + ("S" if south < 0 else "")
+    return [f"{n:02d}{letter}" for n in range(first, last + 1) for letter in letters]
+
+
+def index_slice(index: str, zones: Sequence[str], start: str, end: str) -> pd.DataFrame:
+    """The index rows of ``zones`` and ``start..end`` (no footprints), cached in memory."""
+    key = (str(index), tuple(zones), start, end)
+    if key not in _SLICES:
+        table = _cog.read_index(
+            index,
+            ["json_path", "zone", "region", "date"],
+            filters=[
+                ("zone", "in", list(zones)),
+                ("date", ">=", pd.Timestamp(start)),
+                ("date", "<=", pd.Timestamp(end)),
+            ],
+        )
+        _SLICES[key] = table.to_pandas()
+    return _SLICES[key]
+
+
 def search(
     bbox: Sequence[float],
     start: str,
     end: str,
     index: str = INDEX_URL,
 ) -> pd.DataFrame:
-    """Tiles whose footprint meets ``bbox`` (west, south, east, north, degrees) in ``start..end``.
+    """Tiles meeting ``bbox`` (west, south, east, north, degrees) between ``start`` and ``end``.
 
-    Reads the bucket's own index (about 270 MB, range-read; the footprints are filtered here).
-    Returns one row per tile with ``id``, ``zone``, ``crs``, ``date`` and ``href_toa``.
+    Only the index's zone, region, date and path columns of the matching zones and dates are
+    fetched: row groups are pruned on their zone and date statistics, and the geometry column is
+    never read, because a tile's footprint is the 384 m square whose upper-left corner is the
+    ``region`` (UTM easting_northing in metres) in the zone's CRS, which is what the geometry
+    holds. A tile is kept when it meets the box's bounding rectangle in the zone CRS, so one that
+    only grazes the rectangle can be included. The slice is cached in memory for the process. Returns one row per tile
+    with ``id``, ``zone``, ``crs``, ``date`` and ``href_toa``.
     """
     _cog.check_bbox(bbox)
-    table = _cog.read_index(index, ["json_path", "zone", "date", "geometry"])
-    day = pc.and_(
-        pc.greater_equal(table["date"], pd.Timestamp(start).to_datetime64()),
-        pc.less_equal(table["date"], pd.Timestamp(end).to_datetime64()),
-    )
-    table = table.filter(day)
+    frame = index_slice(index, zones_for(bbox), start, end)
     columns = ["id", "zone", "crs", "date", "href_toa"]
-    if table.num_rows == 0:
+    if frame.empty:
         return pd.DataFrame(columns=columns)
-    footprints = shapely.from_wkb(table["geometry"].to_numpy(zero_copy_only=False))
-    hit = shapely.intersects(footprints, shapely.box(*bbox))
-    table = table.drop_columns(["geometry"]).filter(hit.tolist())
-    frame = table.to_pandas()
+    parts = []
+    for zone, rows in frame.groupby("zone"):
+        crs = epsg_of_zone(zone)
+        west, south, east, north = _cog.query_bounds(bbox, crs)
+        corner = rows["region"].str.split("_", expand=True).astype("float64")
+        easting, northing = corner[0].to_numpy(), corner[1].to_numpy()
+        hit = (
+            (easting < east)
+            & (easting + TILE_M > west)
+            & (northing > south)
+            & (northing - TILE_M < north)
+        )
+        part = rows[hit].copy()
+        part["crs"] = crs
+        parts.append(part)
+    frame = pd.concat(parts)
     frame["id"] = frame["json_path"].str.rsplit("/", n=1).str[-1].str.removesuffix("_metadata.json")
-    frame["crs"] = frame["zone"].map(epsg_of_zone)
     frame["href_toa"] = frame["json_path"].map(tile_href)
     return frame[columns].sort_values(["date", "id"]).reset_index(drop=True)
 

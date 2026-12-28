@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import rasterio
 from rasterio.merge import merge
@@ -28,8 +29,50 @@ def check_bbox(bbox: Sequence[float]) -> None:
         raise ValueError(f"bbox must be (west, south, east, north), got {tuple(bbox)}")
 
 
-def read_index(source: str | os.PathLike, columns: Sequence[str]) -> pa.Table:
-    """The ``columns`` of a parquet index at an HTTP(S) URL (range-read) or a local path."""
+def _group_may_match(group, names: Sequence[str], filters: Sequence[tuple]) -> bool:
+    """False only when the row group's min/max statistics prove no row can pass ``filters``."""
+    for column, op, value in filters:
+        stats = group.column(names.index(column)).statistics
+        if stats is None or not stats.has_min_max:
+            continue
+        low, high = stats.min, stats.max
+        if op == ">=" and high < value:
+            return False
+        if op == "<=" and low > value:
+            return False
+        if op == "in" and not any(low <= v <= high for v in value):
+            return False
+    return True
+
+
+def _row_mask(table: pa.Table, filters: Sequence[tuple]) -> pa.ChunkedArray | None:
+    """Boolean mask of the rows passing every ``(column, op, value)`` filter."""
+    mask = None
+    for column, op, value in filters:
+        if op == "in":
+            test = pc.is_in(table[column], value_set=pa.array(list(value), table[column].type))
+        elif op == ">=":
+            test = pc.greater_equal(table[column], pa.scalar(value, table[column].type))
+        elif op == "<=":
+            test = pc.less_equal(table[column], pa.scalar(value, table[column].type))
+        else:
+            raise ValueError(f"unknown filter operator {op!r}")
+        mask = test if mask is None else pc.and_(mask, test)
+    return mask
+
+
+def read_index(
+    source: str | os.PathLike,
+    columns: Sequence[str],
+    filters: Sequence[tuple[str, str, object]] | None = None,
+) -> pa.Table:
+    """The ``columns`` of a parquet index at an HTTP(S) URL (range-read) or a local path.
+
+    ``filters`` are ANDed ``(column, op, value)`` tests with ``op`` one of ``">="``, ``"<="``
+    and ``"in"`` (a collection). Row groups whose min/max statistics rule a filter out are never
+    fetched, and the surviving rows are filtered in memory, so only the matching column chunks
+    cross the network. Without ``filters`` the whole of ``columns`` is read.
+    """
     if str(source).startswith("http"):
         import fsspec
 
@@ -37,7 +80,20 @@ def read_index(source: str | os.PathLike, columns: Sequence[str]) -> pa.Table:
     else:
         handle = open(source, "rb")
     with handle:
-        return pq.read_table(handle, columns=list(columns))
+        if not filters:
+            return pq.read_table(handle, columns=list(columns))
+        parquet = pq.ParquetFile(handle)
+        names = parquet.schema_arrow.names
+        wanted = list(dict.fromkeys([*columns, *(f[0] for f in filters)]))
+        keep = [
+            i
+            for i in range(parquet.metadata.num_row_groups)
+            if _group_may_match(parquet.metadata.row_group(i), names, filters)
+        ]
+        if not keep:
+            return parquet.schema_arrow.empty_table().select(list(columns))
+        table = parquet.read_row_groups(keep, columns=wanted)
+        return table.filter(_row_mask(table, filters)).select(list(columns))
 
 
 def query_bounds(bbox: Sequence[float], crs: str) -> tuple[float, float, float, float]:
