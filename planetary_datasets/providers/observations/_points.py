@@ -380,8 +380,16 @@ def append_point_observations(
         )
         return False
 
+    kept_root = dict(zarr.open_group(session.store, mode="r").attrs)
     with quiet_timedelta_decoding():
         to_icechunk(ds, session, append_dim=append_dim, align_chunks=align_chunks)
+    # The append rewrites the root attributes from ``ds.attrs``. Every root attribute the
+    # dataset does not carry (revisions, ledgers, fingerprints, licence notes of other writers)
+    # is put back: an append merges, it never replaces.
+    root = zarr.open_group(session.store, mode="r+")
+    missing = {k: v for k, v in kept_root.items() if k not in root.attrs}
+    if missing:
+        root.attrs.update(missing)
     write_time_markers(session, ds, append_dim)
     if before_commit is not None:
         before_commit(session)
@@ -567,9 +575,7 @@ class PointObservationProvider(BaseProvider):
         """
         desired = list(desired)
         windows = [self.partition_bounds(it) for it in desired]
-        covered = stored_windows(
-            self.get_icechunk_repo(), windows, append_dim=self.append_dim
-        )
+        covered = stored_windows(self.get_icechunk_repo(), windows, append_dim=self.append_dim)
         return [it for it, done in zip(desired, covered) if not done]
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
