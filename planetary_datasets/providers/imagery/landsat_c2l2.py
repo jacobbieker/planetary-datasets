@@ -56,6 +56,7 @@ from planetary_datasets.common.period_index import (
     update_ledger,
 )
 from planetary_datasets.providers.imagery import _cog
+from planetary_datasets.providers.imagery._stac import confirmed_items
 from planetary_datasets.providers.imagery.sentinel1_rtc import (
     STAC_URL,
     quiet_gdal,
@@ -211,35 +212,18 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
 
         client = pystac_client.Client.open(STAC_URL)
     first = pd.Timestamp(year=year, month=month, day=1)
-    last = first + pd.offsets.MonthBegin(1)
-    window = f"{first:%Y-%m-%dT%H:%M:%SZ}/{last - pd.Timedelta(seconds=1):%Y-%m-%dT%H:%M:%SZ}"
-    found = client.search(
-        collections=[COLLECTION],
-        datetime=window,
-        limit=page,
+    listing = confirmed_items(
+        client, COLLECTION, first, first + pd.offsets.MonthBegin(1), page=page
     )
-    items = list(found.items())
-    matched = found.matched()
-    # Compared before de-duplication: the service counts every item it returns, repeats too.
-    if matched is None:
-        raise RuntimeError(f"landsat c2l2: the service gave no count for {year}-{month:02d}")
-    if len(items) != matched:
-        raise RuntimeError(
-            f"landsat c2l2: {year}-{month:02d} returned {len(items)} scenes, "
-            f"service counts {matched}"
-        )
-    rows, incomplete = _rows(items, keep_incomplete=True)
+    rows, incomplete = _rows(listing.items, keep_incomplete=True)
     frame = _frame(rows)
+    check = {
+        "matched": listing.matched,
+        "count_check": listing.count_check,
+        "pass_counts": listing.pass_counts,
+    }
     if frame.empty:
-        recount = client.search(
-            collections=[COLLECTION],
-            datetime=window,
-        ).matched()
-        if recount != 0:
-            raise RuntimeError(
-                f"landsat c2l2: {year}-{month:02d} came back empty but the service counts {recount}"
-            )
-        raise NoScenes(f"no Landsat scenes in {year}-{month:02d}")
+        raise NoScenes(f"no Landsat scenes in {year}-{month:02d}", check)
     time_values = to_naive_utc(frame["datetime"]).dt.floor("s").to_numpy("datetime64[ns]")
     ds = xr.Dataset(
         {
@@ -276,6 +260,7 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         "note": "An index only: no pixels. Links are unsigned blob URLs; read pixels with "
         "planetary_datasets.providers.imagery.landsat_c2l2.read (SAS token at read time).",
         "incomplete": incomplete,
+        **check,
     }
     return ds
 
@@ -336,12 +321,19 @@ def append_month(repo, year: int, month: int, client=None, now=None, late_repo=N
         return 0
     try:
         ds = index_month(year, month, client)
-    except NoScenes:
+    except NoScenes as caught:
         logger.info(f"landsat c2l2: no scenes in {year}-{month:02d}")
         record_empty(repo, f"{year}-{month:02d}", end, now=now, settle=SETTLE)
-        update_ledger(repo, f"{year}-{month:02d}", {"settle_days": SETTLE.days}, "landsat empty")
+        check = caught.args[1] if len(caught.args) > 1 else {}
+        update_ledger(
+            repo,
+            f"{year}-{month:02d}",
+            {"settle_days": SETTLE.days, **check},
+            f"landsat c2l2 index {year}-{month:02d} empty",
+        )
         return 0
     incomplete = ds.attrs.pop("incomplete")
+    check = {k: ds.attrs.pop(k) for k in ("matched", "count_check", "pass_counts")}
     return append_period(
         repo,
         ds,
@@ -352,7 +344,7 @@ def append_month(repo, year: int, month: int, client=None, now=None, late_repo=N
         period_start=first,
         settle=SETTLE,
         now=now,
-        extra={"incomplete": int(incomplete), "settle_days": SETTLE.days},
+        extra={"incomplete": int(incomplete), "settle_days": SETTLE.days, **check},
         late="raise",
     )
 
@@ -384,7 +376,8 @@ def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=Non
     except NoScenes:
         catch_up_revisions(repo, late_repo, key, "scene_id")
         return 0
-    ds.attrs.pop("incomplete")
+    for name in ("incomplete", "matched", "count_check", "pass_counts"):
+        ds.attrs.pop(name)
     ds.attrs["note"] = (
         "Scenes published after their month was indexed. time is the arrival (reconcile) time, "
         "scene_time the scene's own time, period the month of the main index it belongs to."
