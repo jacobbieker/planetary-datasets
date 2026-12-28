@@ -16,7 +16,7 @@ EarthArXiv preprint. https://doi.org/10.31223/X55N75 . Earth Engine asset
 ``projects/climate-and-sustainability/assets/gem-15_v1`` (experimental). Heights are above
 the EGM96 geoid (EPSG:5773).
 
-Layout (``bkr/terrain/gem15.icechunk``): one group per UTM zone, ``epsg_32631`` for WGS 84 /
+Layout (``bkr/obs/terrain/gem15.icechunk``): one group per UTM zone, ``epsg_32631`` for WGS 84 /
 UTM 31N, ``epsg_32731`` for 31S, each on that zone's own native grid, never resampled:
 
 * ``dsm_stack`` ``(y, x, dsm_band)`` float32, ``dsm_band`` being ``dsm``, ``dsm_percentile_5``,
@@ -50,7 +50,7 @@ or every read fails::
     url = "gs://climate-and-sustainability/gem-15/"
     repo = icechunk.Repository.open(
         icechunk.s3_storage(
-            bucket="us-west-2.opendata.source.coop", prefix="bkr/terrain/gem15.icechunk",
+            bucket="us-west-2.opendata.source.coop", prefix="bkr/obs/terrain/gem15.icechunk",
             region="us-west-2", anonymous=True,
         ),
         authorize_virtual_chunk_access=icechunk.containers_credentials(
@@ -100,7 +100,7 @@ if TYPE_CHECKING:
     import icechunk
     import xarray as xr
 
-STORE_PREFIX = "bkr/terrain/gem15.icechunk"
+STORE_PREFIX = "bkr/obs/terrain/gem15.icechunk"
 BUCKET = "climate-and-sustainability"
 ROOT = "gem-15"
 #: Where the references point, and so the virtual chunk container of the store.

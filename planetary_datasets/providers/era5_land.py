@@ -92,14 +92,16 @@ def deaccumulate(da: xr.DataArray, previous_last: xr.DataArray | None = None) ->
     """Hourly amounts from one day of an accumulated field.
 
     Args:
-        da: 24 hourly values, 00 UTC to 23 UTC, accumulating from 00 UTC.
+        da: 24 hourly values, 00 UTC to 23 UTC. Hours 1 to 23 accumulate from 00 UTC; hour 0
+            holds the previous day's 24 h total.
         previous_last: The preceding day's 23 UTC value; with it hour 0 becomes the amount
             of the 23-24 UTC hour of the previous day, without it hour 0 is left as the
             24 h total (NaN is returned there instead of a wrong hourly amount).
     """
     values = da.values.astype("float64")
     out = np.empty_like(values)
-    out[1:] = values[1:] - values[:-1]
+    out[1] = values[1]
+    out[2:] = values[2:] - values[1:-1]
     if previous_last is None:
         out[0] = np.nan
     else:

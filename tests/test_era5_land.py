@@ -68,5 +68,5 @@ def test_incomplete_day_is_refused(local_config, tmp_path):
 def test_deaccumulate():
     da = xr.DataArray(np.array([5.0, 1.0, 3.0, 6.0]), dims="time")
     out = era5_land.deaccumulate(da, previous_last=xr.DataArray(4.0))
-    assert out.values.tolist() == [1.0, -4.0, 2.0, 3.0]
+    assert out.values.tolist() == [1.0, 1.0, 2.0, 3.0]
     assert np.isnan(era5_land.deaccumulate(da).values[0])
