@@ -161,8 +161,11 @@ def test_reader_sees_hours_committed_after_its_snapshot(provider, local_config, 
     provider.run_partition(START)
     reader = Cra5Reader(config=local_config, hf_fallback=False)
     later = START + pd.Timedelta(hours=6)
+    clock = [1000.0]
+    monkeypatch.setattr(cra5.time, "monotonic", lambda: clock[0])
     assert reader.has(START) and not reader.has(later)
     provider.run_partition(later)
+    clock[0] += cra5.FAILED_OPEN_BACKOFF_S + 1
     assert reader.read_bytes(later) == blob(later)
 
 
@@ -171,7 +174,7 @@ def test_refresh_drops_the_snapshot(provider, local_config):
     reader = Cra5Reader(config=local_config, hf_fallback=False)
     assert reader.has(START)
     reader.refresh()
-    assert reader._dataset is None and reader.has(START)
+    assert reader._snap is None and reader.has(START)
 
 
 def test_failed_open_is_not_retried_immediately(local_config, monkeypatch):
@@ -189,3 +192,69 @@ def test_failed_open_is_not_retried_immediately(local_config, monkeypatch):
     reader.read_bytes(START)
     reader.read_bytes(START)
     assert len(calls) == 1
+
+
+def counting_loader(reader, monkeypatch):
+    opens = []
+    real = reader._load
+
+    def load():
+        opens.append(1)
+        return real()
+
+    monkeypatch.setattr(reader, "_load", load)
+    return opens
+
+
+def test_repeated_misses_reopen_the_mirror_at_most_once_per_window(
+    provider, local_config, monkeypatch
+):
+    provider.run_partition(START)
+    reader = Cra5Reader(config=local_config, hf_fallback=False)
+    opens = counting_loader(reader, monkeypatch)
+    absent = START + pd.Timedelta(hours=500)
+    for _ in range(5):
+        assert not reader.has(absent)
+    assert len(opens) == 1
+
+
+def test_out_of_range_stamps_never_reopen(provider, local_config, monkeypatch):
+    provider.run_partition(START)
+    reader = Cra5Reader(config=local_config, hf_fallback=False)
+    assert reader.has(START)
+    opens = counting_loader(reader, monkeypatch)
+    for _ in range(3):
+        assert not reader.has(pd.Timestamp("2030-01-01T00:00"))
+    assert opens == []
+
+
+def test_reopen_window_expires_with_the_clock(provider, local_config, monkeypatch):
+    provider.run_partition(START)
+    reader = Cra5Reader(config=local_config, hf_fallback=False)
+    clock = [1000.0]
+    monkeypatch.setattr(cra5.time, "monotonic", lambda: clock[0])
+    assert reader.has(START)
+    opens = counting_loader(reader, monkeypatch)
+    absent = START + pd.Timedelta(hours=500)
+    reader.has(absent)
+    reader.has(absent)
+    assert len(opens) == 0
+    clock[0] += cra5.FAILED_OPEN_BACKOFF_S + 1
+    reader.has(absent)
+    reader.has(absent)
+    assert len(opens) == 1
+
+
+def test_failed_open_backoff_expires_with_the_clock(local_config, monkeypatch):
+    monkeypatch.setattr(cra5, "hf_token", lambda: None)
+    monkeypatch.setattr(cra5, "download_hour", lambda stamp, session=None, **kw: b"hf")
+    reader = Cra5Reader(config=local_config)
+    clock = [1000.0]
+    monkeypatch.setattr(cra5.time, "monotonic", lambda: clock[0])
+    opens = counting_loader(reader, monkeypatch)
+    reader.read_bytes(START)
+    reader.read_bytes(START)
+    assert len(opens) == 1
+    clock[0] += cra5.FAILED_OPEN_BACKOFF_S + 1
+    reader.read_bytes(START)
+    assert len(opens) == 2

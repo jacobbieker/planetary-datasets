@@ -25,6 +25,7 @@ import pathlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import List
 
 import numpy as np
@@ -254,6 +255,16 @@ class Cra5Provider(BaseProvider):
         )
 
 
+@dataclass(frozen=True)
+class _Snapshot:
+    """One immutable view of the mirror: swapped whole, never edited."""
+
+    dataset: xr.Dataset
+    times: np.ndarray
+    nbytes: np.ndarray
+    opened_at: float
+
+
 class Cra5Reader:
     """Lazy reader of CRA5 hours: the Icechunk mirror first, Hugging Face as the fallback.
 
@@ -271,20 +282,12 @@ class Cra5Reader:
         """Build a reader; nothing is opened until the first read."""
         self.config = config or get_config()
         self.hf_fallback = hf_fallback
-        self._dataset: xr.Dataset | None = None
-        self._times: np.ndarray | None = None
-        self._nbytes: np.ndarray | None = None
+        self._snap: _Snapshot | None = None
         self._failed_at: float | None = None
+        self._lock = threading.Lock()
 
-    def _open(self) -> xr.Dataset | None:
-        """Open the mirror once, caching the time index and lengths; None when absent."""
-        if self._dataset is not None:
-            return self._dataset
-        if (
-            self._failed_at is not None
-            and time.monotonic() - self._failed_at < FAILED_OPEN_BACKOFF_S
-        ):
-            return None
+    def _load(self) -> _Snapshot | None:
+        """Open the mirror's latest commit as a new snapshot; None when absent or unreachable."""
         import icechunk
 
         prefix = Cra5Provider.store_prefix
@@ -300,50 +303,84 @@ class Cra5Reader:
                     **self.config._s3_addressing(),
                 )
             if not icechunk.Repository.exists(storage):
-                self._failed_at = time.monotonic()
                 return None
             session = icechunk.Repository.open(storage).readonly_session("main")
             dataset = xr.open_zarr(session.store, consolidated=False)
-            self._times = dataset["time"].values
-            self._nbytes = dataset["nbytes"].values
+            return _Snapshot(
+                dataset, dataset["time"].values, dataset["nbytes"].values, time.monotonic()
+            )
         except Exception as exc:  # noqa: BLE001
             if not self.hf_fallback:
                 raise
             logger.warning(f"cra5 mirror unavailable ({type(exc).__name__}: {exc})")
-            self._failed_at = time.monotonic()
             return None
-        self._dataset = dataset
-        return dataset
+
+    def _snapshot(self, reopen_if_older_than: float | None = None) -> _Snapshot | None:
+        """The current snapshot, opening it if there is none.
+
+        With ``reopen_if_older_than``, a snapshot older than that many seconds is replaced
+        by a fresh one (the old one is kept if the reopen fails). An open that finds nothing
+        is not retried for :data:`FAILED_OPEN_BACKOFF_S` seconds.
+        """
+        snap = self._snap
+        if snap is not None and (
+            reopen_if_older_than is None
+            or time.monotonic() - snap.opened_at <= reopen_if_older_than
+        ):
+            return snap
+        with self._lock:
+            snap = self._snap
+            now = time.monotonic()
+            if snap is not None and (
+                reopen_if_older_than is None or now - snap.opened_at <= reopen_if_older_than
+            ):
+                return snap
+            if snap is None and self._failed_at is not None:
+                if now - self._failed_at < FAILED_OPEN_BACKOFF_S:
+                    return None
+            fresh = self._load()
+            if fresh is None:
+                if snap is None:
+                    self._failed_at = now
+                return snap
+            self._snap = fresh
+            self._failed_at = None
+            return fresh
 
     def refresh(self) -> None:
         """Forget the cached snapshot so the next read opens the mirror's latest commit."""
-        self._dataset = None
-        self._times = None
-        self._nbytes = None
-        self._failed_at = None
+        with self._lock:
+            self._snap = None
+            self._failed_at = None
 
-    def _lookup(self, stamp: pd.Timestamp) -> int | None:
-        if self._open() is None:
-            return None
-        index = np.flatnonzero(self._times == np.datetime64(stamp))
+    @staticmethod
+    def _find(snap: _Snapshot, stamp: pd.Timestamp) -> int | None:
+        index = np.flatnonzero(snap.times == np.datetime64(stamp))
         return int(index[0]) if index.size else None
 
-    def _row(self, stamp: pd.Timestamp) -> int | None:
-        """Row of ``stamp`` in the mirror, or None.
+    def _locate(self, stamp: pd.Timestamp) -> tuple[_Snapshot, int] | None:
+        """The snapshot and row holding ``stamp``, or None.
 
-        On a miss the mirror is re-opened once, since the hour may have been committed after
-        this reader's snapshot was taken; a failed open is not retried for
-        :data:`FAILED_OPEN_BACKOFF_S` seconds.
+        One snapshot is used throughout, so a concurrent :meth:`refresh` cannot tear a read.
+        On a miss the mirror is re-opened, since the hour may have been committed after the
+        snapshot was taken, but at most once per :data:`FAILED_OPEN_BACKOFF_S` seconds and
+        never for a stamp outside the archive.
         """
-        row = self._lookup(stamp)
-        if row is None and self._dataset is not None:
-            self.refresh()
-            row = self._lookup(stamp)
-        return row
+        snap = self._snapshot()
+        if snap is None:
+            return None
+        row = self._find(snap, stamp)
+        if row is not None:
+            return snap, row
+        if not FIRST_HOUR <= stamp <= LAST_HOUR:
+            return None
+        snap = self._snapshot(reopen_if_older_than=FAILED_OPEN_BACKOFF_S)
+        row = None if snap is None else self._find(snap, stamp)
+        return None if row is None else (snap, row)
 
     def has(self, stamp: pd.Timestamp) -> bool:
         """True when the mirror holds ``stamp``."""
-        return self._row(pd.Timestamp(stamp)) is not None
+        return self._locate(pd.Timestamp(stamp)) is not None
 
     def read_bytes(self, stamp: pd.Timestamp) -> bytes:
         """The original ``.bin`` bytes for one hour, reading a single chunk.
@@ -353,10 +390,11 @@ class Cra5Reader:
                 or is outside the archive range.
         """
         stamp = pd.Timestamp(stamp)
-        row = self._row(stamp)
-        if row is not None:
-            length = int(self._nbytes[row])
-            return self._dataset["payload"].isel(time=row, byte=slice(0, length)).values.tobytes()
+        found = self._locate(stamp)
+        if found is not None:
+            snap, row = found
+            length = int(snap.nbytes[row])
+            return snap.dataset["payload"].isel(time=row, byte=slice(0, length)).values.tobytes()
         if not self.hf_fallback:
             raise Cra5FetchError(f"{stamp} is not in the mirror")
         return download_hour(stamp, token=hf_token())
