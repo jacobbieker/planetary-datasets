@@ -422,6 +422,73 @@ def add_group_item(repo: icechunk.Repository, group: str, attribute: str, item: 
     return False
 
 
+#: A month that ended longer ago than this and has no rows is recorded as empty upstream.
+EMPTY_AFTER = pd.Timedelta("60D")
+
+
+def is_settled_empty(month, closed: bool = False, now=None) -> bool:
+    """Whether a month without rows can be recorded as "no data upstream".
+
+    Only for a closed group (``closed``: the source's range is over) or a month that ended more
+    than ``EMPTY_AFTER`` ago; a recent month of an open group may simply not be published yet.
+    """
+    if closed:
+        return True
+    now = pd.Timestamp(now) if now is not None else pd.Timestamp.now("UTC").tz_localize(None)
+    return month_window(month)[1] + EMPTY_AFTER <= now
+
+
+def record_empty_month(
+    repo: icechunk.Repository, group: str, month, closed: bool = False, now=None
+) -> bool:
+    """List ``month`` in the group attribute ``upstream_empty_months`` if it is settled empty.
+
+    Returns:
+        Whether a commit was made.
+    """
+    if not is_settled_empty(month, closed, now):
+        return False
+    return add_group_item(repo, group, "upstream_empty_months", f"{pd.Timestamp(month):%Y-%m}")
+
+
+def record_upstream_end(repo: icechunk.Repository, group: str, before) -> str | None:
+    """Set the group attribute ``upstream_end`` to the last step with source data before ``before``.
+
+    It explains the NaN tail after the source stopped publishing. Nothing happens when the
+    attribute is already set or no earlier data exists.
+
+    Returns:
+        The recorded timestamp (ISO 8601), or None when nothing was recorded.
+    """
+    try:
+        ds = xr.open_zarr(repo.readonly_session("main").store, group=group, consolidated=False)
+    except STORE_READ_ERRORS:
+        return None
+    if "upstream_end" in ds.attrs:
+        return None
+    before = pd.Timestamp(before)
+    recent = ds.sel(time=slice(before - pd.Timedelta("45D"), before - pd.Timedelta("1ns")))
+    present = np.zeros(recent.sizes["time"], dtype=bool)
+    for name, var in recent.data_vars.items():
+        if name != INGESTED:
+            present |= var.notnull().values.reshape(var.shape[0], -1).any(axis=1)
+    if not present.any():
+        return None
+    last = pd.Timestamp(recent["time"].values[present][-1]).isoformat()
+    for attempt in range(COMMIT_ATTEMPTS):
+        session = repo.writable_session("main")
+        zarr.open_group(session.store, path=group, mode="r+").attrs["upstream_end"] = last
+        try:
+            message = f"Record upstream_end {last} in {group}"
+            session.commit(message, rebase_with=icechunk.ConflictDetector())
+            return last
+        except RACE_ERRORS:
+            if attempt == COMMIT_ATTEMPTS - 1:
+                raise
+            _backoff(attempt)
+    return None
+
+
 def add_group_count(repo: icechunk.Repository, group: str, attribute: str, count: int) -> None:
     """Add ``count`` to the integer attribute ``attribute`` of ``group`` in a new commit.
 

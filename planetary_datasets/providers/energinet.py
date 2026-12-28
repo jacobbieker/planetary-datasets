@@ -42,6 +42,8 @@ from planetary_datasets.common.store import (
     missing_windows,
     month_steps,
     month_window,
+    record_empty_month,
+    record_upstream_end,
     write_dense_region,
 )
 
@@ -224,6 +226,8 @@ class EnerginetProvider(RefreshRecentMixin, BaseProvider):
             files = self.fetch(it, temp_dir=temp_dir)
             if not files:
                 logger.info(f"{self.name}: nothing for {it}")
+                if record_empty_month(repo, self.group, it):
+                    record_upstream_end(repo, self.group, pd.Timestamp(it))
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
             step = self.spec["step"]

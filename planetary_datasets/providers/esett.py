@@ -47,12 +47,13 @@ from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
     RefreshRecentMixin,
     add_group_count,
-    add_group_item,
     dense_grid,
     ingested_times,
+    is_settled_empty,
     missing_windows,
     month_steps,
     month_window,
+    record_empty_month,
     write_dense_region,
 )
 
@@ -62,8 +63,6 @@ LICENSE = "All data is provided in accordance with the Creative Commons CC Zero 
 LICENSE_URL = "https://opendata.esett.com/"
 ATTRIBUTION = "eSett Oy (opendata.esett.com), CC0 1.0"
 LAG = pd.Timedelta("3D")
-#: A month that ended longer ago than this and has no rows is recorded as empty upstream.
-EMPTY_AFTER = pd.Timedelta("60D")
 HORIZON = "2030-01-01"
 CHUNK_STEPS = 672
 STEP = "15min"
@@ -213,15 +212,8 @@ class EsettProvider(RefreshRecentMixin, BaseProvider):
         return super().refresh_recent(now, months)
 
     def _is_settled_empty(self, it, now=None) -> bool:
-        """Whether an empty month can be recorded as "no data upstream".
-
-        Only in a closed group (its last month is past) or for a month that ended more than
-        ``EMPTY_AFTER`` ago; a recent month of an open group may simply not be published yet.
-        """
-        if self.spec["last"]:
-            return True
-        now = pd.Timestamp(now) if now is not None else pd.Timestamp.now("UTC").tz_localize(None)
-        return month_window(it)[1] + EMPTY_AFTER <= now
+        """Whether an empty month can be recorded as "no data upstream"."""
+        return is_settled_empty(it, bool(self.spec["last"]), now)
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         a, b = month_window(pd.Timestamp(it))
@@ -265,9 +257,7 @@ class EsettProvider(RefreshRecentMixin, BaseProvider):
             files = self.fetch(it, temp_dir=temp_dir)
             if not files:
                 logger.info(f"{self.name}: nothing for {it}")
-                if self._is_settled_empty(it):
-                    month = f"{pd.Timestamp(it):%Y-%m}"
-                    add_group_item(repo, self.group, "upstream_empty_months", month)
+                record_empty_month(repo, self.group, it, bool(self.spec["last"]))
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
             coerced = int(ds.attrs.pop("coerced_to_nan", 0))

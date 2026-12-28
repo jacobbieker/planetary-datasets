@@ -1,5 +1,7 @@
 """Energinet provider, offline: synthetic API rows."""
 
+import json
+
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -217,3 +219,30 @@ def test_refresh_recent_rechecks_only_the_last_months(monkeypatch):
     assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == p.revision_months
     assert [x[0] for x in seen] == [pd.Timestamp(f"2026-{k}-01") for k in (9, 10, 11)]
     assert all(x[1] for x in seen)
+
+
+def test_empty_settled_months_are_recorded_with_the_upstream_end(local_config, monkeypatch):
+    p = m.EnerginetProvider("balance")
+    rows = [r for r in _rows() if r["HourUTC"] <= "2026-01-06T12:00:00"]
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: rows)
+    assert p.run_partition(JAN[0])
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: [])
+    assert not p.run_partition(pd.Timestamp("2026-02-01"))
+    assert not p.run_partition(pd.Timestamp("2026-03-01"))
+    attrs = _open(p).attrs
+    assert json.loads(attrs["upstream_empty_months"]) == ["2026-02", "2026-03"]
+    assert attrs["upstream_end"] == "2026-01-06T12:00:00"
+    data = _open(p)["TotalLoad"].sel(time=slice("2026-01-01", "2026-01-31 23:45"))
+    assert int(data["time"].size) == 2976 and int(data.isel(area=0).notnull().sum()) == 5 * 24 + 13
+
+
+def test_recent_empty_month_is_not_recorded(local_config, monkeypatch):
+    p = m.EnerginetProvider("balance")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows())
+    assert p.run_partition(JAN[0])
+    recent = pd.Timestamp.now("UTC").tz_localize(None).normalize().replace(day=1)
+    recent -= pd.offsets.MonthBegin(1)
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: [])
+    assert not p.run_partition(recent)
+    assert "upstream_empty_months" not in _open(p).attrs
+    assert "upstream_end" not in _open(p).attrs
