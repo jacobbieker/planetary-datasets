@@ -377,6 +377,19 @@ def test_a_changed_upstream_file_keeps_the_quarantined_copy_and_is_logged(
     assert entry["name"] == name and entry["old_sha256"] != entry["new_sha256"]
 
 
+def test_a_file_without_a_manifest_row_is_never_deleted(provider, tmp_path, monkeypatch):
+    """With no row to match, the quarantined copy is kept even after a good refetch."""
+    serve_locally(monkeypatch, tmp_path)
+    raw = tmp_path / "raw"
+    provider.copy_rolling(raw, TODAY)
+    name = "qfed2.emis_bc.061.20260103.nc4"
+    rows = [line for line in (raw / "manifest.jsonl").read_text().splitlines() if name not in line]
+    (raw / "manifest.jsonl").write_text("\n".join(rows) + "\n")
+    provider.verified_paths(dt.date(2026, 1, 3), raw)
+    assert len(list(raw.glob(f"{name}.corrupt-*"))) == 1
+    assert (raw / name).read_bytes() == (tmp_path / name).read_bytes()
+
+
 def test_a_file_nccs_no_longer_has_raises_and_the_quarantined_copy_stays(
     provider, tmp_path, monkeypatch
 ):

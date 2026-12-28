@@ -488,12 +488,17 @@ class QfedProvider(EarthdataVirtualProvider):
         if bad:
             logger.warning(f"qfed {day}: {len(bad)} raw file(s) fail the manifest; fetching again")
             old_rows = self.manifest_rows(raw_dir)
-            stamp = f"{pd.Timestamp.now('UTC'):%Y%m%dT%H%M%S}"
+            stamp = f"{pd.Timestamp.now('UTC'):%Y%m%dT%H%M%S%f}"
             quarantined = {}
             for name in bad:
                 path = raw_dir / name
                 if path.exists():
-                    quarantined[name] = path.rename(path.with_name(f"{name}.corrupt-{stamp}"))
+                    held = path.with_name(f"{name}.corrupt-{stamp}")
+                    counter = 0
+                    while held.exists():
+                        counter += 1
+                        held = path.with_name(f"{name}.corrupt-{stamp}-{counter}")
+                    quarantined[name] = path.rename(held)
             self.fetch_raw(day, raw_dir, force=bad)  # an error leaves the quarantined copies
             bad = check()
             if bad:
@@ -510,8 +515,10 @@ class QfedProvider(EarthdataVirtualProvider):
                         entry = {"name": name, "old_sha256": old["sha256"]}
                         entry |= {"new_sha256": new["sha256"], "kept": held.name, "noted": stamp}
                         out.write(json.dumps(entry) + "\n")
+                elif old is not None:
+                    held.unlink()  # the same bytes as the old manifest row came back
                 else:
-                    held.unlink()
+                    logger.warning(f"qfed {name}: no manifest row to match; keeping {held.name}")
         return [raw_dir / name for name in names]
 
     # ---------------------------------------------------------------- bytes
@@ -750,7 +757,9 @@ class QfedProvider(EarthdataVirtualProvider):
         path = raw_dir / "waiting.json"
         state = json.loads(path.read_text()) if path.exists() else {}
         seen = set(state.get(f"{day}", [])) | {f"{today}"}
-        path.write_text(json.dumps({**state, f"{day}": sorted(seen)}))
+        scratch = path.with_suffix(".tmp")
+        scratch.write_text(json.dumps({**state, f"{day}": sorted(seen)}))
+        scratch.replace(path)
         if len(seen) >= WAIT_DAYS:
             raise RuntimeError(
                 f"{day} has been incomplete on {len(seen)} different days "
