@@ -59,7 +59,7 @@ _SERIES = ("emissions_quantity", "activity", "emissions_factor", "capacity", "ca
 
 
 def store_prefix(version: str) -> str:
-    """Store prefix for a release, e.g. ``5_10_0`` -> ``bkr/obs/emissions/climate_trace_v5_10_0.icechunk``."""
+    """Store prefix for a release, e.g. ``5_10_0`` gives ``obs/emissions/climate_trace_v5_10_0``."""
     return f"bkr/obs/emissions/climate_trace_v{version}.icechunk"
 
 
