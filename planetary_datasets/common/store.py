@@ -422,6 +422,125 @@ def add_group_item(repo: icechunk.Repository, group: str, attribute: str, item: 
     return False
 
 
+#: A month that ended longer ago than this and has no rows is recorded as empty upstream.
+EMPTY_AFTER = pd.Timedelta("60D")
+
+
+def is_settled_empty(month, closed: bool = False, now=None) -> bool:
+    """Whether a month without rows can be recorded as "no data upstream".
+
+    Only for a closed group (``closed``: the source's range is over) or a month that ended more
+    than ``EMPTY_AFTER`` ago; a recent month of an open group may simply not be published yet.
+    """
+    if closed:
+        return True
+    now = pd.Timestamp(now) if now is not None else pd.Timestamp.now("UTC").tz_localize(None)
+    return month_window(month)[1] + EMPTY_AFTER <= now
+
+
+def record_empty_month(
+    repo: icechunk.Repository, group: str, month, closed: bool = False, now=None
+) -> bool:
+    """List ``month`` in the group attribute ``upstream_empty_months`` if it is settled empty.
+
+    Returns:
+        Whether a commit was made.
+    """
+    if not is_settled_empty(month, closed, now):
+        return False
+    return add_group_item(repo, group, "upstream_empty_months", f"{pd.Timestamp(month):%Y-%m}")
+
+
+def last_source_step(ds: xr.Dataset, block: int = 20000) -> pd.Timestamp | None:
+    """The last step of ``ds`` at which any data variable has a value, or None.
+
+    Reads the ``ingested`` flags first and then scans backwards from the last ingested step in
+    blocks of ``block`` steps, so it touches only the tail of the store.
+    """
+    ingested = np.flatnonzero(ds[INGESTED].values.astype(bool))
+    if ingested.size == 0:
+        return None
+    stop = int(ingested[-1]) + 1
+    names = [name for name in ds.data_vars if name != INGESTED]
+    while stop > 0:
+        start = max(0, stop - block)
+        part = ds.isel(time=slice(start, stop))
+        present = np.zeros(stop - start, dtype=bool)
+        for name in names:
+            values = part[name].values
+            present |= ~np.isnan(values.reshape(values.shape[0], -1)).all(axis=1)
+        if present.any():
+            return pd.Timestamp(part["time"].values[np.flatnonzero(present)[-1]])
+        stop = start
+    return None
+
+
+#: A NaN tail shorter than this (hourly data on a finer grid ends up to an hour early) is not
+#: reported as the source having stopped.
+UPSTREAM_TAIL_MIN = pd.Timedelta("1D")
+
+
+def record_upstream_state(
+    repo: icechunk.Repository, group: str, month=None, closed: bool = False, now=None
+) -> bool:
+    """Keep ``upstream_empty_months`` and ``upstream_end`` of ``group`` true, in one commit.
+
+    ``upstream_end`` is the last step with source data, recorded only while it is earlier than
+    the last ingested step by more than ``UPSTREAM_TAIL_MIN`` (the source stopped, so the end of
+    the store is a NaN tail that is not a gap); it is moved when the last source step changes and
+    removed when the tail is gone.
+    ``month``, when given and settled empty (see :func:`is_settled_empty`), is listed in
+    ``upstream_empty_months``. The change and a ``revisions`` note go into a single commit.
+
+    Returns:
+        Whether a commit was made.
+    """
+    for attempt in range(COMMIT_ATTEMPTS):
+        session = repo.writable_session("main")
+        try:
+            ds = xr.open_zarr(session.store, group=group, consolidated=False, chunks=None)
+            zgroup = zarr.open_group(session.store, path=group, mode="r+")
+        except STORE_READ_ERRORS:
+            return False
+        changes, updates, removals = [], {}, []
+        if month is not None and is_settled_empty(month, closed, now):
+            label = f"{pd.Timestamp(month):%Y-%m}"
+            listed = json.loads(zgroup.attrs.get("upstream_empty_months", "[]"))
+            if label not in listed:
+                updates["upstream_empty_months"] = json.dumps(sorted([*listed, label]))
+                changes.append(f"{label} empty upstream")
+        last = last_source_step(ds)
+        ingested = ds["time"].values[ds[INGESTED].values.astype(bool)]
+        tail = (
+            last is not None
+            and ingested.size > 0
+            and pd.Timestamp(ingested[-1]) - last > UPSTREAM_TAIL_MIN
+        )
+        stored = zgroup.attrs.get("upstream_end")
+        if tail and stored != last.isoformat():
+            updates["upstream_end"] = last.isoformat()
+            changes.append(f"upstream_end {last.isoformat()}")
+        elif not tail and stored is not None:
+            removals.append("upstream_end")
+            changes.append("upstream_end removed")
+        if not changes:
+            return False
+        for key, value in updates.items():
+            zgroup.attrs[key] = value
+        for key in removals:
+            del zgroup.attrs[key]
+        change = f"{group}: " + ", ".join(changes)
+        add_revision(zarr.open_group(session.store, mode="r+"), change, session.snapshot_id)
+        try:
+            session.commit(f"revision: {change}"[:200], rebase_with=icechunk.ConflictDetector())
+            return True
+        except RACE_ERRORS:
+            if attempt == COMMIT_ATTEMPTS - 1:
+                raise
+            _backoff(attempt)
+    return False
+
+
 def add_group_count(repo: icechunk.Repository, group: str, attribute: str, count: int) -> None:
     """Add ``count`` to the integer attribute ``attribute`` of ``group`` in a new commit.
 
