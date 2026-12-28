@@ -1,4 +1,11 @@
-"""MODIS aerosol granule indexes (MOD04_L2, MYD04_L2, MCD19A2), read in place by byte range.
+"""MODIS and VIIRS aerosol granule indexes, read in place by byte range.
+
+Collections: MOD04_L2, MYD04_L2 and MCD19A2 (HDF4), and the VIIRS Deep Blue (``aerdb_*``) and
+Dark Target (``aerdt_*``) 6-minute swaths of Suomi NPP, NOAA-20 and NOAA-21 (netCDF4/HDF5,
+~402 or 404 rows along track, so they cannot be stacked either). The VIIRS indexes are
+``bkr/polar/viirs_aerdb_<platform>_index.icechunk`` and ``viirs_aerdt_<platform>_index.icechunk``;
+``open_granule(href, group=...)`` reads a granule, AERDT's ``geolocation_data`` and
+``geophysical_data`` being groups.
 
 The Dark Target / Deep Blue swath files (MOD04_L2, MYD04_L2; 5-minute granules, 10 km) and the
 MAIAC land aerosol tiles (MCD19A2; daily 1 km sinusoidal tiles) are HDF4 files whose arrays
@@ -63,6 +70,7 @@ from planetary_datasets.common.period_index import (
     stored_ids,
 )
 from planetary_datasets.providers.polar.smap_l2 import _naive
+from planetary_datasets.providers.virtualized import viirs_aerdb, viirs_aerdt
 
 #: Collection key -> (CMR short name, version, index store, first day, reference array).
 COLLECTIONS = {
@@ -76,6 +84,21 @@ COLLECTIONS = {
         "Optical_Depth_055",
     ),
 }
+#: File format and suffix of the collections that are not HDF4 ``.hdf``.
+SUFFIXES: dict[str, str] = {}
+for _product, _module, _reference in (
+    ("aerdb", viirs_aerdb, "Latitude"),
+    ("aerdt", viirs_aerdt, "geolocation_data/latitude"),
+):
+    for _platform, (_short, _first) in _module.PLATFORMS.items():
+        COLLECTIONS[f"{_product}_{_platform}"] = (
+            _short,
+            viirs_aerdb.VERSION,
+            f"bkr/polar/viirs_{_product}_{_platform}_index.icechunk",
+            _first,
+            _reference,
+        )
+        SUFFIXES[f"{_product}_{_platform}"] = ".nc"
 LICENSE = (
     "NASA EOSDIS open data: freely, openly, and fully available to use without restrictions, "
     "provided that you cite the data; reading needs an Earthdata login"
@@ -84,6 +107,7 @@ _DOIS = {
     "mod04": "10.5067/MODIS/MOD04_L2.061",
     "myd04": "10.5067/MODIS/MYD04_L2.061",
     "mcd19a2": "10.5067/MODIS/MCD19A2.061",
+    **{key: f"10.5067/VIIRS/{COLLECTIONS[key][0]}.021" for key in SUFFIXES},
 }
 _TILE = re.compile(r"\.h(?P<h>\d{2})v(?P<v>\d{2})\.")
 WORKERS = 16
@@ -105,17 +129,21 @@ def attrs_for(collection: str) -> dict:
         "time_axis": "granule start, non-decreasing (MCD19A2 tiles of one day share a start); "
         "the key of a row is (time, granule)",
         "collection_version": "as published by CMR: "
-        + ("061" if collection == "mcd19a2" else "6.1 (Collection 6.1)"),
+        + (
+            "061"
+            if collection == "mcd19a2"
+            else version if collection in SUFFIXES else "6.1 (Collection 6.1)"
+        ),
     }
 
 
-def _link(entry: dict[str, Any]) -> str:
-    """The HTTPS data link of a CMR entry (an ``.hdf`` file)."""
+def _link(entry: dict[str, Any], suffix: str = ".hdf") -> str:
+    """The HTTPS data link of a CMR entry (a file ending in ``suffix``)."""
     for item in entry["links"]:
-        if item["href"].startswith("https://") and item["href"].endswith(".hdf"):
+        if item["href"].startswith("https://") and item["href"].endswith(suffix):
             if "/data#" in item.get("rel", "") or "data" in item.get("rel", ""):
                 return item["href"]
-    return next(i["href"] for i in entry["links"] if i["href"].endswith(".hdf"))
+    return next(i["href"] for i in entry["links"] if i["href"].endswith(suffix))
 
 
 def split_href(href: str) -> tuple[str, str]:
@@ -134,11 +162,12 @@ def _registry(href: str, store: Any | None = None):
 
 
 def _manifest_group(href: str, store: Any | None = None):
-    """The granule as a zarr group read through VirtualiZarr's HDF4 parser (byte ranges)."""
+    """The granule as a zarr group read through VirtualiZarr's HDF parser (byte ranges)."""
     import virtualizarr as vz
     import zarr
 
-    manifest = vz.parsers.HDF4Parser()(href, _registry(href, store))
+    parser = vz.parsers.HDFParser() if href.endswith(".nc") else vz.parsers.HDF4Parser()
+    manifest = parser(href, _registry(href, store))
     return manifest, zarr.open_group(manifest, mode="r")
 
 
@@ -269,6 +298,7 @@ def index_day(day: pd.Timestamp, collection: str, entries=None) -> xr.Dataset:
         NoGranules: The source lists no granule for the day.
     """
     short_name, version, _, _, _ = COLLECTIONS[collection]
+    suffix = SUFFIXES.get(collection, ".hdf")
     day = pd.Timestamp(day).normalize()
     entries = (
         list(granules(short_name, version, day, day + pd.Timedelta(days=1)))
@@ -290,7 +320,7 @@ def index_day(day: pd.Timestamp, collection: str, entries=None) -> xr.Dataset:
             (
                 _naive(entry["time_start"]).floor("s"),
                 _naive(entry["time_end"]).floor("s"),
-                _check_width("granule", name.removesuffix(".hdf"), GRANULE_WIDTH),
+                _check_width("granule", name.removesuffix(suffix), GRANULE_WIDTH),
                 int(tile["h"]) if tile else -1,
                 int(tile["v"]) if tile else -1,
                 float(entry.get("granule_size", np.nan)),
@@ -298,7 +328,7 @@ def index_day(day: pd.Timestamp, collection: str, entries=None) -> xr.Dataset:
                 south,
                 east,
                 north,
-                _check_width("href", _link(entry), HREF_WIDTH),
+                _check_width("href", _link(entry, suffix), HREF_WIDTH),
             )
         )
     if duplicates:
@@ -727,7 +757,7 @@ def retry_unreadable(
     return len(resolved)
 
 
-def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
+def open_granule(href: str, store: Any | None = None, group: str | None = None) -> xr.Dataset:
     """One granule, every array and attribute exactly as published, read by byte range.
 
     Nothing is decoded: times stay numbers, fills stay in the data and ``_FillValue``, scale
@@ -738,12 +768,16 @@ def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
         href: The ``href`` of an index row.
         store: An object store reading the link's host and bucket; defaults to an
             :class:`~planetary_datasets.common.earthdata.EarthdataHttpStore`.
+        group: A group of the granule to open (VIIRS AERDT keeps its arrays in
+            ``geolocation_data`` and ``geophysical_data``); the root by default.
 
     Returns:
         The dataset; arrays load lazily, a chunk at a time.
     """
     manifest, _ = _manifest_group(href, store)
-    ds = xr.open_zarr(manifest, consolidated=False, zarr_format=3, decode_cf=False, chunks=None)
+    ds = xr.open_zarr(
+        manifest, group=group, consolidated=False, zarr_format=3, decode_cf=False, chunks=None
+    )
     ds.encoding["source"] = href
     return ds
 
