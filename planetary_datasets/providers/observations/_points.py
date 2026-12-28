@@ -300,6 +300,7 @@ def append_point_observations(
     ds: xr.Dataset,
     append_dim: str = "time",
     message: str | None = None,
+    align_chunks: bool = False,
     clevel: int = 9,
     chunk_rows: int | None = None,
 ) -> bool:
@@ -313,6 +314,9 @@ def append_point_observations(
     already stored; duplicate timestamps are expected and meaningful here. Callers are
     responsible for not re-running a window that is already in the store, which
     :class:`PointObservationProvider` does via the window check.
+
+    ``align_chunks`` lets an append start part-way through a stored chunk, as it does when
+    partitions are not a whole number of chunks long (see :class:`GHCNDailyProvider`).
     """
     if append_dim not in ds.coords:
         raise ValueError(f"dataset has no {append_dim!r} coordinate to append along")
@@ -371,7 +375,7 @@ def append_point_observations(
         return False
 
     with quiet_timedelta_decoding():
-        to_icechunk(ds, session, append_dim=append_dim)
+        to_icechunk(ds, session, append_dim=append_dim, align_chunks=align_chunks)
     write_time_markers(session, ds, append_dim)
     session.commit(
         message or f"Append {count} observations from {first}",
@@ -535,6 +539,9 @@ class PointObservationProvider(BaseProvider):
 
     #: Pandas offset alias for the span of a single partition.
     partition_freq: str = "h"
+    #: Realign an appended partition to the stored chunk boundaries; needed when partitions
+    #: are not a whole number of chunks long.
+    align_chunks: bool = False
     #: zstd level the store's arrays are created with; lower is much cheaper for dense floats.
     clevel: int = 9
     #: Chunk length along the append dimension, fixed when the store is created.
@@ -566,6 +573,7 @@ class PointObservationProvider(BaseProvider):
             processed,
             append_dim=self.append_dim,
             message=f"{self.name}: {count} observations from {first}",
+            align_chunks=self.align_chunks,
             clevel=self.clevel,
             chunk_rows=self.chunk_rows,
         )
