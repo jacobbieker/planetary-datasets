@@ -199,7 +199,7 @@ def read(
                 keep = set(variables) | ({"lat", "lon"} if bbox is not None else set())
                 ds = ds[[name for name in ds.variables if name in keep]]
             if bbox is not None:
-                ds = _crop(ds, bbox)
+                ds = crop_to_box(ds, bbox)
             ds = ds.load()
     except Exception as exc:
         raise RuntimeError(scrub(f"reading {href} failed: {exc}")) from None
@@ -207,9 +207,20 @@ def read(
     return ds
 
 
-def _crop(ds: xr.Dataset, bbox: Sequence[float]) -> xr.Dataset:
+def crop_to_box(
+    ds: xr.Dataset, bbox: Sequence[float], lat: str = "lat", lon: str = "lon"
+) -> xr.Dataset:
+    """``ds`` cut to the smallest rows/columns window holding every pixel inside ``bbox``.
+
+    Args:
+        ds: A swath dataset with 2-D (possibly with a length-1 leading axis) ``lat`` and
+            ``lon`` variables.
+        bbox: ``(west, south, east, north)`` degrees.
+        lat: Name of the latitude variable.
+        lon: Name of the longitude variable.
+    """
     west, south, east, north = bbox
-    lat, lon = ds["lat"].squeeze(), ds["lon"].squeeze()
+    lat, lon = ds[lat].squeeze(), ds[lon].squeeze()
     if lat.ndim != 2:
         return ds
     inside = ((lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)).values
@@ -224,7 +235,16 @@ def _crop(ds: xr.Dataset, bbox: Sequence[float]) -> xr.Dataset:
     )
 
 
-__all__ = ["PRODUCTS", "store_prefix", "index_day", "append_day", "signed", "sibling", "read"]
+__all__ = [
+    "crop_to_box",
+    "PRODUCTS",
+    "store_prefix",
+    "index_day",
+    "append_day",
+    "signed",
+    "sibling",
+    "read",
+]
 
 
 def main(argv: Sequence[str] | None = None) -> None:
