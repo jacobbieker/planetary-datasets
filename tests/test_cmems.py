@@ -52,7 +52,7 @@ def test_region_table_is_self_consistent():
     for key, region in cmems.WAVE_REGIONS.items():
         assert region.key == key
         assert region.name == f"cmems_wave_{key}"
-        assert region.store_prefix == f"bkr/cmems-wave/{key}.icechunk"
+        assert region.store_prefix == f"bkr/marine/cmems_wave/{key}.icechunk"
         assert region.variables == cmems.WAVE_VARIABLES
         pd.Timestamp(region.start_date)
         dataset_ids.add(region.dataset_id)
@@ -90,14 +90,14 @@ def test_wave_providers_covers_every_region():
 
 def test_store_path_uses_config(local_config):
     provider = cmems.CMEMSWaveProvider("baltic", config=local_config)
-    assert provider.store_path.endswith("bkr/cmems-wave/baltic.icechunk")
+    assert provider.store_path.endswith("bkr/marine/cmems_wave/baltic.icechunk")
     assert not provider.store_path.startswith("s3://")
 
 
 def test_store_path_defaults_to_the_public_bucket():
     provider = cmems.CMEMSWaveProvider("arctic", config=Config())
     assert provider.store_path == (
-        "s3://us-west-2.opendata.source.coop/bkr/cmems-wave/arctic.icechunk"
+        "s3://us-west-2.opendata.source.coop/bkr/marine/cmems_wave/arctic.icechunk"
     )
 
 
