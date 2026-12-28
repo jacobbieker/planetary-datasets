@@ -22,6 +22,8 @@ setup(
     # top-level "dags" module into every environment that installs this.
     packages=find_packages(include=["planetary_datasets", "planetary_datasets.*"]),
     # The backfills' skip list; without it an installed copy would skip nothing.
-    package_data={"planetary_datasets": ["known_bad.json"]},
+    package_data={
+        "planetary_datasets": ["known_bad.json", "providers/grid/ODbL-1.0.txt"],
+    },
     python_requires=">=3.12",
 )
