@@ -69,6 +69,16 @@ STORE_ROOT = "bkr/obs/ghrsst_l2p"
 SKIP = frozenset({"sst_gradient_magnitude", "sst_front_position"})
 
 
+#: Store attributes naming the licence and the provider (the granules' own copies are not kept).
+LICENCE_ATTRS = {
+    "license": "GHRSST data are open and free of restrictions (NASA Earth Science Data and "
+    "Information Policy, PO.DAAC); acknowledge the GHRSST project and the producing agency "
+    "(NOAA/STAR ACSPO, OSI SAF/EUMETSAT or JAXA, per source_collection)",
+    "source": "NASA PO.DAAC GHRSST Level 2P, https://podaac.jpl.nasa.gov/GHRSST",
+    "references": "https://www.ghrsst.org/",
+}
+
+
 @dataclass(frozen=True)
 class Sensor:
     """One L2P collection and the swath geometry its granules are padded to."""
@@ -298,6 +308,7 @@ class GhrsstL2pProvider(BaseProvider):
             sst_depth=self.sensor.depth,
             source_collection=f"{self.sensor.short_name} {self.sensor.version}",
             note="Granules padded along nj to a fixed length; lines >= nj_valid are padding.",
+            **LICENCE_ATTRS,
         )
         return ds
 

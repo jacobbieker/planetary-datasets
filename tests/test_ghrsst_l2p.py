@@ -36,3 +36,9 @@ def test_pad_array_rejects_longer_granule():
 def test_amsr2_is_not_a_sensor():
     """AMSR2 is deferred by decision."""
     assert not any("amsr" in k for k in g.SENSORS)
+
+
+def test_store_carries_licence_and_source():
+    from planetary_datasets.providers.polar import ghrsst_l2p as g
+
+    assert {"license", "source", "references"} <= set(g.LICENCE_ATTRS)
