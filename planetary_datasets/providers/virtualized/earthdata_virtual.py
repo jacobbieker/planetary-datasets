@@ -89,11 +89,7 @@ def data_link(entry: dict[str, Any]) -> str:
         if (
             href.endswith(DATA_SUFFIXES)
             and href.startswith("http")
-            and (
-                "-protected/" in href
-                or "/prod-lads/" in href
-                or href.startswith(GESDISC_DATA)
-            )
+            and ("-protected/" in href or "/prod-lads/" in href or href.startswith(GESDISC_DATA))
             and "/s3credentials" not in href
         ):
             return href
@@ -202,9 +198,9 @@ class EarthdataVirtualProvider(BaseProvider):
         """Virtual dataset of one local granule, with a leading ``time`` dimension."""
         raise NotImplementedError
 
-    def repository_config(self) -> icechunk.RepositoryConfig:
-        """The DAAC bucket as a virtual chunk container (no credentials) and split manifests."""
-        config = icechunk.RepositoryConfig(
+    def manifest_config(self) -> icechunk.RepositoryConfig:
+        """A repository configuration splitting manifests every ``manifest_time_split`` steps."""
+        return icechunk.RepositoryConfig(
             manifest=icechunk.config.ManifestConfig(
                 splitting=icechunk.config.ManifestSplittingConfig.from_dict(
                     {
@@ -217,6 +213,10 @@ class EarthdataVirtualProvider(BaseProvider):
                 )
             )
         )
+
+    def repository_config(self) -> icechunk.RepositoryConfig:
+        """The DAAC bucket as a virtual chunk container (no credentials) and split manifests."""
+        config = self.manifest_config()
         for bucket in HTTPS_HOSTS:
             config.set_virtual_chunk_container(
                 icechunk.VirtualChunkContainer(
