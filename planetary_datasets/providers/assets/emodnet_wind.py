@@ -92,9 +92,7 @@ def parse(collections: dict[str, dict]) -> pd.DataFrame:
                 }
             )
     frame = pd.DataFrame(rows)
-    for col in ("n_turbines", "start_year", "update_year"):
-        frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    for col in ("power_mw", "dist_coast_m", "area_km2"):
+    for col in ("n_turbines", "start_year", "update_year", "power_mw", "dist_coast_m", "area_km2"):
         frame[col] = pd.to_numeric(frame[col], errors="coerce").astype("float64")
     return frame
 
