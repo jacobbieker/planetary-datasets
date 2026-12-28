@@ -101,10 +101,6 @@ for _product, _module, _reference in (
             _reference,
         )
         SUFFIXES[f"{_product}_{_platform}"] = ".nc"
-#: CMR holds AERDB SNPP version 2.1 only from 2026-06-12 (not from the platform's first day).
-_FIRST_V21 = {"aerdb_snpp": "2026-06-12"}
-for _key, _day in _FIRST_V21.items():
-    COLLECTIONS[_key] = (*COLLECTIONS[_key][:3], _day, COLLECTIONS[_key][4])
 #: Deep Blue version 2, which CMR holds beside 2.1 (SNPP from 2012-03-04, NOAA-20 from
 #: 2018-02-17). A version is its own index store: versions are never mixed on one time axis.
 for _platform, _day in (("snpp", "2012-03-04"), ("noaa20", "2018-02-17")):
@@ -137,7 +133,7 @@ def attrs_for(collection: str) -> dict:
     """Store attributes of one collection's index."""
     short_name, version, _, _, reference = COLLECTIONS[collection]
     doi = _DOIS[collection]
-    return {
+    attrs = {
         "title": f"{short_name} v{version} granule index",
         "source": f"NASA {short_name} v{version} (granule index only; no data copied)",
         "source_url": f"https://doi.org/{doi}",
@@ -148,24 +144,18 @@ def attrs_for(collection: str) -> dict:
         "attribution": f"NASA {short_name} version {version}, doi:{doi}",
         "time_axis": "granule start, non-decreasing (MCD19A2 tiles of one day share a start); "
         "the key of a row is (time, granule)",
-        **(
-            {
-                "other_version": "AERDB version "
-                f"{'2.1' if version == '2' else '2'} of this platform is indexed in its own store "
-                f"({COLLECTIONS[_other(collection)][2]}); versions are never mixed on one axis"
-            }
-            if _other(collection) in COLLECTIONS
-            else {}
-        ),
         "collection_version": "as published by CMR: "
-        + (
-            "061"
-            if collection == "mcd19a2"
-            else version
-            if collection in SUFFIXES
-            else "6.1 (Collection 6.1)"
-        ),
+        + ("061" if collection == "mcd19a2" else "6.1 (Collection 6.1)"),
     }
+    if collection in SUFFIXES:
+        attrs["collection_version"] = f"as published by CMR: {version}"
+    if _other(collection) in COLLECTIONS:
+        other = COLLECTIONS[_other(collection)]
+        attrs["other_version"] = (
+            f"AERDB version {other[1]} of this platform is indexed in its own store "
+            f"({other[2]}); versions are never mixed on one axis"
+        )
+    return attrs
 
 
 def _other(collection: str) -> str:
