@@ -203,15 +203,6 @@ class Merra2Provider(EarthdataVirtualProvider):
             )
         )
 
-    def already_stored(self, entry: dict[str, Any]) -> bool:
-        """True when the store holds a time inside the granule's span, checked before fetching."""
-        if "time_start" not in entry or "time_end" not in entry:
-            return False
-        start = pd.Timestamp(entry["time_start"]).tz_convert(None).to_datetime64()
-        end = pd.Timestamp(entry["time_end"]).tz_convert(None).to_datetime64()
-        stored = self.stored_times()
-        return bool(len(stored) and ((stored >= start) & (stored <= end)).any())
-
     def _registry(self, url: str):
         """An object-store registry that reads ``url``'s file by byte range."""
         from obspec_utils.registry import ObjectStoreRegistry
@@ -255,10 +246,10 @@ class Merra2Provider(EarthdataVirtualProvider):
         return ds
 
     def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
-        if self.already_stored(entry):
-            return 0
         if self.access == "download":
             return super()._add(entry, scratch)
+        if self.already_stored(entry):
+            return 0
         url = data_link(entry)
         return self._commit(self.open_remote(url), url)
 

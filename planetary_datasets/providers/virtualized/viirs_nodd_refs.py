@@ -16,6 +16,8 @@ Products (``group`` under each satellite ``n21``, ``n20``, ``snpp``)::
                   VIIRS-JRR-CloudCoverLayers, CloudDCOMP, CloudNCOMP, CloudPhase (768 x 3200)
     lst           JPSSRR_LST             768 x 3200            LST, LST_Err, quality flags
     snow_cover    JPSSRR_SnowCover       1536 x 6400 (375 m)   SnowFraction, SnowMask, ...
+    aod           VIIRS-JRR-AOD          768 x 3200            AOD550, AOD_channel, AngsExp1/2, ...
+    adp           VIIRS-JRR-ADP          768 x 3200            Smoke, Dust, Ash, SmokeCon, ...
 
 Granules (about 86 s of the swath) are stacked on a leading ``granule`` dimension whose value
 is the granule start; every swath array of the product is kept raw (per-granule scalar
@@ -70,6 +72,8 @@ PRODUCTS = {
     "cloud_phase": ("VIIRS-JRR-CloudPhase", (768, 3200)),
     "lst": ("JPSSRR_LST", (768, 3200)),
     "snow_cover": ("JPSSRR_SnowCover", (1536, 6400)),
+    "aod": ("VIIRS-JRR-AOD", (768, 3200)),
+    "adp": ("VIIRS-JRR-ADP", (768, 3200)),
 }
 FIRST_DAY = dt.date(2023, 1, 1)
 LEDGER_ATTR = "days_written"

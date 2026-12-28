@@ -356,17 +356,28 @@ class BaseProvider(ABC):
         """Run every missing partition in ``timestamps``. Returns the number written.
 
         A failure on one partition is logged and does not stop the rest, matching how the
-        original scripts behaved over archive gaps.
+        original scripts behaved over archive gaps. A partition that refused granules
+        (:class:`~planetary_datasets.providers.virtualized.earthdata_virtual.GranulesRefused`)
+        is the exception: the range finishes, then raises, so the refusal is never mistaken
+        for success.
         """
+        from planetary_datasets.providers.virtualized.earthdata_virtual import GranulesRefused
+
         written = 0
+        refused: list[GranulesRefused] = []
         # Filter once here rather than re-reading the time coordinate per partition.
         for it in self.missing_timesteps(timestamps):
             try:
                 if self.run_partition(it, check_present=False):
                     written += 1
+            except GranulesRefused as exc:
+                logger.error(f"{self.name}: partition {it} refused granules: {exc}")
+                refused.append(exc)
             except Exception as exc:  # noqa: BLE001 - one bad partition must not stop a backfill
                 logger.exception(f"{self.name}: partition {it} failed: {exc}")
             # Hand the partition's freed heap back, so a range holds one partition's peak at
             # a time rather than its largest for good.
             release_freed_memory(log=False)
+        if refused:
+            raise GranulesRefused("; ".join(str(r) for r in refused))
         return written
