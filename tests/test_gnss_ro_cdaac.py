@@ -180,9 +180,59 @@ def test_metop_refresh_appends_in_order_dedups_and_stops_at_a_gap(tmp_path, monk
     assert set(root.attrs[mod.LEDGER_ATTR]) == {"2026-12-26", "2026-12-27"}
 
 
-def test_metop_gap_days_are_passed_over_when_old(monkeypatch):
+def test_only_404_and_410_on_every_product_is_a_gap(monkeypatch):
     provider = mod.GnssRoCdaacMetopProvider()
-    monkeypatch.setattr(mod, "url_status", lambda url: 404)
-    today = pd.Timestamp("2026-12-28")
-    assert provider.never_published(pd.Timestamp("2025-09-30"), today)
-    assert not provider.never_published(pd.Timestamp("2026-12-20"), today)
+    today, old, recent = (
+        pd.Timestamp("2026-12-28"),
+        pd.Timestamp("2025-09-30"),
+        pd.Timestamp("2026-12-20"),
+    )
+    gap = {"metopb_postproc": 404, "metopc_postproc": 410}
+    assert provider.never_published(old, gap, today)
+    assert not provider.never_published(recent, gap, today)
+    assert not provider.never_published(
+        old, {"metopb_postproc": 200, "metopc_postproc": 404}, today
+    )
+    for bad in (403, 429, 500, None):
+        with pytest.raises(RuntimeError):
+            provider.never_published(old, {"metopb_postproc": 404, "metopc_postproc": bad}, today)
+        with pytest.raises(RuntimeError):
+            provider.complete(old, {"metopb_postproc": 200, "metopc_postproc": bad}, today)
+
+
+def test_refresh_metop_passes_over_a_404_day_records_it_and_writes_the_next(tmp_path, monkeypatch):
+    import zarr
+
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    monkeypatch.setattr(mod, "START", pd.Timestamp("2026-12-20"))
+    monkeypatch.setattr(mod, "STALE_DAYS", 1)
+    tarball = tmp_path / "t.tar.gz"
+    served = {"2026/354": 200, "2026/355": 404, "2026/356": 200}  # 12-20, 12-21, 12-22
+    monkeypatch.setattr(
+        mod, "url_status", lambda url: next(v for k, v in served.items() if k in url)
+    )
+    monkeypatch.setattr(
+        mod, "download_ranged", lambda url, dest, **kw: __import__("shutil").copy(tarball, dest)
+    )
+    provider = mod.GnssRoCdaacMetopProvider()
+    _tar(tarball, {"a_nc": _atm_prf("MTPB.2026.354.03.07.G05", day=20)})
+    assert mod.refresh_metop(pd.Timestamp("2026-12-21"), provider) == [pd.Timestamp("2026-12-20")]
+    _tar(tarball, {"a_nc": _atm_prf("MTPB.2026.356.03.07.G05", day=22)})
+    assert mod.refresh_metop(pd.Timestamp("2026-12-22"), provider) == [pd.Timestamp("2026-12-22")]
+    repo = provider.get_icechunk_repo()
+    skips = mod._skips(repo)
+    assert skips["2026-12-21"]["statuses"] == {"metopb_postproc": 404, "metopc_postproc": 404}
+    assert "checked" in skips["2026-12-21"]
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert "2026-12-21" in root.attrs[mod.SKIPS_ATTR]
+    assert set(root.attrs[mod.LEDGER_ATTR]) == {"2026-12-20", "2026-12-22"}
+
+
+def test_a_403_day_stops_the_refresh_instead_of_being_skipped(tmp_path, monkeypatch):
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    monkeypatch.setattr(mod, "START", pd.Timestamp("2025-09-30"))
+    monkeypatch.setattr(mod, "url_status", lambda url: 403)
+    provider = mod.GnssRoCdaacMetopProvider()
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        mod.refresh_metop(pd.Timestamp("2025-10-02"), provider)
+    assert mod._last_day(provider) is None

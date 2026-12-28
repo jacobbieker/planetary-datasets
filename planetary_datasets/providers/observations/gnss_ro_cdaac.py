@@ -90,6 +90,8 @@ _METOP = re.compile(r"^MTP([ABC])$")
 KM = 1000.0
 #: Store attribute mapping each ingested day to the products it holds.
 LEDGER_ATTR = "products_by_day"
+#: Store attribute listing days passed over because CDAAC never published them.
+SKIPS_ATTR = "never_published"
 
 
 NOISE_NOTE = "; PlanetiQ profile of the 2024-09-18..2025-09-18 delivery with artificial noise added"
@@ -289,7 +291,8 @@ class GnssRoCdaacProvider(GnssRoProvider):
         """Append the day, then record the products it holds in ``products_by_day``."""
         import zarr
 
-        before = _ledger(repo)  # a write replaces the store attributes, so read it first
+        before = _ledger(repo)  # a write replaces the store attributes, so read them first
+        skips = _skips(repo)
         written = super().write_to_icechunk(repo, processed)
         if written:
             day = pd.Timestamp(processed["time"].values.min()).normalize().strftime("%Y-%m-%d")
@@ -298,6 +301,8 @@ class GnssRoCdaacProvider(GnssRoProvider):
             ledger = dict(before)
             ledger[day] = sorted({*ledger.get(day, []), *self.products_written})
             root.attrs[LEDGER_ATTR] = ledger
+            if skips:
+                root.attrs[SKIPS_ATTR] = skips
             session.commit(f"{self.name}: products ingested on {day}: {ledger[day]}")
         return written
 
@@ -309,45 +314,109 @@ class GnssRoCdaacMetopProvider(GnssRoCdaacProvider):
     store_prefix = METOP_STORE_PREFIX
     products = METOP_PRODUCTS
 
-    def complete(self, day: pd.Timestamp, today: pd.Timestamp | None = None) -> bool:
-        """Whether the day's Metop products are all published (or the day is stale)."""
+    def statuses(self, day: pd.Timestamp) -> dict[str, int | None]:
+        """HTTP status of each Metop product's tarball for ``day`` (None: no answer)."""
+        return {p: url_status(self.tarball_url(p, day)) for p in self.products}
+
+    def complete(
+        self,
+        day: pd.Timestamp,
+        statuses: dict[str, int | None] | None = None,
+        today: pd.Timestamp | None = None,
+    ) -> bool:
+        """Whether the day's Metop products are all published (or the day is stale).
+
+        Raises:
+            RuntimeError: A status other than 200, 404 or 410 (an access or server problem).
+        """
         today = today or pd.Timestamp.now().normalize()
-        have = [url_status(self.tarball_url(p, day)) == 200 for p in self.products]
+        statuses = statuses or self.statuses(day)
+        _check_statuses(statuses)
+        have = [status == 200 for status in statuses.values()]
         return all(have) or (any(have) and (today - day).days > STALE_DAYS)
 
-    def never_published(self, day: pd.Timestamp, today: pd.Timestamp | None = None) -> bool:
-        """Whether no Metop product exists for a day old enough that none is coming.
+    def never_published(
+        self,
+        day: pd.Timestamp,
+        statuses: dict[str, int | None] | None = None,
+        today: pd.Timestamp | None = None,
+    ) -> bool:
+        """Whether every product answers 404 or 410 for a day old enough that none is coming.
 
         CDAAC has gaps (for example 2025-09-30); those days are passed over, not waited for.
+        Any other status (403, 429, a 5xx, no answer) is not a gap: it raises, so a day is
+        never passed over because of an access or server problem.
+
+        Raises:
+            RuntimeError: A status other than 200, 404 or 410.
         """
         today = today or pd.Timestamp.now().normalize()
         if (today - day).days <= STALE_DAYS:
             return False
-        return not any(url_status(self.tarball_url(p, day)) == 200 for p in self.products)
+        statuses = statuses or self.statuses(day)
+        _check_statuses(statuses)
+        return all(status in (404, 410) for status in statuses.values())
+
+
+def _check_statuses(statuses: dict) -> None:
+    for product, status in statuses.items():
+        if status not in (200, 404, 410):
+            raise RuntimeError(f"HTTP {status} for {product}: not a published or missing day")
 
 
 def refresh_metop(end: pd.Timestamp, provider: GnssRoCdaacMetopProvider | None = None) -> list:
     """Append Metop days in order up to ``end``; stop at the first day not published yet.
 
-    The next day is the one after the store's last day (or :data:`START`), so no day is
-    skipped and none is written twice. Returns the days written.
+    The next day is the one after the store's last ingested or recorded-as-never-published
+    day (or :data:`START`), so no day is silently skipped and none is written twice. A day
+    older than :data:`STALE_DAYS` on which every Metop product answers 404 or 410 is passed
+    over and recorded, with the statuses and the check time, in the store attribute
+    ``never_published``. Returns the days written.
     """
     provider = provider or GnssRoCdaacMetopProvider()
     written = []
     last = _last_day(provider)
     day = START if last is None else last + pd.Timedelta(days=1)
     while day <= pd.Timestamp(end).normalize():
-        if provider.never_published(day):
-            logger.warning(f"{provider.name}: {day:%Y-%m-%d} has no Metop tarball; skipped")
+        statuses = provider.statuses(day)
+        if provider.never_published(day, statuses):
+            _record_skip(provider, day, statuses)
+            logger.warning(f"{provider.name}: {day:%Y-%m-%d} has no Metop tarball ({statuses})")
             day += pd.Timedelta(days=1)
             continue
-        if not provider.complete(day):
+        if not provider.complete(day, statuses):
             logger.info(f"{provider.name}: {day:%Y-%m-%d} not complete yet; stopping")
             break
         if provider.run_partition(day, check_present=False):
             written.append(day)
         day += pd.Timedelta(days=1)
     return written
+
+
+def _skips(repo) -> dict:
+    """The ``never_published`` store attribute (empty for a store without it)."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return {}
+    return dict(root.attrs.get(SKIPS_ATTR, {}))
+
+
+def _record_skip(provider, day: pd.Timestamp, statuses: dict) -> None:
+    import zarr
+
+    repo = provider.get_icechunk_repo()
+    skips = _skips(repo)
+    skips[f"{day:%Y-%m-%d}"] = {
+        "statuses": statuses,
+        "checked": pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="a").attrs[SKIPS_ATTR] = skips
+    session.commit(f"{provider.name}: {day:%Y-%m-%d} never published ({statuses})")
 
 
 def _ledger(repo) -> dict:
@@ -363,8 +432,9 @@ def _ledger(repo) -> dict:
 
 
 def _last_day(provider: GnssRoCdaacProvider) -> pd.Timestamp | None:
-    ledger = _ledger(provider.get_icechunk_repo())
-    return pd.Timestamp(max(ledger)) if ledger else None
+    repo = provider.get_icechunk_repo()
+    days = [*_ledger(repo), *_skips(repo)]
+    return pd.Timestamp(max(days)) if days else None
 
 
 __all__ = [
