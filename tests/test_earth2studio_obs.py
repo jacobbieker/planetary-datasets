@@ -257,7 +257,10 @@ def test_every_store_goes_under_obs_without_clashing_with_an_existing_one():
     assert not ours & existing
     stem = lambda prefix: prefix.rsplit("/", 1)[-1].split(".")[0]  # noqa: E731
     obs_stems = {stem(p) for p in existing if p.startswith("bkr/obs/")}
-    assert not {stem(p) for p in ours} & obs_stems, "a name shared with a native store misleads"
+    # GHCN-Daily is deliberately served natively (``bkr/obs/ghcn_daily.icechunk``); the
+    # earth2studio Parquet mirror of it keeps the dataset name.
+    shared = {stem(p) for p in ours} & obs_stems - {"ghcn_daily"}
+    assert not shared, "a name shared with a native store misleads"
 
 
 def test_satellite_changeovers_apply_from_their_date():
