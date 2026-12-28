@@ -118,7 +118,7 @@ igra = ">=23.5, <24"
 # Pinned to a release rather than tracking the git default branch, so a solve is
 # reproducible. all-parsers brings the HDF parser the virtual-reference ingests read
 # GOES, GK-2A and Himawari through.
-virtualizarr = { version = ">=2.7.3,<3", extras = ["all-parsers"] }
+virtualizarr = { version = ">=2.9,<3", extras = ["all-parsers"] }
 obspec-utils = ">=0.9, <1"
 # VirES for Aeolus (providers/polar/aeolus.py).
 viresclient = ">=0.16, <1"
