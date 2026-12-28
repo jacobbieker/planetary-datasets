@@ -37,7 +37,7 @@ PLATFORMS = {
     "noaa20": ("AERDT_L2_VIIRS_NOAA20", "2018-02-17"),
     "noaa21": ("AERDT_L2_VIIRS_NOAA21", "2023-02-10"),
 }
-PROVIDERS = {p: _provider(p, PLATFORMS, "viirs_aerdt") for p in PLATFORMS}
+PROVIDERS = {p: _provider(p, PLATFORMS, "viirs_aerdt", "Dark Target") for p in PLATFORMS}
 
 
 def main(argv: Sequence[str] | None = None) -> None:

@@ -101,9 +101,22 @@ def test_grouped_arrays_are_flattened_with_their_group_kept(provider):
     assert ds.attrs["doi"] == "10.5067/VIIRS/AERDT_L2_VIIRS_NOAA20.021"
 
 
-def test_same_name_in_two_groups_is_refused(tmp_path):
-    """Flattening never overwrites an array: a name in two groups raises."""
+def test_same_name_in_two_groups_is_a_hard_error_naming_both(tmp_path):
+    """Flattening never overwrites an array: a name in two groups raises, naming both groups."""
     path = tmp_path / "clash.nc"
     write_granule(path, 0.0, clash=True)
-    with pytest.raises(ValueError, match="appears in two groups"):
+    with pytest.raises(ValueError, match="'geolocation_data' and 'geophysical_data'"):
         viirs_aerdb.virtual_variables(path)
+
+
+def test_a_rerun_fetches_nothing_already_stored(provider):
+    """A resumed day skips stored granules before fetching."""
+    assert provider.run_partition(pd.Timestamp("2024-06-01"))
+    provider._fetcher = lambda url, directory: pytest.fail("fetched a stored granule")
+    assert not provider.run_partition(pd.Timestamp("2024-06-01"))
+
+
+def test_titles_name_the_retrieval():
+    """AERDT stores say Dark Target; AERDB stores say Deep Blue."""
+    assert "Dark Target" in viirs_aerdt.PROVIDERS["noaa20"].attrs["title"]
+    assert "Deep Blue" in viirs_aerdb.PROVIDERS["noaa20"].attrs["title"]
