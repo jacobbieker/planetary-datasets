@@ -64,6 +64,7 @@ def provider(local_config, tmp_path, monkeypatch):
         for s in stamps
     ]
     monkeypatch.setattr(p, "list_granules", lambda day: entries)
+    p._fetcher_files = [files[url_for(s)] for s in stamps]
     return p
 
 
@@ -251,3 +252,18 @@ def test_a_failing_fetch_raises_and_commits_nothing_after_it(provider):
         provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
     )
     assert ds.sizes["time"] == 1
+
+
+def test_flat_aerdb_file_gets_no_group_attribute(provider):
+    """A flat AERDB v2.1 file keeps its names and gains no hdf_group attribute."""
+    provider.run_partition(pd.Timestamp("2024-06-01"))
+    ds = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store,
+        consolidated=False,
+        mask_and_scale=False,
+    )
+    own = pathlib.Path(provider._fetcher_files[0])
+    with h5py.File(own) as f:
+        names = set(f)
+    assert (set(ds.data_vars) | set(ds.coords)) - {"time"} == names
+    assert all("hdf_group" not in ds[name].attrs for name in ds.data_vars)
