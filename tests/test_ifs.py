@@ -269,7 +269,33 @@ def test_regrid_provider_bucket_can_be_overridden(local_config):
     assert provider.grid == [1.0, 1.0]
     assert provider.surface_suffix == "_sfc"
     assert provider.float16 is False
-    assert provider.store_prefix.startswith("bkr/ifs/")
+    assert provider.store_prefix == "bkr/ifs/hres_analysis_1deg.icechunk"
+    assert provider.drop_unused is False
+
+
+def test_regrid_provider_store_follows_the_grid(local_config):
+    quarter = IFSRegriddedAnalysisProvider(config=local_config, grid=(0.25, 0.25))
+    assert quarter.store_prefix == "bkr/ifs/hres_analysis_025deg.icechunk"
+    with pytest.raises(ValueError, match="no store for grid"):
+        IFSRegriddedAnalysisProvider(config=local_config, grid=(0.5, 0.5))
+    odd = IFSRegriddedAnalysisProvider(
+        config=local_config, grid=(0.5, 0.5), store_prefix="x/y.icechunk"
+    )
+    assert odd.store_prefix == "x/y.icechunk"
+
+
+def test_regrid_provider_refuses_float16(local_config):
+    with pytest.raises(ValueError, match="float32"):
+        IFSRegriddedAnalysisProvider(config=local_config, float16=True)
+
+
+def test_unused_fields_are_kept_when_asked():
+    t = pd.date_range("2026-01-02", periods=1)
+    surface = xr.Dataset({"chnk": _grid("Charnock", t, 1.0)})
+    atmos = xr.Dataset({"t": _grid("Temperature", t, 2.0, level=True)})
+    kept = merge_surface_and_atmosphere(surface, atmos, surface_suffix="", drop_unused=False)
+    assert "charnock" in kept
+    assert "charnock" not in merge_surface_and_atmosphere(surface, atmos, surface_suffix="")
 
 
 def test_regrid_provider_falls_back_to_the_configured_bucket(local_config):
