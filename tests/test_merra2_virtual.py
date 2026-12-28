@@ -426,6 +426,63 @@ def test_open_series_ignores_per_store_ledger_attributes(local_config, tmp_path,
     assert merra2.open_series("M2IMNXGAS", config=local_config).sizes["time"] == 2
 
 
+def test_open_series_ignores_per_granule_attributes(local_config, tmp_path, monkeypatch):
+    """File names, production dates, range dates and the source tag differ between eras."""
+    first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    first.run_partition(pd.Timestamp(day))
+    second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    second.run_partition(pd.Timestamp(day2))
+    for provider, tag in ((first, "a"), (second, "b")):
+        session = provider.get_icechunk_repo().writable_session("main")
+        root = zarr.open_group(session.store, mode="r+")
+        root.attrs.update({key: f"{key}-{tag}" for key in merra2.GRANULE_ATTRS})
+        session.commit("per-granule attributes")
+    assert merra2.open_series("M2IMNXGAS", config=local_config).sizes["time"] == 2
+
+
+def test_open_series_reports_newest_granule_attributes_and_checks_the_stream(
+    local_config, tmp_path, monkeypatch
+):
+    """Granule attributes come from the newest era; a changed production stream refuses."""
+    first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    first.run_partition(pd.Timestamp(day))
+    second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    second.run_partition(pd.Timestamp(day2))
+
+    def name(provider, filename):
+        session = provider.get_icechunk_repo().writable_session("main")
+        zarr.open_group(session.store, mode="r+").attrs.update(
+            {"Filename": filename, "History": f"made {filename}"}
+        )
+        session.commit("granule attributes")
+
+    name(first, "MERRA2_400.instM_2d_gas_Nx.201506.nc4")
+    name(second, "MERRA2_400.instM_2d_gas_Nx.202110.nc4")
+    series = merra2.open_series("M2IMNXGAS", config=local_config)
+    assert series.attrs["Filename"].endswith("202110.nc4")
+    assert series.attrs["History"] == "made MERRA2_400.instM_2d_gas_Nx.202110.nc4"
+    name(second, "MERRA2_401.instM_2d_gas_Nx.202110.nc4")
+    with pytest.raises(ValueError, match="different MERRA-2 streams"):
+        merra2.open_series("M2IMNXGAS", config=local_config)
+
+
+def test_a_non_granule_attribute_mismatch_still_raises_beside_granule_ones(
+    local_config, tmp_path, monkeypatch
+):
+    """Differing granule attributes are ignored, but a differing title alongside is refused."""
+    first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    first.run_partition(pd.Timestamp(day))
+    second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    second.run_partition(pd.Timestamp(day2))
+    session = second.get_icechunk_repo().writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs.update(
+        {"Filename": "other.nc4", "History": "other", "Institution": "someone else"}
+    )
+    session.commit("granule and non-granule attributes")
+    with pytest.raises(ValueError, match="global attributes"):
+        merra2.open_series("M2IMNXGAS", config=local_config)
+
+
 def test_open_series_refuses_overlapping_time(local_config, tmp_path, monkeypatch):
     """Eras whose time axes overlap or run backwards are refused, not concatenated."""
     first, day, src = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
