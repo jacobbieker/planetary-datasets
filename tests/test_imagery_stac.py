@@ -257,3 +257,20 @@ def test_a_bug_and_a_pass_mismatch_are_not_retried(monkeypatch):
     with pytest.raises(RuntimeError, match="per-day passes"):
         _stac.confirmed_items(mismatch, "c", *MONTH)
     assert len(mismatch.calls) == 1 + 31  # each pass ran exactly once
+
+
+def test_clients_carry_a_timeout_and_a_read_timeout_is_retried(monkeypatch):
+    import pystac_client
+    from requests.exceptions import ReadTimeout
+
+    seen = {}
+    monkeypatch.setattr(
+        pystac_client.Client,
+        "open",
+        classmethod(lambda cls, url, **kwargs: seen.update(kwargs) or "client"),
+    )
+    assert _stac.open_client("https://example.test") == "client"
+    assert seen["timeout"] == _stac.STAC_TIMEOUT and _stac.STAC_TIMEOUT[1] > 0
+    monkeypatch.setattr(_stac.time, "sleep", lambda seconds: None)
+    items = [item("a", at(5))]
+    assert _stac.confirmed_items(Flaky(items, error=ReadTimeout()), "c", *MONTH).items

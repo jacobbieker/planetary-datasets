@@ -56,11 +56,21 @@ def _utc(item) -> pd.Timestamp:
     return item_time(item)
 
 
+def open_client(url: str):
+    """A ``pystac_client.Client`` for ``url`` with :data:`STAC_TIMEOUT` on every request."""
+    from pystac_client import Client
+
+    return Client.open(url, timeout=STAC_TIMEOUT)
+
+
 def collection_ids(collection: str) -> list[str]:
     """The ``collections`` argument of a search."""
     return [collection]
 
 
+#: (connect, read) seconds for every STAC request: a socket that goes quiet raises (and is
+#: retried) instead of hanging the run, which has happened.
+STAC_TIMEOUT = (10.0, 120.0)
 RETRY_ATTEMPTS = 4
 RETRY_BASE_SECONDS = 5.0
 

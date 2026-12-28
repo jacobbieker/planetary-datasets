@@ -51,6 +51,7 @@ from planetary_datasets.common.period_index import (
     update_ledger,
 )
 from planetary_datasets.providers.imagery import _cog
+from planetary_datasets.providers.imagery._stac import open_client
 
 STAC_URL = "https://earth-search.aws.element84.com/v1"
 COLLECTION = "sentinel-2-l2a"
@@ -97,9 +98,7 @@ def search(
     """
     _cog.check_bbox(bbox)
     if client is None:
-        from pystac_client import Client
-
-        client = Client.open(STAC_URL)
+        client = open_client(STAC_URL)
     interval = f"{pd.Timestamp(start):%Y-%m-%d}/{pd.Timestamp(end):%Y-%m-%d}"
     found = client.search(
         collections=[COLLECTION],
@@ -474,9 +473,7 @@ def index_month(
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     if client is None:
-        from pystac_client import Client
-
-        client = Client.open(STAC_URL)
+        client = open_client(STAC_URL)
     first = pd.Timestamp(year=year, month=month, day=1)
     days = list(pd.date_range(first, first + pd.offsets.MonthBegin(1), freq="D", inclusive="left"))
     parts: list = [None] * len(days)
@@ -649,9 +646,7 @@ def _service_ids(client, year: int, month: int) -> tuple[set[str], int]:
 
 def _open(client):
     if client is None:
-        from pystac_client import Client
-
-        client = Client.open(STAC_URL)
+        client = open_client(STAC_URL)
     return client
 
 
