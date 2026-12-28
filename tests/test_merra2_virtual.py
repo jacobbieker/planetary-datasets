@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import zarr
 
 from planetary_datasets.providers.virtualized import earthdata_virtual as ev
 from planetary_datasets.providers.virtualized import merra2
@@ -123,3 +124,95 @@ def test_collections_have_distinct_stores_and_dois():
     assert len(prefixes) == len(merra2.COLLECTIONS)
     assert all(p.startswith("bkr/geos/merra2_") for p in prefixes)
     assert all(merra2.attrs(s)["doi"].startswith("10.5067/") for s in merra2.COLLECTIONS)
+
+
+def test_granule_already_stored_is_skipped_before_fetching(provider, monkeypatch):
+    """The stored check precedes any fetch, so a stored day costs no download."""
+    day = "2024-06-01"
+    entry = {
+        "links": [{"href": url_for(day)}],
+        "time_start": f"{day}T00:00:00.000Z",
+        "time_end": f"{day}T21:00:00.000Z",
+    }
+    monkeypatch.setattr(provider, "list_granules", lambda d: [entry])
+    assert provider.run_partition(pd.Timestamp(day))
+    calls = []
+    real = provider._fetcher
+    provider._fetcher = lambda url, directory: calls.append(url) or real(url, directory)
+    assert not provider.run_partition(pd.Timestamp(day))
+    assert calls == []
+
+
+def test_monthly_partition_days_start_at_the_month():
+    """A mid-month start still references that month's file."""
+    days = merra2.partition_days("M2IMNXGAS", "2024-06-15", "2024-08-20")
+    assert [f"{d:%Y-%m-%d}" for d in days] == ["2024-06-01", "2024-07-01", "2024-08-01"]
+    assert len(merra2.partition_days("M2I3NVAER", "2024-06-15", "2024-06-17")) == 3
+
+
+def test_monthly_collection_lists_its_month(local_config, monkeypatch):
+    """Any day of a month asks CMR for the whole month, so the file is found once."""
+    seen = []
+    monkeypatch.setattr(
+        merra2,
+        "granules",
+        lambda name, version, start, end, session=None: seen.append((start, end)) or iter(()),
+    )
+    merra2.M2IMNXGAS(config=local_config).list_granules(pd.Timestamp("2024-06-17"))
+    assert seen == [(pd.Timestamp("2024-06-01"), pd.Timestamp("2024-07-01"))]
+
+
+def test_access_is_validated(local_config):
+    """Only http, s3 and download are accepted."""
+    with pytest.raises(ValueError):
+        merra2.M2I3NVAER(config=local_config, access="ftp")
+
+
+def _remote_provider(local_config, path: pathlib.Path):
+    """A provider whose range reads come from the local file standing in for the GES DISC one."""
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+
+    p = merra2.M2I3NVAER(config=local_config, access="http")
+    p._registry = lambda url: (ObjectStoreRegistry({"file://": LocalStore()}), f"file://{path}")
+    return p
+
+
+def test_open_remote_matches_download_references(local_config, tmp_path):
+    """Range-read references equal download-built ones: same time, paths and stored encoding."""
+    import icechunk
+
+    day = "2024-06-01"
+    path = tmp_path / "g.nc4"
+    write_granule(path, day)
+    url = url_for(day)
+    s3 = ev.https_to_s3(url)[2]
+
+    remote = _remote_provider(local_config, path).open_remote(url)
+    local = ev.to_s3_paths(merra2.M2I3NVAER(config=local_config).open_granule(path, {}), path, s3)
+
+    assert np.issubdtype(remote.time.dtype, np.datetime64)
+    np.testing.assert_array_equal(remote.time.values, local.time.values)
+    for name in ("DU001", "SO4"):
+        assert remote[name].data.manifest.dict() == local[name].data.manifest.dict()
+    assert {
+        c["path"] for n in remote.data_vars for c in remote[n].data.manifest.dict().values()
+    } == {s3}
+
+    # the same granule written either way gives the same stored time encoding, so modes can
+    # append to each other's stores
+    stored = {}
+    for label, ds in (("remote", remote), ("local", local)):
+        repo = icechunk.Repository.create(
+            icechunk.local_filesystem_storage(str(tmp_path / label)),
+            config=merra2.M2I3NVAER(config=local_config).repository_config(),
+        )
+        session = repo.writable_session("main")
+        ds.vz.to_icechunk(session.store)
+        session.commit("x")
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
+        stored[label] = [
+            (name, group[name].dtype, dict(group[name].attrs), group[name][:].tolist())
+            for name in ("time", "lev", "lat", "lon")
+        ]
+    assert stored["remote"] == stored["local"]

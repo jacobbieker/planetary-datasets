@@ -259,15 +259,43 @@ def test_appends_follow_the_axis_order_of_the_old_scripts_store(merged, local_co
     xr.testing.assert_equal(stored.temperature.sel(time=later.time.values).load(), expected.load())
 
 
-def test_regrid_provider_bucket_comes_from_the_environment(monkeypatch, local_config):
-    monkeypatch.setenv("IFS_REGRID_BUCKET", "some-other-bucket")
-    monkeypatch.setenv("IFS_REGRID_REGION", "eu-west-1")
-    provider = IFSRegriddedAnalysisProvider(config=local_config)
+def test_regrid_provider_bucket_can_be_overridden(local_config):
+    provider = IFSRegriddedAnalysisProvider(
+        config=local_config, bucket="some-other-bucket", region="eu-west-1"
+    )
     assert provider.config.bucket == "some-other-bucket"
     assert provider.config.region == "eu-west-1"
     assert provider.suffix == "grb"
     assert provider.grid == [1.0, 1.0]
     assert provider.surface_suffix == "_sfc"
+    assert provider.float16 is False
+    assert provider.store_prefix == "bkr/ifs/hres_analysis_1deg.icechunk"
+    assert provider.drop_unused is False
+
+
+def test_regrid_provider_store_follows_the_grid(local_config):
+    quarter = IFSRegriddedAnalysisProvider(config=local_config, grid=(0.25, 0.25))
+    assert quarter.store_prefix == "bkr/ifs/hres_analysis_025deg.icechunk"
+    with pytest.raises(ValueError, match="no store for grid"):
+        IFSRegriddedAnalysisProvider(config=local_config, grid=(0.5, 0.5))
+    odd = IFSRegriddedAnalysisProvider(
+        config=local_config, grid=(0.5, 0.5), store_prefix="x/y.icechunk"
+    )
+    assert odd.store_prefix == "x/y.icechunk"
+
+
+def test_regrid_provider_refuses_float16(local_config):
+    with pytest.raises(ValueError, match="float32"):
+        IFSRegriddedAnalysisProvider(config=local_config, float16=True)
+
+
+def test_unused_fields_are_kept_when_asked():
+    t = pd.date_range("2026-01-02", periods=1)
+    surface = xr.Dataset({"chnk": _grid("Charnock", t, 1.0)})
+    atmos = xr.Dataset({"t": _grid("Temperature", t, 2.0, level=True)})
+    kept = merge_surface_and_atmosphere(surface, atmos, surface_suffix="", drop_unused=False)
+    assert "charnock" in kept
+    assert "charnock" not in merge_surface_and_atmosphere(surface, atmos, surface_suffix="")
 
 
 def test_regrid_provider_falls_back_to_the_configured_bucket(local_config):
@@ -283,3 +311,60 @@ def test_provider_rejects_regridding_netcdf():
 def test_provider_rejects_an_unknown_suffix():
     with pytest.raises(ValueError, match="must be 'nc' or 'grb'"):
         IFSAnalysisProvider(suffix="zarr")
+
+
+class _Window:
+    def __init__(self, start):
+        self.start = start
+
+
+class _Context:
+    def __init__(self, start):
+        self.partition_time_window = _Window(pd.Timestamp(start))
+
+
+class _FakeProvider:
+    name = "fake"
+    store_path = "fake.icechunk"
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.ran = []
+
+    def get_icechunk_repo(self):
+        return self.repo
+
+    def missing_timesteps(self, partition):
+        return list(partition)
+
+    def run_partition(self, it):
+        self.ran.append(it)
+        return True
+
+
+def _store_with_tip(tmp_path, tip):
+    import icechunk
+
+    from planetary_datasets.common.store import write_to_icechunk
+
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path)))
+    ds = xr.Dataset({"v": (("time",), [1.0])}, coords={"time": [np.datetime64(tip)]})
+    write_to_icechunk(repo, ds)
+    return repo
+
+
+def test_a_partition_one_day_past_the_tip_runs(tmp_path):
+    from dags.assets.ifs import _materialize
+
+    provider = _FakeProvider(_store_with_tip(tmp_path, "2026-12-24T18:00"))
+    _materialize(_Context("2026-12-25"), provider)
+    assert provider.ran == [pd.Timestamp("2026-12-25")]
+
+
+def test_a_partition_far_past_the_tip_fails_loudly(tmp_path):
+    from dags.assets.ifs import _materialize
+
+    provider = _FakeProvider(_store_with_tip(tmp_path, "2016-05-29T18:00"))
+    with pytest.raises(RuntimeError, match="backfill the gap in order first"):
+        _materialize(_Context("2026-12-26"), provider)
+    assert provider.ran == []

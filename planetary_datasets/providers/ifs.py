@@ -329,8 +329,12 @@ def merge_surface_and_atmosphere(
     atmos_ds: xr.Dataset,
     surface_suffix: str = "",
     float16: bool = True,
+    drop_unused: bool = True,
 ) -> xr.Dataset:
     """Merge the surface and pressure-level analyses into one store-ready dataset.
+
+    With ``drop_unused`` False the fields in :data:`DROP_VARS` and :data:`STATIC_VARS` are
+    kept, for a store that was created holding them.
 
     Variables are renamed from their GRIB shortname to a slugified ``long_name`` so the
     store is self-describing. Surface names get ``surface_suffix`` appended, which the
@@ -349,7 +353,8 @@ def merge_surface_and_atmosphere(
 
     # The drop and keep lists name variables as they appear without a surface suffix, so
     # the suffixed spellings have to be generated too or they slip through.
-    ds = ds.drop_vars(_with_suffix(DROP_VARS | STATIC_VARS, surface_suffix), errors="ignore")
+    if drop_unused:
+        ds = ds.drop_vars(_with_suffix(DROP_VARS | STATIC_VARS, surface_suffix), errors="ignore")
 
     if float16:
         ds = to_float16_except(ds, keep=_with_suffix(KEEP_FLOAT32_VARS, surface_suffix))
@@ -378,6 +383,10 @@ class IFSAnalysisProvider(BaseProvider):
     #: A day of N1280 analysis is far larger than memory, but it is dask-backed and
     #: written chunk by chunk, so the whole-dataset size check does not apply.
     guard_memory = False
+
+    #: Drop the fields in DROP_VARS and STATIC_VARS before writing. False for the regridded
+    #: stores, which were created holding all 48 surface fields.
+    drop_unused = True
 
     #: The store is kept in time order, so an append of a day before the last stored one is
     #: refused (logged at error level, and the Dagster asset then fails). A hole in the dense
@@ -528,6 +537,7 @@ class IFSAnalysisProvider(BaseProvider):
             atmos_ds,
             surface_suffix=self.surface_suffix,
             float16=self.float16,
+            drop_unused=self.drop_unused,
         )
 
     def prepare_for_write(self, processed: xr.Dataset) -> xr.Dataset:
@@ -595,13 +605,19 @@ class IFSAnalysisProvider(BaseProvider):
 class IFSRegriddedAnalysisProvider(IFSAnalysisProvider):
     """IFS HRES analysis interpolated to a regular lat/lon grid.
 
-    The regridded archive lives in its own bucket rather than on source.coop. That bucket
-    is read from ``IFS_REGRID_BUCKET``/``IFS_REGRID_REGION`` and falls back to the
-    configured default bucket when unset, so nothing about it is hardcoded here.
+    The regridded stores sit beside the native one on source.coop (``bkr/ifs/``), in the
+    configured bucket; ``bucket``/``region`` redirect a run elsewhere.
     """
 
     name = "ifs_analysis_regrid"
-    store_prefix = "ifs_ana/hres_analysis.icechunk"
+    store_prefix = ""
+    drop_unused = False
+
+    #: Store of each supported grid spacing, in degrees.
+    STORES = {
+        1.0: "bkr/ifs/hres_analysis_1deg.icechunk",
+        0.25: "bkr/ifs/hres_analysis_025deg.icechunk",
+    }
 
     def __init__(
         self,
@@ -612,12 +628,64 @@ class IFSRegriddedAnalysisProvider(IFSAnalysisProvider):
         region: str | None = None,
         **kwargs,
     ):
-        """Default to GRIB input and to the bucket named by the regrid environment."""
+        """Default to GRIB input, writing to the store that matches ``grid``.
+
+        The regridded stores on Source Coop hold float32, so float16 is refused: an append
+        cannot change an array's dtype. The store follows the grid spacing, so a 0.25
+        degree run cannot land in the 1 degree store; ``store_prefix`` overrides it.
+
+        Raises:
+            ValueError: ``float16`` is requested, or the grid has no store and no
+                ``store_prefix`` is given.
+        """
+        if kwargs.pop("float16", False):
+            raise ValueError("the regridded stores are float32; float16 would be refused")
+        grid = list(grid)
+        if kwargs.get("store_prefix") is None:
+            if len(set(grid)) != 1 or grid[0] not in self.STORES:
+                raise ValueError(f"no store for grid {grid}; pass store_prefix")
+            kwargs["store_prefix"] = self.STORES[grid[0]]
         super().__init__(
             config,
             suffix=kwargs.pop("suffix", "grb"),
             grid=grid,
-            bucket=bucket if bucket is not None else os.environ.get("IFS_REGRID_BUCKET"),
-            region=region if region is not None else os.environ.get("IFS_REGRID_REGION"),
+            bucket=bucket,
+            region=region,
+            float16=False,
             **kwargs,
         )
+
+    def preflight(self, processed: xr.Dataset | None = None) -> list[str]:
+        """What would stop an append to the store, without writing; empty when it fits.
+
+        Every stored variable must be float32. Given ``processed``, a day's dataset as
+        :meth:`process` returns it, its variable names (after the store's naming tables) and
+        the dtype of each are compared with the store's. Without it only the number of
+        variables is compared, against the provider's code tables. Meant to be run on the
+        backfill host before the first append, since a mismatch is refused at write time.
+        """
+        repo = self.get_icechunk_repo()
+        stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+        problems = [
+            f"{name} is {var.dtype}, not float32"
+            for name, var in stored.data_vars.items()
+            if var.dtype != np.float32
+        ]
+        if processed is None:
+            expected = len(SURFACE_VAR_CODES) + len(ATMOSPHERE_VAR_CODES)
+            if len(stored.data_vars) != expected:
+                problems.append(
+                    f"store has {len(stored.data_vars)} variables, provider writes {expected}"
+                )
+            return problems
+        named = self.prepare_names(processed, repo)
+        missing = sorted(set(stored.data_vars) - set(named.data_vars))
+        extra = sorted(set(named.data_vars) - set(stored.data_vars))
+        if missing:
+            problems.append(f"in the store but not in the data: {missing[:6]}")
+        if extra:
+            problems.append(f"in the data but not in the store: {extra[:6]}")
+        for name in sorted(set(stored.data_vars) & set(named.data_vars)):
+            if named[name].dtype != stored[name].dtype:
+                problems.append(f"{name}: data is {named[name].dtype}, store {stored[name].dtype}")
+        return problems
