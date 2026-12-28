@@ -2,11 +2,11 @@
 
 A small static asset, not a time series: the ``ne_10m_land`` shapefile (about 3 MB zipped,
 one MultiPolygon feature set in WGS84 longitude/latitude) is converted once to GeoParquet
-and published as a single object at ``bkr/landcover/naturalearth/ne_10m_land.parquet``.
+and published as a single object at ``bkr/obs/static/naturalearth/ne_10m_land.parquet``.
 Read it with, for example::
 
     geopandas.read_parquet(
-        "s3://us-west-2.opendata.source.coop/bkr/landcover/naturalearth/ne_10m_land.parquet"
+        "s3://us-west-2.opendata.source.coop/bkr/obs/static/naturalearth/ne_10m_land.parquet"
     )
 
 Publishing is idempotent: an existing object is left alone unless ``overwrite`` is set.
@@ -33,7 +33,7 @@ from planetary_datasets.common.download import download_one
 from planetary_datasets.config import Config, get_config
 
 LAND_URL = "https://naciscdn.org/naturalearth/10m/physical/ne_10m_land.zip"
-STORE_PREFIX = "bkr/landcover/naturalearth/ne_10m_land.parquet"
+STORE_PREFIX = "bkr/obs/static/naturalearth/ne_10m_land.parquet"
 LICENSE = (
     "Public domain. Natural Earth: no permission is needed to use the data and crediting "
     "the authors is unnecessary. https://www.naturalearthdata.com/about/terms-of-use/"
