@@ -3,6 +3,7 @@
 import json
 
 import pandas as pd
+import pytest
 import xarray as xr
 
 from planetary_datasets.providers import redata as m
@@ -51,12 +52,42 @@ def test_balance_maps_titles_and_fills_missing_variables():
     assert set(ds.data_vars) == set(m.BALANCE_VARIABLES)
 
 
-def test_unknown_title_is_logged_and_skipped():
-    messages = []
-    sink = m.logger.add(messages.append, level="WARNING")
-    ds = m.to_dataset(_balance(extra=True), m.DATASETS["balance"], *JAN)
-    m.logger.remove(sink)
-    assert "fusion" not in ds and any("fusion" in str(x) for x in messages)
+def test_unknown_title_is_kept_in_other_slots():
+    body = _balance(extra=True)
+    ds = m.to_dataset(body, m.DATASETS["balance"], *JAN)
+    assert "fusion" not in ds
+    assert m.unknown_titles(body, m.DATASETS["balance"]) == ["Fusion"]
+    other = m.to_other_dataset(body, m.DATASETS["balance"], *JAN, ["Fusion"])
+    assert other["value"].sizes == {"time": 31, "technology": m.OTHER_SLOTS}
+    assert (other["value"].isel(technology=0) == 1.0).all()
+    assert other["value"].isel(technology=1).isnull().all()
+
+
+def test_too_many_unknown_titles_raise():
+    with pytest.raises(ValueError, match="slots"):
+        m.assign_slots([], [f"T{k}" for k in range(m.OTHER_SLOTS + 1)])
+
+
+def test_values_float64_and_non_numeric_counted():
+    body = _balance(value=1234.5678)
+    body["included"][0]["attributes"]["content"][0]["attributes"]["values"][0]["value"] = "n/a"
+    ds = m.to_dataset(body, m.DATASETS["balance"], *JAN)
+    assert ds["fuel_gas"].dtype == "float64" and float(ds["fuel_gas"][1]) == 1234.5678
+    assert ds["hydro"].isnull().sum() == 1 and ds.attrs["coerced_to_nan"] == 1
+
+
+def test_summer_offset_days_land_on_their_local_day():
+    jun = (pd.Timestamp("2026-06-01"), pd.Timestamp("2026-07-01"))
+    values = [
+        {"value": float(d), "datetime": f"2026-06-{d:02d}T00:00:00.000+02:00"} for d in range(1, 31)
+    ]
+    body = {
+        "data": {"attributes": {"last-update": "x"}},
+        "included": [{"attributes": {"title": "Demand", "values": values}}],
+    }
+    ds = m.to_dataset(body, m.DATASETS["demand"], *jun)
+    assert ds["demand"].notnull().all() and float(ds["demand"].sel(time="2026-06-01")) == 1.0
+    assert float(ds["demand"].sel(time="2026-06-30")) == 30.0
 
 
 def test_demand_widget():
@@ -97,3 +128,32 @@ def test_fetch_skips_empty_response(monkeypatch, tmp_path):
     monkeypatch.setattr(m, "get_widget", lambda *a, **k: _demand())
     files = p.fetch(JAN[0], temp_dir=tmp_path)
     assert json.loads(open(files[0]).read())["included"]
+
+
+def test_other_technology_written_with_titles_and_counts(local_config, monkeypatch):
+    p = m.RedataProvider("balance")
+    monkeypatch.setattr(m, "get_widget", lambda *a, **k: _balance(extra=True))
+    assert p.run_partition(JAN[0])
+    assert p.stored_titles() == ["Fusion"]
+    other = xr.open_zarr(
+        p.get_icechunk_repo().readonly_session("main").store,
+        group=m.OTHER_GROUP,
+        consolidated=False,
+    )
+    assert (other["value"].sel(time="2026-01-15").isel(technology=0) == 1.0).all()
+    assert int(other["ingested"].sum()) == 31
+    assert json.loads(other.attrs["technology_titles"]) == ["Fusion"]
+    assert "sign_convention" in _open(p).attrs
+
+
+def test_second_unknown_title_gets_the_next_slot(local_config, monkeypatch):
+    p = m.RedataProvider("balance")
+    monkeypatch.setattr(m, "get_widget", lambda *a, **k: _balance(extra=True))
+    assert p.run_partition(JAN[0])
+    body = _balance(extra=True)
+    body["included"][0]["attributes"]["content"].append(
+        {"attributes": {"title": "Tidal", "values": _values(3.0)}}
+    )
+    monkeypatch.setattr(m, "get_widget", lambda *a, **k: body)
+    assert p.run_partition(JAN[0], refresh=True)
+    assert p.stored_titles() == ["Fusion", "Tidal"]

@@ -34,7 +34,7 @@ You will need to set the EUMETSAT API key and secret, and Hugging Face token for
 
 ### Using the datasets
 
-## Non-commercial opt-in stores
+#### Non-commercial opt-in stores
 
 Some stores carry a non-commercial licence and are never part of a default reader or bundle:
 
