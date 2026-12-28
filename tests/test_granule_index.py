@@ -165,3 +165,19 @@ def test_missing_units_raise_instead_of_copying_raw_values(tmp_path):
         session.commit("data")
         with pytest.raises(ValueError, match="units"):
             gi.write_index(repo, code_sha="x")
+
+
+def test_the_data_array_is_unchanged_after_two_overwrites(repo):
+    r, time = repo
+
+    def snapshot():
+        root = zarr.open_group(r.readonly_session("main").store, mode="r")
+        return root["data"][:], root["time"][:], root["end_time"][:], root["platform_name"][:]
+
+    before = snapshot()
+    gi.write_index(r, code_sha="a")
+    gi.write_index(r, code_sha="b", overwrite=True, revision_note="first")
+    gi.write_index(r, code_sha="c", overwrite=True, revision_note="second")
+    for was, now in zip(before, snapshot()):
+        assert (was == now).all()
+    assert (snapshot()[0] == np.arange(600, dtype="float32").reshape(150, 4)).all()
