@@ -83,11 +83,7 @@ def data_link(entry: dict[str, Any]) -> str:
         if (
             href.endswith(DATA_SUFFIXES)
             and href.startswith("http")
-            and (
-                "-protected/" in href
-                or "/prod-lads/" in href
-                or href.startswith(GESDISC_DATA)
-            )
+            and ("-protected/" in href or "/prod-lads/" in href or href.startswith(GESDISC_DATA))
             and "/s3credentials" not in href
         ):
             return href
@@ -149,9 +145,6 @@ class EarthdataVirtualProvider(BaseProvider):
     attrs: dict[str, str] = {}
     #: Largest chunk-manifest split along ``time``.
     manifest_time_split = 366
-    #: True where a store is deliberately filled out of order and sorted afterwards
-    #: (:func:`~planetary_datasets.common.store.sort_append_axis`).
-    append_any_order = False
 
     def __init__(
         self, config=None, fetcher: Callable[[str, pathlib.Path], pathlib.Path] | None = None
@@ -334,7 +327,7 @@ class EarthdataVirtualProvider(BaseProvider):
         times = vds[self.append_dim].values
         if len(stored) and np.isin(times, stored).all():
             return 0
-        if len(stored) and times.min() <= stored.max() and not self.append_any_order:
+        if len(stored) and times.min() <= stored.max():
             raise GranuleRefused(
                 url,
                 f"{url} is older than the store's last time {stored.max()} and not in it; "

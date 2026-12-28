@@ -22,17 +22,27 @@ NY, NX = 4, 6
 
 
 def write_file(path: pathlib.Path, day: dt.date, seed: float) -> None:
-    """A file shaped like QFED's: biomass and a part, lat, lon, minutes since the day at noon."""
+    """A file shaped like QFED's: fill 1e20, attributes, lat, lon, minutes since the day at noon."""
     with h5py.File(path, "w") as f:
         lat = f.create_dataset("lat", data=np.linspace(-1.5, 1.5, NY))
         lon = f.create_dataset("lon", data=np.linspace(0.0, 5.0, NX))
         t = f.create_dataset("time", data=np.array([0], dtype="int32"))
         t.attrs["units"] = f"minutes since {day:%Y-%m-%d} 12:00:00"
+        lat.attrs["units"] = "degrees_north"
+        lon.attrs["units"] = "degrees_east"
         for scale, name in ((t, "time"), (lat, "lat"), (lon, "lon")):
             scale.make_scale(name)
         for name in ("biomass", "biomass_gl"):
             data = np.full((1, NY, NX), seed, dtype="float32")
-            d = f.create_dataset(name, data=data, chunks=(1, 2, 3), compression="gzip")
+            data[0, 0, 0] = 1e20
+            d = f.create_dataset(
+                name, data=data, chunks=(1, 2, 3), compression="gzip", fillvalue=np.float32(1e20)
+            )
+            d.attrs["_FillValue"] = np.float32(1e20)
+            d.attrs["long_name"] = f"{name} emissions"
+            d.attrs["units"] = "kg s-1 m-2"
+            d.attrs["scale_factor"] = np.float32(1.0)
+            d.attrs["add_offset"] = np.float32(0.0)
             for axis, scale in enumerate((t, lat, lon)):
                 d.dims[axis].attach_scale(scale)
 
@@ -81,16 +91,17 @@ def listing(days_by_root: dict[str, list[dt.date]], partial: dict | None = None)
     return lister
 
 
+ROLLING_DAYS = [dt.date(2026, 1, 3), dt.date(2026, 1, 4)]
+TODAY = dt.date(2026, 1, 5)
+
+
 @pytest.fixture
 def provider(local_config, source):
     """A provider reading the local files, in a local store."""
     days = [dt.date(2025, 12, 30), dt.date(2025, 12, 31)]
-    source["make"](*days, dt.date(2026, 12, 6), dt.date(2026, 12, 7))
-    lister = listing(
-        {qfed.ARCHIVE: days, qfed.ROLLING: [dt.date(2026, 12, 6), dt.date(2026, 12, 7)]}
-    )
-    p = qfed.QfedProvider(config=local_config, opener=source["opener"], lister=lister)
-    return p
+    source["make"](*days, *ROLLING_DAYS)
+    lister = listing({qfed.ARCHIVE: days, qfed.ROLLING: ROLLING_DAYS})
+    return qfed.QfedProvider(config=local_config, opener=source["opener"], lister=lister)
 
 
 def stored(provider) -> xr.Dataset:
@@ -107,7 +118,8 @@ def test_a_day_is_one_step_of_species_prefixed_variables(provider):
     assert provider.run_days([pd.Timestamp("2025-12-30")]) == 1
     ds = stored(provider)
     assert ds.sizes["time"] == 1 and ds.time.values[0] == np.datetime64("2025-12-30T12:00", "ns")
-    assert len(ds.data_vars) == 2 * len(qfed.SPECIES)
+    assert len(ds.data_vars) == 2 * len(qfed.SPECIES) + 1  # plus available
+    assert ds["available"].values.tolist() == [True]
     assert {"bc_biomass", "so2_biomass_gl"} <= set(ds.data_vars)
     assert ds["bc_biomass"].dims == ("time", "lat", "lon")
 
@@ -131,9 +143,15 @@ def test_connections_are_capped(provider, source, monkeypatch):
     assert 1 < source["peak"] <= 4
 
 
-def test_unpublished_day_is_skipped_and_logged_not_written(provider):
-    """A day with no files is not an error and writes nothing."""
-    assert provider.run_days([pd.Timestamp("2026-06-01")]) == 0
+def test_an_archive_day_without_a_listing_raises(provider):
+    """A day inside the archive's range with no files is an error, never "not published"."""
+    with pytest.raises(RuntimeError, match="lists 0 of 17"):
+        provider.run_days([pd.Timestamp("2025-12-29")])
+
+
+def test_a_day_beyond_the_archive_is_left_to_the_rolling_path(provider):
+    """Archive references stop at the archive's last listed day."""
+    assert provider.run_days([pd.Timestamp("2026-01-03")]) == 0
 
 
 def test_a_partial_archive_day_raises(local_config, source):
@@ -141,16 +159,69 @@ def test_a_partial_archive_day_raises(local_config, source):
     day = dt.date(2025, 12, 30)
     lister = listing({qfed.ARCHIVE: [day]}, partial={day: qfed.SPECIES[:5]})
     p = qfed.QfedProvider(config=local_config, opener=source["opener"], lister=lister)
-    with pytest.raises(RuntimeError, match="only 5 of 17"):
+    with pytest.raises(RuntimeError, match="lists 5 of 17"):
         p.run_days([pd.Timestamp(day)])
 
 
-def test_a_partial_rolling_day_waits(local_config, source):
-    """The newest rolling day may still be filling: it waits for the next run."""
-    day = dt.date(2026, 12, 7)
-    lister = listing({qfed.ROLLING: [day]}, partial={day: qfed.SPECIES[:5]})
-    p = qfed.QfedProvider(config=local_config, opener=source["opener"], lister=lister)
-    assert p.run_days([pd.Timestamp(day)]) == 0 and source["calls"] == []
+def test_archive_days_must_follow_each_other(provider):
+    """The axis is dense: a day after a hole is refused."""
+    provider.run_days([pd.Timestamp("2025-12-30")])
+    provider._listings[(qfed.ARCHIVE, 2026, 1)] = {dt.date(2026, 1, 2): set(qfed.SPECIES)}
+    with pytest.raises(ev.GranuleRefused, match="hole"):
+        provider.run_days([pd.Timestamp("2026-01-02")])
+
+
+class Page:
+    """A canned HTTP reply."""
+
+    def __init__(self, status, text):
+        """Hold the status and body."""
+        self.status_code, self.text, self.headers = status, text, {}
+
+    def raise_for_status(self):
+        """Raise on an error status."""
+        if self.status_code >= 400:
+            raise OSError(self.status_code)
+
+
+def listing_page(*names):
+    """A directory listing page naming ``names``."""
+    links = "".join(f'<a href="{n}">{n}</a>' for n in names)
+    return Page(200, f'<a href="?C=N&amp;O=A">Name</a>{links}')
+
+
+def test_list_month_raises_on_404_and_on_a_page_that_is_not_a_listing(local_config):
+    """Only a real listing counts; a 404 or an error page is never "no files"."""
+    p = qfed.QfedProvider(config=local_config)
+    replies = iter([Page(404, ""), Page(200, "<html>maintenance</html>"), listing_page()])
+
+    class Session:
+        def get(self, url, timeout):
+            return next(replies)
+
+    p._http = Session()
+    with pytest.raises(FileNotFoundError):
+        p.list_month(qfed.ARCHIVE, 2026, 10)
+    with pytest.raises(RuntimeError, match="not a directory listing"):
+        p.list_month(qfed.ARCHIVE, 2026, 10)
+    assert p.list_month(qfed.ARCHIVE, 2026, 10) == []  # a genuinely empty listing
+
+
+def test_list_month_honours_retry_after(local_config):
+    """429 is retried after the server's Retry-After (jittered upwards)."""
+    pauses = []
+    p = qfed.QfedProvider(config=local_config, sleep=pauses.append)
+    busy = Page(429, "")
+    busy.headers = {"Retry-After": "30"}
+    replies = iter([busy, listing_page("qfed2.emis_bc.061.20260103.nc4")])
+
+    class Session:
+        def get(self, url, timeout):
+            return next(replies)
+
+    p._http = Session()
+    assert p.list_month(qfed.ROLLING, 2026, 1) == ["qfed2.emis_bc.061.20260103.nc4"]
+    assert 30 <= pauses[0] <= 45
 
 
 def serve_locally(monkeypatch, source_dir: pathlib.Path):
@@ -158,6 +229,8 @@ def serve_locally(monkeypatch, source_dir: pathlib.Path):
     import requests
 
     class Reply:
+        status_code = 200
+
         def __init__(self, path):
             self.data = path.read_bytes()
             self.headers = {"Content-Length": str(len(self.data))}
@@ -179,43 +252,142 @@ def serve_locally(monkeypatch, source_dir: pathlib.Path):
     )
 
 
-def test_rolling_days_are_bytes_with_raw_copies_after_the_archive(provider, tmp_path, monkeypatch):
-    """The archive goes in first; rolling days are copied raw, hashed, and stored as chunks."""
+def test_a_rolling_day_is_identical_to_a_reference_day(provider, tmp_path, monkeypatch):
+    """Same variables, dtype, fill, attributes, encoding, chunks and coordinates; same values."""
+    serve_locally(monkeypatch, tmp_path)
+    provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.run_rolling(tmp_path / "raw", today=TODAY)
+    ds = stored(provider)
+    assert ds.sizes["time"] == 6  # two archive, two filled gap days, two rolling
+    for name in ds.data_vars:
+        if name == "available":
+            continue
+        assert ds[name].dtype == np.float32
+        assert ds[name].encoding["chunks"] == (1, 2, 3)
+    reference = ds.isel(time=1)
+    rolling = ds.isel(time=-1)
+    assert set(reference.data_vars) == set(rolling.data_vars)
+    for name in ds.data_vars:
+        assert reference[name].attrs == rolling[name].attrs, name
+        assert reference[name].encoding == rolling[name].encoding, name
+    assert ds["bc_biomass"].attrs["long_name"] == "biomass emissions"
+    seed = np.float32(qfed.SPECIES.index("bc"))
+    last = ds["bc_biomass"].isel(time=-1).values
+    assert last[0, 0] == np.float32(1e20) and (last.ravel()[1:] == seed).all()
+    assert ds["lat"].attrs.get("units") == "degrees_north"
+
+
+def test_copying_always_happens_but_committing_waits_for_the_archive(
+    provider, tmp_path, monkeypatch
+):
+    """With the archive not yet in the store the raw files are kept and nothing is written."""
+    serve_locally(monkeypatch, tmp_path)
+    raw = tmp_path / "raw"
+    assert provider.run_rolling(raw, today=TODAY) == 0
+    assert len((raw / "manifest.jsonl").read_text().splitlines()) == 2 * len(qfed.SPECIES)
+    assert len(provider.stored_times()) == 0
+
+
+def test_rolling_days_are_bytes_with_raw_copies_and_a_dense_axis(provider, tmp_path, monkeypatch):
+    """Gap days are explicit fill with available False, the reason and observation date kept."""
     import hashlib
 
     serve_locally(monkeypatch, tmp_path)
     raw = tmp_path / "raw"
-    with pytest.raises(RuntimeError, match="archive.*must be in the store"):
-        provider.run_rolling(raw, today=dt.date(2026, 12, 8))
-    assert provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")]) == 2
-    assert provider.run_rolling(raw, today=dt.date(2026, 12, 8)) == 2
-    assert provider.run_rolling(raw, today=dt.date(2026, 12, 8)) == 0  # idempotent
+    provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    assert provider.run_rolling(raw, today=TODAY) == 2
+    assert provider.run_rolling(raw, today=TODAY) == 0  # idempotent
     rows = [json.loads(line) for line in (raw / "manifest.jsonl").read_text().splitlines()]
     assert len(rows) == 2 * len(qfed.SPECIES)
     for row in rows:
         assert hashlib.sha256((raw / row["name"]).read_bytes()).hexdigest() == row["sha256"]
-        assert (raw / row["name"]).read_bytes() == (tmp_path / row["name"]).read_bytes()
     ds = stored(provider)
-    assert ds.sizes["time"] == 4
-    assert bool((np.diff(ds.time.values) > np.timedelta64(0, "ns")).all())
-    assert str(ds.time.values[-1]).startswith("2026-12-07T12:00")
-    # bytes equal the source values, unmasked, and sit beside references with the same dtype
-    assert float(ds["bc_biomass"].isel(time=-1).values.mean()) == float(qfed.SPECIES.index("bc"))
-    assert ds["bc_biomass"].dtype == np.float32
+    days = pd.to_datetime(ds.time.values).strftime("%Y-%m-%d").tolist()
+    assert days == [
+        "2025-12-30",
+        "2025-12-31",
+        "2026-01-01",
+        "2026-01-02",
+        "2026-01-03",
+        "2026-01-04",
+    ]
+    assert ds["available"].values.tolist() == [True, True, False, False, True, True]
+    assert (ds["bc_biomass"].isel(time=2).values == np.float32(1e20)).all()
     attrs = json.loads(ds.attrs[qfed.UNPUBLISHED_ATTR])
-    assert list(attrs) == ["2026-01-01..2026-12-05"]
-    assert next(iter(attrs.values())).startswith("not published")
+    assert list(attrs) == ["2026-01-01..2026-01-02"]
+    assert "first retained day was 2026-01-03" in attrs["2026-01-01..2026-01-02"]
+    assert "observed on 2026-01-05" in attrs["2026-01-01..2026-01-02"]
 
 
-def test_a_rolling_day_older_than_the_store_is_refused(provider, source, tmp_path, monkeypatch):
-    """Bytes are never written out of time order."""
+def test_attributes_survive_every_commit(provider, tmp_path, monkeypatch):
+    """unpublished_ranges and the provider's attributes are still there after more commits."""
     serve_locally(monkeypatch, tmp_path)
     provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
-    provider.run_rolling(tmp_path / "raw", today=dt.date(2026, 12, 8))
-    source["make"](dt.date(2026, 12, 5))
-    paths = provider.fetch_raw(dt.date(2026, 12, 5), tmp_path / "raw")
-    with pytest.raises(ev.GranuleRefused):
-        provider.commit_local(provider.local_dataset(paths), dt.date(2026, 12, 5))
+    provider.run_rolling(tmp_path / "raw", today=TODAY)
+    before = json.loads(provider.group_attrs()[qfed.UNPUBLISHED_ATTR])
+    day = dt.date(2026, 1, 5)
+    for i, species in enumerate(qfed.SPECIES):
+        write_file(tmp_path / f"qfed2.emis_{species}.061.{day:%Y%m%d}.nc4", day, float(i))
+    provider._listings.clear()
+    provider._lister = listing(
+        {
+            qfed.ARCHIVE: [dt.date(2025, 12, 30), dt.date(2025, 12, 31)],
+            qfed.ROLLING: [*ROLLING_DAYS, day],
+        }
+    )
+    assert provider.run_rolling(tmp_path / "raw", today=dt.date(2026, 1, 6)) == 1
+    attrs = provider.group_attrs()
+    assert json.loads(attrs[qfed.UNPUBLISHED_ATTR]) == before
+    assert attrs["title"] == qfed.QfedProvider.attrs["title"]
+
+
+def test_a_tampered_raw_file_is_refetched_before_it_is_written(provider, tmp_path, monkeypatch):
+    """A file that no longer matches the manifest is fetched again; if it cannot be, raise."""
+    serve_locally(monkeypatch, tmp_path)
+    raw = tmp_path / "raw"
+    provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.copy_rolling(raw, TODAY)
+    victim = raw / "qfed2.emis_bc.061.20260103.nc4"
+    victim.write_bytes(victim.read_bytes()[:-1] + b"X")  # same size, other bytes
+    assert provider.run_rolling(raw, today=TODAY) == 2
+    assert victim.read_bytes() == (tmp_path / victim.name).read_bytes()
+    victim = raw / "qfed2.emis_bc.061.20260104.nc4"
+    victim.write_bytes(b"junk")
+    (tmp_path / victim.name).unlink()
+    with pytest.raises(FileNotFoundError):
+        provider.verified_paths(dt.date(2026, 1, 4), raw)
+
+
+def test_a_partial_rolling_day_stops_the_run(local_config, source, tmp_path, monkeypatch):
+    """The first incomplete day waits and nothing after it is written."""
+    serve_locally(monkeypatch, tmp_path)
+    source["make"](dt.date(2025, 12, 31), dt.date(2026, 1, 1), dt.date(2026, 1, 2))
+    rolling = [dt.date(2026, 1, 1), dt.date(2026, 1, 2)]
+    lister = listing(
+        {qfed.ARCHIVE: [dt.date(2025, 12, 31)], qfed.ROLLING: rolling},
+        partial={dt.date(2026, 1, 1): qfed.SPECIES[:5]},
+    )
+    p = qfed.QfedProvider(config=local_config, opener=source["opener"], lister=lister)
+    p.run_days([pd.Timestamp("2025-12-31")])
+    assert p.run_rolling(tmp_path / "raw", today=TODAY) == 0
+    assert p.last_day() == dt.date(2025, 12, 31)
+
+
+def test_a_missing_day_inside_the_rolling_range_raises(local_config, source, tmp_path, monkeypatch):
+    """Not before the first retained day and not listed: missed by ingest, loudly."""
+    serve_locally(monkeypatch, tmp_path)
+    source["make"](dt.date(2025, 12, 31), dt.date(2026, 1, 1), dt.date(2026, 1, 3))
+    lister = listing(
+        {
+            qfed.ARCHIVE: [dt.date(2025, 12, 31)],
+            qfed.ROLLING: [dt.date(2026, 1, 1), dt.date(2026, 1, 3)],
+        }
+    )
+    p = qfed.QfedProvider(config=local_config, opener=source["opener"], lister=lister)
+    p.run_days([pd.Timestamp("2025-12-31")])
+    with pytest.raises(RuntimeError, match="missed by ingest"):
+        p.run_rolling(tmp_path / "raw", today=TODAY)
+    assert p.last_day() == dt.date(2026, 1, 1)
 
 
 def test_open_remote_backs_off_and_then_raises(local_config, monkeypatch):
@@ -231,12 +403,4 @@ def test_open_remote_backs_off_and_then_raises(local_config, monkeypatch):
     monkeypatch.setattr(vz, "open_virtual_dataset", boom)
     with pytest.raises(OSError, match="slow down"):
         p.open_remote(qfed.file_url("bc", dt.date(2025, 12, 30)))
-    assert pauses == [5.0, 10.0, 20.0]
-
-
-def test_older_day_is_refused_unless_the_provider_sorts_afterwards(provider, monkeypatch):
-    """The base guard still refuses an older day when out-of-order mode is off."""
-    monkeypatch.setattr(qfed.QfedProvider, "append_any_order", False)
-    provider.run_days([pd.Timestamp("2025-12-31")])
-    with pytest.raises(ev.GranuleRefused, match="oldest first"):
-        provider.run_partition(pd.Timestamp("2025-12-30"))
+    assert all(b <= p <= 1.5 * b for p, b in zip(pauses, (5, 10, 20))) and len(pauses) == 3

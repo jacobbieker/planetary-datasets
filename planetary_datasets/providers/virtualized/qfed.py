@@ -15,24 +15,25 @@ Layout: ``time`` (12:00 UTC of the day) by ``lat`` (-89.95 to 89.95, 0.1 degree 
 (``_tf``) and extratropical forest (``_xf``) parts, in kg s-1 m-2. The fill value ``1e20`` is
 untouched.
 
-Rolling-directory days are stored as bytes, not references: NCCS rotates those files away after a
-few weeks, so a reference would die and the days exist nowhere else. Each rolling file is copied
-unchanged into a raw directory (``--raw-dir``, with a ``manifest.jsonl`` of names, sizes and
-SHA-256), and the day's arrays are written into the same store as ordinary chunks (same grid and
-codec as the references beside them). Archive days stay references. The archive is therefore
-backfilled first and the rolling days follow in time order.
+Days that only the rolling directory holds are stored as bytes, not references: NCCS rotates
+those files away after a few weeks, so a reference would die and the days would exist nowhere else.
+Each rolling file is copied unchanged into a raw directory (``--raw-dir``, with a
+``manifest.jsonl`` of names, sizes and SHA-256, re-checked before every write), and the day's
+arrays are written into the same store as ordinary chunks. Archive days stay references.
 
 Sources: the archive ``portal.nccs.nasa.gov/datashare/iesa/aerosol/emissions/QFED/v2.6r1/0.1/QFED``
-(2000-02-24 to 2025-12-31) and, for later days, the rolling
-``portal.nccs.nasa.gov/datashare/gmao/qfed/0.1_deg``, which keeps only the last few weeks. The days
-between the archive's end and the rolling directory's first day are not published anywhere: they
-stay absent and are listed in the store attribute ``unpublished_ranges``. References append in
-ascending time, with gaps; the time axis is strictly increasing and not dense.
+(2000-02-24 to its last listed day, which grows) and the rolling
+``portal.nccs.nasa.gov/datashare/gmao/qfed/0.1_deg``, which keeps only the last few weeks. Days
+after the archive's end and before the rolling directory's first retained day are not published
+anywhere. The time axis is dense and strictly increasing: such days are written, in order, as
+explicit fill (``1e20``) with the per-day ``available`` array False, and are listed with the
+evidence (the date the rolling directory's first day was observed) in the store attribute
+``unpublished_ranges``. A missing day that is not backed by that evidence is an error.
 
 NCCS is one public server: at most ``CONNECTIONS`` (12) connections are open in total, files of the
 next days open while the current day commits, and transfer errors back off and retry.
-``--rolling`` copies the new days of the rolling directory and appends them (idempotent; for a
-daily timer).
+``--rolling`` always copies the rolling directory's complete days into the raw directory, and
+commits them only once the archive is in the store (idempotent; for a daily timer).
 
 Licence: NASA open data (QFED, GMAO): free to use with citation. Citation: Darmenov, A. and da
 Silva, A., 2015: The Quick Fire Emissions Dataset (QFED): Documentation of versions 2.1, 2.2 and
@@ -49,6 +50,7 @@ import datetime as dt
 import hashlib
 import json
 import pathlib
+import random
 import re
 import threading
 import time
@@ -88,7 +90,6 @@ SPECIES = (
 HOST = "https://portal.nccs.nasa.gov"
 ARCHIVE = f"{HOST}/datashare/iesa/aerosol/emissions/QFED/v2.6r1/0.1/QFED"
 ROLLING = f"{HOST}/datashare/gmao/qfed/0.1_deg"
-ARCHIVE_END = dt.date(2025, 12, 31)
 START = "2000-02-24"
 #: Connections to NCCS in total (one public server): file opens run on one pool this size.
 CONNECTIONS = 12
@@ -101,12 +102,20 @@ TIME_ENCODING = {
     "calendar": "proleptic_gregorian",
     "dtype": "int64",
 }
+#: CF packing attributes: only the identity is accepted, so appends cannot rescale values.
+_CF_SCALING = {"scale_factor": 1.0, "add_offset": 0.0}
 _NAME = re.compile(r"qfed2\.emis_(?P<species>[a-z0-9]+)\.061\.(?P<day>\d{8})\.nc4")
 
 
-def file_url(species: str, day: dt.date) -> str:
-    """The URL of one species' file for ``day`` (archive until 2025-12-31, rolling after)."""
-    root = ARCHIVE if day <= ARCHIVE_END else ROLLING
+def backoff(attempt: int, reply=None) -> float:
+    """Seconds before retry ``attempt``: ``Retry-After`` if sent, else doubling, with jitter."""
+    after = None if reply is None else reply.headers.get("Retry-After")
+    base = float(after) if after and str(after).isdigit() else 5.0 * 2 ** (attempt - 1)
+    return base * random.uniform(1.0, 1.5)
+
+
+def file_url(species: str, day: dt.date, root: str = ARCHIVE) -> str:
+    """The URL of one species' file for ``day`` in ``root`` (the archive or the rolling dir)."""
     return f"{root}/Y{day:%Y}/M{day:%m}/qfed2.emis_{species}.061.{day:%Y%m%d}.nc4"
 
 
@@ -120,15 +129,16 @@ class QfedProvider(EarthdataVirtualProvider):
     start = START
     manifest_time_split = 366
     attrs = {
-        "title": "QFED v2.6 daily biomass-burning emissions, 0.1 degree (references)",
-        "source": "NASA GMAO QFED (NCCS datashare); references to the source files, no data copied",
+        "title": "QFED v2.6 daily biomass-burning emissions, 0.1 degree",
+        "source": "NASA GMAO QFED (NCCS datashare); archive days are references to the source "
+        "files, days only the rolling directory holds are stored bytes with raw copies kept",
         "source_url": "https://gmao.gsfc.nasa.gov/GMAO_products/NRT_products/qfed/",
         "license": "NASA open data (GMAO QFED): free to use with citation",
         "attribution": "Darmenov, A. and da Silva, A., 2015, The Quick Fire Emissions Dataset "
         "(QFED), NASA TM-2015-104606 Vol. 38; NASA GMAO",
-        "time_axis": "strictly increasing, one step per day at 12:00 UTC, not dense: "
-        "2026-01-01 to the first day of the rolling NCCS directory is not published anywhere "
-        "(see unpublished_ranges)",
+        "time_axis": "strictly increasing and dense, one step per day at 12:00 UTC; "
+        "available is False where no source holds the day (filled with 1e20, see "
+        "unpublished_ranges)",
         "variables": "<species>_<variable>: total biomass and grassland (gl), savanna (sv), "
         "tropical forest (tf), extratropical forest (xf), kg s-1 m-2, fill 1e20",
     }
@@ -162,57 +172,92 @@ class QfedProvider(EarthdataVirtualProvider):
     # ------------------------------------------------------------------ listing
 
     def list_month(self, root: str, year: int, month: int) -> list[str]:
-        """File names in one month directory of ``root`` (empty if the directory is absent)."""
+        """File names in one month directory of ``root``.
+
+        Raises:
+            FileNotFoundError: The directory is absent (404).
+            RuntimeError: The reply is not a directory listing.
+        """
         import requests
 
         self._http = self._http or requests.Session()
+        url = f"{root}/Y{year}/M{month:02d}/"
         for attempt in range(1, RETRIES + 1):
             try:
-                reply = self._http.get(f"{root}/Y{year}/M{month:02d}/", timeout=120)
+                reply = self._http.get(url, timeout=120)
+                if reply.status_code in (429, 503) and attempt < RETRIES:
+                    pause = backoff(attempt, reply)
+                    logger.warning(
+                        f"qfed listing {url}: {reply.status_code}; retry in {pause:.0f}s"
+                    )
+                    self._sleep(pause)
+                    continue
                 break
             except requests.RequestException as exc:
                 if attempt == RETRIES:
                     raise
-                pause = 5.0 * 2 ** (attempt - 1)
-                logger.warning(f"qfed listing {year}-{month:02d}: {exc}; retry in {pause:.0f}s")
+                pause = backoff(attempt)
+                logger.warning(f"qfed listing {url}: {exc}; retry in {pause:.0f}s")
                 self._sleep(pause)
         if reply.status_code == 404:
-            return []
+            raise FileNotFoundError(url)
         reply.raise_for_status()
+        if "?C=N" not in reply.text:
+            raise RuntimeError(f"{url} is not a directory listing")
         return sorted(set(re.findall(r"qfed2\.emis_[a-z0-9]+\.061\.\d{8}\.nc4", reply.text)))
 
-    def species_on(self, day: dt.date) -> set[str]:
-        """The species whose file for ``day`` is listed in its source directory."""
-        root = ARCHIVE if day <= ARCHIVE_END else ROLLING
-        key = (root, day.year, day.month)
+    def listing(self, root: str, year: int, month: int, missing_ok: bool = False):
+        """The species listed per day in one month directory (cached for the run).
+
+        Raises:
+            FileNotFoundError: The directory is absent and ``missing_ok`` is False.
+        """
+        key = (root, year, month)
         if key not in self._listings:
             found: dict[dt.date, set[str]] = {}
-            for name in self._lister(root, day.year, day.month):
+            try:
+                names = self._lister(root, year, month)
+            except FileNotFoundError:
+                if not missing_ok:
+                    raise
+                names = []
+            for name in names:
                 match = _NAME.fullmatch(name)
                 if match:
                     when = dt.datetime.strptime(match["day"], "%Y%m%d").date()
                     found.setdefault(when, set()).add(match["species"])
             self._listings[key] = found
-        return self._listings[key].get(day, set())
+        return self._listings[key]
+
+    def species_on(self, day: dt.date, root: str = ARCHIVE, missing_ok: bool = False) -> set[str]:
+        """The species whose file for ``day`` is listed in ``root`` (archive unless told)."""
+        found = self.listing(root, day.year, day.month, missing_ok)
+        return found.get(day, set())
+
+    def archive_last_day(self) -> dt.date:
+        """The newest day the archive lists (it grows; looked up each run)."""
+        month = pd.Timestamp.now("UTC").date().replace(day=1)
+        while month >= pd.Timestamp(START).date():
+            days = self.listing(ARCHIVE, month.year, month.month, missing_ok=True)
+            if days:
+                return max(days)
+            month = (month - dt.timedelta(days=1)).replace(day=1)
+        raise RuntimeError("the archive lists no days")
 
     def list_granules(self, day: pd.Timestamp) -> list[dict[str, Any]]:
-        """One entry for ``day`` when all 17 files are listed, none when none are.
+        """One entry for an archive ``day`` with all 17 files listed; none beyond the archive.
 
         Raises:
-            RuntimeError: Only some species are listed for an archive day.
+            RuntimeError: A day inside the archive's range lists fewer than 17 species.
         """
         date = pd.Timestamp(day).date()
-        if date < pd.Timestamp(START).date():
+        if date < pd.Timestamp(START).date() or date > self.archive_last_day():
             return []
         have = self.species_on(date)
         if have >= set(SPECIES):
             stamp = f"{date:%Y-%m-%d}T12:00:00.000Z"
             return [{"time_start": stamp, "time_end": stamp, "day": date}]
-        if have and date <= ARCHIVE_END:
-            raise RuntimeError(f"{date}: only {len(have)} of {len(SPECIES)} species are listed")
-        if have:
-            logger.warning(f"qfed {date}: {len(have)} of {len(SPECIES)} files so far; not yet")
-        return []
+        raise RuntimeError(f"{date}: the archive lists {len(have)} of {len(SPECIES)} species")
 
     # ------------------------------------------------------------------ reading
 
@@ -234,7 +279,7 @@ class QfedProvider(EarthdataVirtualProvider):
             except Exception as exc:  # noqa: BLE001 - back off on any transfer error
                 if attempt == RETRIES:
                     raise
-                pause = 5.0 * 2 ** (attempt - 1)
+                pause = backoff(attempt)
                 logger.warning(f"qfed {url}: {type(exc).__name__}; retry in {pause:.0f}s")
                 self._sleep(pause)
         raise AssertionError("unreachable")
@@ -248,6 +293,7 @@ class QfedProvider(EarthdataVirtualProvider):
         """The day's files as one dataset of ``<species>_<variable>`` references."""
         parts = [ds.rename({v: f"{s}_{v}" for v in ds.data_vars}) for s, ds in opened.items()]
         merged = xr.merge(parts, compat="equals", join="exact")
+        merged["available"] = ("time", np.array([True]))
         merged["time"].encoding = dict(TIME_ENCODING)
         return merged
 
@@ -260,22 +306,35 @@ class QfedProvider(EarthdataVirtualProvider):
     # ------------------------------------------------------------------ writing
 
     def run_days(self, days: Sequence[pd.Timestamp]) -> int:
-        """Reference ``days`` oldest first; returns days written.
+        """Reference archive ``days`` oldest first; returns days written.
 
         Files of the next ``LOOKAHEAD`` days open while the current day commits, on one pool of
-        ``CONNECTIONS`` threads, so NCCS never sees more than that many connections. A day
-        absent from the source is skipped and logged; any error stops the run.
+        ``CONNECTIONS`` threads, so NCCS never sees more than that many connections. Days
+        beyond the archive's end are left to :meth:`run_rolling`. Each day must follow the
+        store's last, so the axis stays dense; any error stops the run.
+
+        Raises:
+            RuntimeError: A day inside the archive's range has no complete listing.
+            GranuleRefused: A day would leave a hole, or its files cannot be read.
         """
         written = 0
         todo: list[tuple[dt.date, dict]] = []
+        last = self.last_day()
+        expected = None if last is None else last + dt.timedelta(days=1)
         for day in days:
             entries = self.list_granules(day)
             if not entries:
-                logger.info(f"qfed {pd.Timestamp(day):%Y-%m-%d}: not published")
+                logger.info(f"qfed {pd.Timestamp(day):%Y-%m-%d}: not in the archive")
                 continue
+            date = entries[0]["day"]
             if self.already_stored(entries[0]):
                 continue
-            todo.append((entries[0]["day"], entries[0]))
+            if expected is not None and date != expected:
+                raise GranuleRefused(
+                    f"{date}", f"{date} would leave a hole: the store's next day is {expected}"
+                )
+            expected = date + dt.timedelta(days=1)
+            todo.append((date, entries[0]))
         with ThreadPoolExecutor(CONNECTIONS) as pool:
             started: dict[int, dict[str, Future]] = {}
             for index, (date, _) in enumerate(todo):
@@ -302,41 +361,49 @@ class QfedProvider(EarthdataVirtualProvider):
         times = self.stored_times()
         return None if len(times) == 0 else pd.Timestamp(times.max()).date()
 
-    def record_unpublished(self, first: dt.date, last: dt.date, why: str) -> bool:
-        """Record a range of days the source does not hold, once, in the store attributes."""
-        import json
-
+    def group_attrs(self) -> dict:
+        """The store's current global attributes (``unpublished_ranges`` among them)."""
         import zarr
 
-        label = f"{first}..{last}"
-        session = self.get_icechunk_repo().writable_session("main")
-        root = zarr.open_group(session.store, mode="r+")
-        known = json.loads(root.attrs.get(UNPUBLISHED_ATTR, "{}"))
-        if label in known:
-            return False
-        root.attrs[UNPUBLISHED_ATTR] = json.dumps({**known, label: why}, sort_keys=True)
-        session.commit(f"qfed: {label} not published ({why})")
-        return True
+        root = zarr.open_group(self.get_icechunk_repo().readonly_session("main").store, mode="r")
+        return dict(root.attrs)
 
     # ---------------------------------------------------------------- raw copies
+
+    @staticmethod
+    def manifest_rows(raw_dir: pathlib.Path) -> dict[str, dict]:
+        """The raw directory's manifest by file name (the latest row wins)."""
+        manifest = raw_dir / "manifest.jsonl"
+        if not manifest.exists():
+            return {}
+        return {row["name"]: row for row in map(json.loads, manifest.read_text().splitlines())}
+
+    def raw_days(self, raw_dir: pathlib.Path) -> dict[dt.date, set[str]]:
+        """The species with a manifest row and a file of the right size, per day."""
+        found: dict[dt.date, set[str]] = {}
+        for name, row in self.manifest_rows(raw_dir).items():
+            match = _NAME.fullmatch(name)
+            path = raw_dir / name
+            if match and path.exists() and path.stat().st_size == row["bytes"]:
+                day = dt.datetime.strptime(match["day"], "%Y%m%d").date()
+                found.setdefault(day, set()).add(match["species"])
+        return found
 
     def fetch_raw(self, day: dt.date, raw_dir: pathlib.Path) -> list[pathlib.Path]:
         """Copy the day's 17 rolling-directory files unchanged into ``raw_dir``.
 
-        Files already there with the listed size are kept. Every copy is recorded in
+        Files already there with the manifest's size are kept. Every copy is recorded in
         ``raw_dir/manifest.jsonl`` (name, bytes, SHA-256, source URL). At most ``CONNECTIONS``
-        transfers run at once, each retried with backoff.
+        transfers run at once, each retried with jittered backoff (``Retry-After`` honoured).
         """
         import requests
 
         raw_dir.mkdir(parents=True, exist_ok=True)
         manifest = raw_dir / "manifest.jsonl"
-        known = {}
-        if manifest.exists():
-            known = {row["name"]: row for row in map(json.loads, manifest.read_text().splitlines())}
+        known = self.manifest_rows(raw_dir)
 
         def get(species: str) -> pathlib.Path:
-            url = file_url(species, day)
+            url = file_url(species, day, ROLLING)
             dest = raw_dir / url.rsplit("/", 1)[1]
             if (
                 dest.exists()
@@ -345,8 +412,11 @@ class QfedProvider(EarthdataVirtualProvider):
             ):
                 return dest
             for attempt in range(1, RETRIES + 1):
+                reply = None
                 try:
                     with requests.get(url, stream=True, timeout=300) as reply:
+                        if getattr(reply, "status_code", 200) in (429, 503) and attempt < RETRIES:
+                            raise OSError(f"HTTP {reply.status_code}")
                         reply.raise_for_status()
                         expected = int(reply.headers["Content-Length"])
                         digest, size = hashlib.sha256(), 0
@@ -363,7 +433,7 @@ class QfedProvider(EarthdataVirtualProvider):
                 except (requests.RequestException, OSError) as exc:
                     if attempt == RETRIES:
                         raise
-                    pause = 5.0 * 2 ** (attempt - 1)
+                    pause = backoff(attempt, reply)
                     logger.warning(f"qfed {url}: {exc}; retry in {pause:.0f}s")
                     self._sleep(pause)
             row = {"name": dest.name, "bytes": size, "sha256": digest.hexdigest(), "url": url}
@@ -374,6 +444,44 @@ class QfedProvider(EarthdataVirtualProvider):
 
         with ThreadPoolExecutor(CONNECTIONS) as pool:
             return list(pool.map(get, SPECIES))
+
+    def verified_paths(self, day: dt.date, raw_dir: pathlib.Path) -> list[pathlib.Path]:
+        """The day's 17 raw files, each re-checked against the manifest's size and SHA-256.
+
+        A file that does not match is deleted and fetched again while NCCS still has it.
+
+        Raises:
+            RuntimeError: A file is missing or still does not match after the refetch.
+        """
+
+        def check() -> list[str]:
+            rows, bad = self.manifest_rows(raw_dir), []
+            for species in SPECIES:
+                name = file_url(species, day, ROLLING).rsplit("/", 1)[1]
+                path, row = raw_dir / name, rows.get(name)
+                ok = row is not None and path.exists() and path.stat().st_size == row["bytes"]
+                if ok:
+                    digest = hashlib.sha256()
+                    with open(path, "rb") as handle:
+                        for block in iter(lambda: handle.read(1 << 20), b""):
+                            digest.update(block)
+                    ok = digest.hexdigest() == row["sha256"]
+                if not ok:
+                    bad.append(name)
+            return bad
+
+        bad = check()
+        if bad:
+            logger.warning(f"qfed {day}: {len(bad)} raw file(s) fail the manifest; fetching again")
+            for name in bad:
+                (raw_dir / name).unlink(missing_ok=True)
+            self.fetch_raw(day, raw_dir)
+            bad = check()
+            if bad:
+                raise RuntimeError(f"{day}: raw files do not match the manifest: {bad}")
+        return [raw_dir / file_url(s, day, ROLLING).rsplit("/", 1)[1] for s in SPECIES]
+
+    # ---------------------------------------------------------------- bytes
 
     def local_dataset(self, paths: Sequence[pathlib.Path]) -> xr.Dataset:
         """The day's 17 local files as one dataset of ``<species>_<variable>`` arrays, as published.
@@ -397,99 +505,206 @@ class QfedProvider(EarthdataVirtualProvider):
             )
             parts.append(ds)
         merged = xr.merge(parts, compat="equals", join="exact")
-        merged = merged.expand_dims(time=[time_value.to_datetime64()]).transpose("time", ...)
-        merged["time"].encoding = dict(TIME_ENCODING)
-        for name in merged.data_vars:
+        merged = merged.expand_dims(time=[time_value.to_datetime64()])
+        for name in list(merged.data_vars):
             merged[name] = merged[name].transpose("time", "lat", "lon")
+            for key, identity in _CF_SCALING.items():
+                if key in merged[name].attrs:
+                    if merged[name].attrs[key] != identity:
+                        raise RuntimeError(f"{name}: {key} is not {identity}; cannot append as is")
+                    del merged[name].attrs[key]  # xarray restores it from the stored array
+            fill = merged[name].attrs.pop("_FillValue", None)
+            if fill is not None:
+                merged[name].encoding["_FillValue"] = fill
+        merged["available"] = ("time", np.array([True]))
+        merged["time"].encoding = dict(TIME_ENCODING)
         return merged
+
+    def _append(self, ds: xr.Dataset, message: str, attrs: dict | None = None) -> None:
+        """Append ``ds`` along ``time`` in one commit, keeping the store's global attributes."""
+        merged_attrs = {**self.group_attrs(), **self.attrs, **(attrs or {})}
+        session = self.get_icechunk_repo().writable_session("main")
+        ds.attrs = merged_attrs
+        ds.to_zarr(session.store, append_dim="time", mode="a", consolidated=False)
+        session.commit(message)
 
     def commit_local(self, ds: xr.Dataset, day: dt.date) -> int:
         """Append a day's arrays as ordinary chunks. 1 if written, 0 if the day is stored.
 
         Raises:
-            GranuleRefused: The day is older than the store's last (days go in time order).
+            GranuleRefused: The day does not follow the store's last (dense, oldest first).
         """
-        stored = self.stored_times()
-        stamp = ds["time"].values
-        if len(stored) and np.isin(stamp, stored).all():
+        last = self.last_day()
+        if last is not None and day <= last:
             return 0
-        if len(stored) and stamp.min() <= stored.max():
-            raise GranuleRefused(
-                f"{day}",
-                f"{day} is older than the store's last day; days go in oldest first",
-            )
-        session = self.get_icechunk_repo().writable_session("main")
-        ds.attrs = dict(self.attrs)
-        ds.to_zarr(session.store, append_dim="time", mode="a", consolidated=False)
-        session.commit(f"{self.name} {day} (bytes)")
+        if last is not None and day != last + dt.timedelta(days=1):
+            raise GranuleRefused(f"{day}", f"{day} would leave a hole: the next day is {last}+1")
+        self._append(ds, f"{self.name} {day} (bytes)")
         return 1
 
-    def run_rolling(self, raw_dir: pathlib.Path, today: dt.date | None = None) -> int:
-        """Copy and append the new days of the rolling NCCS directory; the daily job.
+    def commit_gap(self, days: Sequence[dt.date], reason: str) -> int:
+        """Append ``days`` as explicit fill with ``available`` False, and record why.
 
-        Idempotent: stored days are skipped before anything is copied. The raw files of every
-        new day are copied first (kept in ``raw_dir``), then the day is written as bytes in
-        the store. The archive must already be in the store. Days between the archive's end
-        and the rolling directory's first are recorded as not published, never filled. A day
-        with some files still missing waits. Errors propagate.
+        The arrays come from the stored variables' own attributes, dtype, chunks and fill, so
+        the days look like their neighbours; chunks equal to the fill are not stored.
 
         Returns:
             Days written.
         """
-        today = today or pd.Timestamp.now("UTC").date()
-        last = self.last_day()
-        if last is None or last < ARCHIVE_END:
-            raise RuntimeError(
-                "the archive (to 2025-12-31) must be in the store before rolling days: "
-                "backfill it first so the axis stays in time order"
-            )
-        days = []
-        for offset in range(0, 70):
-            day = today - dt.timedelta(days=offset)
-            if day <= ARCHIVE_END:
-                break
-            if self.species_on(day) >= set(SPECIES):
-                days.append(day)
-        days.sort()
-        stored = {pd.Timestamp(t).date() for t in self.stored_times()}
-        written = 0
-        for day in days:
-            if day in stored:
+        import dask.array as da
+
+        template = xr.open_zarr(
+            self.get_icechunk_repo().readonly_session("main").store,
+            consolidated=False,
+            mask_and_scale=False,
+        )
+
+        def plain(axis):
+            attrs = {k: v for k, v in axis.attrs.items() if k != "_FillValue"}
+            return xr.Variable(axis.dims, axis.values, attrs=attrs)
+
+        count, data = len(days), {}
+        for name, var in template.data_vars.items():
+            if name == "available":
                 continue
-            paths = self.fetch_raw(day, raw_dir)
-            written += self.commit_local(self.local_dataset(paths), day)
-        self.record_gaps()
+            fill = var.encoding.get("_FillValue", var.attrs.get("_FillValue"))
+            chunks = (1, *var.encoding["chunks"][1:])
+            array = da.full((count, *var.shape[1:]), fill, dtype=var.dtype, chunks=chunks)
+            attrs = {k: v for k, v in var.attrs.items() if k not in (*_CF_SCALING, "_FillValue")}
+            encoding = {k: v for k, v in var.encoding.items() if k not in attrs}
+            encoding["_FillValue"] = fill
+            new = xr.Variable(var.dims, array, attrs=attrs, encoding=encoding)
+            data[name] = new
+        data["available"] = xr.Variable(("time",), np.zeros(count, dtype=bool))
+        stamps = [np.datetime64(f"{day}T12:00:00", "ns") for day in days]
+        ds = xr.Dataset(
+            data,
+            coords={"time": stamps, "lat": plain(template["lat"]), "lon": plain(template["lon"])},
+        )
+        ds["time"].encoding = dict(TIME_ENCODING)
+        first, last = days[0], days[-1]
+        known = json.loads(self.group_attrs().get(UNPUBLISHED_ATTR, "{}"))
+        known[f"{first}..{last}"] = reason
+        self._append(
+            ds,
+            f"{self.name} {first}..{last} not published (filled, available False)",
+            {UNPUBLISHED_ATTR: json.dumps(known, sort_keys=True)},
+        )
+        return count
+
+    # ---------------------------------------------------------------- rolling
+
+    def rolling_days(self, today: dt.date) -> tuple[dict[dt.date, set[str]], dt.date | None]:
+        """The rolling directory's listed species per day (last 70 days) and its first day."""
+        found: dict[dt.date, set[str]] = {}
+        month = today.replace(day=1)
+        for _ in range(3):
+            found |= self.listing(ROLLING, month.year, month.month, missing_ok=True)
+            month = (month - dt.timedelta(days=1)).replace(day=1)
+        found = {d: s for d, s in found.items() if s}
+        return found, (min(found) if found else None)
+
+    def copy_rolling(self, raw_dir: pathlib.Path, today: dt.date | None = None) -> list[dt.date]:
+        """Copy every complete rolling day not yet in ``raw_dir``; never touches the store.
+
+        Returns:
+            The days copied now.
+        """
+        today = today or pd.Timestamp.now("UTC").date()
+        listed, first = self.rolling_days(today)
+        if first is None:
+            raise RuntimeError("the rolling directory lists no files")
+        have = self.raw_days(raw_dir)
+        copied = []
+        for day in sorted(listed):
+            if listed[day] >= set(SPECIES) and not have.get(day, set()) >= set(SPECIES):
+                self.fetch_raw(day, raw_dir)
+                copied.append(day)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        with open(raw_dir / "observations.jsonl", "a") as out:
+            out.write(json.dumps({"observed": f"{today}", "first_retained_day": f"{first}"}) + "\n")
+        return copied
+
+    def run_rolling(self, raw_dir: pathlib.Path, today: dt.date | None = None) -> int:
+        """Copy the rolling days raw, then (once the archive is in) commit them in order.
+
+        Copying always happens. Committing starts at the store's next day and stops at the
+        first day that is not complete: a partial day waits and nothing after it is written.
+        Days after the archive's end and before the rolling directory's first retained day
+        (as observed now, in listing or raw copies) that neither source holds are written
+        as explicit fill, with ``available`` False and the observation date as the reason.
+
+        Returns:
+            Days written.
+
+        Raises:
+            RuntimeError: A day inside the rolling range is missing (missed by ingest), a raw
+                file fails the manifest, or the archive holds a day the store lacks.
+        """
+        today = today or pd.Timestamp.now("UTC").date()
+        self.copy_rolling(raw_dir, today)
+        last = self.last_day()
+        archive_last = self.archive_last_day()
+        if last is None or last < archive_last:
+            logger.warning(
+                f"qfed: archive is in the store to {last}, not yet to {archive_last}; rolling "
+                "days are copied but not committed"
+            )
+            return 0
+        listed, first_listed = self.rolling_days(today)
+        raw = self.raw_days(raw_dir)
+        complete = {d for d in set(listed) | set(raw) if (raw.get(d, set()) >= set(SPECIES))}
+        partial = {d for d in set(listed) | set(raw) if d not in complete}
+        if not complete:
+            return 0
+        first_retained = min(set(listed) | set(raw))
+        written, gap, day = 0, [], last + dt.timedelta(days=1)
+        while day <= max(complete):
+            if day in complete:
+                if gap:
+                    self._commit_gap_run(gap, today, first_retained)
+                    gap = []
+                paths = self.verified_paths(day, raw_dir)
+                written += self.commit_local(self.local_dataset(paths), day)
+            elif day in partial:
+                logger.warning(
+                    f"qfed {day}: not all files yet; waiting, nothing after it is written"
+                )
+                return written
+            elif day < first_retained:
+                gap.append(day)
+            else:
+                raise RuntimeError(
+                    f"{day} is inside the rolling directory's range (from {first_retained}) "
+                    "but missing: missed by ingest"
+                )
+            day += dt.timedelta(days=1)
         return written
 
-    def record_gaps(self) -> int:
-        """Record every run of missing days after the archive's last day; returns new records.
-
-        Days between the archive's end and the rolling directory's first are not published
-        anywhere, so they are listed in the store attributes instead of being filled.
-        """
-        stored = sorted({pd.Timestamp(t).date() for t in self.stored_times()})
-        recorded = 0
-        for before, after in zip(stored, stored[1:]):
-            if before >= ARCHIVE_END and (after - before).days > 1:
-                first, last = before + dt.timedelta(days=1), after - dt.timedelta(days=1)
-                recorded += self.record_unpublished(
-                    first,
-                    last,
-                    "not published: after the archive (ends 2025-12-31) and before the rolling "
-                    "NCCS directory's first retained day; left empty, not filled",
-                )
-        return recorded
+    def _commit_gap_run(self, days: list[dt.date], today: dt.date, first_retained: dt.date) -> None:
+        """Write a run of unpublished days, after checking neither source holds them."""
+        for day in days:
+            if self.species_on(day, ARCHIVE, missing_ok=True) or self.species_on(
+                day, ROLLING, missing_ok=True
+            ):
+                raise RuntimeError(f"{day} is listed by a source: not a gap, run the archive first")
+        reason = (
+            f"not published: absent from the archive and from the rolling NCCS directory, whose "
+            f"first retained day was {first_retained} when observed on {today}"
+        )
+        for index in range(0, len(days), 8):
+            self.commit_gap(days[index : index + 8], reason)
 
 
 PROVIDERS = {"qfed_v2_6r1_0p1deg_daily": QfedProvider}
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Reference ``--start`` to ``--end`` (inclusive, oldest first), or the rolling directory."""
+    """Reference ``--start`` to ``--end`` (inclusive, oldest first), or handle the rolling dir."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--start")
     parser.add_argument("--end")
-    parser.add_argument("--rolling", action="store_true", help="copy and append new rolling days")
+    parser.add_argument("--rolling", action="store_true", help="copy rolling days, then commit")
     parser.add_argument("--raw-dir", type=pathlib.Path, help="where rolling files are copied")
     args = parser.parse_args(argv)
     provider = QfedProvider()
