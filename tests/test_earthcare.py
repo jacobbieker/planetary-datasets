@@ -93,6 +93,23 @@ def test_prefixes_collapse_underscores():
     assert PRODUCTS["CPR_CLD_2A"].prefix == "cpr_cld_2a"
 
 
+def test_added_products_have_collections_and_prefixes():
+    """BBR, BMA/BM radiative products and the JAXA L2 ones are listed from their collection."""
+    for code, prefix in {
+        "BBR_NOM_1B": "bbr_nom_1b",
+        "BBR_SNG_1B": "bbr_sng_1b",
+        "BMA_FLX_2B": "bma_flx_2b",
+        "BM__RAD_2B": "bm_rad_2b",
+        "ATL_CLA_2A": "atl_cla_2a",
+        "CPR_APC_2A": "cpr_apc_2a",
+        "AC__CLP_2B": "ac_clp_2b",
+    }.items():
+        assert PRODUCTS[code].prefix == prefix
+    assert PRODUCTS["BBR_SNG_1B"].collection == earthcare.L1_COLLECTION
+    assert PRODUCTS["BMA_FLX_2B"].collection == earthcare.L2_COLLECTION
+    assert PRODUCTS["CPR_APC_2A"].collection == earthcare.L2_PRODUCTS_COLLECTION
+
+
 def test_read_frame_prefixes_transposes_and_keeps_raw_values(tmp_path):
     """read_frame prefixes names, puts the track first and keeps the file's raw values."""
     path = write_frame(tmp_path, frame_name("CPR_CLD_2A", "20261020T015847", "13601E"))
@@ -466,3 +483,15 @@ def test_a_batch_holds_no_more_frame_data_than_the_bound(provider, monkeypatch):
     # Two frames to write, each just under the bound: one batch of both, and no more.
     assert [len(b) for b in batches] == [2]
     assert all(sum(b[:-1]) < earthcare.BATCH_BYTES for b in batches)
+
+
+def test_default_products_leave_out_the_later_additions(local_config):
+    from planetary_datasets.providers.polar.earthcare import DEFAULT_PRODUCTS, EARLY_START
+
+    assert not set(DEFAULT_PRODUCTS) & set(EARLY_START)
+    assert set(DEFAULT_PRODUCTS) | set(EARLY_START) == set(PRODUCTS)
+    assert [p.code for p in EarthCAREProvider(config=local_config).products] == list(
+        DEFAULT_PRODUCTS
+    )
+    named = EarthCAREProvider(config=local_config, products=["BBR_NOM_1B"])
+    assert [p.code for p in named.products] == ["BBR_NOM_1B"]

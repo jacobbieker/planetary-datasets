@@ -547,6 +547,10 @@ def archive(
         f"in {summary.seconds / 60:.1f} min"
     )
     if live:
+        from planetary_datasets.memory import release_freed_memory
+
+        # The fetch buffers and upload parts are gone; the targets start from what is left.
+        release_freed_memory("wis2 tar")
         summary.targets = _finish_targets(dest, config.bucket, key, live, start, end, state)
     return summary
 
@@ -623,10 +627,18 @@ def _finish_targets(
     end: dt.datetime | None,
     state: dict | None,
 ) -> dict[str, dict]:
-    """Finish each target in turn, recording it in ``state`` (when kept) as it does."""
+    """Finish each target in turn, recording it in ``state`` (when kept) as it does.
+
+    The heap a target freed is handed back to the OS before the next starts, and the RSS
+    logged, so one target's peak is not carried into the next one's (the satellite write
+    runs for an hour and a half after the others).
+    """
+    from planetary_datasets.memory import release_freed_memory
+
     summaries = {}
     for target in built:
         summaries.update(run_targets([target], start, end, partition_name(tar_key)))
+        release_freed_memory(f"wis2 {target.name}")
         if state is None:
             continue
         outcome = "failed" if "error" in summaries.get(target.name, {}) else "done"

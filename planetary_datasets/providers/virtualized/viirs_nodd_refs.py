@@ -1,0 +1,415 @@
+r"""VIIRS JRR cloud, land-surface-temperature and snow-cover swaths, referenced in place.
+
+``bkr/polar/viirs_nodd_refs.icechunk`` holds Icechunk chunk references (no pixel copied)
+into NOAA's NODD products on the anonymous Google Cloud mirror
+``gs://gcp-noaa-nesdis-{snpp,n20,n21}``. The same files are on ``s3://noaa-nesdis-*-pds``,
+but AWS keeps the JRR and JPSSRR products only about 90 days (rolling deletion that began
+2026-09), while the Google mirror keeps them from 2023, so references to it do not go stale.
+Both buckets are read anonymously.
+
+Products (``group`` under each satellite ``n21``, ``n20``, ``snpp``)::
+
+    cloud_mask    VIIRS-JRR-CloudMask    768 x 3200  (750 m)   CloudMask, CloudProbability, ...
+    cloud_height  VIIRS-JRR-CloudHeight  768 x 3200            CldTopHght, CldTopPres, ...
+    cloud_base    VIIRS-JRR-CloudBase    768 x 3200            CldBaseHght, CldBasePres, ...
+    cloud_layers, cloud_dcomp, cloud_ncomp, cloud_phase
+                  VIIRS-JRR-CloudCoverLayers, CloudDCOMP, CloudNCOMP, CloudPhase (768 x 3200)
+    lst           JPSSRR_LST             768 x 3200            LST, LST_Err, quality flags
+    snow_cover    JPSSRR_SnowCover       1536 x 6400 (375 m)   SnowFraction, SnowMask, ...
+
+Granules (about 86 s of the swath) are stacked on a leading ``granule`` dimension whose value
+is the granule start; every swath array of the product is kept raw (per-granule scalar
+statistics, the 1-D ``Rows``/``Columns`` axes and arrays with a leading extra dimension such as
+``ClrSkyOBS_RTM`` are left out). Index variables ride along on
+the same dimension: ``granule_stop``, ``corner_lat``/``corner_lon`` (the four swath corners,
+first/last scanline by first/last field of view, in the order of the file attributes),
+``granule_name`` and ``product_version``. Days are written oldest first and a day is skipped
+only once it is in the group attribute ``days_written``; a day that fails stops the run, so
+``granule`` stays ascending.
+
+    python -m planetary_datasets.providers.virtualized.viirs_nodd_refs --satellite n21 \\
+        --product lst --start 2026-12-01 --end 2026-12-27
+
+Licence: NOAA data disseminated through NODD are open to the public and can be used as desired;
+NOAA requests attribution for unaltered data and that no endorsement is implied.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Sequence
+
+import numpy as np
+import obstore
+import xarray as xr
+from loguru import logger
+
+from planetary_datasets.config import Config, get_config
+from planetary_datasets.providers.virtualized.efire_viirs import (
+    _RangedFile,
+    _references,
+    _text,
+    _timestamp,
+)
+
+SATELLITES = {"n20": "NOAA-20", "snpp": "Suomi NPP", "n21": "NOAA-21"}
+STORE = "bkr/polar/viirs_nodd_refs.icechunk"
+#: Granule shape (lines, samples) of every product.
+PRODUCTS = {
+    "cloud_mask": ("VIIRS-JRR-CloudMask", (768, 3200)),
+    "cloud_height": ("VIIRS-JRR-CloudHeight", (768, 3200)),
+    "cloud_base": ("VIIRS-JRR-CloudBase", (768, 3200)),
+    "cloud_layers": ("VIIRS-JRR-CloudCoverLayers", (768, 3200)),
+    "cloud_dcomp": ("VIIRS-JRR-CloudDCOMP", (768, 3200)),
+    "cloud_ncomp": ("VIIRS-JRR-CloudNCOMP", (768, 3200)),
+    "cloud_phase": ("VIIRS-JRR-CloudPhase", (768, 3200)),
+    "lst": ("JPSSRR_LST", (768, 3200)),
+    "snow_cover": ("JPSSRR_SnowCover", (1536, 6400)),
+}
+FIRST_DAY = dt.date(2023, 1, 1)
+LEDGER_ATTR = "days_written"
+#: Group attribute mapping a day to the granules left out of it (unreadable or off the day).
+LEFT_OUT_ATTR = "left_out_granules"
+WORKERS = 12
+#: Bytes per request while reading a granule's HDF5 metadata, and read rounds allowed.
+BLOCK = 1 << 18
+ROUNDS = 64
+MANIFEST_GRANULES = 1100
+LICENSE = "NOAA data disseminated through NODD are open to the public and can be used as desired."
+ATTRIBUTION = (
+    "NOAA NESDIS STAR JPSS Risk Reduction (JRR) products via the NOAA Open Data Dissemination "
+    "program. Not endorsed by or affiliated with NOAA."
+)
+NOTE = (
+    "Chunk references into NOAA's Google Cloud mirror; no pixel is copied. Scalar statistics "
+    "and 1-D axes are left out."
+)
+CORNERS = (
+    "geospatial_first_scanline_first_fov",
+    "geospatial_first_scanline_last_fov",
+    "geospatial_last_scanline_first_fov",
+    "geospatial_last_scanline_last_fov",
+)
+_NAME = re.compile(
+    r"^(?P<prod>.+?)_(?P<version>v\d+r\d+)_(?P<sat>\w+?)_s(?P<start>\d{15})_e(?P<stop>\d{15})"
+    r"_c(?P<created>\d+)\.nc$"
+)
+
+
+def bucket(satellite: str) -> str:
+    """The Google mirror bucket of ``satellite``."""
+    return f"gcp-noaa-nesdis-{satellite}"
+
+
+def group_path(satellite: str, product: str) -> str:
+    """Group of ``product`` for ``satellite`` in the store."""
+    return f"{satellite}/{product}"
+
+
+def source(satellite: str) -> tuple[str, Any]:
+    """URL prefix the references point at, and an anonymous object store reading it."""
+    url = f"gs://{bucket(satellite)}"
+    return url, obstore.store.from_url(url, skip_signature=True)
+
+
+def open_store(config: Config, satellite: str, create: bool = True):
+    """The store's repository, with the satellite's bucket as a virtual chunk container."""
+    from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
+
+    return open_virtual_repo(
+        STORE,
+        virtual_buckets=[f"gs://{bucket(s)}" for s in SATELLITES],
+        split_size=MANIFEST_GRANULES,
+        split_dim="granule",
+        config=config,
+        create=create,
+    )
+
+
+def _children(store, prefix: str) -> list[str]:
+    listed = obstore.list_with_delimiter(store, prefix=prefix)
+    return sorted(p.rstrip("/").rsplit("/", 1)[-1] for p in listed["common_prefixes"])
+
+
+def available_days(store, product: str) -> list[dt.date]:
+    """Every day the product has a folder for."""
+    root = PRODUCTS[product][0]
+    days = []
+    for year in _children(store, f"{root}/"):
+        for month in _children(store, f"{root}/{year}/"):
+            for day in _children(store, f"{root}/{year}/{month}/"):
+                try:
+                    days.append(dt.date(int(year), int(month), int(day)))
+                except ValueError:
+                    continue
+    return sorted(days)
+
+
+#: Attributes copied onto every array: the packing (``scale_factor``, ``add_offset``), the
+#: valid range and the CF descriptors a reader needs to decode the integers. The fill value
+#: travels in the array metadata itself.
+CARRIED_ATTRS = (
+    "long_name",
+    "standard_name",
+    "units",
+    "flag_meanings",
+    "flag_values",
+    "flag_masks",
+    "scale_factor",
+    "add_offset",
+    "valid_range",
+    "valid_min",
+    "valid_max",
+    "comment",
+)
+
+
+def day_granules(store, product: str, day: dt.date) -> list[tuple[str, str]]:
+    """``(start, key)`` of each granule of ``day`` by start; a reprocessed one keeps the newest."""
+    folder = f"{PRODUCTS[product][0]}/{day:%Y/%m/%d}/"
+    newest: dict[str, tuple[str, str]] = {}
+    for batch in obstore.list(store, prefix=folder):
+        for item in batch:
+            name = item["path"].rsplit("/", 1)[-1]
+            match = _NAME.match(name)
+            if match and (
+                match["start"] not in newest or match["created"] > newest[match["start"]][0]
+            ):
+                newest[match["start"]] = (match["created"], item["path"])
+    return [(start, key) for start, (_, key) in sorted(newest.items())]
+
+
+def _attr(value: Any) -> Any:
+    """An HDF5 attribute as a JSON-friendly value (numpy scalars and arrays as lists)."""
+    value = _text(value)
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+        return value[0] if len(value) == 1 else value
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def _swath_references(f, shape: tuple[int, int], url: str) -> tuple[dict, dict]:
+    """Chunk references and attributes of every gzip swath array of an open granule."""
+    arrays, attrs = {}, {}
+    for name, dataset in f.items():
+        if not hasattr(dataset, "chunks") or dataset.ndim < 2:
+            continue
+        if tuple(dataset.shape[:2]) != shape:
+            continue
+        fill = dataset.attrs.get("_FillValue")
+        arrays[name] = (
+            _references(dataset, url, None if fill is None else np.ravel(fill)[0].item()),
+            dataset.shape[2:],
+        )
+        attrs[name] = {k: _attr(v) for k, v in dataset.attrs.items() if k in CARRIED_ATTRS}
+        if fill is not None:
+            attrs[name]["missing_value"] = _attr(fill)
+    return arrays, attrs
+
+
+def _read(store, key: str, url: str, shape: tuple[int, int]) -> tuple[dict, dict, dict]:
+    """Swath references and file attributes of one granule, reading metadata in rounds.
+
+    A block not yet fetched reads as zeros and is noted; the noted blocks are fetched
+    together and the read repeats until one misses nothing (see ``_RangedFile``).
+    """
+    import h5py
+
+    file = _RangedFile(store, key, BLOCK)
+    for _ in range(ROUNDS):
+        file.missing = set()
+        try:
+            with h5py.File(file) as f:
+                arrays, attrs = _swath_references(f, shape, url)
+                fattrs = {
+                    k: _text(v)
+                    for k, v in f.attrs.items()
+                    if k.startswith(("geospatial_f", "geospatial_l", "time_cov"))
+                }
+            error = None
+        except Exception as exc:  # noqa: BLE001 - zeros were read where blocks are missing
+            arrays, attrs, fattrs, error = {}, {}, {}, exc
+        if not file.missing:
+            if error is not None:
+                raise error
+            return arrays, attrs, fattrs
+        file.fetch(file.missing)
+    raise RuntimeError(f"{key}: metadata still missing after {ROUNDS} reads")
+
+
+def _scalar(value: Any) -> float:
+    return float(np.asarray(value).ravel()[0])
+
+
+def open_granule(url_base: str, store, product: str, key: str) -> tuple[xr.Dataset | None, str]:
+    """One granule as a one-step dataset of references, or ``None`` and the reason."""
+    name = key.rsplit("/", 1)[-1]
+    match = _NAME.match(name)
+    shape = PRODUCTS[product][1]
+    try:
+        arrays, attrs, fattrs = _read(store, key, f"{url_base}/{key}", shape)
+        data_vars = {}
+        for var, (manifest, extra) in arrays.items():
+            dims = ("granule", "y", "x", *(f"{var}_dim{i}" for i in range(len(extra))))
+            data_vars[var] = xr.DataArray(manifest, dims=dims, attrs=attrs[var])
+        ds = xr.Dataset(
+            data_vars,
+            coords={"granule": np.array([_timestamp(match["start"])], dtype="datetime64[ns]")},
+        )
+        ds["granule_stop"] = (
+            "granule",
+            np.array([_timestamp(match["stop"])], dtype="datetime64[ns]"),
+        )
+        ds["corner_lat"] = (
+            ("granule", "corner"),
+            np.array([[_scalar(fattrs[f"{c}_lat"]) for c in CORNERS]], dtype="float32"),
+        )
+        ds["corner_lon"] = (
+            ("granule", "corner"),
+            np.array([[_scalar(fattrs[f"{c}_lon"]) for c in CORNERS]], dtype="float32"),
+        )
+        ds["granule_name"] = ("granule", np.array([name], dtype=str))
+        ds["product_version"] = ("granule", np.array([match["version"]], dtype=str))
+        ds["granule_created"] = ("granule", np.array([match["created"]], dtype=str))
+    except Exception as exc:  # noqa: BLE001 - one unreadable granule must not stop the day
+        return None, f"{name}: {type(exc).__name__}: {exc}"
+    return ds, ""
+
+
+def _group_attrs(repo, group: str) -> dict:
+    """Attributes of ``group``; ``{}`` only when the group does not exist yet.
+
+    Any other error (a transient store failure) is raised, so a day is never written as if
+    the group were empty.
+    """
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        return dict(
+            zarr.open_group(repo.readonly_session("main").store, path=group, mode="r").attrs
+        )
+    except GroupNotFoundError:
+        return {}
+
+
+def written_days(repo, group: str) -> list[str]:
+    """Days the group's ledger lists, ascending."""
+    return sorted(_group_attrs(repo, group).get(LEDGER_ATTR, []))
+
+
+def write_day(
+    satellite: str, product: str, day: dt.date, config: Config, workers: int = WORKERS
+) -> int:
+    """Reference one day's granules in one commit. Returns granules written.
+
+    Raises:
+        RuntimeError: No granule opened, or ``day`` is not newer than the group's last day.
+    """
+    import icechunk
+    import zarr
+
+    url_base, store = source(satellite)
+    group = group_path(satellite, product)
+    granules = day_granules(store, product, day)
+    outside = [k for s_, k in granules if _timestamp(s_).date() != day]
+    granules = [(s_, k) for s_, k in granules if _timestamp(s_).date() == day]
+    if not granules:
+        logger.warning(f"{group} {day}: no granules")
+        return 0
+    with ThreadPoolExecutor(workers) as pool:
+        opened = list(pool.map(lambda g: open_granule(url_base, store, product, g[1]), granules))
+    parts = [ds for ds, _ in opened if ds is not None]
+    left_out = [why for ds, why in opened if ds is None] + [
+        f"{k.rsplit('/', 1)[-1]}: starts outside {day}" for k in outside
+    ]
+    for why in left_out:
+        logger.warning(f"{group} {day}: left out {why}")
+    if not parts:
+        raise RuntimeError(f"{group} {day}: no granule could be opened")
+    ds = xr.concat(
+        parts,
+        dim="granule",
+        data_vars="minimal",
+        coords="minimal",
+        compat="override",
+        combine_attrs="override",
+    )
+    repo = open_store(config, satellite)
+    attrs_now = _group_attrs(repo, group)
+    done = sorted(attrs_now.get(LEDGER_ATTR, []))
+    if done and day.isoformat() <= done[-1]:
+        raise RuntimeError(f"{group}: {day} is not after the last written day {done[-1]}")
+    session = repo.writable_session("main")
+    ds.vz.to_icechunk(session.store, group=group, **({"append_dim": "granule"} if done else {}))
+    root = zarr.open_group(session.store, path=group, mode="a")
+    root.attrs.update(
+        {
+            LEDGER_ATTR: [*done, day.isoformat()],
+            LEFT_OUT_ATTR: {
+                **attrs_now.get(LEFT_OUT_ATTR, {}),
+                **({day.isoformat(): left_out} if left_out else {}),
+            },
+            "title": f"VIIRS {product} swaths, {SATELLITES[satellite]}, references into NODD",
+            "platform": SATELLITES[satellite],
+            "source": f"gs://{bucket(satellite)}/{PRODUCTS[product][0]}/ (mirror of "
+            f"s3://noaa-nesdis-{satellite}-pds)",
+            "license": LICENSE,
+            "attribution": ATTRIBUTION,
+            "note": NOTE,
+        }
+    )
+    session.commit(
+        f"{group}: {day} ({ds.sizes['granule']} granules, {len(left_out)} left out)",
+        rebase_with=icechunk.ConflictDetector(),
+    )
+    logger.info(f"{group} {day}: {ds.sizes['granule']} granules")
+    return int(ds.sizes["granule"])
+
+
+def run(
+    satellite: str,
+    product: str,
+    config: Config,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+    workers: int = WORKERS,
+) -> int:
+    """Write every unwritten day of ``[start, end]`` oldest first; the first failure stops it."""
+    _, store = source(satellite)
+    repo = open_store(config, satellite)
+    group = group_path(satellite, product)
+    done = set(written_days(repo, group))
+    days = [
+        d
+        for d in available_days(store, product)
+        if (start is None or d >= start) and (end is None or d <= end)
+    ]
+    total, began = 0, time.monotonic()
+    for i, day in enumerate([d for d in days if d.isoformat() not in done], 1):
+        total += write_day(satellite, product, day, config, workers)
+        logger.info(f"{group}: day {i}, {(time.monotonic() - began) / i:.0f} s/day")
+    return total
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Command line: reference the unwritten days of one satellite and product."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--satellite", required=True, choices=sorted(SATELLITES))
+    parser.add_argument("--product", required=True, choices=sorted(PRODUCTS))
+    parser.add_argument("--start", type=dt.date.fromisoformat, default=FIRST_DAY)
+    parser.add_argument("--end", type=dt.date.fromisoformat)
+    parser.add_argument("--workers", type=int, default=WORKERS)
+    args = parser.parse_args(argv)
+    total = run(args.satellite, args.product, get_config(), args.start, args.end, args.workers)
+    logger.info(f"{args.satellite}/{args.product}: {total:,} granule(s) referenced")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
