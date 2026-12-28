@@ -84,7 +84,7 @@ def bucket(tmp_path):
 def repo(bucket, local_config):
     """An empty local store opened for writing."""
     source, *_ = bucket
-    return g.open_writer("bkr/terrain/test.icechunk", source)
+    return g.open_writer("bkr/obs/terrain/test.icechunk", source)
 
 
 def window(ds, x0, y0, data):

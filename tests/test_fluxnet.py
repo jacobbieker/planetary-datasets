@@ -221,7 +221,7 @@ def test_float32_exact_and_restore():
     assert not float32_exact(np.array([0.1146875]))
 
 
-def test_provider_writes_years_losslessly(local_config, source):
+def test_provider_writes_years_losslessly(local_config, source, monkeypatch):
     """Two years written, then read back as published."""
     provider = FluxnetProvider(source=source, workers=1)
     assert provider.run_partition(pd.Timestamp("2015-01-01"))
@@ -267,6 +267,17 @@ def test_provider_writes_years_losslessly(local_config, source):
     everything = open_fluxnet("2015-01-01", "2017-01-01", resolution="dd", repo=repo)
     assert (everything["site_id"].values == "AU-Dry").sum() == 366
     assert float(daily["TA_F_QC"].values[0]) == 0.25
+
+    # Tier Two sites are dropped unless asked for, and every row carries its tier.
+    from planetary_datasets.providers.observations import fluxnet as flux_module
+
+    monkeypatch.setattr(flux_module, "TIER2_SITES", ("AU-Dry",))
+    default = open_fluxnet("2016-01-02", "2016-01-04", repo=repo)
+    assert set(default["site_id"].values) == {"AR-Bal"} and set(default["data_tier"].values) == {1}
+    opted = open_fluxnet("2016-01-02", "2016-01-04", repo=repo, include_tier2=True)
+    assert set(opted["site_id"].values) == {"AR-Bal", "AU-Dry"}
+    tiers = dict(zip(opted["site_id"].values, opted["data_tier"].values))
+    assert tiers == {"AR-Bal": 1, "AU-Dry": 2}
 
     subset = open_fluxnet("2016-01-01", "2016-01-02", variables=["NEE_VUT_REF"], repo=repo)
     assert "TA_F" not in subset and "NEE_VUT_REF" in subset
