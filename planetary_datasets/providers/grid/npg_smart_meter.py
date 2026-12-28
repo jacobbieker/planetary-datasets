@@ -142,13 +142,14 @@ def read_csv(path: str | pathlib.Path, level: str) -> pd.DataFrame:
         with archive.open(member) as handle:
             frame = pd.read_csv(
                 handle,
-                usecols=names,
+                usecols=lambda column: column.lower() in names,
                 dtype={k: str for k in keys}
                 | {"secondary_substation_name": str, "substation_geo_location": str}
                 | ({"lv_feeder_name": str} if level == "feeder" else {}),
                 na_values=NA_VALUES,
                 keep_default_na=False,
             )
+    frame.columns = [column.lower() for column in frame.columns]
     frame["time"] = parse_time(frame.pop("data_collection_log_timestamp"))
     return frame
 

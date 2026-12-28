@@ -139,3 +139,13 @@ def test_month_groups_round_trip_and_unpublished(local_config, monkeypatch):
     ]
     with pytest.raises(ValueError):
         npg.NpgSmartMeterProvider(level="gsp")
+
+
+def test_header_case_differs_between_months(tmp_path):
+    header = FEEDER_HEADER.replace("data_collection_log_timestamp", "data_Collection_Log_timestamp")
+    path = tmp_path / "c.zip"
+    path.write_bytes(
+        make_zip(header.replace("insert_time", "Insert_time") + feeder_row("1", "A", "01/07/2025"))
+    )
+    ds = npg.to_dataset(npg.read_csv(path, "feeder"), "feeder", pd.Timestamp("2025-07-01"))
+    assert float(ds["total_active_import_wh"].isel(time=0, feeder=0)) == 4168.0
