@@ -210,3 +210,26 @@ def test_vintage_group_roundtrip_and_skip(local_config, monkeypatch):
         )
         == 8.0
     )
+
+
+class FakeResponse:
+    def __init__(self, status, content=b""):
+        self.status_code, self.content = status, content
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+
+            raise requests.HTTPError(str(self.status_code))
+
+
+def test_get_bytes_uses_the_shared_retry_helper(monkeypatch):
+    import requests
+
+    answers = iter([FakeResponse(503), FakeResponse(200, b"data")])
+    monkeypatch.setattr(requests, "get", lambda url, **kwargs: next(answers))
+    monkeypatch.setattr("planetary_datasets.common.download.time.sleep", lambda seconds: None)
+    assert desnz.get_bytes("https://example.org/x") == b"data"
+    monkeypatch.setattr(requests, "get", lambda url, **kwargs: FakeResponse(404))
+    with pytest.raises(FileNotFoundError):
+        desnz.get_bytes("https://example.org/x")

@@ -153,9 +153,7 @@ def test_out_of_order_granule_fails_loudly(provider, monkeypatch, tmp_path):
     assert root.sizes["time"] == 2
 
 
-def test_truncated_granule_is_refused_and_the_day_continues(
-    local_config, tmp_path, monkeypatch
-):
+def test_truncated_granule_is_refused_and_the_day_continues(local_config, tmp_path, monkeypatch):
     """A granule with another along-track length is refused; later granules still go in."""
     stamps = ["2024-06-01T00:00", "2024-06-01T00:06", "2024-06-01T00:12"]
     files = {}
@@ -205,3 +203,15 @@ def test_run_range_raises_after_refusals(provider, monkeypatch, tmp_path):
     monkeypatch.setattr(provider, "missing_timesteps", lambda ts: list(ts))
     with pytest.raises(ev.GranulesRefused):
         provider.run_range(pd.DatetimeIndex([pd.Timestamp("2024-06-01")]))
+
+
+def test_flat_aerdb_file_gets_no_group_attribute(provider):
+    """A flat AERDB v2.1 file keeps its names and gains no hdf_group attribute."""
+    provider.run_partition(pd.Timestamp("2024-06-01"))
+    ds = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store,
+        consolidated=False,
+        mask_and_scale=False,
+    )
+    assert "Aerosol_Optical_Thickness_550_Land" in ds
+    assert all("hdf_group" not in ds[name].attrs for name in ds.data_vars)
