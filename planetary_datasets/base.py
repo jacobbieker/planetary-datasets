@@ -291,8 +291,9 @@ class BaseProvider(ABC):
                 return self.write_to_icechunk(target, self.prepare_names(processed, target))
             finally:
                 # Only the write reads it; kept, it would pin this partition's dataset
-                # (open sources, dask graph) until the next one replaced it.
-                self.source_processed = None
+                # (open sources, dask graph) until the next one replaced it. Removed rather
+                # than set to None, so getattr(self, "source_processed", default) falls back.
+                self.__dict__.pop("source_processed", None)
 
     def prepare_names(self, processed: xr.Dataset, repo: icechunk.Repository) -> xr.Dataset:
         """``processed`` named, and in units, as this provider's store keeps them.

@@ -170,4 +170,4 @@ def test_run_partition_lets_go_of_the_partition_it_wrote(local_config, monkeypat
     provider.source_processed = "earlier"
     assert provider.run_partition(it, check_present=False)
     assert seen and seen[0] is not None, "the write still sees it"
-    assert provider.source_processed is None
+    assert not hasattr(provider, "source_processed")
