@@ -247,10 +247,15 @@ class SmardProvider(BaseProvider):
         )
         return ds
 
-    def run_partition(self, it, check_present: bool = True) -> bool:
-        """Write a month into its slot of the dense grid; only steps not yet ingested change."""
+    def run_partition(self, it, check_present: bool = True, refresh: bool = False) -> bool:
+        """Write a month into its slot of the dense grid.
+
+        Only steps not yet ingested are written. With ``refresh`` the month is fetched again
+        even if complete and upstream revisions of stored steps are applied in a new commit
+        (the old values stay in history; see :func:`write_dense_region`).
+        """
         repo = self.get_icechunk_repo()
-        if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
+        if check_present and not refresh and not self.missing_timesteps(pd.DatetimeIndex([it])):
             return False
         with self.local_tempdir() as temp_dir:
             files = self.fetch(it, temp_dir=temp_dir)
@@ -260,5 +265,7 @@ class SmardProvider(BaseProvider):
             ds = self.process(files, it, temp_dir=temp_dir)
             grid = dense_grid(REGIONS[self.region] + "-01", HORIZON, "15min")
             message = f"Write {self.region} {pd.Timestamp(it):%Y-%m}"
-            written = write_dense_region(repo, ds, self.group, grid, CHUNK_STEPS, message)
+            written = write_dense_region(
+                repo, ds, self.group, grid, CHUNK_STEPS, message, revise=refresh
+            )
             return written > 0

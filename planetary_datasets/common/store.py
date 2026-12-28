@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import json
 import random
 import time
 import warnings
@@ -356,15 +357,27 @@ def _dense_template(ds: xr.Dataset, grid: pd.DatetimeIndex, chunk_steps: int) ->
         shape = (grid.size, *var.shape[1:])
         chunks = (chunk_steps, *var.shape[1:])
         variables[name] = (var.dims, da.full(shape, np.nan, dtype=np.float32, chunks=chunks))
-    variables[INGESTED] = (
-        ("time",),
-        da.zeros(grid.size, dtype=np.int8, chunks=chunk_steps),
-    )
+    variables[INGESTED] = (("time",), da.zeros(grid.size, dtype=np.int8, chunks=chunk_steps))
     coords = {k: v for k, v in ds.coords.items() if k != "time"}
     out = xr.Dataset(variables, coords={"time": grid, **coords}, attrs=ds.attrs)
     for name in ds.data_vars:
         out[name].attrs = ds[name].attrs
+    out[INGESTED].attrs = {
+        "long_name": "step has been written from upstream",
+        "flag_values": np.array([0, 1], dtype="int8"),
+        "flag_meanings": "not_ingested ingested",
+        "comment": (
+            "Where 0, the data variables are NaN because the step is not ingested yet. Where 1, "
+            "a NaN means upstream had no value for that step."
+        ),
+    }
     return out
+
+
+def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Half-open index ranges of the contiguous True runs of ``mask``."""
+    edges = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
 
 
 def write_dense_region(
@@ -374,16 +387,22 @@ def write_dense_region(
     grid: pd.DatetimeIndex,
     chunk_steps: int,
     message: str,
+    revise: bool = False,
     attempts: int = COMMIT_ATTEMPTS,
 ) -> int:
-    """Write ``ds`` into its slot of a group whose time axis is the whole preallocated ``grid``.
+    """Write ``ds`` into its slots of a group whose time axis is the whole preallocated ``grid``.
 
     The group is created on first use with every step NaN and ``ingested`` 0. ``ds`` must be a
-    contiguous run of ``grid`` with ``time`` as the first dimension of every variable; it is
-    written into those indices, so the time axis never changes and stays sorted whatever order
-    months arrive in. Steps already marked ``ingested`` keep their stored values; only the
-    others are written, and every step of ``ds`` is then marked ingested (a step upstream
-    leaves empty is a complete NaN step, not a hole).
+    contiguous run of ``grid`` with ``time`` as the first dimension of every variable. It is
+    written by index, so the time axis never changes and stays sorted whatever order months
+    arrive in. Only the contiguous runs of steps that are not yet ``ingested`` are written; the
+    steps already ingested keep their values.
+
+    With ``revise`` the steps already ingested are compared with ``ds`` too, and where upstream
+    now gives a different value (a NaN upstream never overwrites a stored value) the new value
+    is written in the same commit, so the old value stays in the repository history. Each
+    revision is counted per variable in the commit message and appended to the group's
+    ``revisions`` attribute (a JSON list of ``{"at", "variable", "count", "first", "last"}``).
 
     Args:
         repo: Target repository.
@@ -392,17 +411,27 @@ def write_dense_region(
         grid: The full preallocated grid.
         chunk_steps: Chunk length along ``time`` when the group is created.
         message: Commit message.
+        revise: Apply upstream revisions of already ingested steps.
         attempts: Retries for a commit that races another writer.
 
     Returns:
-        The number of steps newly written (0 when all were already ingested).
+        The number of steps written (new steps plus revised ones; 0 when nothing changed).
+
+    Raises:
+        ValueError: If ``ds`` has times outside ``grid`` (the preallocated axis ends at
+            ``grid[-1]``; extend the horizon) or not a contiguous run of it.
     """
     if ds.sizes["time"] == 0:
         return 0
     positions = grid.get_indexer(pd.DatetimeIndex(ds["time"].values))
-    start, stop = int(positions[0]), int(positions[-1]) + 1
-    if (positions < 0).any() or not (np.diff(positions) == 1).all():
+    if (positions < 0).any():
+        raise ValueError(
+            f"times {pd.DatetimeIndex(ds['time'].values[positions < 0])[[0, -1]].tolist()} fall "
+            f"outside the preallocated grid {grid[0]} .. {grid[-1]}; extend the horizon"
+        )
+    if not (np.diff(positions) == 1).all():
         raise ValueError("dataset times must be a contiguous run of the preallocated grid")
+    start, stop = int(positions[0]), int(positions[-1]) + 1
     for attempt in range(attempts):
         session = repo.writable_session("main")
         try:
@@ -416,32 +445,69 @@ def write_dense_region(
             session.commit(f"Preallocate {group}", rebase_with=icechunk.ConflictDetector())
             continue
         have = existing[INGESTED].isel(time=slice(start, stop)).values.astype(bool)
-        if have.all():
-            return 0
-        out = ds.copy(deep=True)
+        values, revised = {}, {}
+        changed_any = np.zeros(stop - start, dtype=bool)
         for name in ds.data_vars:
+            new = ds[name].values.astype(np.float32)
             kept = existing[name].isel(time=slice(start, stop)).values
             mask = have.reshape((-1,) + (1,) * (kept.ndim - 1))
-            out[name] = (ds[name].dims, np.where(mask, kept, ds[name].values).astype(np.float32))
+            changed = np.zeros_like(new, dtype=bool)
+            if revise:
+                changed = mask & ~np.isnan(new) & ~(new == kept)
+            take_new = ~mask | changed
+            values[name] = np.where(take_new, new, kept).astype(np.float32)
+            step_changed = changed.reshape(changed.shape[0], -1).any(axis=1)
+            if step_changed.any():
+                revised[name] = step_changed
+                changed_any |= step_changed
+        write_mask = ~have | changed_any
+        if not write_mask.any():
+            return 0
+        out = ds.copy(deep=True)
+        for name, array in values.items():
+            out[name] = (ds[name].dims, array)
         out[INGESTED] = (("time",), np.ones(stop - start, dtype=np.int8))
-        region = out.drop_vars([v for v in out.variables if "time" not in out[v].dims])
+        log = []
+        for name, step_changed in revised.items():
+            times = ds["time"].values[step_changed]
+            log.append(
+                {
+                    "variable": name,
+                    "count": int(step_changed.sum()),
+                    "first": str(pd.Timestamp(times[0])),
+                    "last": str(pd.Timestamp(times[-1])),
+                }
+            )
         try:
-            with quiet_timedelta_decoding():
-                to_icechunk(
-                    region,
-                    session,
-                    group=group,
-                    region={"time": slice(start, stop)},
-                    safe_chunks=False,
+            for run_start, run_stop in _runs(write_mask):
+                part = out.isel(time=slice(run_start, run_stop))
+                part = part.drop_vars([v for v in part.variables if "time" not in part[v].dims])
+                with quiet_timedelta_decoding():
+                    to_icechunk(
+                        part,
+                        session,
+                        group=group,
+                        region={"time": slice(start + run_start, start + run_stop)},
+                        safe_chunks=False,
+                    )
+            commit_message = message
+            if log:
+                zgroup = zarr.open_group(session.store, path=group, mode="r+")
+                previous = json.loads(zgroup.attrs.get("revisions", "[]"))
+                stamped = [{**row, "at": pd.Timestamp.now("UTC").isoformat()} for row in log]
+                zgroup.attrs["revisions"] = json.dumps(previous + stamped)
+                summary = "; ".join(
+                    f"{r['variable']}: {r['count']} ({r['first']}..{r['last']})" for r in log
                 )
-            session.commit(message, rebase_with=icechunk.ConflictDetector())
+                commit_message = f"{message} [revised {summary}]"
+            session.commit(commit_message, rebase_with=icechunk.ConflictDetector())
         except RACE_ERRORS as exc:
             if attempt == attempts - 1:
                 raise
             logger.warning(f"write raced another writer ({type(exc).__name__}), retrying")
             _backoff(attempt)
             continue
-        return int((~have).sum())
+        return int(write_mask.sum())
     raise RuntimeError("unreachable")
 
 
