@@ -281,12 +281,12 @@ class SPCReportsProvider(PointObservationProvider):
         return start + SPC_SHIFT, end + SPC_SHIFT
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        """Download the files holding the year's reports and its neighbours' (GMT spill-over).
+        """Download the files holding the year's reports and the next year's (GMT spill-over).
 
-        Reports of the first hours of January stamped GMT are filed by SPC under the new
-        year but belong to this partition's window, so the neighbouring years' files are
-        fetched too; a neighbour that is not published (the year after the current one)
-        is skipped, the partition's own year must be there.
+        GMT reports of the first hours of January are filed by SPC under the new year but
+        belong to this partition's window, so the next year's file is fetched too; it is
+        skipped when not published yet. A file shared by several years (the block files)
+        is the partition's own, so it must be there.
         """
         year = pd.Timestamp(it).year
         dest_dir = pathlib.Path(temp_dir) if temp_dir is not None else self.local_dir("spc")
@@ -294,7 +294,7 @@ class SPCReportsProvider(PointObservationProvider):
         paths = []
         for kind in SPC_KINDS:
             names = {}
-            for y in (year - 1, year, year + 1):
+            for y in (year, year + 1):
                 if kind != "torn" and y < 1955:
                     continue
                 names.setdefault(spc_file(kind, y), y)

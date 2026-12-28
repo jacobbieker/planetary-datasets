@@ -239,5 +239,17 @@ def test_spc_fetch_takes_neighbour_years_and_skips_unpublished(local_config, tmp
     monkeypatch.setattr(sr, "_get", get)
     monkeypatch.setattr(sr, "spc_tornado_file", lambda: "1950-2024_torn.csv")
     paths = sr.SPCReportsProvider().fetch(pd.Timestamp("2024-01-01"), tmp_path)
-    assert "2023_hail.csv" in asked and "2025_hail.csv" in asked
+    assert "2024_hail.csv" in asked and "2025_hail.csv" in asked
+    assert "2023_hail.csv" not in asked
     assert not any("2025" in p for p in paths) and any("2024_hail" in p for p in paths)
+
+
+def test_spc_fetch_block_file_must_exist_for_own_year(local_config, tmp_path, monkeypatch):
+    class Page:
+        status_code = 404
+        content = b""
+
+    monkeypatch.setattr(sr, "_get", lambda *a, **k: Page())
+    monkeypatch.setattr(sr, "spc_tornado_file", lambda: "1950-2024_torn.csv")
+    with pytest.raises(RuntimeError):
+        sr.SPCReportsProvider().fetch(pd.Timestamp("2006-01-01"), tmp_path)
