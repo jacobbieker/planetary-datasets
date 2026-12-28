@@ -65,10 +65,6 @@ SITE_LICENSE = (
 )
 ATTRIBUTION = "Bundesnetzagentur | SMARD.de"
 LAG = pd.Timedelta("3D")
-#: Months re-fetched on every scheduled run to pick up upstream revisions. SMARD republishes
-#: corrected generation and load values for a while after the first publication, in practice up
-#: to a couple of months (no formal settlement lag is documented), so three months are rechecked.
-REVISION_MONTHS = 3
 _SLEEP_S = 0.25
 
 #: SMARD filter id -> (variable, long name, units). Forecast ids checked against the published
@@ -184,6 +180,12 @@ class SmardProvider(RefreshRecentMixin, BaseProvider):
         region: Key of :data:`REGIONS`.
     """
 
+    #: Months re-fetched on every scheduled run to pick up upstream revisions. SMARD republishes
+    #: corrected generation and load values for a while after the first publication, in practice
+    #: up to a couple of months (no formal settlement lag is documented), so three months are
+    #: rechecked.
+    revision_months = 3
+
     name = "smard"
     append_dim = "time"
     store_prefix = "bkr/obs/grid/smard.icechunk"
@@ -202,7 +204,11 @@ class SmardProvider(RefreshRecentMixin, BaseProvider):
         start = pd.Timestamp(start or REGIONS[self.region] + "-01")
         end = pd.Timestamp(end) if end is not None else pd.Timestamp.now("UTC").tz_localize(None)
         return pd.DatetimeIndex(
-            [s for s in pd.date_range(start, end, freq="MS") if month_window(s)[1] + LAG <= end]
+            [
+                s
+                for s in pd.date_range(start, end, freq="MS")
+                if month_window(s)[1] + LAG <= end
+            ]
         )
 
     def missing_timesteps(self, desired):
