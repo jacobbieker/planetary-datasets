@@ -69,6 +69,8 @@ USER_AGENT = "planetary-datasets/tropomi-refs"
 #: HDF5 object-reference attributes: Zarr carries them as ``dimension_names``.
 STRUCTURAL = ("DIMENSION_LIST", "REFERENCE_LIST")
 #: NAME attribute of a netCDF4 dimension that has no variable (a placeholder, holds no data).
+#: Largest array copied into the store instead of referenced (strings and compact datasets).
+MAX_INLINE_BYTES = 8_000_000
 MARKER = "This is a netCDF dimension but not a netCDF variable"
 Fetch = Callable[[str], bytes]
 
@@ -177,27 +179,18 @@ def _dimension_names(dataset, group: str, name: str) -> list[str]:
     return names
 
 
-def granule_groups(url: str, data: bytes) -> Granule:
-    """Chunk references, inlined strings and attributes of every group of one file.
+def _cap(group: str, name: str, nbytes: int) -> None:
+    """Refuse an array too large to copy into the store."""
+    if nbytes > MAX_INLINE_BYTES:
+        raise Unreferenceable(f"{group}/{name}: {nbytes} bytes to inline exceeds the cap")
 
-    Args:
-        url: Where the chunks will be read from (the references point here).
-        data: The whole file, parsed in memory.
 
-    Raises:
-        Unreferenceable: A dataset is neither referenced nor inlined.
-    """
+def _parse(handle, url: str, registry) -> Granule:
+    """References, inlined arrays and attributes of an open file."""
     import h5py
     import virtualizarr as vz
-    from obspec_utils.registry import ObjectStoreRegistry
-    from obstore.store import MemoryStore
     from virtualizarr.parsers import HDFParser
 
-    prefix, path = re.match(r"^([a-z0-9]+://[^/]*)/?(.*)$", url).groups()  # type: ignore[union-attr]
-    memory = MemoryStore()
-    memory.put(path, data)
-    registry = ObjectStoreRegistry({prefix: memory})
-    handle = h5py.File(io.BytesIO(data), "r")
     groups: dict[str, Any] = {"": handle}
     datasets: dict[str, list[str]] = {}
 
@@ -210,8 +203,6 @@ def granule_groups(url: str, data: bytes) -> Granule:
             )
 
     handle.visititems(walk)
-    if datasets.get(""):
-        raise Unreferenceable(f"datasets at the file root: {datasets['']}")
     out = Granule({}, {}, {}, {})
     for name, group in groups.items():
         out.group_attrs[name] = attrs_of(group)
@@ -228,11 +219,14 @@ def granule_groups(url: str, data: bytes) -> Granule:
             out.array_attrs[(group, n)] = attrs_of(dataset)
             attrs = out.array_attrs[(group, n)]
             if n in inline and _is_string(dataset):
-                width = max([len(v) for v in dataset.asstr()[...].ravel()] + [1])
-                values = np.asarray(dataset.asstr()[...], dtype=f"<U{width}")
+                text = dataset.asstr()[...]
+                width = max([len(v) for v in text.ravel()] + [1])
+                values = np.asarray(text, dtype=f"<U{width}")
+                _cap(group, n, values.nbytes)
                 attrs = {k: v for k, v in attrs.items() if k != "_FillValue"}
                 out.inline[(group, n)] = (values, _dimension_names(dataset, group, n), attrs)
             elif n in inline:
+                _cap(group, n, dataset.size * dataset.dtype.itemsize)
                 out.inline[(group, n)] = (
                     dataset[...],
                     _dimension_names(dataset, group, n),
@@ -241,10 +235,13 @@ def granule_groups(url: str, data: bytes) -> Granule:
             elif dataset.dtype.kind == "O" or dataset.dtype.names:
                 raise Unreferenceable(f"{group}/{n}: dtype {dataset.dtype} is not supported")
         vds = vz.open_virtual_dataset(
-            url, registry=registry, parser=HDFParser(group=group, drop_variables=inline)
+            url, registry=registry, parser=HDFParser(group=group or None, drop_variables=inline)
         )
         markers = {
-            n: int(handle[f"{group}/{n}"].shape[0])
+            n: {
+                "size": int(handle[f"{group}/{n}"].shape[0]),
+                "attrs": attrs_of(handle[f"{group}/{n}"]),
+            }
             for n in names
             if str(attr_value(handle[f"{group}/{n}"].attrs.get("NAME", ""))).startswith(MARKER)
         }
@@ -254,8 +251,40 @@ def granule_groups(url: str, data: bytes) -> Granule:
         if missing:
             raise Unreferenceable(f"{group}: not referenced: {sorted(missing)}")
         out.refs[group] = vds
-    handle.close()
     return out
+
+
+def granule_groups(url: str, data: bytes) -> Granule:
+    """Chunk references, inlined strings and attributes of every group of one file.
+
+    Args:
+        url: Where the chunks will be read from (the references point here).
+        data: The whole file, parsed in memory.
+
+    Raises:
+        Unreferenceable: A dataset is neither referenced nor inlined.
+    """
+    import h5py
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import MemoryStore
+
+    match = re.match(r"^([a-z0-9]+://[^/]*)/?(.*)$", url)
+    if match is None:
+        raise ValueError(f"not a URL: {url}")
+    prefix, path = match.groups()
+    memory = MemoryStore()
+    memory.put(path, data)
+    registry = ObjectStoreRegistry({prefix: memory})
+    handle = h5py.File(io.BytesIO(data), "r")
+    try:
+        return _parse(handle, url, registry)
+    finally:
+        handle.close()
+
+
+def _at(*parts: str) -> str:
+    """The ``/``-joined path of the non-empty parts."""
+    return "/".join(p for p in parts if p)
 
 
 def _group(root, path: str):
@@ -271,14 +300,16 @@ def write_granule(session, path: str, granule: Granule) -> None:
     import zarr
 
     # Parents first: a group written after its child's implicit parent exists would collide.
-    for group, vds in sorted(granule.refs.items(), key=lambda kv: kv[0].count("/")):
-        vds.vz.to_icechunk(session.store, group=f"{path}/{group}")
+    for group, vds in sorted(
+        granule.refs.items(), key=lambda kv: kv[0].count("/") if kv[0] else -1
+    ):
+        vds.vz.to_icechunk(session.store, group=_at(path, group))
     root = zarr.open_group(session.store, mode="a")
     for group, attrs in granule.group_attrs.items():
         if group:
-            _group(root, f"{path}/{group}").attrs.update(attrs)
+            _group(root, _at(path, group)).attrs.update(attrs)
     for (group, name), (values, dims, attrs) in granule.inline.items():
-        array = root[f"{path}/{group}"].create_array(
+        array = root[_at(path, group)].create_array(
             name,
             shape=values.shape,
             dtype=values.dtype,
@@ -291,7 +322,7 @@ def write_granule(session, path: str, granule: Granule) -> None:
         # What the parser did not carry (class, ids, ...); values it did are equal.
         if (group, name) not in granule.inline:
             extra = {k: v for k, v in attrs.items() if k != "_FillValue"}
-            root[f"{path}/{group}/{name}"].attrs.update(extra)
+            root[_at(path, group, name)].attrs.update(extra)
 
 
 def stored_groups(repo) -> set[str]:
@@ -492,7 +523,11 @@ def verify(repo, per_month: int = 2, *, fetch: Fetch = fetch_s3) -> dict[str, An
                     direct = obj.asstr()[...] if _is_string(obj) else obj[...]
                     stored = array[...]
                     wanted = {k: v for k, v in attrs_of(obj).items() if k != "_FillValue"}
-                    kinds = stored.dtype.kind == direct.dtype.kind or _is_string(obj)
+                    kinds = (
+                        stored.dtype.kind == "U"
+                        if _is_string(obj)
+                        else stored.dtype.newbyteorder("=") == direct.dtype.newbyteorder("=")
+                    )
                     same_values = (
                         np.array_equal(stored, np.asarray(direct, dtype=stored.dtype))
                         if _is_string(obj)

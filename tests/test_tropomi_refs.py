@@ -71,7 +71,10 @@ def make_file(path, scanlines, seed, compound=False):
         names.make_scale("state_vector_length")
         if compound:
             product.create_dataset("odd", data=np.zeros(2, dtype=[("a", "i4"), ("b", "f4")]))
+        handle.create_dataset("root_var", data=np.arange(3, dtype="int16"))
         support = product.create_group("SUPPORT_DATA/INPUT_DATA")
+        placeholder = support.create_dataset("vertices", shape=(2,), dtype="f4")
+        placeholder.make_scale("This is a netCDF dimension but not a netCDF variable.         2")
         support.attrs["input_note"] = "input"
         meta = handle.create_group("METADATA/ISO_METADATA/gmd:identificationInfo")
         meta.attrs["abstract"] = "a abstract"
@@ -164,12 +167,20 @@ def test_every_group_and_dataset_of_the_file_is_in_the_store_with_its_attributes
             node = root[f"{path}/{name}"]
             assert refs._contains(node.attrs.asdict(), refs.attrs_of(obj)), name
         for name, obj in datasets:
+            if str(refs.attr_value(obj.attrs.get("NAME", ""))).startswith(refs.MARKER):
+                continue
             array = root[f"{path}/{name}"]
             assert array.shape == obj.shape, name
             assert refs._contains(
                 array.attrs.asdict(),
                 {k: v for k, v in refs.attrs_of(obj).items() if k != "_FillValue"},
             ), name
+    placeholders = root[f"{path}/PRODUCT/SUPPORT_DATA/INPUT_DATA"].attrs[
+        "netcdf_dimensions_without_variable"
+    ]
+    assert placeholders["vertices"]["size"] == 2
+    assert placeholders["vertices"]["attrs"]["CLASS"] == "DIMENSION_SCALE"
+    assert root[f"{path}/root_var"][:].tolist() == [0, 1, 2]
     assert root[f"{path}/METADATA/ISO_METADATA"].attrs["id"] == 7
     assert root[f"{path}/METADATA/ALGORITHM_SETTINGS"].attrs["input.1.band"] == "BAND3"
 
@@ -313,11 +324,47 @@ def test_verify_flags_a_changed_value_attribute_or_group(local_config, source):
             handle["PRODUCT/latitude"][0, 1, 1] = 99.0
             handle["PRODUCT/scanline"][0] = 77
             handle["PRODUCT/time_utc"][0, 0] = "changed"
+            handle["PRODUCT/aerosol_mid_height"].attrs["units"] = "changed"
+            handle["PRODUCT"].attrs["group_note"] = "changed"
+            handle["METADATA/ISO_METADATA"].attrs["id"] = np.int32(8)
         changed[key] = copy.read_bytes()
     bad = refs.verify(repo, 3, fetch=changed.__getitem__)["mismatches"]
     assert any(m.endswith("PRODUCT/latitude") for m in bad)
     assert any(m.endswith("PRODUCT/scanline") for m in bad)
     assert any(m.endswith("PRODUCT/time_utc") for m in bad)
+    assert any(m.endswith("PRODUCT/aerosol_mid_height") for m in bad)
+    assert any(m.endswith("PRODUCT: group") for m in bad)
+    assert any(m.endswith("ISO_METADATA: group") for m in bad)
+
+
+def test_an_array_above_the_inline_cap_is_refused(local_config, source, monkeypatch):
+    """Strings and compact arrays are copied only up to the cap; above it the file is refused."""
+    base, files = source
+    repo = open_repo(local_config, base)
+    monkeypatch.setattr(refs, "MAX_INLINE_BYTES", 40)
+    with pytest.raises(refs.Unreferenceable, match="exceeds the cap"):
+        run(repo, base, files)
+    assert refs.stored_groups(repo) == set()
+
+
+def test_verify_compares_the_full_dtype(local_config, source):
+    """A stored array of another width than the file's is a mismatch, not just another kind."""
+    base, files = source
+    repo = open_repo(local_config, base)
+    run(repo, base, files)
+    with h5py.File(base / next(iter(files)), "r") as handle:
+        assert handle["PRODUCT/compact_var"].dtype == np.dtype("int32")
+    narrow = {}
+    for key, data in files.items():
+        copy = base / "narrow.nc"
+        copy.write_bytes(data)
+        with h5py.File(copy, "r+") as handle:
+            del handle["PRODUCT/compact_var"]
+            made = handle["PRODUCT"].create_dataset("compact_var", data=np.arange(4, dtype="int16"))
+            made.dims[0].attach_scale(handle["PRODUCT/ground_pixel"])
+        narrow[key] = copy.read_bytes()
+    bad = refs.verify(repo, 3, fetch=narrow.__getitem__)["mismatches"]
+    assert any(m.endswith("compact_var") for m in bad)
 
 
 def test_the_bucket_is_read_with_a_generic_user_agent(monkeypatch):
