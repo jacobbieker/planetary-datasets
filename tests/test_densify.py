@@ -182,3 +182,32 @@ def test_branch_argument(tmp_path):
     densify_append_axis(repo, branch="work")
     assert repo.lookup_branch("main") == main_tip
     assert axis_problems(repo, branch="work") == [] and axis_problems(repo) != []
+
+
+def _add_int_array(repo, name: str, fill_value: int, declared: int | None) -> None:
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    array = root.create_array(
+        name, shape=(SHORT, X), chunks=(1, X), dtype="int16", fill_value=fill_value,
+        dimension_names=("time", "x"),
+    )  # fmt: skip
+    if declared is not None:
+        array.attrs["_FillValue"] = declared
+    session.commit("add")
+
+
+def test_declared_sentinel_must_equal_the_zarr_fill(tmp_path):
+    """An int array is accepted only when its zarr fill is the declared sentinel."""
+    repo = build(tmp_path / "bad")
+    _add_int_array(repo, "flags", fill_value=0, declared=-9999)
+    with pytest.raises(DenseLayoutError, match="fill value"):
+        densify_append_axis(repo)
+    repo = build(tmp_path / "none")
+    _add_int_array(repo, "flags", fill_value=0, declared=None)
+    with pytest.raises(DenseLayoutError, match="fill value"):
+        densify_append_axis(repo)
+    repo = build(tmp_path / "ok")
+    _add_int_array(repo, "flags", fill_value=-9999, declared=-9999)
+    densify_append_axis(repo)
+    ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False, mask_and_scale=False)
+    assert (ds.flags.sel(time=TIMES[:3]).values == -9999).all()

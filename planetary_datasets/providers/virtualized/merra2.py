@@ -247,7 +247,12 @@ class Merra2Provider(EarthdataVirtualProvider):
             parser=vz.parsers.HDFParser(),
             loadable_variables=[*COORDS, "time"],
         )
-        return ds.vz.rename_paths(lambda p: s3_url if p == location else p)
+        ds = ds.vz.rename_paths(lambda p: s3_url if p == location else p)
+        # The file's own int32 "minutes since" encoding would differ from the one a download
+        # build writes (int64 from the datetime64 values), so modes could not append to each
+        # other's stores. Both write the default encoding.
+        ds["time"].encoding = {}
+        return ds
 
     def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
         if self.already_stored(entry):
