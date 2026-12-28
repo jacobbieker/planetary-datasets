@@ -36,9 +36,12 @@ from loguru import logger
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
+    RefreshRecentMixin,
     dense_grid,
     ingested_times,
     missing_windows,
+    month_steps,
+    month_window,
     write_dense_region,
 )
 
@@ -51,10 +54,6 @@ LICENSE = (
 LICENSE_URL = "https://www.energidataservice.dk/terms-and-conditions"
 ATTRIBUTION = "Source: Energinet (www.energidataservice.dk)"
 LAG = pd.Timedelta("3D")
-#: Months re-fetched on every scheduled run to pick up upstream revisions. Energinet corrects
-#: settled values for a while after first publication (no formal lag is documented), so the last
-#: three months are rechecked.
-REVISION_MONTHS = 3
 #: End of the preallocated time axis; a month past it needs the axis extended first.
 HORIZON = "2030-01-01"
 AREAS = ["DK1", "DK2"]
@@ -148,17 +147,17 @@ def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
     return ds.astype("float64")
 
 
-def _window(start: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
-    a = pd.Timestamp(start)
-    return a, a + pd.offsets.MonthBegin(1)
-
-
-class EnerginetProvider(BaseProvider):
+class EnerginetProvider(RefreshRecentMixin, BaseProvider):
     """One month of one Energinet dataset per partition, written once complete.
 
     Args:
         dataset: Key of :data:`DATASETS`.
     """
+
+    #: Months re-fetched on every scheduled run to pick up upstream revisions. Energinet corrects
+    #: settled values for a while after first publication (no formal lag is documented), so the last
+    #: three months are rechecked.
+    revision_months = 3
 
     name = "energinet"
     append_dim = "time"
@@ -179,35 +178,16 @@ class EnerginetProvider(BaseProvider):
         start = pd.Timestamp(start or self.spec["first"] + "-01")
         end = pd.Timestamp(end) if end is not None else pd.Timestamp.now("UTC").tz_localize(None)
         return pd.DatetimeIndex(
-            [s for s in pd.date_range(start, end, freq="MS") if _window(s)[1] + LAG <= end]
+            [s for s in pd.date_range(start, end, freq="MS") if month_window(s)[1] + LAG <= end]
         )
 
     def missing_timesteps(self, desired):
         """Partitions in ``desired`` whose month does not have every step ingested yet."""
         stored = ingested_times(self.get_icechunk_repo(), self.group)
-        step = pd.Timedelta(self.spec["step"])
-
-        def window(t):
-            a, b = _window(pd.Timestamp(t))
-            return a, b, int((b - a) / step)
-
-        return missing_windows(stored, desired, window)
-
-    def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
-        """Re-fetch the last ``months`` final months and apply upstream revisions.
-
-        Args:
-            now: Reference time, naive UTC (default: the current time).
-            months: How many of the most recent final months to recheck.
-
-        Returns:
-            The number of months in which something was written.
-        """
-        recent = self.partitions(end=now)[-months:]
-        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
+        return missing_windows(stored, desired, lambda t: month_steps(t, self.spec["step"]))
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         records = get_records(self.spec["id"], self.spec["field"], a, b)
         if not records:
             return []
@@ -216,7 +196,7 @@ class EnerginetProvider(BaseProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         ds = to_dataset(pd.read_parquet(input_files[0]).to_dict("records"), self.spec, a, b)
         ds.attrs.update(
             title=f"Energinet Energi Data Service {self.spec['id']}",

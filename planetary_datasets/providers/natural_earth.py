@@ -23,11 +23,14 @@ Earth. Crediting the authors is unnecessary."
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import pathlib
 
 import geopandas as gpd
+import pyarrow.parquet as pq
 from loguru import logger
+from shapely import MultiPolygon, make_valid
 
 from planetary_datasets.common.download import download_one
 from planetary_datasets.config import Config, get_config
@@ -38,6 +41,39 @@ LICENSE = (
     "Public domain. Natural Earth: no permission is needed to use the data and crediting "
     "the authors is unnecessary. https://www.naturalearthdata.com/about/terms-of-use/"
 )
+
+
+def _polygons(geometry) -> list:
+    """The Polygon members of a geometry, flattening multi-part and collection types."""
+    if geometry.geom_type == "Polygon":
+        return [geometry]
+    if hasattr(geometry, "geoms"):
+        return [polygon for part in geometry.geoms for polygon in _polygons(part)]
+    return []
+
+
+def _repair(index, geometry):
+    """``make_valid`` keeping only the polygonal parts; the original if none remain.
+
+    ``make_valid`` can return a collection with lines or points where a polygon touches
+    itself. Those parts are dropped and logged with the feature ``index``; a feature is
+    never dropped, so one with no polygonal part left keeps its original geometry.
+    """
+    fixed = make_valid(geometry)
+    polygons = _polygons(fixed)
+    if not polygons:
+        logger.warning(
+            f"feature {index}: make_valid gave {fixed.geom_type} with no polygon; kept original"
+        )
+        return geometry
+    dropped = sorted(
+        {part.geom_type for part in getattr(fixed, "geoms", [fixed])} - {"Polygon", "MultiPolygon"}
+    )
+    if dropped:
+        logger.warning(f"feature {index}: make_valid also gave {dropped}; dropped those parts")
+    else:
+        logger.info(f"feature {index}: repaired with make_valid")
+    return polygons[0] if len(polygons) == 1 else MultiPolygon(polygons)
 
 
 def land_to_geoparquet(archive: str | os.PathLike, dest: str | os.PathLike) -> gpd.GeoDataFrame:
@@ -52,14 +88,28 @@ def land_to_geoparquet(archive: str | os.PathLike, dest: str | os.PathLike) -> g
 
     Raises:
         ValueError: If the archive holds no features or is not in EPSG:4326.
+
+    Invalid geometries are repaired with ``make_valid`` (polygonal parts only, logged).
+    The licence and source URL are written into the file's schema metadata.
     """
     land = gpd.read_file(f"zip://{pathlib.Path(archive).resolve()}")
     if land.empty:
         raise ValueError(f"{archive} holds no features")
     if land.crs is None or land.crs.to_epsg() != 4326:
         raise ValueError(f"expected EPSG:4326, got {land.crs}")
+    column = land.geometry.name
+    for index in land.index[~land.geometry.is_valid]:
+        land.at[index, column] = _repair(index, land.at[index, column])
     pathlib.Path(dest).parent.mkdir(parents=True, exist_ok=True)
-    land.to_parquet(dest, compression="zstd")
+    buffer = io.BytesIO()
+    land.to_parquet(buffer, compression="zstd")
+    table = pq.read_table(io.BytesIO(buffer.getvalue()))
+    metadata = {
+        **(table.schema.metadata or {}),
+        b"license": LICENSE.encode(),
+        b"source": LAND_URL.encode(),
+    }
+    pq.write_table(table.replace_schema_metadata(metadata), dest, compression="zstd")
     return land
 
 

@@ -115,3 +115,34 @@ def test_empty_periods_are_recorded(repo):
     pi.record_empty(repo, "2026-12-01", end, now=pd.Timestamp("2026-12-20"))
     assert pi.read_ledger(repo)["2026-12-01"]["complete"] is True
     assert pi.append_period(repo, _rows(["a"], [10]), "2026-12-01", end, "scene", "m") == 0
+
+
+def test_first_rows_after_empty_periods_keep_root_attrs(repo):
+    import zarr
+
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    end = pd.Timestamp("2026-12-01")
+    pi.record_empty(repo, "2026-11-30", end, now=pd.Timestamp("2026-12-20"))
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs["revisions"] = [{"note": "kept"}]
+    session.commit("revision")
+    assert append_point_observations(repo, _rows(["a", "b"], [10, 20]))
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert set(root.attrs["periods"]) >= {"2026-11-30"}
+    assert root.attrs["revisions"] == [{"note": "kept"}]
+    assert root["time"].shape == (2,)
+
+
+def test_store_with_arrays_but_no_time_still_refuses(repo):
+    import zarr
+
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="a").create_array("other", shape=(3,), dtype="f8")
+    session.commit("array")
+    with pytest.raises(Exception):  # noqa: B017,PT011
+        append_point_observations(repo, _rows(["a"], [10]))
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert "time" not in root and root["other"].shape == (3,)

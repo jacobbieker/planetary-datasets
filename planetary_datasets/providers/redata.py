@@ -53,10 +53,13 @@ from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
     COMMIT_ATTEMPTS,
     RACE_ERRORS,
+    RefreshRecentMixin,
     add_group_count,
     dense_grid,
     ingested_times,
     missing_windows,
+    month_steps,
+    month_window,
     write_dense_region,
 )
 
@@ -76,7 +79,6 @@ FIRST = "2014-01"
 CHUNK_STEPS = 366
 STEP = "1D"
 _SLEEP_S = 8.0
-REVISION_MONTHS = 3
 OTHER_SLOTS = 16
 OTHER_GROUP = "other_technologies"
 #: Verified on the published values: ``total_generation + storage_balance +
@@ -223,22 +225,20 @@ def assign_slots(titles: list[str], new: list[str]) -> list[str]:
     return out
 
 
-def _window(start) -> tuple[pd.Timestamp, pd.Timestamp]:
-    a = pd.Timestamp(start)
-    return a, a + pd.offsets.MonthBegin(1)
-
-
 def _month_window(start) -> tuple[pd.Timestamp, pd.Timestamp, int]:
-    a, b = _window(start)
-    return a, b, int((b - a) / pd.Timedelta(STEP))
+    """The month at ``start``, its end, and the number of steps it holds."""
+    return month_steps(start, STEP)
 
 
-class RedataProvider(BaseProvider):
+class RedataProvider(RefreshRecentMixin, BaseProvider):
     """One month of one REData widget per partition. NON-COMMERCIAL, opt-in only.
 
     Args:
         dataset: Key of :data:`DATASETS`.
     """
+
+    #: Months re-fetched on every scheduled run, since REE can revise recent daily values.
+    revision_months = 3
 
     name = "redata"
     append_dim = "time"
@@ -259,7 +259,7 @@ class RedataProvider(BaseProvider):
         start = pd.Timestamp(start or FIRST + "-01")
         end = pd.Timestamp(end) if end is not None else pd.Timestamp.now("UTC").tz_localize(None)
         return pd.DatetimeIndex(
-            [s for s in pd.date_range(start, end, freq="MS") if _window(s)[1] + LAG <= end]
+            [s for s in pd.date_range(start, end, freq="MS") if month_window(s)[1] + LAG <= end]
         )
 
     def missing_timesteps(self, desired):
@@ -267,13 +267,8 @@ class RedataProvider(BaseProvider):
         stored = ingested_times(self.get_icechunk_repo(), self.group)
         return missing_windows(stored, desired, _month_window)
 
-    def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
-        """Re-fetch the last ``months`` final months and apply upstream revisions."""
-        recent = self.partitions(end=now)[-months:]
-        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
-
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         body = get_widget(self.spec["path"], a, b - pd.Timedelta("1min"))
         if not body.get("included"):
             return []
@@ -282,7 +277,7 @@ class RedataProvider(BaseProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         body = json.loads(pathlib.Path(input_files[0]).read_text())
         ds = to_dataset(body, self.spec, a, b)
         ds.attrs.update(self._attrs())
@@ -330,7 +325,7 @@ class RedataProvider(BaseProvider):
 
     def _write_other(self, body: dict, it, grid, refresh: bool) -> int:
         """Write the titles outside the fixed set (if any) into ``other_technologies``."""
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         known = self.stored_titles()
         titles = assign_slots(known, unknown_titles(body, self.spec))
         if not titles:

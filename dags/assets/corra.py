@@ -11,6 +11,7 @@ from dagster import AssetExecutionContext
 
 from planetary_datasets.providers.corra import (
     CorraProvider,
+    DPRProvider,
     GPMCorraProvider,
     TRMMCorraProvider,
 )
@@ -79,4 +80,18 @@ def trmm_corra_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
     return _run(context, TRMMCorraProvider())
 
 
-assets = [gpm_corra_asset, trmm_corra_asset]
+@dg.asset(
+    name="gpm_dpr",
+    description=DPRProvider.__doc__,
+    key_prefix=["precipitation"],
+    partitions_def=gpm_partitions,
+    compute_kind="python",
+    metadata={"source": dg.MetadataValue.text("gesdisc")},
+    tags={**COMMON_TAGS, "dagster/concurrency_key": "gesdisc"},
+)
+def gpm_dpr_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
+    """One day of GPM DPR level-2A Ku/Ka profiles."""
+    return _run(context, DPRProvider())
+
+
+assets = [gpm_corra_asset, trmm_corra_asset, gpm_dpr_asset]

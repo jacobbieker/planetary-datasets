@@ -1,7 +1,7 @@
 """Dagster assets for Energinet Energi Data Service (CC BY 4.0), one per dataset.
 
 Each writes one group of ``bkr/obs/grid/energinet.icechunk``. Monthly partitions, written three
-days after the month ends; each run also rechecks the last ``REVISION_MONTHS`` months and applies
+days after the month ends; each run also rechecks the last ``revision_months`` months and applies
 upstream revisions (the old values stay in history). See
 :mod:`planetary_datasets.providers.energinet`.
 """
