@@ -568,6 +568,41 @@ def test_open_remote_backs_off_and_then_raises(local_config, monkeypatch):
         raise OSError("slow down")
 
     monkeypatch.setattr(vz, "open_virtual_dataset", boom)
+    monkeypatch.setattr(
+        "obstore.store.HTTPStore.from_url",
+        lambda *a, **k: type(
+            "S", (), {"get": lambda self, key: type("R", (), {"bytes": lambda s: b"x"})()}
+        )(),
+    )
     with pytest.raises(OSError, match="slow down"):
         p.open_remote(qfed.file_url("bc", dt.date(2025, 12, 30)))
     assert all(b <= p <= 1.5 * b for p, b in zip(pauses, (5, 10, 20))) and len(pauses) == 3
+
+
+def test_open_remote_fetches_the_file_whole_and_keeps_the_url(local_config, monkeypatch):
+    """The file is parsed from memory under its own URL, so references name NCCS."""
+    import virtualizarr as vz
+
+    url = qfed.file_url("bc", dt.date(2025, 12, 30))
+    seen = {}
+
+    class Reply:
+        def bytes(self):
+            return b"bytes of the file"
+
+    class Http:
+        def get(self, key):
+            seen["key"] = key
+            return Reply()
+
+    def parse(location, registry, parser, loadable_variables):
+        store, path = registry.resolve(location)
+        seen["path"] = path
+        seen["url"] = location
+        return xr.Dataset()
+
+    monkeypatch.setattr("obstore.store.HTTPStore.from_url", lambda *a, **k: Http())
+    monkeypatch.setattr(vz, "open_virtual_dataset", parse)
+    qfed.QfedProvider(config=local_config).open_remote(url)
+    assert seen["url"] == url and seen["key"].endswith("qfed2.emis_bc.061.20251230.nc4")
+    assert seen["path"] == seen["key"]
