@@ -16,7 +16,7 @@ YEARLY = dg.TimeWindowPartitionsDefinition(
 
 @dg.asset(
     name="cams_glob_ant",
-    description="CAMS-GLOB-ANT v6.2 monthly anthropogenic emissions by sector, one year per partition.",
+    description="CAMS-GLOB-ANT v6.2 monthly anthropogenic emissions by sector, per year.",
     key_prefix=["emissions"],
     compute_kind="python",
     partitions_def=YEARLY,

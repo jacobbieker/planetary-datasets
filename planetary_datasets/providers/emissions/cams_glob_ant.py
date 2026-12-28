@@ -5,7 +5,8 @@ doi:10.24381/1d158bec), anthropogenic source, default version v6.2. Licence CC-B
 stated by the ADS catalogue entry (licence id ``cc-by``, spdx CC-BY-4.0). Needs ADS
 credentials (CDSAPI_KEY or ~/.cdsapirc), as for :mod:`planetary_datasets.providers.cams`.
 
-One partition is a year (timestamp = 1 January). The store ``bkr/obs/emissions/cams_glob_ant_v6_2.icechunk``
+One partition is a year (timestamp = 1 January). The store
+``bkr/obs/emissions/cams_glob_ant_v6_2.icechunk``
 holds one variable per species (``nox``, ``co``, ...) with dims ``(time, sector, lat, lon)``
 in kg m-2 s-1, ``time`` the month start. The per-file ``sum`` total is dropped (it is the
 sum over sectors). CO2 is not in the default species: its EDGAR v6 basis uses IEA energy
@@ -88,7 +89,9 @@ def open_species(path: str | pathlib.Path, short: str) -> xr.DataArray:
     da = da.chunk({"time": 12, "sector": 1, "lat": 450, "lon": 900})
     da.attrs = {
         "units": "kg m-2 s-1",
-        "long_name": f"{ds[present[0]].attrs.get('long_name', short).split(' for ')[0]} (monthly mean flux)",
+        "long_name": (
+            f"{ds[present[0]].attrs.get('long_name', short).split(' for ')[0]} (monthly mean flux)"
+        ),
     }
     da.name = short
     return da
@@ -133,7 +136,8 @@ class CAMSGlobANTProvider(BaseProvider):
                     },
                 ).download(str(zip_path))
             except Exception as err:  # noqa: BLE001 - ADS raises a generic Exception
-                if "no data" in str(err).lower() or "invalid" in str(err).lower():
+                message = str(err).lower()
+                if "no data" in message or ("invalid" in message and "year" in message):
                     return []
                 raise
             with ZipFile(zip_path) as zf:
