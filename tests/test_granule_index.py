@@ -69,3 +69,57 @@ def test_existing_group_needs_overwrite(repo):
     gi.write_index(r, code_sha="b", overwrite=True)
     root = zarr.open_group(r.readonly_session("main").store, mode="r")
     assert root[gi.GROUP].attrs["code_sha"] == "b"
+
+
+@pytest.fixture
+def mid_time_repo(tmp_path):
+    """A store like MHS: ``time`` is the granule mid-time in ms, start/end are in ns."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "m")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w")
+    start_s = np.array([5_000, 1_000, 3_000], dtype="int64")  # appended out of order
+    for name, values, units in (
+        ("time", (start_s + 3_060) * 1_000, "milliseconds since 1970-01-01"),
+        ("start_time", start_s * 10**9, "nanoseconds since 1970-01-01"),
+        ("end_time", (start_s + 6_120) * 10**9, "nanoseconds since 1970-01-01"),
+    ):
+        array = root.create_array(name, shape=(3,), dtype="int64", chunks=(2,))
+        array[:] = values
+        array.attrs.update({"units": units, "calendar": "standard"})
+    session.commit("data")
+    return repo
+
+
+def test_start_and_end_share_units_and_the_mid_time_is_kept_apart(mid_time_repo):
+    gi.write_index(mid_time_repo, code_sha="x")
+    index = zarr.open_group(mid_time_repo.readonly_session("main").store, mode="r")[gi.GROUP]
+    assert index.attrs["time_is"] == "start_time"
+    assert index["time"][:].tolist() == [1_000 * 10**9, 3_000 * 10**9, 5_000 * 10**9]
+    assert index["position"][:].tolist() == [1, 2, 0]
+    assert index["time"].attrs["units"] == index["end_time"].attrs["units"]
+    assert index["end_time"][:].tolist() == [(s + 6_120) * 10**9 for s in (1_000, 3_000, 5_000)]
+    assert index["store_time"].attrs["units"] == "milliseconds since 1970-01-01"
+    assert index["store_time"][0] == (1_000 + 3_060) * 1_000
+    hit = gi.locate(index, 2_000 * 10**9, 4_000 * 10**9)
+    assert hit.tolist() == [2]
+
+
+def test_a_correction_is_a_new_commit_with_a_revisions_note(mid_time_repo):
+    gi.write_index(mid_time_repo, code_sha="x")
+    first = mid_time_repo.lookup_branch("main")
+    gi.write_index(
+        mid_time_repo, code_sha="y", overwrite=True, revision_note="time is the start, end in ns"
+    )
+    group = zarr.open_group(mid_time_repo.readonly_session("main").store, mode="r")
+    assert group[gi.GROUP].attrs["revisions"] == [f"{first}: time is the start, end in ns"]
+    assert group["time"][:].tolist() == [(s + 3_060) * 1_000 for s in (5_000, 1_000, 3_000)]
+    ancestors = [a.id for a in mid_time_repo.ancestry(branch="main")]
+    assert first in ancestors
+
+
+def test_convert_units():
+    ns, ms = "nanoseconds since 1970-01-01", "milliseconds since 1970-01-01"
+    assert gi.convert_units(np.array([2_000_000]), ns, ms).tolist() == [2]
+    assert gi.convert_units(np.array([2]), ms, ns).tolist() == [2_000_000]
+    with pytest.raises(ValueError):
+        gi.convert_units(np.array([1]), ms, "seconds since 2000-01-01")
