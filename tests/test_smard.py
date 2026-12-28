@@ -76,34 +76,67 @@ def _open(p):
     )
 
 
-def test_partial_month_is_not_present_and_gets_completed(local_config, monkeypatch, tmp_path):
+def _assert_sorted(p):
+    time = _open(p)["time"].to_index()
+    assert time.is_monotonic_increasing and time.is_unique
+
+
+def test_months_in_any_order_keep_time_sorted(local_config, monkeypatch):
+    _stub_series(monkeypatch)
+    p = m.SmardProvider("DE-LU")
+    for month in ("2026-03-01", "2026-01-01", "2026-02-01"):
+        assert p.run_partition(pd.Timestamp(month))
+    _assert_sorted(p)
+    ds = _open(p).sel(time=slice("2026-01-01", "2026-03-31 23:45"))
+    assert int(ds["ingested"].sum()) == (31 + 28 + 31) * 96
+    assert float(ds["load_total"].isel(time=0)) == 410.0
+
+
+def _write_partial(p, monkeypatch, tmp_path, month, keep):
+    """Write only the steps ``keep`` (a boolean mask over the month) of a month."""
+    _stub_series(monkeypatch)
+    full = p.process(p.fetch(month, temp_dir=tmp_path), month)
+    part = full.isel(time=np.flatnonzero(keep))
+    grid = m.dense_grid(m.REGIONS[p.region] + "-01", m.HORIZON, "15min")
+    # A contiguous run only: the helper writes one slice, as an interrupted writer would.
+    first = np.flatnonzero(keep)
+    part = full.isel(time=slice(int(first[0]), int(first[-1]) + 1))
+    assert m.write_dense_region(p.get_icechunk_repo(), part, p.group, grid, m.CHUNK_STEPS, "x")
+    return full
+
+
+def test_start_gap_is_filled_in_place(local_config, monkeypatch, tmp_path):
     month = pd.Timestamp("2026-01-01")
     p = m.SmardProvider("DE-LU")
-    _stub_series(monkeypatch)
-    files = p.fetch(month, temp_dir=tmp_path)
-    full = p.process(files, month)
-    repo = p.get_icechunk_repo()
-    # An interrupted earlier write left the first 1000 steps only.
-    assert p.write_to_icechunk(
-        p.store_for(full.isel(time=slice(0, 1000)), repo), full.isel(time=slice(0, 1000))
-    )
+    keep = np.arange(2976) >= 500
+    full = _write_partial(p, monkeypatch, tmp_path, month, keep)
+    before = _open(p)["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values.copy()
     assert p.missing_timesteps([month]) == [month]
     assert p.run_partition(month)
-    ds = _open(p)
-    assert ds.sizes["time"] == 2976 and ds.time.to_index().is_unique
+    _assert_sorted(p)
+    after = _open(p)["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values
+    assert np.array_equal(before[500:], after[500:]) and not np.isnan(after).any()
+    assert after.shape == full["load_total"].shape
     assert p.missing_timesteps([month]) == []
-    assert not p.run_partition(month)
 
 
-def test_upstream_gap_is_stored_as_nan(local_config, monkeypatch):
+def test_mid_gap_is_filled_in_place_and_stored_values_stay(local_config, monkeypatch, tmp_path):
     month = pd.Timestamp("2026-01-01")
-    missing = pd.date_range("2026-01-10", periods=8, freq="15min")
-    _stub_series(monkeypatch, skip=missing)
     p = m.SmardProvider("DE-LU")
+    full = _write_partial(p, monkeypatch, tmp_path, month, np.arange(2976) < 1000)
+    # Upstream now differs from what was stored: the stored steps must not change.
+    monkeypatch.setattr(
+        m,
+        "fetch_series",
+        lambda f, r, a, b, session=None: pd.Series(
+            np.float32(-1), index=pd.date_range(a, b, freq="15min", inclusive="left")
+        ),
+    )
     assert p.run_partition(month)
-    ds = _open(p)
-    assert ds.sizes["time"] == 2976 and int(ds["load_total"].isnull().sum()) == 8
-    assert p.missing_timesteps([month]) == []
+    _assert_sorted(p)
+    values = _open(p)["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values
+    assert (values[:1000] == 410.0).all() and (values[1000:] == -1.0).all()
+    assert full.sizes["time"] == 2976
 
 
 def test_complete_month_is_skipped(local_config, monkeypatch):
@@ -111,7 +144,8 @@ def test_complete_month_is_skipped(local_config, monkeypatch):
     _stub_series(monkeypatch)
     p = m.SmardProvider("DE")
     assert p.run_partition(month) and not p.run_partition(month)
-    assert _open(p).sizes["time"] == 28 * 96
+    ds = _open(p).sel(time=slice(month, "2026-02-28 23:45"))
+    assert int(ds["ingested"].sum()) == 28 * 96
 
 
 def test_dst_week_file_has_extra_hour(monkeypatch):
@@ -126,7 +160,7 @@ def test_dst_week_file_has_extra_hour(monkeypatch):
 
     monkeypatch.setattr(m, "_get_json", get_json)
     out = m.fetch_series(410, "DE", pd.Timestamp("2025-10-19T22:00"), pd.Timestamp("2025-10-27"))
-    assert len(out) == points - 0 and out.index.is_unique
+    assert len(out) == points and out.index.is_unique
     assert out.index[-1] == pd.Timestamp("2025-10-26T22:45")
     assert start in out.index
 
@@ -147,3 +181,34 @@ def test_duplicate_timestamps_are_logged(monkeypatch):
     m.logger.remove(sink)
     assert len(out) == 2 and float(out.iloc[0]) == 2.0
     assert any("differing" in str(x) for x in messages)
+
+
+def test_malformed_json_is_retried(monkeypatch):
+    from planetary_datasets.common import download
+
+    monkeypatch.setattr(download.time, "sleep", lambda s: None)
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, good):
+            self.good = good
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            if not self.good:
+                raise ValueError("bad json")
+            return {"ok": 1}
+
+    class Session:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, url, **kwargs):
+            self.calls += 1
+            return Resp(self.calls > 1)
+
+    session = Session()
+    assert m._get_json("u", session) == {"ok": 1} and session.calls == 2
