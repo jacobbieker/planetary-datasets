@@ -10,9 +10,16 @@ the 100 m constrained counts summed to 1 km and adjusted to UN WPP country total
 Why not virtual references: the files are tiled LZW GeoTIFFs (not COGs) and the host does not
 serve HTTP range requests to GDAL, so every year is downloaded (~280 MB) and written.
 
-Complements ``wfp/wp-pop-icunadj`` on Source Cooperative (2020 only, 100 m); this adds the
-yearly series 2015-2030 and projections as one global cube. Age/sex layers and the
-OpenStreetMap / Microsoft building-derived (ODbL) layers are not used.
+Complements the 2020-only 100 m WorldPop copy on Source Cooperative; this adds the yearly
+series 2015-2030 and projections as one global cube. Age/sex layers and the OpenStreetMap /
+Microsoft building-derived (ODbL) layers are not used.
+
+Opt-in (ODbL question open). The constrained counts redistribute population onto settled
+cells mapped from building footprints, and WorldPop states that datasets derived from
+OpenStreetMap or Microsoft Building Footprints are ODbL (share-alike). Whether the
+constrained 1 km mosaic counts as such a derivative is not established in WorldPop's
+published terms, so the provider refuses to run unless built with ``accept_odbl=True`` and
+no default reader uses the store.
 
 Source: https://data.worldpop.org/GIS/Population/Global_2015_2030/R2024B/
 
@@ -81,7 +88,6 @@ class _Band:
             )
         if self.nodata is not None:
             data[data == self.nodata] = np.nan
-        data[data < 0] = np.nan
         return data
 
 
@@ -96,7 +102,17 @@ def read_year(path: str, year: int) -> xr.Dataset:
         ny, nx = src.height, src.width
     data = da.from_array(_Band(path, (ny, nx), nodata), chunks=(1024, 1024))[None]
     ds = xr.Dataset(
-        {"population": (("time", "y", "x"), data, {"units": "people per cell", "long_name": "population count (constrained, UN-adjusted)", "grid_mapping": "spatial_ref"})},
+        {
+            "population": (
+                ("time", "y", "x"),
+                data,
+                {
+                    "units": "people per cell",
+                    "long_name": "population count (constrained, UN-adjusted)",
+                    "grid_mapping": "spatial_ref",
+                },
+            )
+        },
         coords={
             "time": [np.datetime64(f"{year}-01-01", "ns")],
             "y": north - STEP * (np.arange(ny) + 0.5),
@@ -107,14 +123,18 @@ def read_year(path: str, year: int) -> xr.Dataset:
     ds["x"].attrs = {"units": "degrees_east", "standard_name": "longitude"}
     ds["spatial_ref"] = xr.DataArray(0, attrs={"crs_wkt": "EPSG:4326"})
     ds.attrs = {
-        "title": "WorldPop Global 2015-2030 R2024B constrained population counts, 1 km, UN-adjusted",
+        "title": (
+            "WorldPop Global 2015-2030 R2024B constrained population counts, 1 km, UN-adjusted"
+        ),
         "source": "WorldPop, University of Southampton",
         "source_url": BASE + "/",
         "license": LICENSE,
         "attribution": "WorldPop (www.worldpop.org)",
         "citation": CITATION,
         "snapshot_date": pd.Timestamp.now("UTC").strftime("%Y-%m-%d"),
-        "note": "2015-2025 estimates, 2026-2030 projections; NaN = ocean / no data",
+        "note": "2015-2025 estimates, 2026-2030 projections; NaN = the source's no-data cells",
+        "opt_in": "ODbL derivation of the constrained product not established; not read by "
+        "any default reader",
     }
     return ds
 
@@ -125,6 +145,15 @@ class WorldPopR2024BProvider(BaseProvider):
     name = "worldpop_r2024b"
     append_dim = "time"
     store_prefix = "bkr/obs/demographics/worldpop_r2024b.icechunk"
+
+    def __init__(self, *args, accept_odbl: bool = False, **kwargs):
+        """Build the provider; ``accept_odbl=True`` is required (see the module docstring)."""
+        if not accept_odbl:
+            raise ValueError(
+                "worldpop_r2024b is opt-in: the constrained mosaic may be an ODbL "
+                "(share-alike) derivative; pass accept_odbl=True to ingest it"
+            )
+        super().__init__(*args, **kwargs)
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the year's GeoTIFF; ``[]`` unless ``it`` is 1 January 2015-2030."""

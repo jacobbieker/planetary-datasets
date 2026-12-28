@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 import rasterio
 from rasterio.transform import from_origin
 
@@ -10,7 +11,7 @@ from planetary_datasets.providers.demographics import worldpop
 
 def _tif(tmp_path):
     path = tmp_path / "pop.tif"
-    data = np.array([[1.0, -99999.0, 3.0], [4.0, 5.0, 6.0]], dtype="float32")
+    data = np.array([[1.0, -99999.0, 3.0], [4.0, -2.5, 6.0]], dtype="float32")
     with rasterio.open(
         path, "w", driver="GTiff", width=3, height=2, count=1, dtype="float32",
         crs="EPSG:4326", transform=from_origin(-180.0, 84.0, worldpop.STEP, worldpop.STEP),
@@ -26,16 +27,23 @@ def test_url_and_read(tmp_path):
     )
     ds = worldpop.read_year(_tif(tmp_path), 2020)
     assert ds["population"].shape == (1, 2, 3) and np.isnan(ds["population"].values[0, 0, 1])
+    values = ds["population"].values[0]
+    assert values[1, 1] == np.float32(-2.5)  # only the source's no-data value is masked
     assert abs(ds["y"].values[0] - (84.0 - worldpop.STEP / 2)) < 1e-9
     assert "Creative Commons Attribution 4.0" in ds.attrs["license"]
 
 
 def test_roundtrip_two_years(local_config, tmp_path, monkeypatch):
     path = _tif(tmp_path)
-    provider = worldpop.WorldPopR2024BProvider()
+    provider = worldpop.WorldPopR2024BProvider(accept_odbl=True)
     monkeypatch.setattr(provider, "fetch", lambda it, temp_dir=None, **kw: [path])
     for year in (2020, 2021):
         assert provider.run_partition(pd.Timestamp(f"{year}-01-01"), check_present=False)
     assert provider.missing_timesteps(pd.DatetimeIndex(["2020-01-01", "2022-01-01"])) == [
         pd.Timestamp("2022-01-01")
     ]
+
+
+def test_provider_is_opt_in():
+    with pytest.raises(ValueError, match="accept_odbl"):
+        worldpop.WorldPopR2024BProvider()
