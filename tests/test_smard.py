@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 
 from planetary_datasets.providers import smard as m
@@ -92,51 +93,133 @@ def test_months_in_any_order_keep_time_sorted(local_config, monkeypatch):
     assert float(ds["load_total"].isel(time=0)) == 410.0
 
 
-def _write_partial(p, monkeypatch, tmp_path, month, keep):
-    """Write only the steps ``keep`` (a boolean mask over the month) of a month."""
-    _stub_series(monkeypatch)
-    full = p.process(p.fetch(month, temp_dir=tmp_path), month)
-    part = full.isel(time=np.flatnonzero(keep))
-    grid = m.dense_grid(m.REGIONS[p.region] + "-01", m.HORIZON, "15min")
-    # A contiguous run only: the helper writes one slice, as an interrupted writer would.
-    first = np.flatnonzero(keep)
-    part = full.isel(time=slice(int(first[0]), int(first[-1]) + 1))
-    assert m.write_dense_region(p.get_icechunk_repo(), part, p.group, grid, m.CHUNK_STEPS, "x")
-    return full
+def _full_month(p, monkeypatch, tmp_path, month, value=None):
+    """The processed month dataset, from a stubbed upstream (constant ``value`` if given)."""
+    if value is None:
+        _stub_series(monkeypatch)
+    else:
+        monkeypatch.setattr(
+            m,
+            "fetch_series",
+            lambda f, r, a, b, session=None: pd.Series(
+                np.float32(value), index=pd.date_range(a, b, freq="15min", inclusive="left")
+            ),
+        )
+    return p.process(p.fetch(month, temp_dir=tmp_path), month)
+
+
+def _grid(p):
+    return m.dense_grid(m.REGIONS[p.region] + "-01", m.HORIZON, "15min")
+
+
+def _load(p, month="2026-01-01"):
+    return _open(p)["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values
+
+
+def test_tail_gap_is_filled_in_place(local_config, monkeypatch, tmp_path):
+    month = pd.Timestamp("2026-01-01")
+    p = m.SmardProvider("DE-LU")
+    full = _full_month(p, monkeypatch, tmp_path, month)
+    head = full.isel(time=slice(0, 2000))
+    assert m.write_dense_region(p.get_icechunk_repo(), head, p.group, _grid(p), 672, "x")
+    assert p.missing_timesteps([month]) == [month]
+    _full_month(p, monkeypatch, tmp_path, month, value=-1.0)
+    assert p.run_partition(month)
+    _assert_sorted(p)
+    values = _load(p)
+    assert (values[:2000] == 410.0).all() and (values[2000:] == -1.0).all()
+    assert p.missing_timesteps([month]) == []
 
 
 def test_start_gap_is_filled_in_place(local_config, monkeypatch, tmp_path):
     month = pd.Timestamp("2026-01-01")
     p = m.SmardProvider("DE-LU")
-    keep = np.arange(2976) >= 500
-    full = _write_partial(p, monkeypatch, tmp_path, month, keep)
-    before = _open(p)["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values.copy()
-    assert p.missing_timesteps([month]) == [month]
+    full = _full_month(p, monkeypatch, tmp_path, month)
+    tail = full.isel(time=slice(500, 2976))
+    assert m.write_dense_region(p.get_icechunk_repo(), tail, p.group, _grid(p), 672, "x")
+    _full_month(p, monkeypatch, tmp_path, month, value=-1.0)
     assert p.run_partition(month)
     _assert_sorted(p)
-    after = _open(p)["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values
-    assert np.array_equal(before[500:], after[500:]) and not np.isnan(after).any()
-    assert after.shape == full["load_total"].shape
+    values = _load(p)
+    assert (values[:500] == -1.0).all() and (values[500:] == 410.0).all()
+
+
+def test_mid_gap_has_data_on_both_sides_and_only_the_gap_is_written(
+    local_config, monkeypatch, tmp_path
+):
+    month = pd.Timestamp("2026-01-01")
+    p = m.SmardProvider("DE-LU")
+    full = _full_month(p, monkeypatch, tmp_path, month)
+    repo = p.get_icechunk_repo()
+    for part in (full.isel(time=slice(0, 400)), full.isel(time=slice(900, 2976))):
+        assert m.write_dense_region(repo, part, p.group, _grid(p), 672, "x")
+    assert p.missing_timesteps([month]) == [month]
+    upstream = _full_month(p, monkeypatch, tmp_path, month, value=-1.0)
+    written = m.write_dense_region(repo, upstream, p.group, _grid(p), 672, "gap")
+    assert written == 500  # exactly the steps 400..899, not the whole month
+    _assert_sorted(p)
+    values = _load(p)
+    assert (values[:400] == 410.0).all() and (values[900:] == 410.0).all()
+    assert (values[400:900] == -1.0).all()
     assert p.missing_timesteps([month]) == []
 
 
-def test_mid_gap_is_filled_in_place_and_stored_values_stay(local_config, monkeypatch, tmp_path):
+def test_revision_is_applied_logged_and_old_value_stays_in_history(
+    local_config, monkeypatch, tmp_path
+):
+    import json
+
     month = pd.Timestamp("2026-01-01")
     p = m.SmardProvider("DE-LU")
-    full = _write_partial(p, monkeypatch, tmp_path, month, np.arange(2976) < 1000)
-    # Upstream now differs from what was stored: the stored steps must not change.
-    monkeypatch.setattr(
-        m,
-        "fetch_series",
-        lambda f, r, a, b, session=None: pd.Series(
-            np.float32(-1), index=pd.date_range(a, b, freq="15min", inclusive="left")
-        ),
-    )
+    _stub_series(monkeypatch)
     assert p.run_partition(month)
-    _assert_sorted(p)
-    values = _open(p)["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values
-    assert (values[:1000] == 410.0).all() and (values[1000:] == -1.0).all()
-    assert full.sizes["time"] == 2976
+    before = p.get_icechunk_repo().lookup_branch("main")
+    # No refresh: a complete month is left alone even if upstream changed.
+    _full_month(p, monkeypatch, tmp_path, month, value=999.0)
+    assert not p.run_partition(month)
+    assert p.run_partition(month, refresh=True)
+    assert (_load(p) == 999.0).all()
+    repo = p.get_icechunk_repo()
+    old = xr.open_zarr(
+        repo.readonly_session(snapshot_id=before).store, group=p.group, consolidated=False
+    )
+    assert (old["load_total"].sel(time=slice(month, "2026-01-31 23:45")).values == 410.0).all()
+    log = json.loads(_open(p).attrs["revisions"])
+    assert {row["variable"] for row in log} >= {"load_total", "gen_solar"}
+    row = next(r for r in log if r["variable"] == "load_total")
+    assert row["count"] == 2976 and row["first"].startswith("2026-01-01")
+    assert "revised" in next(iter(repo.ancestry(branch="main"))).message
+    # A refresh that changes nothing writes nothing.
+    assert not p.run_partition(month, refresh=True)
+
+
+def test_nan_upstream_does_not_overwrite_a_stored_value(local_config, monkeypatch, tmp_path):
+    month = pd.Timestamp("2026-01-01")
+    p = m.SmardProvider("DE-LU")
+    _stub_series(monkeypatch)
+    assert p.run_partition(month)
+    gap = pd.date_range("2026-01-10", periods=4, freq="15min")
+    _stub_series(monkeypatch, skip=gap)
+    assert not p.run_partition(month, refresh=True)
+    assert not np.isnan(_load(p)).any()
+
+
+def test_time_outside_the_grid_is_a_clear_error(local_config, monkeypatch, tmp_path):
+    p = m.SmardProvider("DE-LU")
+    month = pd.Timestamp("2030-01-01")
+    _stub_series(monkeypatch)
+    ds = p.process(p.fetch(month, temp_dir=tmp_path), month)
+    with pytest.raises(ValueError, match="outside the preallocated grid"):
+        m.write_dense_region(p.get_icechunk_repo(), ds, p.group, _grid(p), 672, "x")
+
+
+def test_ingested_flag_is_documented(local_config, monkeypatch):
+    _stub_series(monkeypatch)
+    p = m.SmardProvider("DE-LU")
+    assert p.run_partition(pd.Timestamp("2026-01-01"))
+    attrs = _open(p)["ingested"].attrs
+    assert list(attrs["flag_values"]) == [0, 1] and "not_ingested" in attrs["flag_meanings"]
+    assert "NaN" in attrs["comment"]
 
 
 def test_complete_month_is_skipped(local_config, monkeypatch):

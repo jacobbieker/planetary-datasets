@@ -187,6 +187,7 @@ def export_csv(dataset_id: str, start: pd.Timestamp, end: pd.Timestamp, session=
         timeout=600,
         attempts=5,
         retry_statuses=(429, 503),
+        status_wait=30,
         error_wait=10,
         pause=_SLEEP_S,
     )

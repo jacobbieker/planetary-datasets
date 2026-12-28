@@ -136,7 +136,15 @@ def export_csv(dataset_id: str, start: pd.Timestamp, end: pd.Timestamp, session=
     )
     url = f"{BASE_URL}/{dataset_id}/exports/csv?{query}"
     resp = get_with_retries(
-        url, session=session, headers={"User-Agent": USER_AGENT}, timeout=300, pause=_SLEEP_S
+        url,
+        session=session,
+        headers={"User-Agent": USER_AGENT},
+        timeout=300,
+        attempts=4,
+        retry_statuses=(429,),
+        status_wait=30,
+        error_wait=5,
+        pause=_SLEEP_S,
     )
     return resp.content.decode("utf-8-sig")
 
