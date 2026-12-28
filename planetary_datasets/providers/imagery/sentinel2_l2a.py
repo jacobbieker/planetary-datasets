@@ -555,7 +555,8 @@ def ensure_hull_flag(repo) -> bool:
 
     The rows already stored were never simplified (a hull over the limit raised), so the new
     array is created empty with fill value 0, in a commit of its own; no stored data is
-    touched. Returns True when it was added.
+    touched. The revision note is kept in the root attributes by every later append. Returns True
+    when it was added.
     """
     import zarr
 
@@ -583,7 +584,7 @@ def ensure_hull_flag(repo) -> bool:
         "0 exact convex hull, 1 enclosing polygon of at most 32 vertices, 2 bounding box"
     )
     add_revision(group, "added hull_simplified (0 for rows written before)", session.snapshot_id)
-    session.commit("sentinel2 l2a index: add hull_simplified (all False for rows written before)")
+    session.commit("sentinel2 l2a index: add hull_simplified (0 for rows written before)")
     return True
 
 

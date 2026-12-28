@@ -246,3 +246,28 @@ def test_update_ledger_refuses_a_store_that_does_not_exist(tmp_path, monkeypatch
     empty = get_config().icechunk_repo("bkr/obs/test_none.icechunk")
     with pytest.raises(ValueError, match="never indexed"):
         pi.update_ledger(empty, "2026-12", {"a": 1}, "v")
+
+
+def test_an_append_keeps_every_root_attribute_it_does_not_own(repo):
+    import zarr
+
+    from planetary_datasets.common.store import add_revision
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    end = pd.Timestamp("2027-01-01")
+    first = _rows(["a", "b"], [10, 20])
+    first.attrs = {"title": "t"}
+    append_point_observations(repo, first, message="first")
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    add_revision(root, "added a variable", session.snapshot_id, attrs={"unreadable": ["x"]})
+    session.commit("revision")
+    more = _rows(["c"], [30])
+    more.attrs = {"title": "t2"}
+    append_point_observations(repo, more, message="second")
+    attrs = dict(zarr.open_group(repo.readonly_session("main").store, mode="r").attrs)
+    assert attrs["title"] == "t2"  # what the dataset carries is still updated
+    assert "added a variable" in attrs["revisions"] and attrs["unreadable"] == ["x"]
+    pi.append_period(repo, _rows(["d"], [40]), "2026-12", end, "scene", "m", now=end)
+    attrs = dict(zarr.open_group(repo.readonly_session("main").store, mode="r").attrs)
+    assert "added a variable" in attrs["revisions"] and "2026-12" in attrs["periods"]
