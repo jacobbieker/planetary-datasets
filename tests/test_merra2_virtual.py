@@ -123,3 +123,45 @@ def test_collections_have_distinct_stores_and_dois():
     assert len(prefixes) == len(merra2.COLLECTIONS)
     assert all(p.startswith("bkr/geos/merra2_") for p in prefixes)
     assert all(merra2.attrs(s)["doi"].startswith("10.5067/") for s in merra2.COLLECTIONS)
+
+
+def test_granule_already_stored_is_skipped_before_fetching(provider, monkeypatch):
+    """The stored check precedes any fetch, so a stored day costs no download."""
+    day = "2024-06-01"
+    entry = {
+        "links": [{"href": url_for(day)}],
+        "time_start": f"{day}T00:00:00.000Z",
+        "time_end": f"{day}T21:00:00.000Z",
+    }
+    monkeypatch.setattr(provider, "list_granules", lambda d: [entry])
+    assert provider.run_partition(pd.Timestamp(day))
+    calls = []
+    real = provider._fetcher
+    provider._fetcher = lambda url, directory: calls.append(url) or real(url, directory)
+    assert not provider.run_partition(pd.Timestamp(day))
+    assert calls == []
+
+
+def test_monthly_partition_days_start_at_the_month():
+    """A mid-month start still references that month's file."""
+    days = merra2.partition_days("M2IMNXGAS", "2024-06-15", "2024-08-20")
+    assert [f"{d:%Y-%m-%d}" for d in days] == ["2024-06-01", "2024-07-01", "2024-08-01"]
+    assert len(merra2.partition_days("M2I3NVAER", "2024-06-15", "2024-06-17")) == 3
+
+
+def test_monthly_collection_lists_its_month(local_config, monkeypatch):
+    """Any day of a month asks CMR for the whole month, so the file is found once."""
+    seen = []
+    monkeypatch.setattr(
+        merra2,
+        "granules",
+        lambda name, version, start, end, session=None: seen.append((start, end)) or iter(()),
+    )
+    merra2.M2IMNXGAS(config=local_config).list_granules(pd.Timestamp("2024-06-17"))
+    assert seen == [(pd.Timestamp("2024-06-01"), pd.Timestamp("2024-07-01"))]
+
+
+def test_access_is_validated(local_config):
+    """Only http, s3 and download are accepted."""
+    with pytest.raises(ValueError):
+        merra2.M2I3NVAER(config=local_config, access="ftp")

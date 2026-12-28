@@ -228,25 +228,29 @@ class EarthdataVirtualProvider(BaseProvider):
         try:
             vds = self.open_granule(path, entry)
             vds = to_s3_paths(vds, path, s3_url)
-            vds = vds.assign_attrs(self.attrs)
-            stored = self.stored_times()
-            times = vds[self.append_dim].values
-            if len(stored) and np.isin(times, stored).all():
-                return 0
-            if len(stored) and times.min() <= stored.max():
-                logger.warning(f"{self.name}: {url} is not newer than the store; skipped")
-                return 0
-            session = self.get_icechunk_repo().writable_session("main")
-            first = not len(stored)
-            vds.vz.to_icechunk(
-                session.store,
-                group=self.group,
-                **({} if first else {"append_dim": self.append_dim}),
-            )
-            session.commit(f"{self.name} {pd.Timestamp(times.min()):%Y-%m-%d}")
-            return 1
+            return self._commit(vds, url)
         finally:
             path.unlink(missing_ok=True)
+
+    def _commit(self, vds: xr.Dataset, url: str) -> int:
+        """Append one granule's references unless the store already holds it. 1 if written."""
+        vds = vds.assign_attrs(self.attrs)
+        stored = self.stored_times()
+        times = vds[self.append_dim].values
+        if len(stored) and np.isin(times, stored).all():
+            return 0
+        if len(stored) and times.min() <= stored.max():
+            logger.warning(f"{self.name}: {url} is not newer than the store; skipped")
+            return 0
+        session = self.get_icechunk_repo().writable_session("main")
+        first = not len(stored)
+        vds.vz.to_icechunk(
+            session.store,
+            group=self.group,
+            **({} if first else {"append_dim": self.append_dim}),
+        )
+        session.commit(f"{self.name} {pd.Timestamp(times.min()):%Y-%m-%d}")
+        return 1
 
     def fetch(self, it: pd.Timestamp, temp_dir=None, **kwargs) -> List[str]:
         """Not used: :meth:`run_partition` references granules directly."""

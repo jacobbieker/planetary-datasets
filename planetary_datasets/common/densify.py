@@ -34,7 +34,12 @@ import xarray as xr
 import zarr
 from loguru import logger
 
-from planetary_datasets.common.store import _axis_arrays, _encode_axis
+from planetary_datasets.common.store import (
+    SORT_REFS_PER_COMMIT,
+    _axis_arrays,
+    _chunk_count,
+    _encode_axis,
+)
 
 
 class DenseLayoutError(ValueError):
@@ -58,6 +63,18 @@ def _axis_values(group: zarr.Group, append_dim: str) -> pd.Index:
         )
         return pd.Index(decoded)
     return pd.Index(raw)
+
+
+def _marks_absence(array: zarr.Array) -> bool:
+    """True when an unwritten position of ``array`` cannot be mistaken for a value.
+
+    A float array must have a NaN fill value. Any other dtype needs a ``_FillValue`` attribute
+    naming its sentinel, since its zarr fill (0) is an ordinary value.
+    """
+    fill = array.fill_value
+    if np.issubdtype(array.dtype, np.floating):
+        return bool(np.isnan(fill))
+    return "_FillValue" in array.attrs
 
 
 def axis_problems(
@@ -104,6 +121,8 @@ def densify_append_axis(
     alignment: str = "end",
     message: str | None = None,
     commit: bool = True,
+    branch: str = "main",
+    refs_per_commit: int = SORT_REFS_PER_COMMIT,
 ) -> tuple[icechunk.Session, dict[str, Any]]:
     """Sort the append axis and put every array on all of it, in one new commit.
 
@@ -116,18 +135,26 @@ def densify_append_axis(
         message: Commit message.
         commit: Commit the result. With False the session is returned uncommitted, for a dry
             run that writes nothing.
+        branch: Branch to read and commit to.
+        refs_per_commit: Most chunk references one commit may move (see
+            :data:`~planetary_datasets.common.store.SORT_REFS_PER_COMMIT`); a store above it is
+            refused rather than risk Icechunk's change-set limit.
 
     Returns:
         The session, and a summary: ``snapshot`` corrected, ``rows``, ``moved`` (rows that
-        changed position, summed over arrays), ``short`` (array -> original length).
+        changed position, summed over arrays), ``short`` (array -> original length) and
+        ``dense`` (True when the store needed nothing, in which case nothing is committed and no
+        revision is recorded).
 
     Raises:
         DenseLayoutError: An axis array is chunked several steps per chunk, the axis has
-            duplicates, or ``alignment`` is unknown.
+            duplicates, ``alignment`` is unknown, the move is over ``refs_per_commit`` chunk
+            references, or an array that would gain empty positions has a fill value that
+            real data can take (anything but NaN for floats).
     """
     if alignment not in ("end", "start"):
         raise DenseLayoutError(f"alignment must be 'end' or 'start', got {alignment!r}")
-    session = repo.writable_session("main")
+    session = repo.writable_session(branch)
     corrected = session.snapshot_id
     group = zarr.open_group(session.store, mode="r+", zarr_format=3)
     old = _axis_values(group, append_dim)
@@ -141,7 +168,27 @@ def densify_append_axis(
         "rows": total,
         "moved": 0,
         "short": {},
+        "dense": False,
     }
+    arrays = _axis_arrays(group, append_dim)
+    if old.is_monotonic_increasing and all(a.shape[axis] == total for _, a, axis in arrays):
+        summary["dense"] = True
+        logger.info(f"{append_dim} is already sorted and dense over {total} step(s)")
+        return session, summary
+    refs = sum(_chunk_count(a) for path, a, _ in arrays if path != append_dim)
+    if refs > refs_per_commit:
+        raise DenseLayoutError(
+            f"{refs} chunk references would move in one commit, over {refs_per_commit}; "
+            "split the arrays over several runs"
+        )
+    for path, array, axis in arrays:
+        if path == append_dim or array.shape[axis] == total:
+            continue
+        if not _marks_absence(array):
+            raise DenseLayoutError(
+                f"{path} has fill value {array.fill_value!r}, which real data can take; empty "
+                f"positions would be indistinguishable from values (floats need a NaN fill)"
+            )
     for path, array, axis in _axis_arrays(group, append_dim):
         if path != append_dim and array.chunks[axis] != 1:
             raise DenseLayoutError(
@@ -162,10 +209,11 @@ def densify_append_axis(
         backward_map = {dst: src for src, dst in forward_map.items()}
         if length != total:
             summary["short"][path] = length
+        array.attrs["rows_before_densify"] = length
         summary["moved"] += sum(1 for src, dst in forward_map.items() if src != dst)
         array.resize(tuple(shape))
         if all(src == dst for src, dst in forward_map.items()):
-            continue
+            continue  # nothing moves (rows_before_densify is already recorded above)
 
         def forward(coord, axis=axis, forward_map=forward_map):
             coord = list(coord)
@@ -184,8 +232,6 @@ def densify_append_axis(
             return coord
 
         session.reindex_array(f"/{path}", forward, backward)
-        if length != total:
-            array.attrs["rows_before_densify"] = length
     revisions = json.loads(group.attrs.get("revisions", "[]"))
     revisions.append(
         {

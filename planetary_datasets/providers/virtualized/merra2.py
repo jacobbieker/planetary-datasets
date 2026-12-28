@@ -22,6 +22,22 @@ Every variable of the file is kept, with the source fill value (``9.96921e+36``)
 The ``time`` axis is the file's own (minutes since the file's day, decoded to UTC);
 ``lat`` is -90 to 90 and ``lon`` -180 to 179.375, as published.
 
+Building the references reads each file's metadata only, by byte range (no file is downloaded):
+
+* ``access="http"`` (default): ranges over HTTPS behind Earthdata Login (the ``~/.netrc`` or
+  ``EARTHDATA_USERNAME``/``EARTHDATA_PASSWORD`` login), which works from anywhere. A monthly file
+  takes seconds; a daily 2-D file about 7 minutes and a daily 3-D file longer, which is slower
+  than downloading it, because HDF5 B-tree nodes are fetched one request at a time.
+* ``access="s3"``: ranges from ``s3://gesdisc-cumulus-prod-protected`` with the temporary keys
+  GES DISC issues at ``https://data.gesdisc.earthdata.nasa.gov/s3credentials`` (an Earthdata
+  login, keys valid about an hour, refreshed here). The keys only work inside AWS us-west-2,
+  where this is fast; run backfills there.
+* ``access="download"``: fetch each whole file (4.1 GB a day for M2I3NVAER), parse and delete it.
+
+A granule already in the store is skipped before anything is fetched. References append in
+ascending time only, so backfill from the oldest day forward. The monthly collections are one
+file a month: any day of the month finds that month's file, and the file is referenced once.
+
 Licence: NASA EOSDIS open data, free to use with citation; reading the referenced bytes needs
 an Earthdata login.
 
@@ -49,8 +65,13 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from planetary_datasets.common.earthdata import EarthdataHttpStore, EarthdataS3, granules
 from planetary_datasets.providers.virtualized.earthdata_virtual import (
+    GESDISC_BUCKET,
+    GESDISC_DATA,
     EarthdataVirtualProvider,
+    data_link,
+    https_to_s3,
     virtual_dataset,
 )
 
@@ -128,6 +149,10 @@ def file_times(path: pathlib.Path) -> np.ndarray:
     return base + minutes * np.timedelta64(1, "m")
 
 
+MONTHLY = ("M2IMNXGAS", "M2TMNXAER")
+ACCESS = ("http", "s3", "download")
+
+
 class Merra2Provider(EarthdataVirtualProvider):
     """One MERRA-2 collection, a file (a day, or a month) per granule."""
 
@@ -143,10 +168,94 @@ class Merra2Provider(EarthdataVirtualProvider):
         cls.store_prefix = store_prefix(cls.short_name)
         cls.attrs = attrs(cls.short_name)
 
+    def __init__(self, config=None, fetcher=None, access: str = "http"):
+        """Build the provider.
+
+        Args:
+            config: Override the process-wide configuration.
+            fetcher: ``fetcher(https_url, directory)`` returning a local copy of the file; when
+                given, files are read from it (tests) and ``access`` is ignored.
+            access: How references are built: ``"http"``, ``"s3"`` or ``"download"`` (see the
+                module docstring).
+        """
+        if access not in ACCESS:
+            raise ValueError(f"access must be one of {ACCESS}, got {access!r}")
+        super().__init__(config=config, fetcher=fetcher)
+        self.access = "download" if fetcher is not None else access
+        self._s3 = None
+
     def open_granule(self, path: pathlib.Path, entry: dict[str, Any]) -> xr.Dataset:
         """The file's variables as virtual arrays with a decoded ``time`` coordinate."""
         ds = virtual_dataset(path, loadable_variables=list(COORDS), drop_variables=["time"])
         return ds.assign_coords(time=("time", file_times(path)))
+
+    def list_granules(self, day: pd.Timestamp) -> list[dict[str, Any]]:
+        """CMR entries for ``day``; a monthly collection's one file for the day's month."""
+        if self.short_name not in MONTHLY:
+            return super().list_granules(day)
+        import requests
+
+        self._http = self._http or requests.Session()
+        first = pd.Timestamp(day).normalize().replace(day=1)
+        return list(
+            granules(
+                self.short_name, self.version, first, first + pd.offsets.MonthBegin(1), self._http
+            )
+        )
+
+    def already_stored(self, entry: dict[str, Any]) -> bool:
+        """True when the store holds a time inside the granule's span, checked before fetching."""
+        if "time_start" not in entry or "time_end" not in entry:
+            return False
+        start = pd.Timestamp(entry["time_start"]).tz_convert(None).to_datetime64()
+        end = pd.Timestamp(entry["time_end"]).tz_convert(None).to_datetime64()
+        stored = self.stored_times()
+        return bool(len(stored) and ((stored >= start) & (stored <= end)).any())
+
+    def _registry(self, url: str):
+        """An object-store registry that reads ``url``'s file by byte range."""
+        from obspec_utils.registry import ObjectStoreRegistry
+
+        if self.access == "s3":
+            from obstore.store import S3Store
+
+            self._s3 = self._s3 or EarthdataS3("gesdisc", self.config)
+            credentials = self._s3.credentials()
+            store = S3Store(
+                GESDISC_BUCKET,
+                region="us-west-2",
+                access_key_id=credentials["accessKeyId"],
+                secret_access_key=credentials["secretAccessKey"],
+                session_token=credentials["sessionToken"],
+            )
+            return ObjectStoreRegistry({f"s3://{GESDISC_BUCKET}": store}), url
+        root = GESDISC_DATA.rstrip("/")
+        store = EarthdataHttpStore(root, self.config)
+        return ObjectStoreRegistry({root: store}), url
+
+    def open_remote(self, url: str) -> xr.Dataset:
+        """Virtual dataset of the file read by byte range (metadata only), at s3 paths."""
+        import virtualizarr as vz
+
+        _, key, s3_url = https_to_s3(url)
+        registry, location = self._registry(url)
+        if self.access == "s3":
+            location = s3_url
+        ds = vz.open_virtual_dataset(
+            location,
+            registry=registry,
+            parser=vz.parsers.HDFParser(),
+            loadable_variables=[*COORDS, "time"],
+        )
+        return ds.vz.rename_paths(lambda p: s3_url if p == location else p)
+
+    def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+        if self.already_stored(entry):
+            return 0
+        if self.access == "download":
+            return super()._add(entry, scratch)
+        url = data_link(entry)
+        return self._commit(self.open_remote(url), url)
 
 
 class M2I3NVAER(Merra2Provider):
@@ -179,8 +288,19 @@ class M2TMNXAER(Merra2Provider):
     short_name = "M2TMNXAER"
 
 
-MONTHLY = ("M2IMNXGAS", "M2TMNXAER")
 PROVIDERS = {cls.short_name: cls for cls in (M2I3NVAER, M2T1NXAER, M2T1NXADG, M2IMNXGAS, M2TMNXAER)}
+
+
+def partition_days(short_name: str, start: str, end: str) -> pd.DatetimeIndex:
+    """The partitions covering ``start`` to ``end``: days, or the months they fall in.
+
+    A monthly collection has one file a month, so a mid-month ``start`` begins at its month
+    rather than skipping to the next one.
+    """
+    if short_name in MONTHLY:
+        first = pd.Timestamp(start).replace(day=1)
+        return pd.date_range(first, end, freq="MS")
+    return pd.date_range(start, end, freq="D")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -189,10 +309,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--short-name", choices=sorted(PROVIDERS), required=True)
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
+    parser.add_argument("--access", choices=ACCESS, default="http")
     args = parser.parse_args(argv)
-    provider = PROVIDERS[args.short_name]()
-    freq = "MS" if args.short_name in MONTHLY else "D"
-    for day in pd.date_range(args.start, args.end, freq=freq):
+    provider = PROVIDERS[args.short_name](access=args.access)
+    for day in partition_days(args.short_name, args.start, args.end):
         provider.run_partition(day)
 
 

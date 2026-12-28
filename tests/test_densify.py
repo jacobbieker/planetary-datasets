@@ -32,11 +32,21 @@ def build(path) -> icechunk.Repository:
     t.attrs.update({"units": "days since 1970-01-01", "calendar": "proleptic_gregorian"})
     t[:] = ((TIMES - pd.Timestamp("1970-01-01")) / pd.Timedelta(1, "D")).astype("int64")
     full = root.create_array(
-        "full", shape=(len(TIMES), X), chunks=(1, X), dtype="float32", dimension_names=("time", "x")
+        "full",
+        shape=(len(TIMES), X),
+        chunks=(1, X),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("time", "x"),
     )
     full[:] = np.arange(len(TIMES) * X, dtype="float32").reshape(len(TIMES), X)
     late = root.create_array(
-        "late", shape=(SHORT, X), chunks=(1, X), dtype="float32", dimension_names=("time", "x")
+        "late",
+        shape=(SHORT, X),
+        chunks=(1, X),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("time", "x"),
     )
     late[:] = 1000 + np.arange(SHORT * X, dtype="float32").reshape(SHORT, X)
     session.commit("initial")
@@ -85,9 +95,11 @@ def test_revisions_attribute_names_corrected_snapshot(tmp_path):
     root = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
     records = json.loads(root.attrs["revisions"])
     assert records[0]["corrects_snapshot"] == before and records[0]["short_arrays"] == 1
-    densify_append_axis(repo)  # already dense: a harmless second revision
+    tip = repo.lookup_branch("main")
+    _, again = densify_append_axis(repo)  # already dense: nothing committed, no new revision
+    assert again["dense"] and repo.lookup_branch("main") == tip
     root = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
-    assert len(json.loads(root.attrs["revisions"])) == 2
+    assert len(json.loads(root.attrs["revisions"])) == 1
     assert axis_problems(repo) == []
 
 
@@ -106,7 +118,12 @@ def test_multi_step_chunks_refused(tmp_path):
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="r+", zarr_format=3)
     root.create_array(
-        "wide", shape=(len(TIMES), X), chunks=(2, X), dtype="float32", dimension_names=("time", "x")
+        "wide",
+        shape=(len(TIMES), X),
+        chunks=(2, X),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("time", "x"),
     )
     session.commit("add")
     with pytest.raises(DenseLayoutError):
@@ -130,3 +147,38 @@ def test_append_refuses_a_new_variable(tmp_path):
     with pytest.raises(MisalignedVariables):
         write_to_icechunk(repo, step("2020-01-03", "a", "b"), check_vars=False)
     assert axis_problems(repo) == []
+
+
+def test_fill_value_that_hides_absence_is_refused(tmp_path):
+    """A short array whose fill is 0 would make empty positions look like data."""
+    repo = build(tmp_path / "s")
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    root.create_array(
+        "zero_fill", shape=(SHORT, X), chunks=(1, X), dtype="float32", fill_value=0.0,
+        dimension_names=("time", "x"),
+    )  # fmt: skip
+    session.commit("add")
+    with pytest.raises(DenseLayoutError, match="fill value"):
+        densify_append_axis(repo)
+
+
+def test_refs_budget_refuses_and_attrs_recorded(tmp_path):
+    """Too many chunk references are refused; arrays record their original length."""
+    repo = build(tmp_path / "s")
+    with pytest.raises(DenseLayoutError, match="chunk references"):
+        densify_append_axis(repo, refs_per_commit=3)
+    densify_append_axis(repo)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
+    assert root["late"].attrs["rows_before_densify"] == SHORT
+    assert root["full"].attrs["rows_before_densify"] == len(TIMES)
+
+
+def test_branch_argument(tmp_path):
+    """The densify lands on the named branch and leaves main alone."""
+    repo = build(tmp_path / "s")
+    repo.create_branch("work", repo.lookup_branch("main"))
+    main_tip = repo.lookup_branch("main")
+    densify_append_axis(repo, branch="work")
+    assert repo.lookup_branch("main") == main_tip
+    assert axis_problems(repo, branch="work") == [] and axis_problems(repo) != []
