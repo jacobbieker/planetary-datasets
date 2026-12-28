@@ -121,6 +121,9 @@ igra = ">=23.5, <24"
 # GOES, GK-2A and Himawari through.
 virtualizarr = { version = ">=2.9,<3", extras = ["all-parsers"] }
 obspec-utils = ">=0.9, <1"
+# GRIB2 parser and zarr codec behind the virtual NOAA GRIB stores (noaa_nests, hafs, GEFS v12
+# reforecast). 1.13.1 is the first tested release that parses NCEP's local DLWRF/ULWRF messages.
+gribberish = ">=1.13.1, <1.14"
 # VirES for Aeolus (providers/polar/aeolus.py).
 viresclient = ">=0.16, <1"
 ecmwf-api-client = ">=1.6.3, <2"
