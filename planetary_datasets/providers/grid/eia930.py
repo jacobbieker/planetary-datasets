@@ -206,14 +206,20 @@ def to_dataset(rows: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> xr
             array[ti, ri] = rows[name].to_numpy(dtype="float32")
         data[name] = (("time", "respondent"), array, {"units": UNITS[name]})
 
-    region = np.full(len(RESPONDENTS), "", dtype="<U8")
-    region[ri] = rows["region"].to_numpy(dtype="<U8")
+    # Per hour, not per respondent: a coordinate built from one month would lock in "" for
+    # any respondent absent from the first month written.
+    region = np.full((len(times), len(RESPONDENTS)), "", dtype="<U8")
+    region[ti, ri] = rows["region"].to_numpy(dtype="<U8")
+    data["region"] = (
+        ("time", "respondent"),
+        region,
+        {"long_name": "EIA region of the respondent"},
+    )
     return xr.Dataset(
         data,
         coords={
             "time": times.to_numpy(dtype="datetime64[ns]"),
             "respondent": np.array(RESPONDENTS, dtype="<U8"),
-            "region": ("respondent", region),
         },
         attrs={
             "title": "EIA-930 Hourly Electric Grid Monitor (balancing authority balance data)",
@@ -280,7 +286,7 @@ class EIA930Provider(BaseProvider):
         """Pivot the month to ``time`` x ``respondent``; raise if the files stop short."""
         start, end = self.window(it)
         rows = pd.concat([read_balance(pathlib.Path(p)) for p in input_files], ignore_index=True)
-        if rows["time"].max() < end - pd.Timedelta(1, "h") - pd.Timedelta(1, "D"):
+        if rows["time"].max() < end - pd.Timedelta(1, "h") - pd.Timedelta(12, "h"):
             raise IncompleteMonthError(
                 f"{self.name}: files end {rows['time'].max()}, month {start:%Y-%m} not complete"
             )

@@ -57,7 +57,8 @@ def test_missing_columns_are_nan_and_unknown_respondents_dropped(tmp_path):
     assert ds.sizes == {"time": 24, "respondent": len(RESPONDENTS)}
     assert ds["demand"].sel(respondent="PJM").values[0] == 10
     assert np.isnan(ds["net_generation_coal"].values).all()
-    assert ds["region"].sel(respondent="PJM") == "MIDA"
+    assert ds["region"].sel(respondent="PJM").values[0] == "MIDA"
+    assert (ds["region"].sel(respondent="AEC").values == "").all()
     assert ds["demand"].notnull().sum() == 1
 
 
