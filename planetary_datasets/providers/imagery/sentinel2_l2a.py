@@ -236,15 +236,26 @@ def _hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return lower[:-1] + upper[:-1]
 
 
-def _enclosing(hull: list[tuple[float, float]], limit: int) -> list[tuple[float, float]]:
+SIMPLIFIED, BOXED = 1, 2
+
+
+def _enclosing(
+    hull: list[tuple[float, float]], limit: int, bounds: tuple[float, float, float, float]
+) -> tuple[list[tuple[float, float]], int]:
     """A convex polygon of at most ``limit`` vertices that contains the convex ``hull``.
 
     The edge whose removal adds the least area is dropped by extending its two neighbouring
     edges until they meet (every step only adds area, so the result always contains the
-    original and never shrinks it). If no edge can be removed that way, the hull's bounding
-    box is returned, which also contains it.
+    original and never shrinks it). A meeting point outside ``bounds`` (west, south, east,
+    north: nearly parallel neighbours put it far away) or beyond a pole is not taken; the next
+    edge is tried. If no edge can be removed, the hull's bounding box is returned, which also
+    contains it.
+
+    Returns:
+        The polygon and ``SIMPLIFIED`` (an enclosing polygon) or ``BOXED`` (the bounding box).
     """
     points = list(hull)
+    west, south, east, north = bounds
     while len(points) > limit:
         n, best = len(points), None
         for i in range(n):
@@ -258,18 +269,21 @@ def _enclosing(hull: list[tuple[float, float]], limit: int) -> list[tuple[float,
             if t < 1.0 or u < 1.0:  # the lines meet behind an edge: it cannot be bridged
                 continue
             p = (a[0] + t * ab[0], a[1] + t * ab[1])
+            if not (west <= p[0] <= east and max(south, -90.0) <= p[1] <= min(north, 90.0)):
+                continue
             added = abs((c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])) / 2.0
             if best is None or added < best[0]:
                 best = (added, i, p)
         if best is None:
-            xs, ys = [p[0] for p in points], [p[1] for p in points]
-            return [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))]
+            xs, ys = [p[0] for p in hull], [p[1] for p in hull]
+            box = [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))]
+            return box, BOXED
         _, i, p = best
         if i + 1 < n:
             points = [*points[:i], p, *points[i + 2 :]]
         else:  # the removed edge wraps around the end of the list
             points = [p, *points[1:i]]
-    return points
+    return points, SIMPLIFIED
 
 
 def _rings(geometry: dict | None) -> list[list[tuple[float, float]]]:
@@ -294,7 +308,8 @@ def footprint(geometry: dict | None, bbox=None) -> dict:
     that encloses a pole spans every longitude and reaches 90 degrees of latitude on that side.
     ``corner_lon`` and ``corner_lat`` are the hull vertices (at most ``MAX_VERTICES``, padded
     with NaN); a hull with more vertices is replaced by an enclosing polygon of ``MAX_VERTICES``
-    (``simplified`` true; it only ever grows the footprint). Without a geometry the item's
+    (``simplified`` 1; the bounding box, 2, if no edge can be bridged; it only ever grows the
+    footprint, and the box covers it). Without a geometry the item's
     ``bbox`` is used and the hull is empty.
     """
     rings = _rings(geometry)
@@ -335,11 +350,22 @@ def footprint(geometry: dict | None, bbox=None) -> dict:
         points = [(lon + 360.0 if lon < 0 else lon, lat) for lon, lat in points]
     xs = [p[0] for p in points]
     hull = _hull(points)
-    simplified = len(hull) > MAX_VERTICES
-    if simplified:
-        hull = _enclosing(hull, MAX_VERTICES)
+    box = (min(xs), min(lats), max(xs), max(lats))
+    simplified = 0
+    if len(hull) > MAX_VERTICES:
+        margin_x = max(0.1 * (box[2] - box[0]), 0.5)
+        margin_y = max(0.1 * (box[3] - box[1]), 0.5)
+        bounds = (box[0] - margin_x, box[1] - margin_y, box[2] + margin_x, box[3] + margin_y)
+        hull, simplified = _enclosing(hull, MAX_VERTICES, bounds)
+        hull_x, hull_y = [p[0] for p in hull], [p[1] for p in hull]
+        box = (
+            min(box[0], *hull_x),
+            max(-90.0, min(box[1], *hull_y)),
+            max(box[2], *hull_x),
+            min(90.0, max(box[3], *hull_y)),
+        )
     return {
-        "box": (min(xs), min(lats), max(xs), max(lats)),
+        "box": box,
         "hull": hull,
         "crosses": crosses,
         "polar": False,
@@ -489,7 +515,7 @@ def index_month(
             },
             "crosses_antimeridian": ("time", frame["crosses_antimeridian"].to_numpy(bool)),
             "polar": ("time", frame["polar"].to_numpy(bool)),
-            "hull_simplified": ("time", frame["hull_simplified"].to_numpy(bool)),
+            "hull_simplified": ("time", frame["hull_simplified"].to_numpy("uint8")),
             **{
                 col: ("time", frame[col].to_numpy().astype("float32"))
                 for col in (
@@ -525,13 +551,15 @@ def index_month(
 
 
 def ensure_hull_flag(repo) -> bool:
-    """Give a store written before ``hull_simplified`` existed that variable (all False).
+    """Give a store written before ``hull_simplified`` existed that variable (all 0).
 
     The rows already stored were never simplified (a hull over the limit raised), so the new
-    array is created empty with fill value False, in a commit of its own; no stored data is
+    array is created empty with fill value 0, in a commit of its own; no stored data is
     touched. Returns True when it was added.
     """
     import zarr
+
+    from planetary_datasets.common.store import add_revision
 
     try:
         group = zarr.open_group(repo.readonly_session("main").store, mode="r")
@@ -546,11 +574,15 @@ def ensure_hull_flag(repo) -> bool:
         "hull_simplified",
         shape=like.shape,
         chunks=like.chunks,
-        dtype=bool,
-        fill_value=False,
+        dtype="uint8",
+        fill_value=0,
         dimension_names=("time",),
         compressors=like.compressors,
     )
+    group["hull_simplified"].attrs["description"] = (
+        "0 exact convex hull, 1 enclosing polygon of at most 32 vertices, 2 bounding box"
+    )
+    add_revision(group, "added hull_simplified (0 for rows written before)", session.snapshot_id)
     session.commit("sentinel2 l2a index: add hull_simplified (all False for rows written before)")
     return True
 
@@ -683,6 +715,7 @@ def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=Non
     """
     key = _complete_month(repo, year, month)
     client = _open(client)
+    ensure_hull_flag(late_repo)
     first = pd.Timestamp(year=year, month=month, day=1)
     try:
         ds = index_month(year, month, client)

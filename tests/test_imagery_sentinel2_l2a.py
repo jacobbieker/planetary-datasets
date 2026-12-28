@@ -485,22 +485,59 @@ def _contains(polygon, point, tolerance=1e-9):
     return True
 
 
+def _inside_box(box, points):
+    return all(
+        box[0] - 1e-9 <= x <= box[2] + 1e-9 and box[1] - 1e-9 <= y <= box[3] + 1e-9
+        for x, y in points
+    )
+
+
 def test_a_hull_over_the_vertex_limit_is_enclosed_not_cut_and_flagged():
     ring = _polygon(60)
     ring.append(ring[0])
     fp = l2a.footprint({"type": "Polygon", "coordinates": [ring]})
     original = l2a._hull([tuple(p) for p in ring])
-    assert len(original) == 60 and fp["simplified"] and len(fp["hull"]) <= l2a.MAX_VERTICES
+    assert len(original) == 60 and fp["simplified"] == 1 and len(fp["hull"]) <= l2a.MAX_VERTICES
     assert all(_contains(fp["hull"], p) for p in original)
+    assert _inside_box(fp["box"], fp["hull"]) and _inside_box(fp["box"], original)
     small = l2a.footprint({"type": "Polygon", "coordinates": [[*_polygon(8), _polygon(8)[0]]]})
-    assert not small["simplified"] and len(small["hull"]) == 8
+    assert small["simplified"] == 0 and len(small["hull"]) == 8
 
 
-def test_a_nearly_degenerate_hull_falls_back_to_the_box():
-    sliver = [(float(k), 0.0001 * (k - 17) ** 2) for k in range(34)]
-    hull = l2a._hull(sliver)
-    reduced = l2a._enclosing(hull, 32)
-    assert len(reduced) <= 32 and all(_contains(reduced, p) for p in hull)
+def test_an_antimeridian_hull_over_the_limit_is_enclosed_in_the_shifted_frame():
+    ring = [[179.0 + 2.0 * (x - 10) + 1.0, y] for x, y in _polygon(60)]
+    ring = [[lon - 360 if lon > 180 else lon, lat] for lon, lat in ring]
+    ring.append(ring[0])
+    fp = l2a.footprint({"type": "Polygon", "coordinates": [ring]})
+    shifted = [(lon + 360 if lon < 0 else lon, lat) for lon, lat in ring]
+    original = l2a._hull(shifted)
+    assert fp["crosses"] and fp["simplified"] == 1 and len(fp["hull"]) <= l2a.MAX_VERTICES
+    assert fp["box"][2] > 180 and all(_contains(fp["hull"], p) for p in original)
+    assert _inside_box(fp["box"], fp["hull"])
+
+
+def test_a_spike_is_refused_and_the_box_is_used_when_nothing_can_be_bridged():
+    # a long thin sliver: neighbouring edges are nearly parallel, so any bridge flies far out
+    top = [(k * 0.1, 0.0001 * (k - 17) ** 2) for k in range(34)]
+    hull = l2a._hull(top)
+    bounds = (-0.1, -0.1, 3.5, 0.2)
+    reduced, code = l2a._enclosing(hull, 32, bounds)
+    assert all(_contains(reduced, p) for p in hull)
+    assert all(bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3] for x, y in reduced)
+    # bounds that no bridge point can satisfy force the box
+    tight = (0.0, 0.0, 0.0, 0.0)
+    boxed, code = l2a._enclosing(hull, 32, tight)
+    assert code == l2a.BOXED and len(boxed) == 4
+    assert all(_contains(boxed, p) for p in hull)
+    wide = [[x, y] for x, y in _polygon(60, radius=1.0)]
+    wide.append(wide[0])
+    assert l2a.footprint({"type": "Polygon", "coordinates": [wide]})["simplified"] in (1, 2)
+
+
+def test_a_pole_bridge_is_refused():
+    hull = l2a._hull([(float(k), 89.9 + 0.001 * (k % 3)) for k in range(34)])
+    reduced, code = l2a._enclosing(hull, 32, (-5.0, 80.0, 40.0, 95.0))
+    assert all(y <= 90.0 for _, y in reduced) and all(_contains(reduced, p) for p in hull)
 
 
 def test_a_simplified_scene_is_written_and_old_stores_gain_the_flag(local_config):
@@ -508,14 +545,38 @@ def test_a_simplified_scene_is_written_and_old_stores_gain_the_flag(local_config
 
     repo = local_config.icechunk_repo("test/s2_hull.icechunk")
     many = ring_item("H", at(11), 5.0, [*_polygon(60), _polygon(60)[0]])
-    plain = index_item("P", at(3), 5.0)
-    assert l2a.append_month(repo, 2026, 12, IndexClient([plain]), now=NOW) == 1
-    # the store as it was before the flag: drop it, then append a month that needs it
+    first = [index_item("P", at(3), 5.0), index_item("Q", at(4), 5.0), index_item("R", at(5), 5.0)]
+    assert l2a.append_month(repo, 2026, 12, IndexClient(first), now=NOW) == 3
     session = repo.writable_session("main")
     zarr.open_group(session.store, mode="r+").__delitem__("hull_simplified")
     session.commit("simulate an older store")
     ds = l2a.index_month(2026, 12, IndexClient([many]))
-    assert bool(ds["hull_simplified"].values[0])
+    assert int(ds["hull_simplified"].values[0]) == 1
     assert l2a.ensure_hull_flag(repo) is True and l2a.ensure_hull_flag(repo) is False
-    got = zarr.open_group(repo.readonly_session("main").store, mode="r")["hull_simplified"][:]
-    assert got.tolist() == [False]
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    flag, like = group["hull_simplified"], group["polar"]
+    assert flag.shape == like.shape == (3,) and flag.chunks == like.chunks
+    assert flag[:].tolist() == [0, 0, 0]
+    assert "hull_simplified" in group.attrs["revisions"]
+    # a month with a simplified scene appends cleanly to the migrated store
+    assert l2a.append_month(repo, 2026, 12, IndexClient([many]), now=NOW) == 0  # complete: kept
+
+
+def test_reconcile_adds_the_flag_to_a_late_store_written_before_it(local_config):
+    import zarr
+
+    repo = local_config.icechunk_repo("test/s2_late_flag.icechunk")
+    late = local_config.icechunk_repo("test/s2_late_flag_late.icechunk")
+    plain = [index_item("P", at(3), 5.0)]
+    l2a.append_month(repo, 2026, 12, IndexClient(plain), now=NOW)
+    more = [*plain, index_item("Q", at(4), 5.0)]
+    assert l2a.reconcile_month(repo, late, 2026, 12, IndexClient(more), now=NOW) == 1
+    session = late.writable_session("main")
+    zarr.open_group(session.store, mode="r+").__delitem__("hull_simplified")
+    session.commit("simulate an older late store")
+    many = ring_item("H", at(11), 5.0, [*_polygon(60), _polygon(60)[0]])
+    both = [*more, many]
+    later = NOW + pd.Timedelta(hours=1)
+    assert l2a.reconcile_month(repo, late, 2026, 12, IndexClient(both), now=later) == 1
+    group = zarr.open_group(late.readonly_session("main").store, mode="r")
+    assert group["hull_simplified"][:].tolist() == [0, 1]
