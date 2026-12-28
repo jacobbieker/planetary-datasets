@@ -85,12 +85,14 @@ def test_float_fill_is_never_zero():
     plain = arrays._group.arrays["Plain"]
     assert plain.metadata.fill_value == -999.0
     default = vz.parsers.HDF4Parser()(f"file://{TINY}", registry())._group.arrays["Longitude"]
-    assert default.metadata.fill_value > 1e36
+    assert default.metadata.fill_value == 9.969209968386869e36
 
 
 def test_unsupported_compression_is_refused_unless_skipped():
     """RLE (and szip) arrays raise, naming the array and how to skip it."""
-    with pytest.raises(ValueError, match="run-length compression is not supported"):
+    with pytest.raises(
+        ValueError, match="Cannot virtualize 'Rle'.*run-length compression is not supported"
+    ):
         vz.parsers.HDF4Parser()(f"file://{MIXED}", registry())
     kept = vz.parsers.HDF4Parser(skip_variables=["Rle"])(f"file://{MIXED}", registry())
     assert list(kept._group.arrays) == ["Plain"]
