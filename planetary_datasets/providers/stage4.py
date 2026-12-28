@@ -15,7 +15,7 @@ NCAR's EOL archive behind a login and is not read here.
 RFCs re-issue recent hours as late gauge reports and manual QC arrive, so ingest a partition
 at least two days after its valid time (the Dagster asset does).
 
-One store per accumulation length (``bkr/noaa/stage4_conus_{1h,6h,24h}.icechunk``), each
+One store per accumulation length (``bkr/precipradar/stage4_conus_{1h,6h,24h}.icechunk``), each
 with a ``precip_<acc>`` variable in kg m-2 (= mm), on ``time`` (valid time, end of the
 accumulation) x ``y`` x ``x``. ``y``/``x`` are metres in the grid's polar stereographic
 projection (``crs`` variable, CF ``grid_mapping``); ``latitude``/``longitude`` are 2-D.
@@ -171,7 +171,7 @@ class Stage4Provider(BaseProvider):
         super().__init__(config)
         self.acc_hours = acc_hours
         self.name = f"stage4_conus_{ACCUMULATIONS[acc_hours]}"
-        self.store_prefix = f"bkr/noaa/{self.name}.icechunk"
+        self.store_prefix = f"bkr/precipradar/{self.name}.icechunk"
 
     def valid_times(self, start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
         """Valid times issued between ``start`` and ``end`` inclusive."""
@@ -203,7 +203,7 @@ class Stage4Provider(BaseProvider):
 
 
 class Stage4HourlyProvider(Stage4Provider):
-    """Stage IV 1 h accumulations, ``bkr/noaa/stage4_conus_1h.icechunk``."""
+    """Stage IV 1 h accumulations, ``bkr/precipradar/stage4_conus_1h.icechunk``."""
 
     def __init__(self, config=None):
         """Build the provider."""
@@ -211,7 +211,7 @@ class Stage4HourlyProvider(Stage4Provider):
 
 
 class Stage4SixHourlyProvider(Stage4Provider):
-    """Stage IV 6 h accumulations, ``bkr/noaa/stage4_conus_6h.icechunk``."""
+    """Stage IV 6 h accumulations, ``bkr/precipradar/stage4_conus_6h.icechunk``."""
 
     def __init__(self, config=None):
         """Build the provider."""
@@ -219,7 +219,7 @@ class Stage4SixHourlyProvider(Stage4Provider):
 
 
 class Stage4DailyProvider(Stage4Provider):
-    """Stage IV 24 h accumulations (ending 12 UTC), ``bkr/noaa/stage4_conus_24h.icechunk``."""
+    """Stage IV 24 h accumulations (ending 12 UTC), ``bkr/precipradar/stage4_conus_24h.icechunk``."""
 
     def __init__(self, config=None):
         """Build the provider."""

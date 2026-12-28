@@ -95,7 +95,7 @@ def test_run_partition_round_trip(tmp_path, local_config, monkeypatch):
     assert not provider.run_partition(when)  # already stored
     ds = stored(provider)
     assert ds.precip_24h.shape == (1, 5, 6)
-    assert provider.store_prefix == "bkr/noaa/stage4_conus_24h.icechunk"
+    assert provider.store_prefix == "bkr/precipradar/stage4_conus_24h.icechunk"
 
 
 def test_off_cadence_hour_and_missing_file_are_nothing_to_do(tmp_path, monkeypatch):
