@@ -94,6 +94,7 @@ def append_period(
     settle: pd.Timedelta = pd.Timedelta(days=3),
     now: pd.Timestamp | None = None,
     extra: dict | None = None,
+    late: str = "count",
 ) -> int:
     """Append ``ds`` (one period of rows, time ascending) and update the ledger.
 
@@ -111,6 +112,9 @@ def append_period(
         message: Commit message of the append.
         settle: How long after ``period_end`` the source is taken to be complete.
         now: The current time (for tests).
+        late: What to do with rows older than the store's newest row: ``"count"`` (the default)
+            leaves them out and counts them in the ledger, ``"raise"`` raises ``ValueError``
+            before anything is written.
         extra: Further ledger fields of the period (such as a count of skipped source items),
             replacing the same keys of an earlier entry.
 
@@ -132,6 +136,11 @@ def append_period(
     have, last = stored_ids(repo, id_variable, window_start, period_end)
     new = ~np.isin(ds[id_variable].values, list(have))
     newer = ds["time"].values.astype("datetime64[s]").astype("int64") >= last
+    if late == "raise" and (new & ~newer).any():
+        raise ValueError(
+            f"{int((new & ~newer).sum())} rows of {period} are older than the store's newest "
+            f"row (first {ds[id_variable].values[new & ~newer][0]!r}); index periods in time order"
+        )
     late_ids = {*(entry or {}).get("late_ids", []), *ds[id_variable].values[new & ~newer].tolist()}
     ds = ds.isel(time=np.flatnonzero(new & newer))
     rows = int(ds.sizes["time"])

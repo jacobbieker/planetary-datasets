@@ -146,3 +146,25 @@ def test_store_with_arrays_but_no_time_still_refuses(repo):
         append_point_observations(repo, _rows(["a"], [10]))
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert "time" not in root and root["other"].shape == (3,)
+
+
+def test_late_rows_raise_when_asked_and_are_counted_otherwise(local_config):
+    import numpy as np
+    import xarray as xr
+
+    from planetary_datasets.common.period_index import append_period
+
+    def rows(*names_and_days):
+        names, days = zip(*names_and_days, strict=True)
+        times = np.array([f"2026-12-{d:02d}T00:00:00" for d in days], "datetime64[ns]")
+        return xr.Dataset({"scene_id": ("time", np.array(names))}, coords={"time": times})
+
+    repo = local_config.icechunk_repo("test/late.icechunk")
+    end, first = pd.Timestamp("2027-01-01"), pd.Timestamp("2026-12-01")
+    now = pd.Timestamp("2026-12-15")
+    args = ("2026-12", end, "scene_id", "m")
+    assert append_period(repo, rows(("b", 10)), *args, period_start=first, now=now) == 1
+    older = rows(("a", 2), ("b", 10))
+    with pytest.raises(ValueError, match="older than the store's newest row"):
+        append_period(repo, older, *args, period_start=first, now=now, late="raise")
+    assert append_period(repo, older, *args, period_start=first, now=now) == 0

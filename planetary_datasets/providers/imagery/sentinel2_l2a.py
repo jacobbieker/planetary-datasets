@@ -40,7 +40,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.period_index import append_period, to_naive_utc
+from planetary_datasets.common.period_index import append_period, read_ledger, to_naive_utc
 from planetary_datasets.providers.imagery import _cog
 
 STAC_URL = "https://earth-search.aws.element84.com/v1"
@@ -186,89 +186,230 @@ def read(
     )
 
 
+MAX_VERTICES = 32
+#: Widths of the text variables; a value longer than its width is refused, never cut.
+WIDTHS = {"scene_id": 48, "crs": 16, "mgrs": 16, "platform": 16, "baseline": 8, "href": 200}
+#: Days after the end of a month before it is indexed. L2A scenes appear on Earth Search about
+#: 0.2 to 0.3 days after sensing (``created`` minus ``datetime``, sampled on six days from
+#: 2026-09 to 2026-12); a few are reprocessed months later, which :func:`verify_month` reports.
+SETTLE = pd.Timedelta(days=3)
+RETRY_ATTEMPTS = 4
+
+
+def _number(value) -> float:
+    """``value`` as a float; a missing property becomes NaN."""
+    return np.nan if value is None else float(value)
+
+
+def _hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Convex hull (Andrew's monotone chain) of ``points``, counter-clockwise, no repeats."""
+    points = sorted(set(points))
+    if len(points) <= 2:
+        return points
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for point in points:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], point) <= 0:
+            lower.pop()
+        lower.append(point)
+    for point in reversed(points):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], point) <= 0:
+            upper.pop()
+        upper.append(point)
+    return lower[:-1] + upper[:-1]
+
+
+def _rings(geometry: dict | None) -> list[list[tuple[float, float]]]:
+    """Exterior rings of a Polygon or MultiPolygon as ``(lon, lat)`` lists."""
+    if not geometry:
+        return []
+    kind, coords = geometry.get("type"), geometry.get("coordinates") or []
+    if kind == "Polygon":
+        polygons = [coords]
+    elif kind == "MultiPolygon":
+        polygons = coords
+    else:
+        raise ValueError(f"unsupported footprint geometry {kind}")
+    return [[(float(p[0]), float(p[1])) for p in polygon[0]] for polygon in polygons if polygon]
+
+
+def footprint(geometry: dict | None, bbox=None) -> dict:
+    """Box and hull of a scene footprint, in one longitude frame.
+
+    A footprint that crosses the antimeridian is moved into a frame where its negative
+    longitudes get +360, so ``east`` may exceed 180 and always ``west <= east``. A footprint
+    that encloses a pole spans every longitude and reaches 90 degrees of latitude on that side.
+    ``corner_lon`` and ``corner_lat`` are the hull vertices (at most ``MAX_VERTICES``, padded
+    with NaN). Without a geometry the item's ``bbox`` is used and the hull is empty.
+    """
+    rings = _rings(geometry)
+    if not rings:
+        box = [float(v) for v in bbox] if bbox else [np.nan] * 4
+        return {"box": tuple(box), "hull": [], "crosses": False, "polar": False}
+    polar = False
+    for ring in rings:
+        lons = np.array([p[0] for p in ring])
+        step = (np.diff(lons) + 180.0) % 360.0 - 180.0
+        if abs(step.sum()) > 180.0:
+            polar = True
+    points = [p for ring in rings for p in ring]
+    lats = [p[1] for p in points]
+    if polar:
+        pole = 90.0 if np.mean(lats) > 0 else -90.0
+        south, north = (min(lats), pole) if pole > 0 else (pole, max(lats))
+        return {"box": (-180.0, south, 180.0, north), "hull": [], "crosses": False, "polar": True}
+    lons = [p[0] for p in points]
+    crosses = max(lons) - min(lons) > 180.0
+    if crosses:
+        points = [(lon + 360.0 if lon < 0 else lon, lat) for lon, lat in points]
+    xs = [p[0] for p in points]
+    hull = _hull(points)
+    if len(hull) > MAX_VERTICES:
+        raise ValueError(f"footprint hull has {len(hull)} vertices (limit {MAX_VERTICES})")
+    return {
+        "box": (min(xs), min(lats), max(xs), max(lats)),
+        "hull": hull,
+        "crosses": crosses,
+        "polar": False,
+    }
+
+
+def _text(value, name: str, what: str) -> str:
+    """``value`` as text; one longer than its column width raises instead of being cut."""
+    text = "" if value is None else str(value)
+    width = WIDTHS[name]
+    if len(text) > width:
+        raise ValueError(f"{what} {text!r} is longer than the {width} characters of {name}")
+    return text
+
+
 def _index_rows(items) -> tuple[list[dict], int]:
-    """One row per scene with a footprint, a projection and the index bands; the rest counted."""
-    rows, skipped = [], 0
+    """One row per scene, deduplicated by id; fields a scene lacks are left empty, not skipped.
+
+    Returns the rows and the number of scenes that lack a footprint, a projection or an index
+    band.
+    """
+    rows, seen, incomplete = [], set(), 0
     for item in items:
-        props = item.properties
-        hrefs = {b: item.assets[ASSETS[b]].href for b in INDEX_BANDS if ASSETS[b] in item.assets}
-        if not props.get("proj:code") or item.geometry is None or len(hrefs) < len(INDEX_BANDS):
-            skipped += 1
+        if item.id in seen:
             continue
-        ring = item.geometry["coordinates"][0][:4]
-        west, south, east, north = item.bbox
+        seen.add(item.id)
+        props = item.properties
+        fp = footprint(item.geometry, item.bbox)
+        hrefs = {b: item.assets[ASSETS[b]].href for b in INDEX_BANDS if ASSETS[b] in item.assets}
+        if not props.get("proj:code") or not fp["hull"] or len(hrefs) < len(INDEX_BANDS):
+            incomplete += 1
+        what = f"scene {item.id}"
         rows.append(
             {
-                "id": item.id,
+                "id": _text(item.id, "scene_id", what),
                 "datetime": pd.Timestamp(item.datetime),
-                "west": west,
-                "south": south,
-                "east": east,
-                "north": north,
-                "corner_lon": [float(p[0]) for p in ring],
-                "corner_lat": [float(p[1]) for p in ring],
-                "crs": props["proj:code"],
-                "mgrs": props.get("grid:code") or "",
-                "platform": props.get("platform") or "",
-                "baseline": str(props.get("s2:processing_baseline") or ""),
-                "cloud_cover": float(props.get("eo:cloud_cover", np.nan)),
-                "nodata_percent": float(props.get("s2:nodata_pixel_percentage", np.nan)),
-                "cloud_shadow_percent": float(props.get("s2:cloud_shadow_percentage", np.nan)),
-                "snow_ice_percent": float(props.get("s2:snow_ice_percentage", np.nan)),
-                **{f"href_{b}": h for b, h in hrefs.items()},
+                "west": fp["box"][0],
+                "south": fp["box"][1],
+                "east": fp["box"][2],
+                "north": fp["box"][3],
+                "crosses_antimeridian": fp["crosses"],
+                "polar": fp["polar"],
+                "corner_lon": [p[0] for p in fp["hull"]],
+                "corner_lat": [p[1] for p in fp["hull"]],
+                "crs": _text(props.get("proj:code"), "crs", what),
+                "mgrs": _text(props.get("grid:code"), "mgrs", what),
+                "platform": _text(props.get("platform"), "platform", what),
+                "baseline": _text(props.get("s2:processing_baseline"), "baseline", what),
+                "cloud_cover": _number(props.get("eo:cloud_cover")),
+                "nodata_percent": _number(props.get("s2:nodata_pixel_percentage")),
+                "cloud_shadow_percent": _number(props.get("s2:cloud_shadow_percentage")),
+                "snow_ice_percent": _number(props.get("s2:snow_ice_percentage")),
+                **{f"href_{b}": _text(hrefs.get(b), "href", what) for b in INDEX_BANDS},
             }
         )
-    return rows, skipped
+    return rows, incomplete
 
 
-def _day_rows(client, day: pd.Timestamp, page: int, attempts: int = 4) -> tuple[list[dict], int]:
-    """The index rows of one day, retried: the service answers a page now and then with a 5xx."""
+def _day_rows(client, day: pd.Timestamp, page: int) -> tuple[list[dict], int, int]:
+    """Index rows of the day ``[day, day + 1 d)``, checked against the service's own count.
+
+    Returns the rows, the number of incomplete scenes and the matched count. Only API and
+    network errors are retried. A day whose scene count differs from ``matched`` raises, as
+    does a day that comes back empty while the service says it has scenes; an empty day is
+    accepted only when the count is 0 on a second query too.
+    """
+    from pystac_client.exceptions import APIError
+    from requests import RequestException
+
+    interval = f"{day:%Y-%m-%dT00:00:00Z}/{day:%Y-%m-%dT23:59:59.999999Z}"
     last: Exception | None = None
-    for attempt in range(attempts):
+    for attempt in range(RETRY_ATTEMPTS):
         try:
-            found = client.search(
-                collections=[COLLECTION],
-                datetime=f"{day:%Y-%m-%dT00:00:00Z}/{day:%Y-%m-%dT23:59:59Z}",
-                limit=page,
-            )
-            return _index_rows(found.items())
-        except Exception as exc:  # pystac_client.APIError and network errors
+            found = client.search(collections=[COLLECTION], datetime=interval, limit=page)
+            matched = found.matched()
+            rows, incomplete = _index_rows(found.items())
+            if matched == 0 and not rows:
+                matched = client.search(collections=[COLLECTION], datetime=interval).matched()
+            break
+        except (APIError, RequestException, OSError) as exc:
             last = exc
-            logger.warning(f"sentinel2 l2a: {day:%Y-%m-%d} try {attempt + 1}/{attempts} failed")
+            logger.warning(f"sentinel2 l2a: {day:%Y-%m-%d} try {attempt + 1} failed")
             time.sleep(5.0 * (attempt + 1))
-    raise RuntimeError(f"sentinel2 l2a: {day:%Y-%m-%d} failed {attempts} times: {last}")
+    else:
+        raise RuntimeError(f"sentinel2 l2a: {day:%Y-%m-%d} failed {RETRY_ATTEMPTS} times") from last
+    end = day + pd.Timedelta(days=1)
+    rows = [r for r in rows if day <= r["datetime"].tz_convert(None) < end]
+    if matched is None or len(rows) != matched:
+        raise RuntimeError(
+            f"sentinel2 l2a: {day:%Y-%m-%d} returned {len(rows)} scenes, service counts {matched}"
+        )
+    return rows, incomplete, int(matched)
 
 
-def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Dataset:
+def index_month(
+    year: int, month: int, client=None, page: int = 200, workers: int = 6
+) -> xr.Dataset:
     """Footprint, time and cloud-cover index of every scene of one month, sorted by time.
 
-    Times are whole seconds (the store's time array is seconds since 1970). Links are the
-    ``sentinel-cogs`` URLs of ``INDEX_BANDS`` only. Raises ``ValueError`` for a month without
-    scenes.
+    Each day is fetched on its own (``workers`` at a time) and reconciled with the service's
+    count; any mismatch raises. Times are whole seconds. Links are the ``sentinel-cogs`` URLs
+    of ``INDEX_BANDS``. Raises ``ValueError`` for a month without scenes.
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     if client is None:
         from pystac_client import Client
 
         client = Client.open(STAC_URL)
     first = pd.Timestamp(year=year, month=month, day=1)
-    rows, skipped = [], 0
-    for day in pd.date_range(first, first + pd.offsets.MonthBegin(1), freq="D", inclusive="left"):
-        got, dropped = _day_rows(client, day, page)
-        rows += got
-        skipped += dropped
+    days = list(pd.date_range(first, first + pd.offsets.MonthBegin(1), freq="D", inclusive="left"))
+    with ThreadPoolExecutor(workers) as pool:
+        parts = list(pool.map(lambda day: _day_rows(client, day, page), days))
+    rows = [row for part in parts for row in part[0]]
+    incomplete = sum(part[1] for part in parts)
+    matched = sum(part[2] for part in parts)
     if not rows:
         raise ValueError(f"no Sentinel-2 L2A scenes in {year}-{month:02d}")
     frame = pd.DataFrame(rows).sort_values(["datetime", "id"]).reset_index(drop=True)
+    if frame["id"].duplicated().any():
+        frame = frame.drop_duplicates("id").reset_index(drop=True)
     time_values = to_naive_utc(frame["datetime"]).dt.floor("s").to_numpy("datetime64[ns]")
-    text = {"id": ("scene_id", 48), "crs": ("crs", 12), "mgrs": ("mgrs", 16)}
+    corner_lon = np.full((len(frame), MAX_VERTICES), np.nan, "float32")
+    corner_lat = np.full((len(frame), MAX_VERTICES), np.nan, "float32")
+    for i, (lons, lats) in enumerate(zip(frame["corner_lon"], frame["corner_lat"], strict=True)):
+        corner_lon[i, : len(lons)], corner_lat[i, : len(lats)] = lons, lats
     ds = xr.Dataset(
         {
+            "scene_id": ("time", frame["id"].to_numpy().astype(f"<U{WIDTHS['scene_id']}")),
+            "crs": ("time", frame["crs"].to_numpy().astype(f"<U{WIDTHS['crs']}")),
+            "mgrs": ("time", frame["mgrs"].to_numpy().astype(f"<U{WIDTHS['mgrs']}")),
+            "platform": ("time", frame["platform"].to_numpy().astype(f"<U{WIDTHS['platform']}")),
+            "baseline": ("time", frame["baseline"].to_numpy().astype(f"<U{WIDTHS['baseline']}")),
             **{
-                name: ("time", frame[col].to_numpy().astype(f"<U{n}"))
-                for col, (name, n) in text.items()
+                col: ("time", frame[col].to_numpy().astype("float64"))
+                for col in ("west", "south", "east", "north")
             },
-            "platform": ("time", frame["platform"].to_numpy().astype("<U16")),
-            "baseline": ("time", frame["baseline"].to_numpy().astype("<U8")),
+            "crosses_antimeridian": ("time", frame["crosses_antimeridian"].to_numpy(bool)),
+            "polar": ("time", frame["polar"].to_numpy(bool)),
             **{
                 col: ("time", frame[col].to_numpy().astype("float32"))
                 for col in (
@@ -278,10 +419,10 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
                     "snow_ice_percent",
                 )
             },
-            "corner_lon": (("time", "corner"), np.array(frame["corner_lon"].tolist(), "float32")),
-            "corner_lat": (("time", "corner"), np.array(frame["corner_lat"].tolist(), "float32")),
+            "corner_lon": (("time", "vertex"), corner_lon),
+            "corner_lat": (("time", "vertex"), corner_lat),
             **{
-                f"href_{b}": ("time", frame[f"href_{b}"].to_numpy().astype("<U200"))
+                f"href_{b}": ("time", frame[f"href_{b}"].to_numpy().astype(f"<U{WIDTHS['href']}"))
                 for b in INDEX_BANDS
             },
         },
@@ -293,42 +434,80 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         "license": LICENSE,
         "license_url": LICENSE_URL,
         "attribution": "Contains modified Copernicus Sentinel data (scene metadata)",
-        "note": "An index only: no pixels. Read pixels in place with "
+        "note": "An index only: no pixels. west/east are in a frame where a footprint over the "
+        "antimeridian has east above 180; corner_lon/corner_lat are the convex hull of the "
+        "footprint in that frame (NaN padded). Read pixels in place with "
         "planetary_datasets.providers.imagery.sentinel2_l2a.read.",
-        "skipped": skipped,
+        "incomplete": incomplete,
+        "matched": matched,
     }
     return ds
 
 
 def append_month(repo, year: int, month: int, client=None, now=None) -> int:
-    """Append one month of the index; a month still being filled is completed on later runs.
+    """Append one month of the index once it has settled; later scenes are never dropped.
 
-    Rows go in through :func:`~planetary_datasets.common.period_index.append_period`: a month
-    that ended more than three days ago is marked complete, an earlier run's partial month gets
-    only its new scenes. Scenes skipped for lacking a footprint, projection or index band are
-    counted per month in the store attribute ``periods``.
+    A month is indexed only ``SETTLE`` after it ended, so it is complete when written; a month
+    that has not settled is left for a later run (0 is returned). Every day is reconciled with
+    the service's scene count before anything is written, scenes that arrive out of time order
+    raise (``late="raise"``), and the month's matched count is kept in the store attribute
+    ``periods`` for :func:`verify_month`.
 
     Returns:
         Scenes added.
     """
     first = pd.Timestamp(year=year, month=month, day=1)
+    end = first + pd.offsets.MonthBegin(1)
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    if now < end + SETTLE:
+        logger.info(f"sentinel2 l2a: {year}-{month:02d} has not settled yet")
+        return 0
     try:
         ds = index_month(year, month, client)
     except ValueError:
         logger.info(f"sentinel2 l2a: no scenes in {year}-{month:02d}")
         return 0
-    skipped = ds.attrs.pop("skipped")
+    extra = {"incomplete": int(ds.attrs.pop("incomplete")), "matched": int(ds.attrs.pop("matched"))}
     return append_period(
         repo,
         ds,
         f"{year}-{month:02d}",
-        first + pd.offsets.MonthBegin(1),
+        end,
         "scene_id",
         f"sentinel2 l2a index {year}-{month:02d}",
         period_start=first,
+        settle=SETTLE,
         now=now,
-        extra={"skipped": int(skipped)},
+        extra=extra,
+        late="raise",
     )
+
+
+def verify_month(repo, year: int, month: int, client=None) -> tuple[int, int]:
+    """``(stored, matched now)``: the month's stored scene count and the service's count today.
+
+    A larger count today means scenes were published or reprocessed after the month was indexed.
+    """
+    if client is None:
+        from pystac_client import Client
+
+        client = Client.open(STAC_URL)
+    first = pd.Timestamp(year=year, month=month, day=1)
+    end = first + pd.offsets.MonthBegin(1)
+    interval = (
+        f"{first:%Y-%m-%dT00:00:00Z}/{end - pd.Timedelta(microseconds=1):%Y-%m-%dT%H:%M:%S.%fZ}"
+    )
+    matched = client.search(collections=[COLLECTION], datetime=interval).matched()
+    entry = read_ledger(repo).get(f"{year}-{month:02d}", {})
+    return int(entry.get("rows", 0)), int(matched)
+
+
+def _overlap(west: float, east: float, query_west: float, query_east: float) -> np.ndarray:
+    """Whether boxes ``[west, east]`` (arrays) and ``[query_west, query_east]`` meet mod 360."""
+    hit = np.zeros(np.shape(west), dtype=bool)
+    for shift in (-360.0, 0.0, 360.0):
+        hit |= (east >= query_west + shift) & (west <= query_east + shift)
+    return hit
 
 
 def from_index(
@@ -340,20 +519,21 @@ def from_index(
 ) -> pd.DataFrame:
     """Scenes of a loaded index whose footprint box meets ``bbox`` (west, south, east, north).
 
-    Rows are the index's own columns (``scene_id``, ``datetime``, ``cloud_cover``, ``crs``,
-    ``mgrs``, ``href_B04``, ``href_SCL`` and the rest), sorted by time, with ``start`` and ``end``
-    bounding the time and ``max_cloud`` the cloud cover.
+    A ``bbox`` with ``west > east`` crosses the antimeridian. Scenes are matched on their stored
+    box (the hull vertices are in ``corner_lon``/``corner_lat``). Rows are the index's own
+    columns, sorted by time, with ``start`` and ``end`` bounding the time and ``max_cloud`` the
+    cloud cover.
     """
-    _cog.check_bbox(bbox)
-    west, south, east, north = bbox
-    lon, lat = index["corner_lon"].values, index["corner_lat"].values
-    hit = (
-        (lon.max(axis=1) >= west)
-        & (lon.min(axis=1) <= east)
-        & (lat.max(axis=1) >= south)
-        & (lat.min(axis=1) <= north)
-        & (index["cloud_cover"].values <= max_cloud)
-    )
+    west, south, east, north = (float(v) for v in bbox)
+    if not (-90.0 <= south <= north <= 90.0):
+        raise ValueError(f"bad latitude range in {tuple(bbox)}")
+    spans = [(west, east)] if west <= east else [(west, 180.0), (-180.0, east)]
+    box_west, box_east = index["west"].values, index["east"].values
+    hit = np.zeros(box_west.shape, dtype=bool)
+    for lo, hi in spans:
+        hit |= _overlap(box_west, box_east, lo, hi)
+    hit &= (index["north"].values >= south) & (index["south"].values <= north)
+    hit &= index["cloud_cover"].values <= max_cloud
     times = index["time"].values
     if start is not None:
         hit &= times >= np.datetime64(pd.Timestamp(start))

@@ -126,22 +126,42 @@ def test_limit_is_passed_to_the_search(tmp_path):
     assert client.calls[0]["max_items"] == 7
 
 
+NOW = pd.Timestamp("2027-02-01")
+BOX = (-0.2, 51.2, 0.2, 51.8)
+
+
+class Found:
+    def __init__(self, hit, matched):
+        self.hit, self._matched = hit, matched
+
+    def items(self):
+        return iter(self.hit)
+
+    def matched(self):
+        return self._matched
+
+
 class IndexClient:
-    def __init__(self, items):
-        self.items = items
+    """Filters its items by the requested interval; ``lie`` shifts the reported count."""
+
+    def __init__(self, items, lie=0, duplicate=False):
+        self.items, self.lie, self.duplicate, self.calls = items, lie, duplicate, 0
 
     def search(self, **kwargs):
+        self.calls += 1
         start, end = (pd.Timestamp(t) for t in kwargs["datetime"].split("/"))
         hit = [i for i in self.items if start <= pd.Timestamp(i.datetime) <= end]
-        return type("R", (), {"items": lambda s: iter(hit)})()
+        count = len(hit) + (self.lie if hit else 0)
+        return Found(hit + hit if self.duplicate else hit, count)
 
 
-def index_item(name, when, cloud, west=-0.5, with_scl=True):
-    ring = [[west, 51.0], [west + 1, 51.0], [west + 1, 52.0], [west, 52.0], [west, 51.0]]
+def ring_item(name, when, cloud, ring, geometry_type="Polygon", with_scl=True, **props):
+    coordinates = [ring] if geometry_type == "Polygon" else [[ring]]
+    lons = [p[0] for p in ring]
     item = pystac.Item(
         id=name,
-        geometry={"type": "Polygon", "coordinates": [ring]},
-        bbox=[west, 51.0, west + 1, 52.0],
+        geometry={"type": geometry_type, "coordinates": coordinates},
+        bbox=[min(lons), min(p[1] for p in ring), max(lons), max(p[1] for p in ring)],
         datetime=when,
         properties={
             "eo:cloud_cover": cloud,
@@ -150,6 +170,7 @@ def index_item(name, when, cloud, west=-0.5, with_scl=True):
             "platform": "sentinel-2b",
             "s2:processing_baseline": "05.10",
             "s2:nodata_pixel_percentage": 1.5,
+            **props,
         },
     )
     item.add_asset("red", pystac.Asset(href=f"s3://sentinel-cogs/{name}/B04.tif"))
@@ -158,63 +179,190 @@ def index_item(name, when, cloud, west=-0.5, with_scl=True):
     return item
 
 
-def test_month_index_has_footprints_and_no_pixels_and_appends_once(local_config):
+def index_item(name, when, cloud, west=-0.5, with_scl=True, **props):
+    ring = [[west, 51.0], [west + 1, 51.0], [west + 1, 52.0], [west, 52.0], [west, 51.0]]
+    return ring_item(name, when, cloud, ring, with_scl=with_scl, **props)
+
+
+def at(day, hour=11):
+    return dt.datetime(2026, 12, day, hour, 0, 0, tzinfo=dt.UTC)
+
+
+def test_month_index_has_footprints_and_every_scene_and_appends_once(local_config):
     import xarray as xr
 
-    items = [
-        index_item("B", dt.datetime(2026, 12, 11, 11, 0, 5, tzinfo=dt.UTC), 80.0),
-        index_item("A", dt.datetime(2026, 12, 3, 11, 0, 0, tzinfo=dt.UTC), 5.0, west=10.0),
-        index_item("C", dt.datetime(2026, 12, 4, 11, 0, 0, tzinfo=dt.UTC), 5.0, with_scl=False),
-    ]
-    repo = local_config.icechunk_repo("test/s2_index.icechunk")
-    assert l2a.append_month(repo, 2026, 12, IndexClient(items)) == 2
-    assert l2a.append_month(repo, 2026, 12, IndexClient(items)) == 0
-    got = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
-    assert got.scene_id.values.tolist() == ["A", "B"]
-    assert got.corner_lat.shape == (2, 4) and got.cloud_cover.values.tolist() == [5.0, 80.0]
-    assert got.href_B04.values[0].startswith("s3://sentinel-cogs/")
-    assert got.mgrs.values[0] == "MGRS-30UXC" and got.baseline.values[0] == "05.10"
     from planetary_datasets.common.period_index import read_ledger
 
-    assert read_ledger(repo)["2026-12"]["skipped"] == 1
-
-
-def test_from_index_filters_by_box_time_and_cloud():
     items = [
-        index_item("B", dt.datetime(2026, 12, 11, 11, 0, 5, tzinfo=dt.UTC), 80.0),
-        index_item("A", dt.datetime(2026, 12, 3, 11, 0, 0, tzinfo=dt.UTC), 5.0, west=10.0),
-        index_item("D", dt.datetime(2026, 12, 20, 11, 0, 0, tzinfo=dt.UTC), 5.0),
+        index_item("B", at(11), 80.0),
+        index_item("A", at(3), 5.0, west=10.0),
+        index_item("C", at(4), 5.0, with_scl=False),
+        index_item("N", at(5), None),
     ]
-    index = l2a.index_month(2026, 12, IndexClient(items))
-    got = l2a.from_index(index, (-0.2, 51.2, 0.2, 51.8))
-    assert got["scene_id"].tolist() == ["B", "D"]
-    got = l2a.from_index(index, (-0.2, 51.2, 0.2, 51.8), max_cloud=10.0)
-    assert got["scene_id"].tolist() == ["D"]
-    got = l2a.from_index(index, (-0.2, 51.2, 0.2, 51.8), end="2026-12-15")
-    assert got["scene_id"].tolist() == ["B"]
-    assert l2a.from_index(index, (30.0, 0.0, 31.0, 1.0)).empty
-    with pytest.raises(ValueError):
-        l2a.index_month(2026, 12, IndexClient([]))
+    repo = local_config.icechunk_repo("test/s2_index.icechunk")
+    assert l2a.append_month(repo, 2026, 12, IndexClient(items), now=NOW) == 4
+    assert l2a.append_month(repo, 2026, 12, IndexClient(items), now=NOW) == 0
+    got = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+    assert got.scene_id.values.tolist() == ["A", "C", "N", "B"]
+    assert got.href_SCL.values.tolist()[1] == ""
+    assert np.isnan(got.cloud_cover.values[2]) and got.cloud_cover.values[3] == 80.0
+    assert got.corner_lat.shape == (4, l2a.MAX_VERTICES)
+    assert np.isfinite(got.corner_lon.values[0, :4]).all()
+    assert np.isnan(got.corner_lon.values[0, 4:]).all()
+    assert got.west.values[0] == 10.0 and got.east.values[0] == 11.0
+    assert got.mgrs.values[0] == "MGRS-30UXC" and got.baseline.values[0] == "05.10"
+    entry = read_ledger(repo)["2026-12"]
+    assert entry["incomplete"] == 1 and entry["matched"] == 4 and entry["complete"] is True
 
 
-def test_a_failing_day_is_retried_and_then_raises(monkeypatch):
+def test_a_month_that_has_not_settled_is_left_alone(local_config):
+    repo = local_config.icechunk_repo("test/s2_unsettled.icechunk")
+    client = IndexClient([index_item("B", at(11), 80.0)])
+    assert l2a.append_month(repo, 2026, 12, client, now=pd.Timestamp("2027-01-02")) == 0
+    assert client.calls == 0
+
+
+def test_a_day_whose_count_differs_from_the_service_raises(monkeypatch):
     monkeypatch.setattr(l2a.time, "sleep", lambda seconds: None)
+    item = index_item("B", at(11), 80.0)
+    with pytest.raises(RuntimeError, match="returned 1 scenes, service counts 2"):
+        l2a.index_month(2026, 12, IndexClient([item], lie=1))
 
-    class Flaky:
+
+def test_an_empty_day_needs_a_zero_count_on_the_second_query():
+    class Quiet(IndexClient):
+        def search(self, **kwargs):
+            self.calls += 1
+            return Found([], 0 if self.calls == 1 else 7)
+
+    with pytest.raises(RuntimeError, match="returned 0 scenes, service counts 7"):
+        l2a._day_rows(Quiet([]), pd.Timestamp("2026-12-01"), 200)
+
+
+def test_a_truly_empty_day_is_accepted():
+    client = IndexClient([])
+    assert l2a._day_rows(client, pd.Timestamp("2026-12-01"), 200) == ([], 0, 0)
+
+
+def test_duplicate_ids_are_dropped_and_only_api_errors_are_retried(monkeypatch):
+    monkeypatch.setattr(l2a.time, "sleep", lambda seconds: None)
+    items = [index_item("B", at(11), 80.0)]
+    rows, incomplete, matched = l2a._day_rows(
+        IndexClient(items, duplicate=True), pd.Timestamp("2026-12-11"), 200
+    )
+    assert len(rows) == 1 and matched == 1
+
+    class Broken:
         calls = 0
 
         def search(self, **kwargs):
-            Flaky.calls += 1
-            if Flaky.calls == 1:
-                raise RuntimeError("Internal server error")
-            return type("R", (), {"items": lambda s: iter([])})()
+            Broken.calls += 1
+            raise ValueError("a bug")
 
-    rows, skipped = l2a._day_rows(Flaky(), pd.Timestamp("2026-12-01"), 1000)
-    assert rows == [] and Flaky.calls == 2
+    with pytest.raises(ValueError):
+        l2a._day_rows(Broken(), pd.Timestamp("2026-12-11"), 200)
+    assert Broken.calls == 1
+
+
+def test_a_failing_service_is_retried_and_then_raises_from_the_last_error(monkeypatch):
+    from pystac_client.exceptions import APIError
+
+    monkeypatch.setattr(l2a.time, "sleep", lambda seconds: None)
 
     class Down:
-        def search(self, **kwargs):
-            raise RuntimeError("down")
+        calls = 0
 
-    with pytest.raises(RuntimeError, match="failed 4 times"):
-        l2a._day_rows(Down(), pd.Timestamp("2026-12-01"), 1000)
+        def search(self, **kwargs):
+            Down.calls += 1
+            raise APIError("Internal server error")
+
+    with pytest.raises(RuntimeError, match="failed 4 times") as caught:
+        l2a._day_rows(Down(), pd.Timestamp("2026-12-01"), 200)
+    assert isinstance(caught.value.__cause__, APIError) and Down.calls == 4
+
+
+def test_a_scene_published_out_of_time_order_raises(local_config):
+    repo = local_config.icechunk_repo("test/s2_late.icechunk")
+    later = [index_item("B", at(20), 5.0)]
+    assert l2a.append_month(repo, 2026, 12, IndexClient(later), now=NOW) == 1
+    assert l2a.verify_month(repo, 2026, 12, IndexClient(later)) == (1, 1)
+    with pytest.raises(ValueError, match="older than the store's newest row"):
+        l2a.append_period(
+            repo,
+            l2a.index_month(2026, 12, IndexClient([index_item("E", at(2), 5.0)])),
+            "2026-12-b",
+            pd.Timestamp("2027-01-01"),
+            "scene_id",
+            "x",
+            late="raise",
+        )
+
+
+def test_values_longer_than_their_columns_are_refused():
+    item = index_item("B" * 60, at(11), 5.0)
+    with pytest.raises(ValueError, match="longer than the 48 characters"):
+        l2a._index_rows([item])
+    long_href = index_item("B", at(11), 5.0)
+    long_href.assets["red"].href = "s3://" + "x" * 300
+    with pytest.raises(ValueError, match="longer than the 200 characters"):
+        l2a._index_rows([long_href])
+
+
+def test_footprints_in_the_antimeridian_frame_multipolygons_and_poles():
+    ring = [[179.5, -17.0], [180.0, -17.0], [180.0, -16.0], [179.5, -16.0], [179.5, -17.0]]
+    ring2 = [[-180.0, -17.0], [-179.4, -17.0], [-179.4, -16.0], [-180.0, -16.0], [-180.0, -17.0]]
+    multi = {"type": "MultiPolygon", "coordinates": [[ring], [ring2]]}
+    fp = l2a.footprint(multi)
+    assert fp["crosses"] and fp["box"][0] == 179.5 and abs(fp["box"][2] - 180.6) < 1e-9
+    assert len(fp["hull"]) == 4 + 0 or len(fp["hull"]) >= 4
+    wrap = {
+        "type": "Polygon",
+        "coordinates": [
+            [[179.0, 10.0], [-179.0, 10.0], [-179.0, 11.0], [179.0, 11.0], [179.0, 10.0]]
+        ],
+    }
+    fp = l2a.footprint(wrap)
+    assert fp["box"][0] == 179.0 and fp["box"][2] == 181.0
+    polar = {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [-180.0, 80.0],
+                [-90.0, 80.0],
+                [0.0, 80.0],
+                [90.0, 80.0],
+                [180.0, 80.0],
+                [-180.0, 80.0],
+            ]
+        ],
+    }
+    fp = l2a.footprint(polar)
+    assert fp["polar"] and fp["box"] == (-180.0, 80.0, 180.0, 90.0)
+    assert l2a.footprint(None, [1, 2, 3, 4])["box"] == (1.0, 2.0, 3.0, 4.0)
+    with pytest.raises(ValueError):
+        l2a.footprint({"type": "Point", "coordinates": [0, 0]})
+
+
+def test_from_index_filters_by_box_time_cloud_and_across_the_antimeridian(monkeypatch):
+    fiji = [
+        [179.5, -17.0],
+        [180.5 - 360, -17.0],
+        [180.5 - 360, -16.0],
+        [179.5, -16.0],
+        [179.5, -17.0],
+    ]
+    items = [
+        index_item("B", at(11), 80.0),
+        index_item("A", at(3), 5.0, west=10.0),
+        index_item("D", at(20), 5.0),
+        ring_item("F", at(6), 1.0, fiji),
+    ]
+    index = l2a.index_month(2026, 12, IndexClient(items))
+    assert l2a.from_index(index, BOX)["scene_id"].tolist() == ["B", "D"]
+    assert l2a.from_index(index, BOX, max_cloud=10.0)["scene_id"].tolist() == ["D"]
+    assert l2a.from_index(index, BOX, end="2026-12-15")["scene_id"].tolist() == ["B"]
+    assert l2a.from_index(index, (30.0, 0.0, 31.0, 1.0)).empty
+    assert l2a.from_index(index, (179.9, -16.8, -179.9, -16.2))["scene_id"].tolist() == ["F"]
+    assert l2a.from_index(index, (-179.9, -16.8, -179.6, -16.2))["scene_id"].tolist() == ["F"]
+    with pytest.raises(ValueError):
+        l2a.index_month(2026, 12, IndexClient([]))
