@@ -99,3 +99,65 @@ def test_a_day_without_granules_adds_nothing(tmp_path, monkeypatch):
     monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
     repo = get_config().icechunk_repo("bkr/polar/test_smap_l2_empty.icechunk")
     assert smap_l2.append_day(repo, pd.Timestamp("2025-06-26"), entries=[]) == 0
+
+
+def test_each_collection_has_its_own_prefix_and_attributes():
+    assert smap_l2.STORE_PREFIXES["nrt"] != smap_l2.STORE_PREFIXES["science"]
+    nrt, science = smap_l2.attrs_for("nrt"), smap_l2.attrs_for("science")
+    assert "SPL2SMP_NRT v107" in nrt["source"] and "SPL2SMP v009" in science["source"]
+    assert "Near Real-time" in nrt["attribution"] and "Version 9" in science["attribution"]
+    entry = _entry(NAMES[1], "2026-12-27T01:00:00Z", "2026-12-27T02:00:00Z", "-5 10 5 20")
+    day = pd.Timestamp("2026-12-27")
+    for collection in ("nrt", "science"):
+        ds = smap_l2.index_day(day, collection, entries=[entry])
+        assert ds.attrs["source"] == smap_l2.attrs_for(collection)["source"]
+        assert ds["west"].dtype == "float64"
+
+
+def test_main_writes_to_the_store_of_the_collection(monkeypatch):
+    opened = []
+
+    class Config:
+        def icechunk_repo(self, prefix):
+            opened.append(prefix)
+
+    monkeypatch.setattr("planetary_datasets.config.get_config", lambda: Config())
+    monkeypatch.setattr(smap_l2, "append_day", lambda *a, **k: 0)
+    smap_l2.main(["--collection", "science", "--start", "2015-03-31", "--end", "2015-03-31"])
+    smap_l2.main(["--collection", "nrt", "--start", "2026-12-27", "--end", "2026-12-27"])
+    assert opened == [smap_l2.STORE_PREFIXES["science"], smap_l2.STORE_PREFIXES["nrt"]]
+
+
+def test_an_earlier_unledgered_day_is_not_appended_behind_later_rows(tmp_path, monkeypatch):
+    from planetary_datasets.common.period_index import read_ledger
+    from planetary_datasets.config import get_config
+
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    repo = get_config().icechunk_repo("bkr/polar/test_smap_l2_order.icechunk")
+    later = _entry(NAMES[0], "2026-12-27T04:00:00Z", "2026-12-27T05:00:00Z", "10 170 20 175")
+    earlier = _entry(NAMES[1], "2026-12-26T01:00:00Z", "2026-12-26T02:00:00Z", "-5 10 5 20")
+    settled = pd.Timestamp("2027-01-10")
+    assert smap_l2.append_day(repo, pd.Timestamp("2026-12-27"), entries=[later], now=settled) == 1
+    assert smap_l2.append_day(repo, pd.Timestamp("2026-12-26"), entries=[earlier], now=settled) == 0
+    ledger = read_ledger(repo)
+    assert ledger["2026-12-26"]["late"] == 1 and ledger["2026-12-26"]["rows"] == 0
+
+
+def test_appends_keep_the_dtype_of_an_existing_store_and_its_revisions(tmp_path, monkeypatch):
+    import zarr
+
+    from planetary_datasets.config import get_config
+
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    repo = get_config().icechunk_repo("bkr/polar/test_smap_l2_dtype.icechunk")
+    one = _entry(NAMES[1], "2026-12-26T01:00:00Z", "2026-12-26T02:00:00Z", "-5 10 5 20")
+    two = _entry(NAMES[0], "2026-12-27T04:00:00Z", "2026-12-27T05:00:00Z", "10 170 20 175")
+    settled = pd.Timestamp("2027-01-10")
+    smap_l2.append_day(repo, pd.Timestamp("2026-12-26"), entries=[one], now=settled)
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs["revisions"] = ["fixed the source attribute"]
+    session.commit("revision note")
+    smap_l2.append_day(repo, pd.Timestamp("2026-12-27"), entries=[two], now=settled)
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert group.attrs["revisions"] == ["fixed the source attribute"]
+    assert group["west"].dtype == "float64" and group["time"].shape == (2,)

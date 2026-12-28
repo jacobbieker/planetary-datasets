@@ -46,18 +46,34 @@ STORE_PREFIXES = {
 }
 COLLECTIONS = {"nrt": ("SPL2SMP_NRT", "107"), "science": ("SPL2SMP", "009")}
 GROUP = "Soil_Moisture_Retrieval_Data"
-ATTRS = {
-    "title": "SMAP L2 half-orbit soil moisture granule index",
-    "source": "NASA NSIDC DAAC SPL2SMP_NRT v107 (granule index only; no data copied)",
-    "license": (
-        "NASA EOSDIS open data: freely, openly, and fully available to use without "
-        "restrictions, provided that you cite the data; reading needs an Earthdata login"
-    ),
-    "attribution": (
-        "Chan, S., et al. SMAP Near Real-time L2 Radiometer Half-Orbit 36 km EASE-Grid Soil "
-        "Moisture, Version 107. NASA NSIDC DAAC."
-    ),
+LICENSE = (
+    "NASA EOSDIS open data: freely, openly, and fully available to use without restrictions, "
+    "provided that you cite the data; reading needs an Earthdata login"
+)
+_TITLES = {
+    "nrt": "SMAP L2 Radiometer Half-Orbit 36 km EASE-Grid Soil Moisture, Near Real-time",
+    "science": "SMAP L2 Radiometer Half-Orbit 36 km EASE-Grid Soil Moisture",
 }
+_CITATIONS = {
+    "nrt": "Chan, S., et al. SMAP Near Real-time L2 Radiometer Half-Orbit 36 km EASE-Grid Soil "
+    "Moisture, Version 107. NASA NSIDC DAAC.",
+    "science": "SMAP L2 Radiometer Half-Orbit 36 km EASE-Grid Soil Moisture, Version 9. NASA "
+    "National Snow and Ice Data Center DAAC (https://nsidc.org/data/spl2smp/versions/9).",
+}
+
+
+def attrs_for(collection: str) -> dict:
+    """Store attributes of one collection's index, built from :data:`COLLECTIONS`."""
+    short_name, version = COLLECTIONS[collection]
+    return {
+        "title": f"{_TITLES[collection]} half-orbit granule index",
+        "source": f"NASA NSIDC DAAC {short_name} v{version} (granule index only; no data copied)",
+        "collection": f"{short_name} v{version}",
+        "license": LICENSE,
+        "attribution": _CITATIONS[collection],
+    }
+
+
 _NAME = re.compile(r"_(?P<orbit>\d{5})_(?P<dir>[AD])_(?P<start>\d{8}T\d{6})_")
 
 
@@ -147,15 +163,15 @@ def index_day(day: pd.Timestamp, collection: str = "nrt", entries=None) -> xr.Da
             "orbit": ("time", frame["orbit"].to_numpy().astype("int32")),
             "direction": ("time", frame["direction"].to_numpy().astype("<U1")),
             "size_mb": ("time", frame["size_mb"].to_numpy().astype("float32")),
-            "west": ("time", frame["west"].to_numpy().astype("float32")),
-            "south": ("time", frame["south"].to_numpy().astype("float32")),
-            "east": ("time", frame["east"].to_numpy().astype("float32")),
-            "north": ("time", frame["north"].to_numpy().astype("float32")),
+            "west": ("time", frame["west"].to_numpy().astype("float64")),
+            "south": ("time", frame["south"].to_numpy().astype("float64")),
+            "east": ("time", frame["east"].to_numpy().astype("float64")),
+            "north": ("time", frame["north"].to_numpy().astype("float64")),
             "href": ("time", frame["href"].to_numpy().astype("<U240")),
         },
         coords={"time": frame["time"].to_numpy("datetime64[ns]")},
     )
-    ds.attrs = {**ATTRS, "collection": f"{short_name} v{version}"}
+    ds.attrs = attrs_for(collection)
     return ds
 
 
@@ -176,6 +192,8 @@ def append_day(repo, day: pd.Timestamp, collection: str = "nrt", entries=None, n
     except ValueError:
         logger.info(f"smap {collection}: no granules on {day:%Y-%m-%d}")
         return 0
+    ds = _as_stored(repo, ds)
+    ds.attrs["revisions"] = _revisions(repo)
     return append_period(
         repo,
         ds,
@@ -186,6 +204,33 @@ def append_day(repo, day: pd.Timestamp, collection: str = "nrt", entries=None, n
         period_start=day,
         now=now,
     )
+
+
+def _stored_group(repo):
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        return zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return None
+
+
+def _as_stored(repo, ds: xr.Dataset) -> xr.Dataset:
+    """``ds`` with floating columns cast to the dtype the store already holds them as."""
+    group = _stored_group(repo)
+    if group is None:
+        return ds
+    for name in ds.data_vars:
+        if name in group and ds[name].dtype.kind == "f" and group[name].dtype != ds[name].dtype:
+            ds[name] = ds[name].astype(group[name].dtype)
+    return ds
+
+
+def _revisions(repo) -> list:
+    """The store's ``revisions`` attribute (corrections made after a write), kept on append."""
+    group = _stored_group(repo)
+    return list(group.attrs.get("revisions", [])) if group is not None else []
 
 
 def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
@@ -221,7 +266,7 @@ def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
         ds = xr.Dataset(data)
         extent = dict(f["Metadata/Extent"].attrs)
     ds.attrs = {
-        **ATTRS,
+        **attrs_for("nrt" if "_NRT_" in href else "science"),
         "granule": href.rsplit("/", 1)[-1],
         "range_beginning": _text(extent["rangeBeginningDateTime"]),
         "range_ending": _text(extent["rangeEndingDateTime"]),
