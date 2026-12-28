@@ -35,10 +35,22 @@ def _interval(start: pd.Timestamp, end: pd.Timestamp) -> str:
     return f"{start:%Y-%m-%dT%H:%M:%S.%fZ}/{last:%Y-%m-%dT%H:%M:%S.%fZ}"
 
 
-def _utc(item) -> pd.Timestamp:
-    """The item's time as naive UTC."""
-    stamp = pd.Timestamp(item.datetime)
+def item_time(item) -> pd.Timestamp:
+    """The item's time: ``datetime``, else ``start_datetime``; naive values are taken as UTC.
+
+    Raises:
+        ValueError: The item has neither (named by id), so it cannot be placed in a window.
+    """
+    value = item.datetime or (getattr(item, "properties", None) or {}).get("start_datetime")
+    if value is None:
+        raise ValueError(f"item {item.id} has neither datetime nor start_datetime")
+    stamp = pd.Timestamp(value)
     return stamp.tz_convert(None) if stamp.tzinfo is not None else stamp
+
+
+def _utc(item) -> pd.Timestamp:
+    """The item's time as naive UTC (see :func:`item_time`)."""
+    return item_time(item)
 
 
 def collection_ids(collection: str) -> list[str]:

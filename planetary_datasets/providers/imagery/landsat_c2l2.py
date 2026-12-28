@@ -56,7 +56,7 @@ from planetary_datasets.common.period_index import (
     update_ledger,
 )
 from planetary_datasets.providers.imagery import _cog
-from planetary_datasets.providers.imagery._stac import confirmed_items
+from planetary_datasets.providers.imagery._stac import confirmed_items, item_time
 from planetary_datasets.providers.imagery.sentinel1_rtc import (
     STAC_URL,
     quiet_gdal,
@@ -118,7 +118,7 @@ def _rows(items, keep_incomplete: bool = False) -> tuple[list[dict], int]:
         rows.append(
             {
                 "id": item.id,
-                "datetime": pd.Timestamp(item.datetime),
+                "datetime": item_time(item),
                 "west": west,
                 "south": south,
                 "east": east,

@@ -39,7 +39,7 @@ class Service:
     def search(self, collections, datetime, limit):
         self.calls.append((datetime, limit))
         start, end = (pd.Timestamp(t).tz_convert(None) for t in datetime.split("/"))
-        hit = [i for i in self.items if start <= pd.Timestamp(i.datetime).tz_convert(None) <= end]
+        hit = [i for i in self.items if start <= _stac.item_time(i) <= end]
         daily = (end - start) < pd.Timedelta(days=2)
         if daily:
             hit = [i for i in hit if i.id not in self.drop]
@@ -123,3 +123,53 @@ def test_a_service_count_is_kept_and_checked():
 
     with pytest.raises(RuntimeError, match="second count says 3"):
         _stac.confirmed_items(LyingEmpty([]), "c", *MONTH)
+
+
+def test_an_item_without_datetime_is_placed_by_start_datetime_or_named_when_it_has_neither():
+    ranged = SimpleNamespace(
+        id="ranged",
+        datetime=None,
+        properties={
+            "start_datetime": "2026-12-05T10:00:00Z",
+            "end_datetime": "2026-12-05T10:01:00Z",
+        },
+    )
+    listing = _stac.confirmed_items(Service([ranged]), "c", *MONTH)
+    assert [i.id for i in listing.items] == ["ranged"] and listing.pass_counts == [1, 1]
+    bare = SimpleNamespace(id="bare", datetime=None, properties={})
+    with pytest.raises(ValueError, match="item bare has neither"):
+        _stac.confirmed_items(Service([bare]), "c", *MONTH)
+
+
+def test_a_naive_datetime_is_taken_as_utc():
+    naive = item("naive", dt.datetime(2026, 12, 5, 10))
+
+    class NaiveService(Service):
+        def search(self, collections, datetime, limit):
+            start, end = (pd.Timestamp(t).tz_convert(None) for t in datetime.split("/"))
+            hit = [i for i in self.items if start <= pd.Timestamp(i.datetime) <= end]
+            return SimpleNamespace(items=lambda: iter(hit), matched=lambda: None)
+
+    assert [i.id for i in _stac.confirmed_items(NaiveService([naive]), "c", *MONTH).items] == [
+        "naive"
+    ]
+
+
+def test_a_count_bearing_empty_listing_is_accepted_after_a_second_count_of_zero():
+    service = Service([], count="all")
+    listing = _stac.confirmed_items(service, "c", *MONTH)
+    assert listing.items == [] and listing.matched == 0 and listing.count_check == "service"
+    assert len(service.calls) == 2
+
+
+def test_a_final_day_that_ends_mid_day_loses_and_repeats_nothing():
+    start, end = pd.Timestamp("2026-12-01"), pd.Timestamp("2026-12-03 12:00")
+    items = [
+        item("in", at(3, 11, 59, 59)),
+        item("edge", at(3, 12)),
+        item("later", at(3, 18)),
+        item("seam", at(2)),
+    ]
+    listing = _stac.confirmed_items(Service(items), "c", start, end)
+    assert sorted(i.id for i in listing.items) == ["in", "seam"]
+    assert listing.pass_counts == [2, 2]
