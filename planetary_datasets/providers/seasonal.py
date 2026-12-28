@@ -201,7 +201,7 @@ class SeasonalForecastProvider(NaiveUTCPartitions, BaseProvider):
         self.leadtime_hours = tuple(int(h) for h in leadtime_hours)
         self.days = tuple(days)
         self.download_dir = pathlib.Path(download_dir) if download_dir is not None else None
-        self.store_prefix = store_prefix or f"bkr/seasonal/{centre}_single_levels.icechunk"
+        self.store_prefix = store_prefix or f"bkr/ifs/seasonal/{centre}_single_levels.icechunk"
 
     def system_number(self, it: pd.Timestamp) -> str:
         """System number used for an initialisation month."""

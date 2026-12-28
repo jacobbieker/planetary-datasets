@@ -63,7 +63,25 @@ VARIABLES = (
     "std_direct",
     "std_diffuse",
     "std_uvb",
+    # Madison only, from 2009-06-18 (pyrgeometer: downwelling longwave and its case/dome
+    # temperatures).
+    "dpir",
+    "dpirc",
+    "dpird",
+    "std_dpir",
+    "std_dpirc",
+    "std_dpird",
 )
+
+
+STORE_ATTRS = {
+    "title": "NOAA SOLRAD one-minute surface irradiance",
+    "institution": "NOAA Global Monitoring Laboratory, Radiation group (G-RAD)",
+    "source": ARCHIVE_URL,
+    "license": "CC0 1.0 Universal (public domain; NOAA waives copyright). Please credit NOAA/GML/SOLRAD.",
+    "attribution": "Hicks, B. B., J. J. DeLuisi, D. R. Matt, 1996, Bull. Amer. Meteor. Soc., 77, 2857-2864 (the NOAA Integrated Surface Irradiance Study, ISIS)",
+    "time_convention": "end of the averaging interval, UTC; three-minute averages before 2015-01-01, one-minute after",
+}
 
 
 class SolradProvider(StationObservationProvider):
@@ -80,6 +98,9 @@ class SolradProvider(StationObservationProvider):
     align_how = "exact"
     variables = VARIABLES
     max_workers = 4
+
+    def dataset_attrs(self) -> dict[str, str]:
+        return {**super().dataset_attrs(), **STORE_ATTRS}
 
     def all_stations(self) -> list[Station]:
         return [Station(id=site, name=SITE_NAMES.get(site)) for site in SITES]

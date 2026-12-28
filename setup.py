@@ -10,18 +10,22 @@ install_requires = (this_directory / "requirements.txt").read_text().splitlines(
 
 setup(
     name="planetary_datasets",
-    version="0.0.97",
+    version="0.0.218",
     description="Datasets for ML models for planetary use-cases (e.g. solar mapping, land use, forecasting)",
     author="Jacob Bieker",
     author_email="jacob@bieker.tech",
     url="https://github.com/jacobbieker/planetary-datasets",
     install_requires=install_requires,
+    # CALIPSO files are HDF4.
+    extras_require={"calipso": ["pyhdf"]},
     long_description=long_description,
     long_description_content_type="text/markdown",
     # Scoped deliberately: a bare find_packages() also picks up dags/, which would put a
     # top-level "dags" module into every environment that installs this.
     packages=find_packages(include=["planetary_datasets", "planetary_datasets.*"]),
     # The backfills' skip list; without it an installed copy would skip nothing.
-    package_data={"planetary_datasets": ["known_bad.json"]},
+    package_data={
+        "planetary_datasets": ["known_bad.json", "providers/grid/ODbL-1.0.txt"],
+    },
     python_requires=">=3.12",
 )

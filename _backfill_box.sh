@@ -183,7 +183,7 @@ declare -A LANES=(
   [geos_cf_v2_fcst]="-m planetary_datasets.providers.virtualized.geos_cf --streams v2_fcst --follow --pause 3600 --workers 4"
   [geos_cf_v1]="-m planetary_datasets.providers.virtualized.geos_cf --streams v1_ana,v1_fcst --follow --pause 86400 --workers 4"
   # GEM-15 (Google's 15 m DSM/DTM): a virtual store of references into gs://climate-and-sustainability
-  # (bkr/terrain/gem15.icechunk, a group per UTM zone). A static dataset: one pass builds it
+  # (bkr/obs/terrain/gem15.icechunk, a group per UTM zone). A static dataset: one pass builds it
   # (~27k GeoTIFF headers), then a weekly recheck picks up new or replaced cells.
   [gem15]="-m planetary_datasets.providers.virtualized.gem15 --follow --pause 604800"
   # Virtual references (gribberish) to NOAA's HRRR Alaska and NAM Hawaii nests, from each
@@ -300,7 +300,15 @@ declare -A LANES=(
   [metop_sg_metimage]="_backfill_lanes.py metop_sg_metimage --threads 8"
 )
 
-# lane name -> NAME=value words set for that lane's python only (via env).
+#: glibc malloc arenas for every lane's python, the noon catch-ups and the SCRIPTS (empty:
+#: glibc's default, 8 per core). Each thread otherwise gets an arena of its own and keeps
+#: what it freed there: the WIS2 archiver held 32 GB in ~1,400 arena heaps on 2026-12-28.
+#: The trials below ran as fast or faster with the cap. LANE_ENV still sets a lane's own.
+LANE_ARENAS=${LANE_ARENAS-4}
+ARENA_ENV=${LANE_ARENAS:+MALLOC_ARENA_MAX=$LANE_ARENAS}
+
+# lane name -> NAME=value words set for that lane's python only (via env), after
+# ARENA_ENV, so a lane's own MALLOC_ARENA_MAX wins.
 declare -A LANE_ENV=(
   # Fewer glibc arenas: 0.40 GB after 300 commits against 1.10 GB, at the same speed.
   [ncep_upper_air]="MALLOC_ARENA_MAX=2"
@@ -566,7 +574,7 @@ start)
     fi
     [[ -f $LOGS/$name.paused ]] && continue
     # setsid: the loop leads its own process group, so stop can take down the python too.
-    setsid bash -c "$(declare -f lane_loop); PIXI=$PIXI RETRY_PAUSE=$RETRY_PAUSE UNAVAILABLE_PAUSE=$UNAVAILABLE_PAUSE lane_loop $name '${LANES[$name]}' '${LANE_ENV[$name]:-}'" \
+    setsid bash -c "$(declare -f lane_loop); PIXI=$PIXI RETRY_PAUSE=$RETRY_PAUSE UNAVAILABLE_PAUSE=$UNAVAILABLE_PAUSE lane_loop $name '${LANES[$name]}' '$ARENA_ENV ${LANE_ENV[$name]:-}'" \
       >> "$LOGS/$name.log" 2>&1 < /dev/null 9>&- &
     record_lane "$name" $!
     echo "started $name"
@@ -579,7 +587,7 @@ start)
     # Paused by guard, which resumes it when memory allows; a .paused file starting with
     # "manual" is left alone by guard (rm it to let the lane start again).
     [[ -f $LOGS/$name.paused ]] && continue
-    PIXI=$PIXI setsid ./"${SCRIPTS[$name]}" >> "$LOGS/$name.log" 2>&1 < /dev/null 9>&- &
+    env $ARENA_ENV PIXI=$PIXI setsid ./"${SCRIPTS[$name]}" >> "$LOGS/$name.log" 2>&1 < /dev/null 9>&- &
     record_lane "$name" $!
     echo "started $name"
   done
@@ -806,7 +814,7 @@ noon)
       break
     fi
     flock -n "$LOGS/noon_$store.lock" timeout "$NOON_TIMEOUT" \
-      $PIXI run python one_offs/silam_harmonie_catchup.py "=$store" \
+      env $ARENA_ENV $PIXI run python one_offs/silam_harmonie_catchup.py "=$store" \
       >> "$LOGS/noon_$store.log" 2>&1 7>&- &
   done
   wait
