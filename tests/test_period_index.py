@@ -47,7 +47,7 @@ def test_partial_period_is_completed_in_order(repo):
     )
     assert done == 1
     entry = pi.read_ledger(repo)["2026-12"]
-    assert entry == {"rows": 4, "complete": True, "late": 1}
+    assert entry == {"rows": 4, "complete": True, "late": 1, "late_ids": ["z"]}
     assert pi.append_period(repo, _rows(["e"], [50]), "2026-12", end, "scene", "m") == 0
     import zarr
 
@@ -79,3 +79,39 @@ def test_a_period_written_before_the_ledger_is_adopted_not_duplicated(repo):
         now=pd.Timestamp("2026-12-15"),
     )
     assert added == 1 and pi.read_ledger(repo)["2026-12"]["rows"] == 3
+
+
+def test_late_items_are_not_counted_again_on_a_rerun(repo):
+    end, live = pd.Timestamp("2027-01-01"), pd.Timestamp("2026-12-15")
+    pi.append_period(repo, _rows(["a", "b"], [10, 20]), "2026-12", end, "scene", "m", now=live)
+    again = _rows(["z", "a", "b"], [5, 10, 20])
+    for _ in range(3):
+        pi.append_period(repo, again, "2026-12", end, "scene", "m", now=live)
+    assert pi.read_ledger(repo)["2026-12"]["late"] == 1
+
+
+def test_a_crash_between_data_and_ledger_is_caught_up_without_duplicates(repo):
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    end = pd.Timestamp("2027-01-01")
+    append_point_observations(repo, _rows(["a", "b"], [10, 20]), message="data only")
+    assert pi.read_ledger(repo) == {}
+    added = pi.append_period(
+        repo,
+        _rows(["a", "b", "c"], [10, 20, 30]),
+        "2026-12",
+        end,
+        "scene",
+        "m",
+        now=pd.Timestamp("2026-12-15"),
+    )
+    assert added == 1 and pi.read_ledger(repo)["2026-12"]["rows"] == 3
+
+
+def test_empty_periods_are_recorded(repo):
+    end = pd.Timestamp("2026-12-02")
+    pi.record_empty(repo, "2026-12-01", end, now=pd.Timestamp("2026-12-01 12:00"))
+    assert pi.read_ledger(repo)["2026-12-01"]["complete"] is False
+    pi.record_empty(repo, "2026-12-01", end, now=pd.Timestamp("2026-12-20"))
+    assert pi.read_ledger(repo)["2026-12-01"]["complete"] is True
+    assert pi.append_period(repo, _rows(["a"], [10]), "2026-12-01", end, "scene", "m") == 0
