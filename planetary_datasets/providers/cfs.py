@@ -158,7 +158,7 @@ class CFSSeasonalProvider(NaiveUTCPartitions, BaseProvider):
         self.pattern = pattern
         self.step_dim = step_dim
         self._max_steps = max_steps
-        self.store_prefix = store_prefix or "bkr/noaa/cfs_seasonal.icechunk"
+        self.store_prefix = store_prefix or "bkr/gfs/cfs_seasonal.icechunk"
         self._index: Dict[pd.Timestamp, List[pathlib.Path]] | None = None
 
     @property
