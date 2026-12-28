@@ -3,7 +3,9 @@ snapshot had.
 
 An append used to rewrite the root attributes from the dataset and drop every attribute the
 dataset did not carry (including ``revisions``). This lists the stores where that happened. It
-never creates or writes anything: stores are opened only if they already exist.
+never creates or writes anything: stores are opened only if they already exist. It is for
+remote stores only: with a local store directory configured, ``icechunk_storage`` would create
+the directory, so the script refuses to run.
 
 Usage:
     python scripts/audit_lost_revisions.py [PREFIX ...] [--max-snapshots N]
@@ -82,6 +84,8 @@ def main() -> None:
     parser.add_argument("prefixes", nargs="*")
     parser.add_argument("--max-snapshots", type=int, default=40)
     args = parser.parse_args()
+    if get_config().use_local_store:
+        raise SystemExit("remote stores only: a local store would be created by icechunk_storage")
     lost = []
     for prefix in args.prefixes or source_prefixes():
         try:
