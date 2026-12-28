@@ -1,6 +1,6 @@
 #!/bin/bash
-# SondeHub radiosonde flights -> bkr/obs/sondehub_flights.icechunk, newest day first back to
-# 2018, resumable from sondehub_date_state.json and sondehub_processed_serials.txt (copy them
+# SondeHub radiosonde flights -> bkr/obs/sondehub_flights_v2.icechunk, newest day first back to
+# 2018, resumable from sondehub_v2_date_state.json and sondehub_v2_processed_serials.txt (copy them
 # along when moving machines). Once the walk is complete it waits a day and runs again,
 # which picks up the days published since.
 #
