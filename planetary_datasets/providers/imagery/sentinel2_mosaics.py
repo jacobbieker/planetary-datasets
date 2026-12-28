@@ -19,24 +19,28 @@ adaptation, modification and combination). It asks for the notice "Copernicus Se
 [Year]" where data are distributed or communicated, and "Contains modified Copernicus Sentinel
 data [Year]" where they have been adapted or modified; reflectance mosaics read here are
 modified products, so the arrays carry the second form with the mosaic's years. The
-collection declares ``license: other``. Source: https://source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics
+collection declares ``license: other``.
+Source: https://source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics
 
-Environment: ``rasterio``, ``pyarrow``, ``fsspec`` (HTTP) and ``pyproj``; no credentials.
+Radiometry check (2026-12-28, live reads of 2018 to 2024 third-quarter mosaics): the processing
+baseline 04.00 offset of -1000 is already applied, so no offset is added here. Lake Geneva water
+reads B04 0.005 to 0.010 and B08 0.003 to 0.007 (not about -0.1) in 2018, 2022 and 2024, and
+Algerian desert sand reads B04 0.405 to 0.415 in 2018, 2019, 2022, 2023 and 2024, with no level
+jump between baselines.
+
+Environment: ``rasterio``, ``pyarrow`` and ``fsspec`` (HTTP); no credentials.
 """
 
 from __future__ import annotations
 
-import contextlib
 import os
 from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
-import rasterio
 import xarray as xr
-from rasterio.merge import merge
-from rasterio.warp import transform_bounds
+
+from planetary_datasets.providers.imagery import _cog
 
 SOURCE_URL = "https://source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics"
 BASE_URL = "https://data.source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics"
@@ -46,11 +50,6 @@ FIRST_YEAR, LAST_YEAR = 2017, 2025
 BANDS = ("B02", "B03", "B04", "B08")
 SCALE = 0.0001
 NODATA = -32768
-GDAL_ENV = {
-    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-    "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif",
-    "GDAL_HTTP_MULTIRANGE": "YES",
-}
 
 
 def attribution(year: int) -> str:
@@ -79,32 +78,19 @@ def find_tiles(
     Columns: ``id``, ``crs``, ``bounds`` (the tile's UTM bounds) and one ``<band>_href`` per band.
     """
     check_quarter(year, quarter)
-    west, south, east, north = bbox
-    if not (west < east and south < north):
-        raise ValueError(f"bbox must be (west, south, east, north), got {tuple(bbox)}")
-    source = items or items_url(year, quarter)
+    _cog.check_bbox(bbox)
     columns = ["id", "proj:code", "proj:bbox", *[f"{b}_href" for b in BANDS]]
-    if str(source).startswith("http"):
-        import fsspec
-
-        handle = fsspec.filesystem("https").open(str(source), block_size=8 << 20)
-    else:
-        handle = open(source, "rb")
-    with handle:
-        frame = pq.read_table(handle, columns=columns).to_pandas()
+    frame = _cog.read_index(items or items_url(year, quarter), columns).to_pandas()
     frame = frame.rename(columns={"proj:code": "crs", "proj:bbox": "bounds"})
-    keep = frame["crs"].map(lambda crs: _query_bounds(bbox, crs))
+    query = {crs: _cog.query_bounds(bbox, crs) for crs in frame["crs"].unique()}
     inside = [
-        tile[0] < q[2] and tile[2] > q[0] and tile[1] < q[3] and tile[3] > q[1]
-        for tile, q in zip(frame["bounds"], keep, strict=True)
+        tile[0] < query[crs][2]
+        and tile[2] > query[crs][0]
+        and tile[1] < query[crs][3]
+        and tile[3] > query[crs][1]
+        for tile, crs in zip(frame["bounds"], frame["crs"], strict=True)
     ]
     return frame[inside].reset_index(drop=True)
-
-
-def _query_bounds(bbox: Sequence[float], crs: str) -> tuple[float, float, float, float]:
-    """The box's bounds (west, south, east, north in degrees) in the projected ``crs``."""
-    west, south, east, north = bbox
-    return transform_bounds("EPSG:4326", crs, west, south, east, north, densify_pts=21)
 
 
 def read(
@@ -126,31 +112,21 @@ def read(
     tiles = find_tiles(bbox, year, quarter, items)
     arrays = []
     for crs, group in tiles.groupby("crs"):
-        bounds = _query_bounds(bbox, crs)
+        bounds = _cog.query_bounds(bbox, crs)
         layers, transform = [], None
-        with rasterio.Env(**GDAL_ENV):
-            for band in bands:
-                with contextlib.ExitStack() as stack:
-                    sources = [
-                        stack.enter_context(rasterio.open(_gdal_path(h)))
-                        for h in group[f"{band}_href"]
-                    ]
-                    data, transform = merge(
-                        sources, bounds=bounds, nodata=NODATA, dtype="int16", res=sources[0].res
-                    )
-                layers.append(data[0])
+        for band in bands:
+            data, transform = _cog.read_window(
+                list(group[f"{band}_href"]), bounds, nodata=NODATA, dtype="int16"
+            )
+            layers.append(data[0])
         raw = np.stack(layers)
         reflectance = np.where(raw == NODATA, np.nan, raw.astype("float32") * SCALE)
-        height, width = raw.shape[1:]
+        y, x = _cog.grid(transform, *raw.shape[1:])
         arrays.append(
             xr.DataArray(
                 reflectance.astype("float32"),
                 dims=("band", "y", "x"),
-                coords={
-                    "band": list(bands),
-                    "y": transform.f + (np.arange(height) + 0.5) * transform.e,
-                    "x": transform.c + (np.arange(width) + 0.5) * transform.a,
-                },
+                coords={"band": list(bands), "y": y, "x": x},
                 name="reflectance",
                 attrs={
                     "crs": crs,
@@ -166,8 +142,3 @@ def read(
             )
         )
     return arrays
-
-
-def _gdal_path(href: str) -> str:
-    """The GDAL path of a band COG: HTTPS hrefs go through ``/vsicurl/``, local paths pass."""
-    return "/vsicurl/" + href if href.startswith("http") else href
