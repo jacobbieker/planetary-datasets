@@ -66,3 +66,10 @@ def test_missing_windows_counts_steps():
     }
     assert missing_windows(stored, ["a", "b", "c"], days.__getitem__) == ["b", "c"]
     assert missing_windows(np.array([]), ["a"], days.__getitem__) == ["a"]
+
+
+def test_missing_statuses_raise_file_not_found_without_retry():
+    session = _Session([403, 200])
+    with pytest.raises(FileNotFoundError):
+        download.get_with_retries("u", session=session, missing_statuses=(401, 403, 404, 410))
+    assert session.calls == 1
