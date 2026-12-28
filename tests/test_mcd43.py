@@ -72,6 +72,7 @@ def test_open_granule_references_decode_attrs(local_config, tmp_path):
     assert ds.time.values[0] == np.datetime64("2010-06-09")
     assert float(ds.latitude[0]) == pytest.approx(89.975)
     assert float(ds.longitude[0]) == pytest.approx(-179.975)
+    assert ds.latitude.dtype == "float64" and ds.longitude.dtype == "float64"
 
 
 def test_provider_writes_references(local_config, tmp_path, monkeypatch):

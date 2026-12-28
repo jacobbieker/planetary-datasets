@@ -89,7 +89,6 @@ class Mcd43c3Provider(EarthdataVirtualProvider):
     start = "2000-02-16"
     attrs = ATTRS
     manifest_time_split = 366
-    allow_older = True
 
     def list_granules(self, day: pd.Timestamp) -> list[dict[str, Any]]:
         """The granule named for ``day``.
@@ -118,8 +117,8 @@ class Mcd43c3Provider(EarthdataVirtualProvider):
         out = xr.Dataset(data).expand_dims(time=[granule_day(entry)])
         rows, cols = out.sizes["latitude"], out.sizes["longitude"]
         return out.assign_coords(
-            latitude=("latitude", 90.0 - 0.025 - 0.05 * np.arange(rows, dtype="float32")),
-            longitude=("longitude", -180.0 + 0.025 + 0.05 * np.arange(cols, dtype="float32")),
+            latitude=("latitude", 90.0 - 0.025 - 0.05 * np.arange(rows, dtype="float64")),
+            longitude=("longitude", -180.0 + 0.025 + 0.05 * np.arange(cols, dtype="float64")),
         )
 
 
