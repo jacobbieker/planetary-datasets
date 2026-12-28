@@ -12,6 +12,8 @@ Products (``group`` under each satellite ``n21``, ``n20``, ``snpp``)::
     cloud_mask    VIIRS-JRR-CloudMask    768 x 3200  (750 m)   CloudMask, CloudProbability, ...
     cloud_height  VIIRS-JRR-CloudHeight  768 x 3200            CldTopHght, CldTopPres, ...
     cloud_base    VIIRS-JRR-CloudBase    768 x 3200            CldBaseHght, CldBasePres, ...
+    cloud_layers, cloud_dcomp, cloud_ncomp, cloud_phase
+                  VIIRS-JRR-CloudCoverLayers, CloudDCOMP, CloudNCOMP, CloudPhase (768 x 3200)
     lst           JPSSRR_LST             768 x 3200            LST, LST_Err, quality flags
     snow_cover    JPSSRR_SnowCover       1536 x 6400 (375 m)   SnowFraction, SnowMask, ...
 
@@ -62,6 +64,10 @@ PRODUCTS = {
     "cloud_mask": ("VIIRS-JRR-CloudMask", (768, 3200)),
     "cloud_height": ("VIIRS-JRR-CloudHeight", (768, 3200)),
     "cloud_base": ("VIIRS-JRR-CloudBase", (768, 3200)),
+    "cloud_layers": ("VIIRS-JRR-CloudCoverLayers", (768, 3200)),
+    "cloud_dcomp": ("VIIRS-JRR-CloudDCOMP", (768, 3200)),
+    "cloud_ncomp": ("VIIRS-JRR-CloudNCOMP", (768, 3200)),
+    "cloud_phase": ("VIIRS-JRR-CloudPhase", (768, 3200)),
     "lst": ("JPSSRR_LST", (768, 3200)),
     "snow_cover": ("JPSSRR_SnowCover", (1536, 6400)),
 }
