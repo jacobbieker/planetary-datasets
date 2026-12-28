@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import pathlib
+import re
 
 import numpy as np
 import pytest
 import virtualizarr as vz
 import xarray as xr
+import zarr
 from obspec_utils.registry import ObjectStoreRegistry
 from obstore.store import LocalStore
 
@@ -82,15 +84,18 @@ def test_chunks_are_byte_ranges_of_the_original_file(store):
 def test_float_fill_is_never_zero():
     """A float array's fill is the source's, or the HDF4 library's default, not 0."""
     arrays = vz.parsers.HDF4Parser(skip_variables=["Rle"])(f"file://{MIXED}", registry())
-    plain = arrays._group.arrays["Plain"]
+    plain = zarr.open_group(arrays, mode="r")["Plain"]
     assert plain.metadata.fill_value == -999.0
-    default = vz.parsers.HDF4Parser()(f"file://{TINY}", registry())._group.arrays["Longitude"]
-    assert default.metadata.fill_value > 1e36
+    default = zarr.open_group(vz.parsers.HDF4Parser()(f"file://{TINY}", registry()), mode="r")[
+        "Longitude"
+    ]
+    assert default.metadata.fill_value == 9.969209968386869e36
 
 
 def test_unsupported_compression_is_refused_unless_skipped():
     """RLE (and szip) arrays raise, naming the array and how to skip it."""
-    with pytest.raises(ValueError, match="run-length compression is not supported"):
+    message = re.compile(r"Cannot virtualize 'Rle'.*run-length compression is not supported", re.S)
+    with pytest.raises(ValueError, match=message):
         vz.parsers.HDF4Parser()(f"file://{MIXED}", registry())
     kept = vz.parsers.HDF4Parser(skip_variables=["Rle"])(f"file://{MIXED}", registry())
-    assert list(kept._group.arrays) == ["Plain"]
+    assert list(zarr.open_group(kept, mode="r").array_keys()) == ["Plain"]

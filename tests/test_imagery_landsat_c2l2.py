@@ -273,3 +273,22 @@ def test_read_refuses_an_incomplete_row(tmp_path):
     row = pd.Series({"id": "X", "crs": "EPSG:32630", "href_lwir11": ""})
     with pytest.raises(ValueError, match="no bands"):
         ls.read(box(), row)
+
+
+def test_read_refuses_a_nan_crs(tmp_path):
+    row = pd.Series({"id": "X", "crs": float("nan"), "href_lwir11": "x.tif"})
+    with pytest.raises(ValueError, match="no projection"):
+        ls.read(box(), row)
+
+
+def test_a_service_without_a_count_skips_the_check_but_never_confirms_an_empty_month(tmp_path):
+    class NoCount(FakeClient):
+        def search(self, **kwargs):
+            found = super().search(**kwargs)
+            found.matched = lambda: None
+            return found
+
+    some = [make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, tzinfo=dt.UTC))]
+    assert ls.index_month(2026, 12, NoCount(some)).sizes["time"] == 1
+    with pytest.raises(RuntimeError, match="service counts None"):
+        ls.index_month(2026, 12, NoCount([]))

@@ -414,7 +414,7 @@ def read(
     A failed read raises ``RuntimeError`` naming the unsigned link only.
     """
     _cog.check_bbox(bbox)
-    if not scene.get("crs"):
+    if pd.isna(scene.get("crs")) or not scene.get("crs"):
         raise ValueError(f"scene {scene['id']} has no projection (an incomplete index row)")
     unknown = [
         b
