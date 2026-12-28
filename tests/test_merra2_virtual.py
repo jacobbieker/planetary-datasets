@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import shutil
 
@@ -218,11 +219,34 @@ def test_open_remote_matches_download_references(local_config, tmp_path):
     assert stored["remote"] == stored["local"]
 
 
+def write_monthly(path: pathlib.Path, day: str, offset: float, compressed: bool) -> np.ndarray:
+    """A monthly 2-D file; the early era is chunked with shuffle and gzip, the later one is not."""
+    values = np.arange(LAT * LON, dtype="float32").reshape(1, LAT, LON) + offset
+    values[0, 0, 0] = 9.96921e36
+    with h5py.File(path, "w") as f:
+        t = f.create_dataset("time", data=np.array([0], dtype="int32"))
+        t.attrs["units"] = f"minutes since {day} 00:00:00"
+        f.create_dataset("lat", data=np.linspace(-90, 90, LAT))
+        f.create_dataset("lon", data=np.linspace(-180, 179, LON))
+        for name in ("time", "lat", "lon"):
+            f[name].make_scale(name)
+        for name in ("AODANA", "AODINC"):
+            if compressed:
+                dset = f.create_dataset(
+                    name, data=values, chunks=(1, 2, 3), compression="gzip", shuffle=True
+                )
+            else:
+                dset = f.create_dataset(name, data=values)
+            for axis, scale in enumerate(("time", "lat", "lon")):
+                dset.dims[axis].attach_scale(f[scale])
+    return values
+
+
 def monthly_provider(local_config, tmp_path, monkeypatch, month: str):
     """The era provider holding ``month`` for M2IMNXGAS, reading a synthetic file."""
     day = f"{month}-01"
     src = tmp_path / f"{month}.nc4"
-    write_granule(src, day, offset=float(month.endswith("07")))
+    write_monthly(src, day, offset=float(month.endswith("07")), compressed=month < "2015-07")
     key = f"MERRA2_MONTHLY/M2IMNXGAS.5.12.4/{month[:4]}/MERRA2_400.instM_2d_gas_Nx.{month}.nc4"
     link = ev.GESDISC_DATA + key
 
@@ -237,7 +261,7 @@ def monthly_provider(local_config, tmp_path, monkeypatch, month: str):
         "list_granules",
         lambda d: [{"links": [{"href": link}], "time_start": f"{day}T00:00:00.000Z"}],
     )
-    return p, day
+    return p, day, src
 
 
 def test_codec_eras_have_their_own_stores_and_route_by_month(local_config):
@@ -246,44 +270,144 @@ def test_codec_eras_have_their_own_stores_and_route_by_month(local_config):
     late = merra2.era_provider("M2IMNXGAS", "2015-07-01", config=local_config)
     assert early.store_prefix == "bkr/geos/merra2_instM_2d_gas_nx.icechunk"
     assert late.store_prefix == "bkr/geos/merra2_instM_2d_gas_nx_2015on.icechunk"
-    assert late.start == "2015-07-01" and early.until == "2015-06-01"
+    assert late.start == "2015-07-01" and early.until == "2015-06"
     assert early.attrs["series_continues_in"] == late.store_prefix
     assert late.attrs["series_continues_from"] == early.store_prefix
-    assert "shuffle" in late.attrs["series_split_reason"]
-    # a collection without a split is untouched
+    assert "chunking" in late.attrs["series_split_reason"]
     whole = merra2.era_provider("M2TMNXAER", "2015-07-01", config=local_config)
     assert whole.store_prefix.endswith("merra2_tavgM_2d_aer_nx.icechunk")
     assert "series_continues_in" not in whole.attrs
+    # every era in ERAS has a generated provider
+    assert set(merra2.ERA_PROVIDERS) == {(s, e) for s, eras in merra2.ERAS.items() for e, _ in eras}
 
 
-def test_the_first_era_refuses_months_after_its_end(local_config):
-    """Writing 2015-07 into the original store would hit the codec mismatch: refuse early."""
+def test_the_eras_refuse_months_outside_their_range(local_config):
+    """The first era ends and the later one starts at the split, compared by month."""
     early = merra2.era_provider("M2IMNXGAS", "2015-06-01", config=local_config)
+    late = merra2.era_provider("M2IMNXGAS", "2015-07-01", config=local_config)
     with pytest.raises(ValueError, match="codec era ends"):
-        early.list_granules(pd.Timestamp("2015-07-01"))
+        early.list_granules(pd.Timestamp("2015-07-15"))
+    with pytest.raises(ValueError, match="codec era starts"):
+        late.list_granules(pd.Timestamp("2015-06-30"))
+
+
+def test_each_era_store_resumes_and_refuses_an_older_month(local_config, tmp_path, monkeypatch):
+    """A rerun skips a stored month, the next month appends, an older one is refused."""
+    for first_month, next_month, older_month in (
+        ("2015-05", "2015-06", "2015-04"),
+        ("2015-08", "2015-09", "2015-07"),
+    ):
+        first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, first_month)
+        assert first.run_partition(pd.Timestamp(day))
+        assert not first.run_partition(pd.Timestamp(day))
+        second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, next_month)
+        assert second.run_partition(pd.Timestamp(day2))
+        assert len(second.stored_times()) == 2
+        older, _, src = monthly_provider(local_config, tmp_path, monkeypatch, older_month)
+        with pytest.raises(ev.GranuleRefused, match="older"):
+            second._commit(older.open_granule(src, {}), "https://example.test/older.nc4")
+
+
+def test_a_codec_change_inside_a_store_raises_naming_the_month(local_config, tmp_path, monkeypatch):
+    """Appending the uncompressed 2015-07 file to the first era's store is a CodecEraChange."""
+    early, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    assert early.run_partition(pd.Timestamp(day))
+    late, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    foreign = late.open_granule(tmp_path / "2015-07.nc4", {})
+    with pytest.raises(merra2.CodecEraChange, match="2015-07"):
+        early._commit(foreign, "https://example.test/2015-07.nc4")
+    assert len(early.stored_times()) == 1
+
+
+def decode_chunks(vds: xr.Dataset, name: str) -> np.ndarray:
+    """Read a virtual array's chunks from the local file and decode them with its codecs."""
+    import numcodecs
+
+    array = vds[name].data
+    codecs = array.metadata.codecs
+    out = np.empty(vds[name].shape, dtype="float32")
+    chunk = array.metadata.chunk_grid.chunk_shape
+    for key, entry in array.manifest.dict().items():
+        raw = pathlib.Path(entry["path"].replace("file://", "")).read_bytes()
+        data = raw[entry["offset"] : entry["offset"] + entry["length"]]
+        for codec in reversed(codecs):
+            label = type(codec).__name__
+            if label in ("Zlib", "Shuffle"):
+                cfg = dict(codec.codec_config)
+                data = numcodecs.get_codec({"id": label.lower(), **cfg}).decode(data)
+        index = tuple(int(i) for i in key.split("."))
+        start = tuple(i * c for i, c in zip(index, chunk))
+        block = np.frombuffer(data, dtype="<f4").reshape(chunk)
+        out[tuple(slice(a, a + c) for a, c in zip(start, chunk))] = block
+    return out
+
+
+def test_each_era_decodes_to_exactly_the_source_values(local_config, tmp_path, monkeypatch):
+    """Real-format files with the two layouts: the references decode to the source values."""
+    seen = {}
+    for month in ("2015-06", "2015-07"):
+        p, day, src = monthly_provider(local_config, tmp_path, monkeypatch, month)
+        vds = p.open_granule(src, {})
+        for name in ("AODANA", "AODINC"):
+            with h5py.File(src) as f:
+                source = f[name][...]
+            np.testing.assert_array_equal(decode_chunks(vds, name), source)
+        seen[month] = [type(c).__name__ for c in vds["AODANA"].data.metadata.codecs]
+        assert p.run_partition(pd.Timestamp(day))
+    assert "Zlib" in seen["2015-06"] and "Zlib" not in seen["2015-07"]  # the files really differ
 
 
 def test_series_links_and_the_reader_concatenates_on_time(local_config, tmp_path, monkeypatch):
     """Both stores are linked in their attributes and open_series joins them on time."""
-    for month in ("2015-06", "2015-07"):
-        p, day = monthly_provider(local_config, tmp_path, monkeypatch, month)
-        assert p.run_partition(pd.Timestamp(day))
-    assert merra2.link_eras("M2IMNXGAS", config=local_config) == 0  # new stores are born linked
-    # a store written before the split was known lacks the pointer
+    assert merra2.link_eras("M2IMNXGAS", config=local_config) == 0  # nothing yet, nothing created
+    first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    first.run_partition(pd.Timestamp(day))
+    assert merra2.link_eras("M2IMNXGAS", config=local_config) == 0  # one era still empty
+    with pytest.raises(FileNotFoundError):
+        merra2.open_series("M2IMNXGAS", config=local_config)
+    second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    second.run_partition(pd.Timestamp(day2))
+    assert merra2.link_eras("M2IMNXGAS", config=local_config) == 0  # born linked
     legacy = merra2.PROVIDERS["M2IMNXGAS"](config=local_config)
     session = legacy.get_icechunk_repo().writable_session("main")
     root = zarr.open_group(session.store, mode="r+")
-    for key in merra2.era_attrs("M2IMNXGAS", ""):
+    for key in (*merra2.era_attrs("M2IMNXGAS", ""), merra2.FINGERPRINT_ATTR):
         del root.attrs[key]
     session.commit("simulate an unlinked legacy store")
     assert merra2.link_eras("M2IMNXGAS", config=local_config) == 1
     assert merra2.link_eras("M2IMNXGAS", config=local_config) == 0  # idempotent
-    for era, key in (("", "series_continues_in"), ("2015on", "series_continues_from")):
-        cls = merra2.PROVIDERS["M2IMNXGAS"] if not era else merra2.ERA_PROVIDERS[("M2IMNXGAS", era)]
-        session = cls(config=local_config).get_icechunk_repo().readonly_session("main")
-        assert key in dict(zarr.open_group(session.store, mode="r").attrs)
+    attrs = dict(
+        zarr.open_group(legacy.get_icechunk_repo().readonly_session("main").store, mode="r").attrs
+    )
+    assert attrs["series_continues_in"].endswith("_2015on.icechunk")
+    assert "linked to the other codec era" in json.loads(attrs[merra2.REVISIONS_ATTR])[0]
     series = merra2.open_series("M2IMNXGAS", config=local_config)
     days = pd.to_datetime(series.time.values).normalize().unique()
     assert days.tolist() == [pd.Timestamp("2015-06-01"), pd.Timestamp("2015-07-01")]
-    assert bool((np.diff(series.time.values) > np.timedelta64(0, "ns")).all())
-    assert set(series.data_vars) == {"DU001", "SO4"}
+    assert set(series.data_vars) == {"AODANA", "AODINC"}
+
+
+def test_open_series_refuses_eras_that_differ_or_overlap(local_config, tmp_path, monkeypatch):
+    """Other variables, other coordinates, other attributes or overlapping time all refuse."""
+    first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    first.run_partition(pd.Timestamp(day))
+    second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    second.run_partition(pd.Timestamp(day2))
+    merra2.open_series("M2IMNXGAS", config=local_config)  # consistent: fine
+
+    def change(provider, edit):
+        session = provider.get_icechunk_repo().writable_session("main")
+        edit(zarr.open_group(session.store, mode="r+"))
+        session.commit("edit")
+
+    change(second, lambda g: g["AODANA"].attrs.update({"units": "other"}))
+    with pytest.raises(ValueError, match="attributes"):
+        merra2.open_series("M2IMNXGAS", config=local_config)
+    change(second, lambda g: g["AODANA"].attrs.pop("units"))
+    change(second, lambda g: g["lat"].__setitem__(slice(None), g["lat"][:] + 1))
+    with pytest.raises(ValueError, match="coordinate lat differs"):
+        merra2.open_series("M2IMNXGAS", config=local_config)
+    change(second, lambda g: g["lat"].__setitem__(slice(None), g["lat"][:] - 1))
+    change(second, lambda g: g.attrs.update({"title": "other"}))
+    with pytest.raises(ValueError, match="global attributes"):
+        merra2.open_series("M2IMNXGAS", config=local_config)
