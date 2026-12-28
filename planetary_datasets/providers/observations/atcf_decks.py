@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import io
 import json
 import pathlib
@@ -394,20 +395,21 @@ class _ATCFDeckProvider(PointObservationProvider):
         """Download one year's files of this deck, from the archive else the live directory.
 
         A file of the live directory is always fetched again, as is any file when
-        ``refresh`` is set; an archived file is reused if already downloaded.
+        ``refresh`` is set; an archived file is reused if already downloaded. Live and
+        archived copies of a file share its name, so each source has its own subdirectory.
         """
         paths = []
         urls = {"archive": f"{self.base}/{year}", "live": self.current[self.deck]}
         for source, url in urls.items():
             if archive_only and source == "live":
                 break
-            if source == "live":
+            if source == "live" or year >= pd.Timestamp.now("UTC").year:
                 self._listings.pop(url, None)
             names = list_files(url, self.deck, year, self._listings)
             if not names:
                 continue
             for name in names:
-                path = directory / str(year) / name
+                path = directory / source / str(year) / name
                 if source == "live" or refresh or not path.exists():
                     response = _get(f"{url}/{name}")
                     if response.status_code != 200:
@@ -497,6 +499,24 @@ class _ATCFDeckProvider(PointObservationProvider):
             return {}
         return json.loads(root.attrs.get(LEDGER_ATTR, "{}"))
 
+    def _heal(self, repo, ledger: dict, last: np.datetime64) -> dict:
+        """Add an entry for the partition holding the newest stored row if the ledger lacks it.
+
+        A run interrupted between an append and its ledger commit leaves rows with no entry;
+        the next run describes them from the store (``source`` unknown, ``healed`` set).
+        """
+        start, end = self.partition_bounds(pd.Timestamp(last).floor("D").replace(day=1))
+        key = self.partition_key(start)
+        if key in ledger:
+            return ledger
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        times = group["time"][:]
+        lo, hi = np.searchsorted(times, [_raw(group, start), _raw(group, end)])
+        if hi <= lo:
+            return ledger
+        logger.warning(f"{self.name}: ledger had no entry for {key}; rebuilt from the store")
+        return {**ledger, key: {"source": "unknown", "rows": int(hi - lo), "healed": True}}
+
     def write_to_icechunk(self, repo, processed: xr.Dataset) -> bool:
         """Append the partition in time order and record it in the ledger.
 
@@ -513,6 +533,8 @@ class _ATCFDeckProvider(PointObservationProvider):
             )
         # An append rewrites the root attributes from the dataset's, dropping the ledger.
         ledger = self.read_ledger(repo)
+        if last is not None:
+            ledger = self._heal(repo, ledger, last)
         written = super().write_to_icechunk(repo, processed)
         if written and pending:
             key = pending.pop("key")
@@ -522,8 +544,11 @@ class _ATCFDeckProvider(PointObservationProvider):
     def revise_partition(self, it) -> dict | None:
         """Compare a written partition with the archive now and record any difference.
 
-        Returns the revision record (also appended to the ledger entry's ``revisions``),
-        or None when the partition was never written or the archive has no files for it.
+        Returns the revision record (also appended to the ledger entry's ``revisions``), or
+        None when the partition was never written or the archive has no files for it. An
+        archive that matches what is stored (and drops the same bad lines) commits nothing
+        and returns a record with ``changed`` False; repeating a check whose result equals
+        the last recorded one also commits nothing.
         """
         repo = self.get_icechunk_repo()
         key = self.partition_key(it)
@@ -539,7 +564,7 @@ class _ATCFDeckProvider(PointObservationProvider):
             files += self._year_files(year, directory, archive_only=True, refresh=True)
         if not files:
             return None
-        new, _ = self._read_window([str(f) for f in files], start, end)
+        new, dropped = self._read_window([str(f) for f in files], start, end)
         new = decks_to_dataset(new, self.deck).to_dataframe().reset_index() if len(new) else new
         session = repo.writable_session("main")
         stored = xr.open_zarr(session.store, consolidated=False)
@@ -549,12 +574,21 @@ class _ATCFDeckProvider(PointObservationProvider):
         )
         old = stored.isel(time=slice(int(lo), int(hi))).to_dataframe().reset_index()
         added, removed = _multiset_difference(new, old)
+        digest = _digest(added, removed)
+        previous = (entry.get("revisions") or [None])[-1]
+        if previous and previous.get("digest") == digest:
+            return previous
+        if not len(added) and not len(removed) and dropped == entry.get("dropped_bad_time_lines"):
+            return {"added": 0, "removed": 0, "group": None, "changed": False}
         record = {
             "at": pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source": "archive",
             "added": len(added),
             "removed": len(removed),
             "group": None,
+            "digest": digest,
+            "dropped_bad_time_lines": dropped,
+            "dropped_bad_time_lines_delta": dropped - int(entry.get("dropped_bad_time_lines") or 0),
         }
         if len(added) or len(removed):
             changes = pd.concat(
@@ -574,6 +608,18 @@ class _ATCFDeckProvider(PointObservationProvider):
             f"{self.name}: revision check {key}: +{record['added']} -{record['removed']}"
         )
         return record
+
+
+def _digest(added: pd.DataFrame, removed: pd.DataFrame) -> str:
+    """A fingerprint of a revision's rows, so repeating the same check records nothing new."""
+    sha = hashlib.sha1()
+    for frame in (added, removed):
+        columns = sorted(frame.columns)
+        sha.update(
+            frame[columns].sort_values(columns).to_csv(index=False).encode() if len(frame) else b""
+        )
+        sha.update(b"|")
+    return f"{len(added)}-{len(removed)}-{sha.hexdigest()[:16]}"
 
 
 def _multiset_difference(new: pd.DataFrame, old: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:

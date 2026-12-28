@@ -212,5 +212,49 @@ def test_revision_recorded_in_group(local_config, monkeypatch):
     ).load()
     assert sorted(group["change"].values.tolist()) == ["added", "added", "removed"]
     assert provider.read_ledger()["2026-08-01/MS"]["revisions"][0]["added"] == 2
+    assert record["dropped_bad_time_lines_delta"] == 0
     again = provider.revise_partition(pd.Timestamp("2026-08-01"))
     assert (again["added"], again["removed"]) == (2, 1)
+    assert len(provider.read_ledger()["2026-08-01/MS"]["revisions"]) == 1
+
+
+def test_unchanged_archive_is_a_noop(local_config, monkeypatch):
+    """An archive equal to the stored rows commits nothing."""
+    nhc = FakeNHC(monkeypatch)
+    lines = [_line("2026080100"), _line("2026080106")]
+    nhc.put("https://x/live/aal092026.dat.gz", lines)
+    provider = _provider()
+    provider.run_partition(pd.Timestamp("2026-08-01"))
+    nhc.put("https://x/archive/2026/aal092026.dat.gz", lines)
+    repo = provider.get_icechunk_repo()
+    tip = repo.lookup_branch("main")
+    result = provider.revise_partition(pd.Timestamp("2026-08-01"))
+    assert result["changed"] is False
+    assert repo.lookup_branch("main") == tip
+    assert "revisions" not in provider.read_ledger()["2026-08-01/MS"]
+
+
+def test_live_and_archive_copies_are_cached_apart(local_config, monkeypatch):
+    """Once the year is archived, the archive's file is read, not the live copy of the same name."""
+    nhc = FakeNHC(monkeypatch)
+    nhc.put("https://x/live/aal092026.dat.gz", [_line("2026080100", wind=30)])
+    provider = _provider()
+    assert provider.run_partition(pd.Timestamp("2026-08-01"))
+    nhc.put("https://x/archive/2026/aal092026.dat.gz", [_line("2026090100", wind=99)])
+    provider._listings.clear()
+    assert provider.run_partition(pd.Timestamp("2026-09-01"))
+    store = read_store(provider).load()
+    assert store["wind"].values[-1] == 99
+
+
+def test_missing_ledger_entry_is_rebuilt(local_config, monkeypatch):
+    """A partition whose ledger commit was lost gets an entry from the store on the next run."""
+    nhc = FakeNHC(monkeypatch)
+    nhc.put("https://x/archive/2022/aal092022.dat.gz", [_line("2022010100"), _line("2022020100")])
+    provider = _provider()
+    provider.run_partition(pd.Timestamp("2022-01-01"))
+    provider._set_ledger(provider.get_icechunk_repo(), {}, "lost")
+    provider.run_partition(pd.Timestamp("2022-02-01"))
+    ledger = provider.read_ledger()
+    assert ledger["2022-01-01/MS"]["healed"] and ledger["2022-01-01/MS"]["rows"] == 1
+    assert ledger["2022-02-01/MS"]["source"] == "archive"
