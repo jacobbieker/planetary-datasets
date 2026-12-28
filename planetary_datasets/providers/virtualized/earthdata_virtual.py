@@ -50,6 +50,8 @@ HTTPS_HOSTS = {
     "podaac-ops-cumulus-protected": "https://archive.podaac.earthdata.nasa.gov",
     "asdc-prod-protected": "https://data.asdc.earthdata.nasa.gov",
     "gesdisc-cumulus-prod-protected": "https://data.gesdisc.earthdata.nasa.gov",
+    # LAADS: ``s3://prod-lads/<key>`` is ``<host>/prod-lads/<key>``.
+    "prod-lads": "https://data.laadsdaac.earthdatacloud.nasa.gov",
 }
 #: GES DISC serves its data under ``/data/<key>`` (not ``/<bucket>/<key>``); the same objects
 #: are ``s3://gesdisc-cumulus-prod-protected/<key>`` inside us-west-2.
@@ -80,7 +82,11 @@ def data_link(entry: dict[str, Any]) -> str:
         if (
             href.endswith(DATA_SUFFIXES)
             and href.startswith("http")
-            and ("-protected/" in href or href.startswith(GESDISC_DATA))
+            and (
+                "-protected/" in href
+                or "/prod-lads/" in href
+                or href.startswith(GESDISC_DATA)
+            )
             and "/s3credentials" not in href
         ):
             return href

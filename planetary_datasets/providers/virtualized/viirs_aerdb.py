@@ -1,0 +1,147 @@
+"""VIIRS Deep Blue aerosol (AERDB L2, NASA Atmosphere SIPS), referenced in place from LAADS.
+
+The VIIRS Deep Blue aerosol product retrieves aerosol optical thickness (550 nm and spectral),
+Angstrom exponent, single-scattering albedo, aerosol type and surface reflectance over land and
+ocean from SNPP, NOAA-20 and NOAA-21 (6-minute granules, 404 x 400 cells of 6 km, a granule
+every six minutes: about 240 a day a platform). Each platform is an Icechunk store of virtual
+references to the granule files in ``s3://prod-lads``; no data are copied::
+
+    bkr/polar/viirs_aerdb_snpp.icechunk
+    bkr/polar/viirs_aerdb_noaa20.icechunk
+    bkr/polar/viirs_aerdb_noaa21.icechunk
+
+Layout: ``time`` (granule start, UTC) by the product's own along-track and across-track axes
+(dimensions are named ``d404``, ``d400``, ... after their length because the file's are
+anonymous). Every variable of the file is kept as published, fills unmasked. Latitude and
+longitude are per-granule 2-D arrays (``Latitude``, ``Longitude``), not coordinates. Static
+1-D arrays (band wavelengths, index axes) are written once. A granule joins the store only
+when it is newer than the store's last (references append in ascending time).
+
+Licence: NASA EOSDIS open data, free to use with citation; reading the referenced bytes needs
+an Earthdata login (``~/.netrc``). S3 keys for in-region reads come from
+``https://data.laadsdaac.earthdatacloud.nasa.gov/s3credentials``.
+
+Citation: NASA Atmosphere SIPS, VIIRS Deep Blue Aerosol L2 6-Min Swath 6 km, version 2.1,
+doi:10.5067/VIIRS/AERDB_L2_VIIRS_SNPP.021, ``..._NOAA20.021`` and ``..._NOAA21.021``.
+
+    python -m planetary_datasets.providers.virtualized.viirs_aerdb --platform noaa20 \
+        --start 2024-06-01 --end 2024-06-01
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import pathlib
+from typing import Any, Sequence
+
+import pandas as pd
+import xarray as xr
+
+from planetary_datasets.providers.virtualized.earthdata_virtual import EarthdataVirtualProvider
+
+PLATFORMS = {
+    "snpp": ("AERDB_L2_VIIRS_SNPP", "2012-03-01"),
+    "noaa20": ("AERDB_L2_VIIRS_NOAA20", "2018-01-05"),
+    "noaa21": ("AERDB_L2_VIIRS_NOAA21", "2023-02-10"),
+}
+VERSION = "2.1"
+
+
+def virtual_variables(path: pathlib.Path) -> dict[str, xr.Variable]:
+    """Every array of the file as a virtual variable, dimensions named by length (``d404``).
+
+    HDF5 files without dimension scales number dimensions per variable, so two variables'
+    ``phony_dim_0`` can differ in length and cannot share one Dataset; each dimension is named
+    by its length instead.
+    """
+    import virtualizarr as vz
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+    from virtualizarr.manifests import ManifestArray
+
+    registry = ObjectStoreRegistry({"file://": LocalStore()})
+    store = vz.parsers.HDFParser()(f"file://{path}", registry)
+    out = {}
+    for name, array in store._group.arrays.items():
+        dims = tuple(f"d{size}" for size in array.shape)
+        # Dimension names live on the variable; the array's own phony names would clash
+        # once a leading ``time`` axis is added.
+        unnamed = ManifestArray(
+            metadata=dataclasses.replace(array.metadata, dimension_names=None),
+            chunkmanifest=array.manifest,
+        )
+        out[name] = xr.Variable(dims, unnamed, dict(array.metadata.attributes))
+    return out
+
+
+class ViirsAerdbProvider(EarthdataVirtualProvider):
+    """One platform's Deep Blue granules, a ``time`` step each."""
+
+    version = VERSION
+    manifest_time_split = 2400
+
+    def open_granule(self, path: pathlib.Path, entry: dict[str, Any]) -> xr.Dataset:
+        """The granule as virtual arrays, swath variables gaining a leading ``time`` step."""
+        variables = virtual_variables(path)
+        time = pd.Timestamp(entry["time_start"]).tz_convert(None).to_datetime64()
+        swath = {n: v for n, v in variables.items() if v.ndim >= 2}
+        out = xr.Dataset(swath).expand_dims(time=[time])
+        # Fixed units: a store whose first granule starts on the hour would otherwise encode
+        # time as "days since ..." and truncate every later granule to a whole day.
+        out["time"].encoding = {
+            "units": "seconds since 1970-01-01",
+            "calendar": "proleptic_gregorian",
+            "dtype": "int64",
+        }
+        for name, variable in variables.items():
+            if variable.ndim < 2:
+                out[name] = variable
+        return out
+
+
+def _provider(platform: str) -> type[ViirsAerdbProvider]:
+    short_name, start = PLATFORMS[platform]
+    prefix = f"bkr/polar/viirs_aerdb_{platform}.icechunk"
+    doi = f"10.5067/VIIRS/{short_name}.021"
+    return type(
+        f"ViirsAerdb{platform.capitalize()}",
+        (ViirsAerdbProvider,),
+        {
+            "name": f"viirs_aerdb_{platform}",
+            "store_prefix": prefix,
+            "short_name": short_name,
+            "start": start,
+            "attrs": {
+                "title": f"{short_name} VIIRS Deep Blue aerosol L2 6-min swath 6 km (references)",
+                "source": f"NASA Atmosphere SIPS {short_name} v{VERSION}, LAADS DAAC "
+                "(references; no data copied)",
+                "source_url": f"https://doi.org/{doi}",
+                "doi": doi,
+                "license": "NASA EOSDIS open data: freely, openly, and fully available to use "
+                "without restrictions, provided that you cite the data; reading needs an "
+                "Earthdata login",
+                "attribution": f"NASA Atmosphere SIPS, {short_name} version {VERSION}, "
+                f"LAADS DAAC, doi:{doi}",
+            },
+        },
+    )
+
+
+PROVIDERS = {platform: _provider(platform) for platform in PLATFORMS}
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Reference the days ``--start`` to ``--end`` (inclusive) of ``--platform``."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--platform", choices=sorted(PROVIDERS), required=True)
+    parser.add_argument("--start", required=True)
+    parser.add_argument("--end", required=True)
+    args = parser.parse_args(argv)
+    provider = PROVIDERS[args.platform]()
+    for day in pd.date_range(args.start, args.end, freq="D"):
+        provider.run_partition(day)
+
+
+if __name__ == "__main__":
+    main()

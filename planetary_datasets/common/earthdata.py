@@ -37,6 +37,8 @@ S3_CREDENTIALS = {
     "nsidc": "https://data.nsidc.earthdatacloud.nasa.gov/s3credentials",
     # GES DISC (MERRA-2, IMERG, ...): the ``gesdisc-cumulus-prod-protected`` bucket.
     "gesdisc": "https://data.gesdisc.earthdata.nasa.gov/s3credentials",
+    # LAADS (MODIS and VIIRS atmosphere products): the ``prod-lads`` bucket.
+    "laads": "https://data.laadsdaac.earthdatacloud.nasa.gov/s3credentials",
     # PO.DAAC (SMAP and SWOT ocean products): the ``podaac-ops-cumulus-protected`` bucket.
     "podaac": "https://archive.podaac.earthdata.nasa.gov/s3credentials",
 }
