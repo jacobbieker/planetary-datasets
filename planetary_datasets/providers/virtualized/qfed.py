@@ -12,9 +12,10 @@ Layout: ``time`` (12:00 UTC of the day) by ``lat`` (-89.95 to 89.95, 0.1 degree 
 ``<species>_<variable>``: for each of ``acet``, ``ald2``, ``alk4``, ``bc``, ``c2h6``, ``c3h6``,
 ``c3h8``, ``ch2o``, ``ch4``, ``co``, ``co2``, ``mek``, ``nh3``, ``no``, ``oc``, ``pm25``,
 ``so2`` the total ``biomass`` and the grassland (``_gl``), savanna (``_sv``), tropical forest
-(``_tf``) and extratropical forest (``_xf``) parts, in kg s-1 m-2. The fill value ``1e20`` is untouched.
+(``_tf``) and extratropical forest (``_xf``) parts, in kg s-1 m-2. The fill value ``1e20`` is
+untouched.
 
-Sources: the archive ``portal.nccs.nasa.gov/datashare/iesa/aerosol/emissions/QFED/v2.6r1/0.1``
+Sources: the archive ``portal.nccs.nasa.gov/datashare/iesa/aerosol/emissions/QFED/v2.6r1/0.1/QFED``
 (2000-02-24 to 2025-12-31) and, for later days, the rolling
 ``portal.nccs.nasa.gov/datashare/gmao/qfed/0.1_deg``, which keeps only the last few weeks. The days
 between the archive's end and the rolling directory's first day are not published anywhere: they
