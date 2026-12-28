@@ -17,8 +17,8 @@ written (about 290: ``PRODUCT`` and its ``SUPPORT_DATA`` groups, ``METADATA/QA_S
 string arrays (``time_utc``, ``state_vector_length``) are inlined as fixed-width Unicode arrays
 (a vlen string cannot be referenced), and so is a compact-layout dataset (its bytes sit in the
 object header, where the parser would silently read zeros). The file's root attributes are the
-node attribute ``file_attrs``; the node's own attributes are the granule's ledger fields (``start_time``,
-``end_time``, ``source_key``, ``source_url``, ``orbit`` (an int), ``collection``, ``processor``,
+node attribute ``file_attrs``; the node's own attributes are the granule's ledger fields
+(``start_time``, ``end_time``, ``source_key``, ``source_url``, ``orbit`` (an int), ``collection``, ``processor``,
 ``created``, ``size_bytes``). The only attributes not copied are the HDF5 object-reference
 attributes ``DIMENSION_LIST`` and ``REFERENCE_LIST``, which Zarr carries as ``dimension_names``.
 A file holding anything that can be neither referenced nor inlined (a compound or reference
