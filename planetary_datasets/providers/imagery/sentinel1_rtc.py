@@ -8,9 +8,12 @@ time, orbit and plain asset links (an index only, cached in memory per query), a
 range-reads just the pixels of a box.
 
 Access: the STAC API is anonymous. The blob COGs need a short-lived SAS token that the platform
-hands out to anyone without an account (``/api/sas/v1/token/<account>/<container>``). It is
-fetched on demand, kept in memory until shortly before it expires, appended to a link only at read
-time, and never logged, stored in an index or put in array attributes.
+hands out today to anyone without an account (``/api/sas/v1/token/<account>/<container>``). That
+is not guaranteed: Planetary Computer documents accounts and rate limits, so the endpoint may
+start refusing anonymous callers, in which case :func:`sas_token` raises a clear error. The token
+is fetched on demand, kept in memory until shortly before it expires, appended to a link only at
+read time, and never logged, stored in an index, put in array attributes or left in an error
+message (see :func:`scrub`).
 
 Licence: the collection declares CC-BY-4.0 (``license`` in its STAC record). The scenes derive
 from ESA Sentinel-1 GRD products, whose Legal Notice
@@ -25,13 +28,16 @@ Environment: ``pystac-client`` and ``rasterio``; no credentials.
 from __future__ import annotations
 
 import json
+import re
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
 import xarray as xr
+from loguru import logger
 
 from planetary_datasets.providers.imagery import _cog
 
@@ -46,11 +52,15 @@ LEGAL_NOTICE_URL = (
 USER_AGENT = "planetary-datasets (sentinel1-rtc reader)"
 RESOLUTION = 10.0
 NODATA = -32768.0
-BANDS = ("vv", "vh")
+BANDS = ("vv", "vh", "hh", "hv")
 TOKEN_MARGIN_S = 300.0
+CACHE_TTL_S = 900.0
+CACHE_MAX = 32
+FRESH_DAYS = 1
+SAS_FIELD = re.compile(r"(?<![A-Za-z])(sig|st|se|sp|sv|sr|skoid|sktid|skt|ske|sks|skv)=[^&\s'\"]+")
 
 _TOKENS: dict[tuple[str, str], tuple[str, float]] = {}
-_SEARCHES: dict[tuple, pd.DataFrame] = {}
+_SEARCHES: dict[tuple, tuple[float, pd.DataFrame]] = {}
 
 
 def sas_token(account: str = ACCOUNT, container: str = CONTAINER) -> str:
@@ -63,10 +73,23 @@ def sas_token(account: str = ACCOUNT, container: str = CONTAINER) -> str:
         TOKEN_URL.format(account=account, container=container),
         headers={"User-Agent": USER_AGENT},
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        body = json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            body = json.load(response)
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"Planetary Computer refused or failed to issue an anonymous SAS token for "
+            f"{account}/{container} ({exc}); it may now require an account"
+        ) from None
     _TOKENS[key] = (body["token"], pd.Timestamp(body["msft:expiry"]).timestamp())
     return body["token"]
+
+
+def scrub(text: str) -> str:
+    """``text`` with SAS query fields (``sig=``, ``st=``, ``se=``...) and cached tokens removed."""
+    for token, _ in _TOKENS.values():
+        text = text.replace(token, "<redacted>")
+    return SAS_FIELD.sub(r"\1=<redacted>", text)
 
 
 def signed(href: str) -> str:
@@ -84,14 +107,24 @@ def search(
     """Scenes meeting ``bbox`` (west, south, east, north, degrees) between ``start`` and ``end``.
 
     One row per scene with ``id``, ``datetime``, the footprint box as ``west``, ``south``,
-    ``east`` and ``north``, ``crs``, ``orbit_state``, ``relative_orbit``, ``platform`` and
-    ``href_vv`` and ``href_vh`` (plain, unsigned links). Results are kept in memory for the life
-    of the process, per query. ``client`` is a ``pystac_client.Client`` (made on demand).
+    ``east`` and ``north``, ``crs``, ``orbit_state``, ``relative_orbit``, ``platform``, ``pols``
+    (the polarisations with an asset, such as ``vv+vh`` or ``hh+hv``) and one plain, unsigned
+    ``href_<pol>`` per polarisation. Scenes without a ``proj:code`` or without any polarisation
+    asset are skipped (counted in ``frame.attrs["skipped"]``). Each query is cached for
+    ``CACHE_TTL_S`` seconds, at most ``CACHE_MAX`` queries are kept, and a query whose end is
+    within a day of now is never served from the cache, since new scenes keep arriving.
+    ``client`` is a ``pystac_client.Client`` (made on demand). A copy is returned.
     """
     _cog.check_bbox(bbox)
     key = (tuple(bbox), start, end, limit)
-    if key in _SEARCHES:
-        return _SEARCHES[key]
+    now = time.time()
+    end_time = pd.Timestamp(end)
+    if end_time.tzinfo is None:
+        end_time = end_time.tz_localize("UTC")
+    fresh = end_time.timestamp() >= now - FRESH_DAYS * 86400.0
+    cached = _SEARCHES.get(key)
+    if cached is not None and not fresh and now - cached[0] < CACHE_TTL_S:
+        return cached[1].copy()
     if client is None:
         import pystac_client
 
@@ -99,9 +132,13 @@ def search(
     found = client.search(
         collections=[COLLECTION], bbox=list(bbox), datetime=f"{start}/{end}", max_items=limit
     )
-    rows = []
+    rows, skipped = [], 0
     for item in found.items():
         props = item.properties
+        pols = [b for b in BANDS if b in item.assets]
+        if not props.get("proj:code") or not pols:
+            skipped += 1
+            continue
         west, south, east, north = item.bbox
         rows.append(
             {
@@ -115,36 +152,60 @@ def search(
                 "orbit_state": props.get("sat:orbit_state"),
                 "relative_orbit": props.get("sat:relative_orbit"),
                 "platform": props.get("platform"),
-                **{f"href_{b}": item.assets[b].href for b in BANDS if b in item.assets},
+                "pols": "+".join(pols),
+                **{f"href_{b}": item.assets[b].href for b in pols},
             }
         )
-    columns = ["id", "datetime", "west", "south", "east", "north", "crs"]
+    if skipped:
+        logger.warning(f"sentinel-1 rtc: {skipped} scene(s) without proj:code or assets skipped")
+    columns = ["id", "datetime", "west", "south", "east", "north", "crs", "pols"]
     frame = pd.DataFrame(rows) if rows else pd.DataFrame(columns=columns)
     if rows:
         frame = frame.sort_values("datetime").reset_index(drop=True)
-    _SEARCHES[key] = frame
-    return frame
+    frame.attrs["skipped"] = skipped
+    if len(_SEARCHES) >= CACHE_MAX:
+        _SEARCHES.pop(next(iter(_SEARCHES)))
+    _SEARCHES[key] = (now, frame)
+    return frame.copy()
 
 
 def read(
-    bbox: Sequence[float], scene: pd.Series, bands: Sequence[str] = BANDS, sign: bool = True
+    bbox: Sequence[float],
+    scene: pd.Series,
+    bands: Sequence[str] | None = None,
+    sign: bool = True,
 ) -> xr.DataArray:
     """One scene's ``bands`` over ``bbox`` as a ``(band, y, x)`` float32 gamma-naught array.
 
-    ``scene`` is a row of :func:`search`. Values are linear power; nodata is NaN. With
-    ``sign`` the links get the container's SAS token (False for local files).
+    ``scene`` is a row of :func:`search`; ``bands`` defaults to the scene's own polarisations
+    (``pols``). Values are linear power; nodata is NaN. With ``sign`` the links get the
+    container's SAS token (False for local files). A failed read raises ``RuntimeError`` naming
+    the unsigned link only; the token is scrubbed from the message and the original exception
+    is not chained.
     """
     _cog.check_bbox(bbox)
-    unknown = [b for b in bands if b not in BANDS or f"href_{b}" not in scene.index]
+    if bands is None:
+        bands = scene["pols"].split("+")
+    unknown = [b for b in bands if b not in BANDS or pd.isna(scene.get(f"href_{b}"))]
     if unknown:
         raise ValueError(f"scene {scene['id']} has no bands {unknown}")
     bounds = _cog.query_bounds(bbox, scene["crs"])
     layers, transform = [], None
     for band in bands:
         href = scene[f"href_{band}"]
-        data, transform = _cog.read_window(
-            [signed(href) if sign else href], bounds, nodata=NODATA, dtype="float32", res=RESOLUTION
-        )
+        failure = None
+        try:
+            data, transform = _cog.read_window(
+                [signed(href) if sign else href],
+                bounds,
+                nodata=NODATA,
+                dtype="float32",
+                res=RESOLUTION,
+            )
+        except Exception as exc:
+            failure = f"{type(exc).__name__}: {scrub(str(exc))}"
+        if failure is not None:
+            raise RuntimeError(f"could not read {band} of scene {scene['id']} at {href}: {failure}")
         layers.append(np.where(data[0] == NODATA, np.nan, data[0]))
     array = np.stack(layers).astype("float32")
     y, x = _cog.grid(transform, *array.shape[1:])

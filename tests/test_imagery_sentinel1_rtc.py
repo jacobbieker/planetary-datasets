@@ -5,8 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import traceback
 
 import numpy as np
+import pandas as pd
 import pystac
 import pytest
 import rasterio
@@ -29,21 +31,21 @@ def write(path, value):
         dst.write(data)
 
 
-def make_item(tmp_path):
+def make_item(tmp_path, code=ZONE, pols=("vv", "vh"), name="S1C_IW_GRDH_1SDV_20261227T060558_rtc"):
     item = pystac.Item(
-        id="S1C_IW_GRDH_1SDV_20261227T060558_rtc",
+        id=name,
         geometry=None,
         bbox=[-0.4, 50.4, 3.6, 52.3],
         datetime=dt.datetime(2026, 12, 27, 6, 6, 10, tzinfo=dt.UTC),
         properties={
-            "proj:code": ZONE,
+            "proj:code": code,
             "sat:orbit_state": "descending",
             "sat:relative_orbit": 8,
             "platform": "sentinel-1c",
         },
     )
-    for band, value in (("vv", 0.2), ("vh", 0.05)):
-        path = tmp_path / f"{band}.tiff"
+    for band, value in zip(pols, (0.2, 0.05), strict=False):
+        path = tmp_path / f"{name}-{band}.tiff"
         write(path, value)
         item.add_asset(band, pystac.Asset(href=str(path)))
     return item
@@ -70,19 +72,22 @@ def box():
 def clear_caches():
     s1._SEARCHES.clear()
     s1._TOKENS.clear()
+    yield
+    s1._SEARCHES.clear()
 
 
 def test_search_returns_plain_links_and_is_cached(tmp_path):
     client = FakeClient([make_item(tmp_path)])
-    rows = s1.search(box(), "2026-12-20", "2026-12-28", limit=7, client=client)
+    rows = s1.search(box(), "2026-05-01", "2026-06-01", limit=7, client=client)
     call = client.calls[0]
     assert call["collections"] == ["sentinel-1-rtc"] and call["max_items"] == 7
-    assert call["datetime"] == "2026-12-20/2026-12-28"
+    assert call["datetime"] == "2026-05-01/2026-06-01"
     (row,) = rows.to_dict("records")
     assert row["crs"] == ZONE and row["orbit_state"] == "descending" and row["north"] == 52.3
     assert "?" not in row["href_vv"] and "st=" not in json.dumps(row, default=str)
-    again = s1.search(box(), "2026-12-20", "2026-12-28", limit=7, client=FakeClient([]))
-    assert again is rows
+    rows.loc[0, "id"] = "mutated"
+    old = s1.search(box(), "2026-05-01", "2026-06-01", limit=7, client=FakeClient([]))
+    assert old.loc[0, "id"] == "S1C_IW_GRDH_1SDV_20261227T060558_rtc"
     assert s1.search(box(), "2020-01-01", "2020-01-02", client=FakeClient([])).empty
     with pytest.raises(ValueError):
         s1.search((2.0, 1.0, 1.0, 2.0), "2026-12-20", "2026-12-28")
@@ -115,3 +120,67 @@ def test_sas_token_is_cached_until_near_expiry(monkeypatch):
     assert len(calls) == 1 and calls[0].endswith("/sentinel1euwestrtc/sentinel1-grd-rtc")
     s1._TOKENS[(s1.ACCOUNT, s1.CONTAINER)] = ("old", 0.0)
     assert s1.sas_token() == "st=abc&sig=def" and len(calls) == 2
+
+
+def test_recent_queries_are_not_served_from_the_cache(tmp_path):
+    end = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
+    first = FakeClient([make_item(tmp_path)])
+    s1.search(box(), "2026-12-01", end, client=first)
+    second = FakeClient([])
+    assert s1.search(box(), "2026-12-01", end, client=second).empty and len(second.calls) == 1
+
+
+def test_old_cache_entries_expire(tmp_path, monkeypatch):
+    client = FakeClient([make_item(tmp_path)])
+    s1.search(box(), "2026-05-01", "2026-06-01", client=client)
+    key = next(iter(s1._SEARCHES))
+    s1._SEARCHES[key] = (s1._SEARCHES[key][0] - s1.CACHE_TTL_S - 1, s1._SEARCHES[key][1])
+    assert s1.search(box(), "2026-05-01", "2026-06-01", client=FakeClient([])).empty
+
+
+def test_mixed_crs_other_pols_and_unusable_scenes(tmp_path):
+    items = [
+        make_item(tmp_path, name="a"),
+        make_item(tmp_path, code="EPSG:32631", name="b"),
+        make_item(tmp_path, pols=("hh", "hv"), name="c"),
+        make_item(tmp_path, code=None, name="d"),
+        make_item(tmp_path, pols=(), name="e"),
+    ]
+    rows = s1.search(box(), "2026-05-01", "2026-06-01", client=FakeClient(items))
+    assert sorted(rows["id"]) == ["a", "b", "c"] and rows.attrs["skipped"] == 2
+    assert dict(zip(rows["id"], rows["crs"], strict=True))["b"] == "EPSG:32631"
+    assert dict(zip(rows["id"], rows["pols"], strict=True)) == {
+        "a": "vv+vh", "b": "vv+vh", "c": "hh+hv"
+    }  # fmt: skip
+    hh = s1.read(box(), rows[rows["id"] == "c"].iloc[0], sign=False)
+    assert list(hh.band.values) == ["hh", "hv"]
+
+
+def test_a_failed_read_leaks_no_sas_token(tmp_path, monkeypatch):
+    scene = s1.search(
+        box(), "2026-05-01", "2026-06-01", client=FakeClient([make_item(tmp_path)])
+    ).iloc[0]
+    secret = "st=2026-12-27T10%3A00&se=2026-12-28&sig=SECRETSIG%2Fabc"
+    s1._TOKENS[(s1.ACCOUNT, s1.CONTAINER)] = (secret, 9e12)
+
+    def boom(paths, *args, **kwargs):
+        raise OSError(f"'/vsicurl/{paths[0]}' not recognized as a supported file format")
+
+    monkeypatch.setattr(s1._cog, "read_window", boom)
+    with pytest.raises(RuntimeError) as caught:
+        s1.read(box(), scene)
+    chain = "".join(traceback.format_exception(caught.value))
+    for text in (str(caught.value), chain, repr(caught.value.__context__)):
+        assert "sig=" not in text.replace("sig=<redacted>", "") and "SECRETSIG" not in text
+        assert "st=2026" not in text
+    assert str(scene["href_vv"]) in str(caught.value)
+    assert "sig=SECRET" not in s1.scrub("x.tiff?st=a&se=b&sig=SECRETSIG")
+
+
+def test_a_refused_token_endpoint_raises_a_clear_error(monkeypatch):
+    def refuse(request, timeout=0):
+        raise s1.urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(s1.urllib.request, "urlopen", refuse)
+    with pytest.raises(RuntimeError, match="may now require an account"):
+        s1.sas_token()
