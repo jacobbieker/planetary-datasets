@@ -5,6 +5,7 @@ import json
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr
 
 from planetary_datasets.providers import energinet as m
 
@@ -221,19 +222,60 @@ def test_refresh_recent_rechecks_only_the_last_months(monkeypatch):
     assert all(x[1] for x in seen)
 
 
+def _rows_until(stop, month="2026-01"):
+    rows = [r for r in _rows() if r["HourUTC"] <= stop]
+    return [{**r, "HourUTC": r["HourUTC"].replace("2026-01", month)} for r in rows]
+
+
+def _attrs(p):
+    return _open(p).attrs
+
+
 def test_empty_settled_months_are_recorded_with_the_upstream_end(local_config, monkeypatch):
     p = m.EnerginetProvider("balance")
-    rows = [r for r in _rows() if r["HourUTC"] <= "2026-01-06T12:00:00"]
-    monkeypatch.setattr(m, "get_records", lambda *a, **k: rows)
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows_until("2026-01-06T12:00:00"))
+    assert p.run_partition(JAN[0])
+    # The first empty month is processed far (more than 45 days) after the data ended.
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: [])
+    assert not p.run_partition(pd.Timestamp("2026-06-01"))
+    assert not p.run_partition(pd.Timestamp("2026-03-01"))
+    attrs = _attrs(p)
+    assert json.loads(attrs["upstream_empty_months"]) == ["2026-03", "2026-06"]
+    assert attrs["upstream_end"] == "2026-01-06T12:00:00"
+    session = p.get_icechunk_repo().readonly_session("main")
+    notes = json.loads(zarr.open_group(session.store, mode="r").attrs["revisions"])
+    assert any("2026-06 empty upstream" in note["change"] for note in notes)
+    data = _open(p)["TotalLoad"].sel(time=slice("2026-01-01", "2026-01-31 23:45"))
+    assert int(data.isel(area=0).notnull().sum()) == 5 * 24 + 13
+
+
+def test_upstream_end_moves_forward_when_the_source_extends(local_config, monkeypatch):
+    p = m.EnerginetProvider("balance")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows_until("2026-01-06T12:00:00"))
     assert p.run_partition(JAN[0])
     monkeypatch.setattr(m, "get_records", lambda *a, **k: [])
-    assert not p.run_partition(pd.Timestamp("2026-02-01"))
     assert not p.run_partition(pd.Timestamp("2026-03-01"))
-    attrs = _open(p).attrs
-    assert json.loads(attrs["upstream_empty_months"]) == ["2026-02", "2026-03"]
-    assert attrs["upstream_end"] == "2026-01-06T12:00:00"
-    data = _open(p)["TotalLoad"].sel(time=slice("2026-01-01", "2026-01-31 23:45"))
-    assert int(data["time"].size) == 2976 and int(data.isel(area=0).notnull().sum()) == 5 * 24 + 13
+    assert _attrs(p)["upstream_end"] == "2026-01-06T12:00:00"
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows_until("2026-01-20T00:00:00"))
+    assert p.run_partition(JAN[0], refresh=True)
+    assert _attrs(p)["upstream_end"] == "2026-01-20T00:00:00"
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows())
+    assert p.run_partition(JAN[0], refresh=True)
+    assert "upstream_end" not in _attrs(p)
+
+
+def test_listed_month_is_unlisted_when_data_arrives(local_config, monkeypatch):
+    p = m.EnerginetProvider("balance")
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: _rows())
+    assert p.run_partition(JAN[0])
+    monkeypatch.setattr(m, "get_records", lambda *a, **k: [])
+    assert not p.run_partition(pd.Timestamp("2026-03-01"))
+    assert json.loads(_attrs(p)["upstream_empty_months"]) == ["2026-03"]
+    monkeypatch.setattr(
+        m, "get_records", lambda *a, **k: _rows_until("2026-01-31T23:00:00", "2026-03")
+    )
+    assert p.run_partition(pd.Timestamp("2026-03-01"))
+    assert json.loads(_attrs(p)["upstream_empty_months"]) == []
 
 
 def test_recent_empty_month_is_not_recorded(local_config, monkeypatch):
@@ -244,5 +286,4 @@ def test_recent_empty_month_is_not_recorded(local_config, monkeypatch):
     recent -= pd.offsets.MonthBegin(1)
     monkeypatch.setattr(m, "get_records", lambda *a, **k: [])
     assert not p.run_partition(recent)
-    assert "upstream_empty_months" not in _open(p).attrs
-    assert "upstream_end" not in _open(p).attrs
+    assert "upstream_empty_months" not in _attrs(p)

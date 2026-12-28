@@ -42,8 +42,7 @@ from planetary_datasets.common.store import (
     missing_windows,
     month_steps,
     month_window,
-    record_empty_month,
-    record_upstream_end,
+    record_upstream_state,
     write_dense_region,
 )
 
@@ -226,14 +225,22 @@ class EnerginetProvider(RefreshRecentMixin, BaseProvider):
             files = self.fetch(it, temp_dir=temp_dir)
             if not files:
                 logger.info(f"{self.name}: nothing for {it}")
-                if record_empty_month(repo, self.group, it):
-                    record_upstream_end(repo, self.group, pd.Timestamp(it))
+                record_upstream_state(repo, self.group, it)
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
             step = self.spec["step"]
             grid = dense_grid(self.spec["first"] + "-01", HORIZON, step)
             chunk = 10080 if step == "1min" else 672
             message = f"Write {self.dataset} {pd.Timestamp(it):%Y-%m}"
-            return (
-                write_dense_region(repo, ds, self.group, grid, chunk, message, revise=refresh) > 0
+            written = write_dense_region(
+                repo,
+                ds,
+                self.group,
+                grid,
+                chunk,
+                message,
+                revise=refresh,
+                unlist=("upstream_empty_months", f"{pd.Timestamp(it):%Y-%m}"),
             )
+            record_upstream_state(repo, self.group)
+            return written > 0
