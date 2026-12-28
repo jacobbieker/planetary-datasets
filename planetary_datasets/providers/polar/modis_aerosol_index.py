@@ -16,9 +16,10 @@ references without padding, so nothing is mirrored and nothing is padded or drop
   published (fills unmasked, nothing scaled).
 
 Shapes: ``shape0``..``shape2`` hold the shape of the collection's reference array
-(``Longitude`` for MOD04/MYD04, ``Optical_Depth_055`` for MCD19A2), ``-1`` where the granule was
-not opened. Reading a granule's metadata takes seconds, so the daily append leaves them ``-1``
-unless ``shapes=True`` (``--shapes``); :func:`open_granule` always returns the true shapes.
+(``Longitude`` for MOD04/MYD04, ``Optical_Depth_055`` for MCD19A2), ``-1`` for axes the array
+does not have. Every row is written with its true shape: each granule's metadata is read by byte
+range (about a second each, in a thread pool), and :func:`append_day` refuses a day whose shapes
+were not read. A granule that cannot be read stops the day (nothing partial is written).
 
 Licence: NASA EOSDIS open data, freely available with citation; reading needs an Earthdata
 login. Citations: Levy, R., Hsu, C. MODIS Atmosphere L2 Aerosol Product, NASA MODIS Adaptive
@@ -68,7 +69,7 @@ _DOIS = {
     "mcd19a2": "10.5067/MODIS/MCD19A2.061",
 }
 _TILE = re.compile(r"\.h(?P<h>\d{2})v(?P<v>\d{2})\.")
-WORKERS = 8
+WORKERS = 16
 
 
 def attrs_for(collection: str) -> dict:
@@ -128,10 +129,15 @@ def index_day(
     day: pd.Timestamp,
     collection: str,
     entries=None,
-    shapes: bool = False,
+    shapes: bool = True,
     store: Any | None = None,
+    workers: int = WORKERS,
 ) -> xr.Dataset:
-    """One day's granules as an index dataset sorted by start (whole seconds)."""
+    """One day's granules as an index dataset sorted by start (whole seconds).
+
+    With ``shapes=False`` the shape columns are all ``-1`` (unread); such a dataset can be
+    looked at but :func:`append_day` refuses to store it.
+    """
     short_name, version, _, _, _ = COLLECTIONS[collection]
     day = pd.Timestamp(day).normalize()
     entries = (
@@ -166,7 +172,7 @@ def index_day(
         columns="time end_time granule h v size_mb west south east north href".split(),
     ).sort_values(["time", "granule"])
     if shapes:
-        with ThreadPoolExecutor(WORKERS) as pool:
+        with ThreadPoolExecutor(workers) as pool:
             found = list(
                 pool.map(lambda h: reference_shape(h, collection, store), frame["href"].tolist())
             )
@@ -210,9 +216,9 @@ def append_day(
     day: pd.Timestamp,
     collection: str,
     entries=None,
-    shapes: bool = False,
     store: Any | None = None,
     now=None,
+    workers: int = WORKERS,
 ) -> int:
     """Append one day of granules through ``period_index.append_period`` (idempotent).
 
@@ -221,10 +227,12 @@ def append_day(
     """
     day = pd.Timestamp(day).normalize()
     try:
-        ds = index_day(day, collection, entries, shapes, store)
+        ds = index_day(day, collection, entries, True, store, workers)
     except ValueError:
         logger.info(f"{collection}: no granules on {day:%Y-%m-%d}")
         return 0
+    if (ds["shape0"].values < 0).any():
+        raise ValueError(f"{collection} {day:%Y-%m-%d}: granule shapes were not read")
     group = _stored_group(repo)
     if group is not None:
         for name in ds.data_vars:
@@ -270,13 +278,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--collection", choices=sorted(COLLECTIONS), required=True)
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
-    parser.add_argument("--shapes", action="store_true", help="read each granule's shape")
+    parser.add_argument("--workers", type=int, default=WORKERS, help="threads reading shapes")
     args = parser.parse_args(argv)
     from planetary_datasets.config import get_config
 
     repo = get_config().icechunk_repo(COLLECTIONS[args.collection][2])
     for day in pd.date_range(args.start, args.end, freq="D"):
-        added = append_day(repo, day, args.collection, shapes=args.shapes)
+        added = append_day(repo, day, args.collection, workers=args.workers)
         logger.info(f"{args.collection} index {day:%Y-%m-%d}: {added}")
 
 

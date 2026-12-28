@@ -44,6 +44,7 @@ def test_index_rows_carry_name_box_link_and_unread_shapes():
         "2024-06-01",
         "mod04",
         entries=[entry("2024-06-01T00:05"), entry("2024-06-01T00:00")],
+        shapes=False,
     )
     assert list(ds.granule.values) == [
         "MOD04_L2.A2024153.0000.061.2024154011610",
@@ -62,6 +63,7 @@ def test_tiles_are_parsed_from_the_name():
         "2024-06-01",
         "mcd19a2",
         entries=[entry("2024-06-01T00:00", "h31v13"), entry("2024-06-01T00:00", "h01v11")],
+        shapes=False,
     )
     assert sorted(zip(ds.tile_h.values, ds.tile_v.values)) == [(1, 11), (31, 13)]
     assert ds.attrs["time_axis"].startswith("granule start")
@@ -73,8 +75,9 @@ def test_empty_day_raises():
         m.index_day("2024-06-01", "mod04", entries=[])
 
 
-def test_append_is_idempotent_and_keeps_order(local_config):
+def test_append_is_idempotent_and_keeps_order(local_config, monkeypatch):
     """A day appends once; a rerun adds nothing; the store reads back ascending."""
+    monkeypatch.setattr(m, "reference_shape", lambda href, collection, store=None: (203, 135, -1))
     repo = local_config.icechunk_repo("test/modis_index.icechunk")
     entries = [entry("2024-06-01T00:00"), entry("2024-06-01T00:05")]
     now = pd.Timestamp("2024-07-01")
@@ -97,3 +100,24 @@ def test_reference_shape_reads_the_first_axes():
     """Shapes come from the file; unused axes are -1."""
     href = "https://example.test/hdf4/tiny.hdf"
     assert m.reference_shape(href, "mod04", LocalStore(str(DATA.parent))) == (6, 8, -1)
+
+
+def test_rows_carry_real_shapes_and_unread_shapes_are_refused(local_config, monkeypatch):
+    """Shapes are read for every granule when writing; a day without them is refused."""
+    sizes = {0: (203, 135, -1), 1: (204, 135, -1)}
+    calls = iter(range(2))
+    monkeypatch.setattr(
+        m, "reference_shape", lambda href, collection, store=None: sizes[next(calls)]
+    )
+    ds = m.index_day(
+        "2024-06-01",
+        "mod04",
+        entries=[entry("2024-06-01T00:00"), entry("2024-06-01T00:05")],
+        workers=1,
+    )
+    assert sorted(ds.shape0.values.tolist()) == [203, 204]
+    repo = local_config.icechunk_repo("test/modis_unread.icechunk")
+    unread = ds.assign(shape0=ds.shape0 * 0 - 1)
+    monkeypatch.setattr(m, "index_day", lambda *args, **kwargs: unread)
+    with pytest.raises(ValueError, match="shapes were not read"):
+        m.append_day(repo, "2024-06-01", "mod04", now=pd.Timestamp("2024-07-01"))
