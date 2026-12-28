@@ -7,10 +7,11 @@ import datetime as dt
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pytest
 from shapely.geometry import box
 
 from planetary_datasets.fire import schema
-from planetary_datasets.providers.fire import effis
+from planetary_datasets.providers.fire import agency, effis
 
 NOW = dt.datetime(2026, 12, 14)
 
@@ -53,3 +54,12 @@ def test_rows_map_times_kinds_and_versions():
     assert rows["src_version"].nunique() == 3
     ds = schema.perimeters_dataset(rows, [box(-8, 40, -7.99, 40.01)] * 3, "effis")
     assert (ds["method"].values == schema.METHODS["satellite_burned_area"]).all()
+
+
+def test_a_download_without_shapes_is_refused():
+    """A layer missing more than 1% of its shapes is refused, not ledgered."""
+    shapes = np.array([box(0, 0, 1, 1)] * 200 + [None] * 3, dtype=object)
+    with pytest.raises(agency.MissingShapes):
+        agency.require_shapes(shapes, "effis")
+    agency.require_shapes(shapes[:-1], "effis")  # 2 of 202 is within the limit
+    agency.require_shapes(np.array([], dtype=object), "effis")

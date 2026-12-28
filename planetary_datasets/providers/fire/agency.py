@@ -19,6 +19,7 @@ from typing import Callable, Sequence
 import numpy as np
 import pandas as pd
 import requests
+import shapely
 import zarr
 from loguru import logger
 
@@ -108,6 +109,26 @@ def stored_versions(repo) -> set[str]:
     if "src_version" not in group:
         return set()
     return {str(v) for v in group["src_version"][:]}
+
+
+#: Most a downloaded file may lack of its shapes before the copy is refused.
+MAX_MISSING_SHAPES = 0.01
+
+
+class MissingShapes(RuntimeError):
+    """A downloaded layer lacks the shapes of too many rows (a damaged download)."""
+
+
+def require_shapes(geometry: np.ndarray, source: str, limit: float = MAX_MISSING_SHAPES) -> None:
+    """Raise :class:`MissingShapes` if more than ``limit`` of ``geometry`` is missing.
+
+    A damaged download (EFFIS, 2026-12-16) read with its attributes intact and no shapes,
+    and was ledgered as copied with nothing written; raising keeps it out of the ledger,
+    so the next run downloads it again.
+    """
+    missing = int(np.sum(shapely.is_missing(geometry) | shapely.is_empty(geometry)))
+    if len(geometry) and missing > limit * len(geometry):
+        raise MissingShapes(f"{source}: {missing:,} of {len(geometry):,} rows have no shape")
 
 
 def write_new(

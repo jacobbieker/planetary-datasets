@@ -158,6 +158,7 @@ def copy_file(path: pathlib.Path, repo, now: dt.datetime, have: set[str]) -> int
     rows = perimeter_rows(gdf, now)
     rows["_row"] = np.arange(len(rows))
     geometry = gdf.geometry.to_numpy()
+    agency.require_shapes(geometry, SOURCE)
     return agency.write_new(
         repo, rows, lambda part: geometry[part["_row"].to_numpy()], SOURCE, ATTRS, have
     )
