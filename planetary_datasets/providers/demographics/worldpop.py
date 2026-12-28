@@ -18,7 +18,7 @@ Opt-in (ODbL question open). The constrained counts redistribute population onto
 cells mapped from building footprints, and WorldPop states that datasets derived from
 OpenStreetMap or Microsoft Building Footprints are ODbL (share-alike). Whether the
 constrained 1 km mosaic counts as such a derivative is not established in WorldPop's
-published terms, so the provider refuses to run unless built with ``accept_odbl=True`` and
+published terms, so the provider refuses to run unless ``accept_odbl`` is set True and
 no default reader uses the store.
 
 Source: https://data.worldpop.org/GIS/Population/Global_2015_2030/R2024B/
@@ -128,7 +128,8 @@ def read_year(path: str, year: int) -> xr.Dataset:
         ),
         "source": "WorldPop, University of Southampton",
         "source_url": BASE + "/",
-        "license": LICENSE,
+        "license": LICENSE
+        + "; the ODbL derivation of the constrained product is not established, opt-in only",
         "attribution": "WorldPop (www.worldpop.org)",
         "citation": CITATION,
         "snapshot_date": pd.Timestamp.now("UTC").strftime("%Y-%m-%d"),
@@ -146,17 +147,16 @@ class WorldPopR2024BProvider(BaseProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/demographics/worldpop_r2024b.icechunk"
 
-    def __init__(self, *args, accept_odbl: bool = False, **kwargs):
-        """Build the provider; ``accept_odbl=True`` is required (see the module docstring)."""
-        if not accept_odbl:
-            raise ValueError(
-                "worldpop_r2024b is opt-in: the constrained mosaic may be an ODbL "
-                "(share-alike) derivative; pass accept_odbl=True to ingest it"
-            )
-        super().__init__(*args, **kwargs)
+    #: Set True to ingest; see the module docstring.
+    accept_odbl = False
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the year's GeoTIFF; ``[]`` unless ``it`` is 1 January 2015-2030."""
+        if not self.accept_odbl:
+            raise ValueError(
+                "worldpop_r2024b is opt-in: the constrained mosaic may be an ODbL "
+                "(share-alike) derivative; set accept_odbl=True to ingest it"
+            )
         stamp = pd.Timestamp(it).tz_localize(None) if pd.Timestamp(it).tzinfo else pd.Timestamp(it)
         if not (
             stamp.month == 1

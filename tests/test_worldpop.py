@@ -35,7 +35,7 @@ def test_url_and_read(tmp_path):
 
 def test_roundtrip_two_years(local_config, tmp_path, monkeypatch):
     path = _tif(tmp_path)
-    provider = worldpop.WorldPopR2024BProvider(accept_odbl=True)
+    provider = worldpop.WorldPopR2024BProvider()
     monkeypatch.setattr(provider, "fetch", lambda it, temp_dir=None, **kw: [path])
     for year in (2020, 2021):
         assert provider.run_partition(pd.Timestamp(f"{year}-01-01"), check_present=False)
@@ -44,6 +44,9 @@ def test_roundtrip_two_years(local_config, tmp_path, monkeypatch):
     ]
 
 
-def test_provider_is_opt_in():
+def test_provider_is_opt_in(tmp_path):
+    provider = worldpop.WorldPopR2024BProvider()
     with pytest.raises(ValueError, match="accept_odbl"):
-        worldpop.WorldPopR2024BProvider()
+        provider.fetch(pd.Timestamp("2020-01-01"), temp_dir=tmp_path)
+    provider.accept_odbl = True  # what make_provider_asset's provider_kwargs does
+    assert provider.fetch(pd.Timestamp("2020-06-01"), temp_dir=tmp_path) == []
