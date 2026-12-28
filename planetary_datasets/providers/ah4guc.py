@@ -34,7 +34,10 @@ from loguru import logger
 STORE_PREFIX = "bkr/obs/urban/ah4guc.icechunk"
 SOURCE_URL = "https://doi.org/10.6084/m9.figshare.12612458.v6"
 FIGSHARE_API = "https://api.figshare.com/v2/articles/12612458/files?page_size=200"
-LICENSE = "CC BY 4.0 (figshare record has no licence field; article and OpenBench derivative state CC BY 4.0)"
+LICENSE = (
+    "CC BY 4.0 (figshare record has no licence field; "
+    "article and OpenBench derivative state CC BY 4.0)"
+)
 CITATION = (
     "Varquez et al. (2021) Sci. Data 8, 64, doi:10.1038/s41597-021-00850-w; "
     "data doi:10.6084/m9.figshare.12612458.v6"
@@ -55,7 +58,11 @@ def create(store, height: int, width: int, lat, lon, chunk: int = CHUNK) -> None
 
     ds = xr.Dataset(
         coords={
-            "period": ("period", np.array(PERIODS, dtype="int16"), {"long_name": "decade (2010s, 2050s)"}),
+            "period": (
+                "period",
+                np.array(PERIODS, dtype="int16"),
+                {"long_name": "decade (2010s, 2050s)"},
+            ),
             "month": ("month", np.arange(13, dtype="int8"), {"long_name": "month, 0 = annual mean"}),
             "lat": ("lat", lat, {"units": "degrees_north"}),
             "lon": ("lon", lon, {"units": "degrees_east"}),
@@ -116,7 +123,7 @@ def grid(path):
 
 
 def write_store(repo, directory, chunk: int = CHUNK) -> int:
-    """Create the store from the GeoTIFFs in ``directory``; one commit per file. Returns files written."""
+    """Create the store from the GeoTIFFs in ``directory``, one commit per file; returns the count."""
     from planetary_datasets.common.store import has_committed_data
 
     if has_committed_data(repo):
