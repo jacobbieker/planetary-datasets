@@ -96,7 +96,7 @@ def test_pads_and_flags(tmp_path):
     assert np.isnan(root["late"][:4]).all()
     assert root["late"][4, 0] == 500
     assert root["complete"][:].tolist() == [True] * 6 + [False] * 2
-    revisions = root.attrs["revisions"]
+    revisions = json.loads(root.attrs["revisions"])
     assert "padded 2 array(s)" in revisions[-1]["change"]
     assert summary["snapshot"] in revisions[-1]["change"]
 
@@ -130,8 +130,8 @@ def test_fill_that_hides_absence_is_refused(tmp_path):
         pad_incomplete_axis(repo)
 
 
-def test_record_revision_keeps_text_format(tmp_path):
-    """A revisions attribute kept as JSON text stays text."""
+def test_record_revision_extends_text_revisions(tmp_path):
+    """A revisions attribute kept as JSON text is extended, not mangled."""
     repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="w", zarr_format=3)
