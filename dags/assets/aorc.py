@@ -1,7 +1,7 @@
 """Dagster asset for the virtual references over NOAA's AORC v1.1 1 km hourly analysis.
 
 One yearly partition per source Zarr; the references are written as one group per year of
-``bkr/noaa/aorc_1km.icechunk``. Years NOAA has not regenerated yet are skipped by the
+``bkr/obs/hydrology/aorc_1km.icechunk``. Years NOAA has not regenerated yet are skipped by the
 provider. Manual only: the archive is closed and a year is written once.
 """
 
