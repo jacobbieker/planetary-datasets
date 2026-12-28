@@ -155,7 +155,16 @@ class QfedProvider(EarthdataVirtualProvider):
         import requests
 
         self._http = self._http or requests.Session()
-        reply = self._http.get(f"{root}/Y{year}/M{month:02d}/", timeout=120)
+        for attempt in range(1, RETRIES + 1):
+            try:
+                reply = self._http.get(f"{root}/Y{year}/M{month:02d}/", timeout=120)
+                break
+            except requests.RequestException as exc:
+                if attempt == RETRIES:
+                    raise
+                pause = 5.0 * 2 ** (attempt - 1)
+                logger.warning(f"qfed listing {year}-{month:02d}: {exc}; retry in {pause:.0f}s")
+                self._sleep(pause)
         if reply.status_code == 404:
             return []
         reply.raise_for_status()
