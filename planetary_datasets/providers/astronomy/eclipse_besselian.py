@@ -14,7 +14,8 @@ catalogue lists the eclipses; a page that is not published is skipped and named 
 recomputed here.
 
 Store ``bkr/astronomy/solar_eclipse_besselian.icechunk``: ``eclipse`` is the instant of greatest
-eclipse, UT, and one partition is a century block. ``besselian_coefficients`` has dims
+eclipse, UT, and one partition is a 50-year block (1901, 1951, 2001, 2051), the server's page
+folders. ``besselian_coefficients`` has dims
 ``(eclipse, element, order)``: element ``x y d l1 l2 mu``, order 0 to 3, giving
 ``a = sum(a_n * t**n)`` with ``t`` in hours from ``t0_tdt`` (TDT); orders a page does not give
 are NaN. ``delta_t_s`` converts between TDT and UT.
@@ -55,7 +56,8 @@ LICENSE_TEXT = (
 STORE_PREFIX = "bkr/astronomy/solar_eclipse_besselian.icechunk"
 USER_AGENT = "planetary-datasets (eclipse-besselian)"
 REQUEST_GAP = 0.5
-BLOCKS = (1901, 2001)
+BLOCKS = (1901, 1951, 2001, 2051)
+SPAN = 50
 ELEMENTS = ("x", "y", "d", "l1", "l2", "mu")
 ORDERS = 4
 KINDS = {"T": "total", "A": "annular", "H": "hybrid", "P": "partial"}
@@ -69,17 +71,21 @@ class PageNotPublished(FileNotFoundError):
 
 
 def block_of(it) -> int:
-    """First year (1901 or 2001) of the century block holding ``it``."""
+    """First year (1901, 1951, 2001 or 2051) of the 50-year block holding ``it``.
+
+    The server keeps its Besselian pages in 50-year folders; the catalogue pages are centuries.
+    """
     year = pd.Timestamp(it).year
-    block = 1901 + 100 * ((year - 1901) // 100)
+    block = 1901 + SPAN * ((year - 1901) // SPAN)
     if block not in BLOCKS:
         raise ValueError(f"{year} is outside 1901-2100")
     return block
 
 
 def catalog_url(block: int) -> str:
-    """The Five Millennium Catalog page of a century block."""
-    return f"{BASE}/SEcat5/SE{block}-{block + 99}.html"
+    """The Five Millennium Catalog page (a century) holding the 50-year ``block``."""
+    century = 1901 + 100 * ((block - 1901) // 100)
+    return f"{BASE}/SEcat5/SE{century}-{century + 99}.html"
 
 
 def page_url(block: int, name: str) -> str:
@@ -118,9 +124,11 @@ def get_text(url: str, timeout: float = 120.0) -> str | None:
     return text
 
 
-def catalog_names(text: str) -> list[str]:
-    """Eclipse page names (``SE2026Aug12T``) in the order a catalogue page lists them."""
+def catalog_names(text: str, block: int | None = None) -> list[str]:
+    """Eclipse page names (``SE2026Aug12T``) in catalogue order, those of ``block`` if given."""
     names = list(dict.fromkeys(m.group(2) for m in PLOT.finditer(text)))
+    if block is not None:
+        names = [n for n in names if block <= int(n[2:6]) < block + SPAN]
     if not names:
         raise ValueError("no eclipses found on the catalogue page")
     return names
@@ -332,7 +340,7 @@ def to_dataset(parsed: list[dict], unavailable: list[str], block: int) -> xr.Dat
             "order": np.arange(ORDERS),
         },
         attrs={
-            "title": f"Besselian elements of solar eclipses {block}-{block + 99}",
+            "title": f"Besselian elements of solar eclipses {block}-{block + SPAN - 1}",
             "source": "NASA GSFC, Fred Espenak, Five Millennium Catalog of Solar Eclipses",
             "source_url": SOURCE_URL,
             "license": LICENSE_TEXT,
@@ -340,7 +348,7 @@ def to_dataset(parsed: list[dict], unavailable: list[str], block: int) -> xr.Dat
             "attribution": ACKNOWLEDGEMENT,
             "citation": ACKNOWLEDGEMENT,
             "time_convention": "eclipse = instant of greatest eclipse, UT; elements in TDT",
-            "block": f"{block}-{block + 99}",
+            "block": f"{block}-{block + SPAN - 1}",
             "n_eclipses": len(parsed),
             "pages_unavailable": ",".join(unavailable),
         },
@@ -348,7 +356,7 @@ def to_dataset(parsed: list[dict], unavailable: list[str], block: int) -> xr.Dat
 
 
 class SolarEclipseBesselianProvider(BaseProvider):
-    """Besselian elements of the solar eclipses of one century block per partition."""
+    """Besselian elements of the solar eclipses of one 50-year block per partition."""
 
     name = "astronomy-eclipse-besselian"
     store_prefix = STORE_PREFIX
@@ -364,7 +372,7 @@ class SolarEclipseBesselianProvider(BaseProvider):
         for it in desired:
             block = block_of(it)
             inside = (have >= pd.Timestamp(f"{block}-01-01")) & (
-                have < pd.Timestamp(f"{block + 100}-01-01")
+                have < pd.Timestamp(f"{block + SPAN}-01-01")
             )
             if not inside.any():
                 out.append(it)
@@ -378,7 +386,7 @@ class SolarEclipseBesselianProvider(BaseProvider):
             return []
         directory = pathlib.Path(temp_dir)
         paths, missing = [], []
-        for name in catalog_names(catalogue):
+        for name in catalog_names(catalogue, block):
             time.sleep(REQUEST_GAP)
             page = get_text(page_url(block, name))
             if page is None:

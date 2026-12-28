@@ -59,11 +59,14 @@ def test_catalogue_names_and_block():
         '<a href="../SEplot/SEplot2001/SE2001Jul01P.GIF">x</a>'
     )
     assert eb.catalog_names(text) == ["SE2001Jun21T", "SE2001Jul01P"]
+    assert eb.catalog_names(text, 2001) == ["SE2001Jun21T", "SE2001Jul01P"]
     with pytest.raises(ValueError):
         eb.catalog_names("nothing")
-    assert eb.block_of("2026-08-12") == 2001 and eb.block_of("1999-08-11") == 1901
+    assert eb.block_of("2026-08-12") == 2001 and eb.block_of("1999-08-11") == 1951
     with pytest.raises(ValueError):
         eb.block_of("2101-01-01")
+    assert eb.block_of("2051-04-11") == 2051 and eb.block_of("1901-05-18") == 1901
+    assert eb.catalog_url(2051).endswith("SE2001-2100.html")
     assert eb.page_url(2001, "SE2026Aug12T").endswith("SEbeselm2001/SE2026Aug12Tbeselm.html")
 
 
