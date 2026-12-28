@@ -69,3 +69,25 @@ def test_open_granule_roundtrip():
     assert ds["soil_moisture"].values.tolist() == [np.float32(0.1), -9999.0, np.float32(0.3)]
     assert ds["time"].values[0] == np.datetime64("2026-12-27T01:00:01.500")
     assert ds.attrs["granule"] == "b.h5"
+
+
+def test_polar_and_aware_inputs():
+    south = smap_l2._box([["-80 -180 -80 0 -80 180 -85 180"]])
+    assert south[0] == -180.0 and south[2] == 180.0 and south[1] == -90.0
+    assert smap_l2._naive("2026-12-27T01:00:00Z") == smap_l2._naive("2026-12-27T01:00:00")
+
+
+def test_partial_day_is_completed(tmp_path, monkeypatch):
+    from planetary_datasets.common.period_index import read_ledger
+    from planetary_datasets.config import get_config
+
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", str(tmp_path / "store"))
+    repo = get_config().icechunk_repo("bkr/polar/test_smap_l2_index.icechunk")
+    a = _entry(NAMES[1], "2026-12-27T01:00:00Z", "2026-12-27T02:00:00Z", "-5 10 5 20")
+    b = _entry(NAMES[0], "2026-12-27T04:00:00Z", "2026-12-27T05:00:00Z", "10 170 20 175")
+    day = pd.Timestamp("2026-12-27")
+    live = pd.Timestamp("2026-12-27 12:00")
+    assert smap_l2.append_day(repo, day, entries=[a], now=live) == 1
+    assert smap_l2.append_day(repo, day, entries=[a, b], now=live) == 1
+    assert smap_l2.append_day(repo, day, entries=[a, b], now=pd.Timestamp("2026-12-31")) == 0
+    assert read_ledger(repo)["2026-12-27"] == {"rows": 2, "complete": True, "late": 0}

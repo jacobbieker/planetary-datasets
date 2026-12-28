@@ -36,6 +36,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
+from planetary_datasets.common.period_index import append_period
 
 STORE_PREFIX = "bkr/polar/smap_l2_nrt_index.icechunk"
 COLLECTIONS = {"nrt": ("SPL2SMP_NRT", "107"), "science": ("SPL2SMP", "009")}
@@ -59,7 +60,10 @@ def _box(polygons) -> tuple[float, float, float, float]:
     """``(west, south, east, north)`` of CMR polygon rings (``lat lon`` pairs).
 
     A ring that spans more than 180 degrees of longitude crosses the antimeridian; western
-    longitudes then get +360, so ``east`` may exceed 180.
+    longitudes then get +360, so ``east`` may exceed 180. A ring that encloses a pole has
+    vertices on every meridian (a span above 350 degrees): its box is made
+    all-longitude (``-180`` to ``180``) and reaches the pole on the side of its mean latitude,
+    so the box over-covers rather than misses the pass.
     """
     lat, lon = [], []
     for ring in polygons or []:
@@ -69,9 +73,23 @@ def _box(polygons) -> tuple[float, float, float, float]:
     if not lat:
         return (np.nan,) * 4
     lon = np.array(lon)
+    south, north = float(min(lat)), float(max(lat))
+    if lon.max() - lon.min() > 350:  # listed corner to corner round the pole
+        return (
+            -180.0,
+            -90.0 if np.mean(lat) < 0 else south,
+            180.0,
+            90.0 if np.mean(lat) >= 0 else north,
+        )
     if lon.max() - lon.min() > 180:
         lon = np.where(lon < 0, lon + 360, lon)
-    return float(lon.min()), float(min(lat)), float(lon.max()), float(max(lat))
+    return float(lon.min()), south, float(lon.max()), north
+
+
+def _naive(value) -> pd.Timestamp:
+    """A UTC timestamp without a zone, whether or not ``value`` carries one."""
+    stamp = pd.Timestamp(value)
+    return stamp.tz_convert(None) if stamp.tzinfo is not None else stamp
 
 
 def index_day(day: pd.Timestamp, collection: str = "nrt", entries=None) -> xr.Dataset:
@@ -98,8 +116,8 @@ def index_day(day: pd.Timestamp, collection: str = "nrt", entries=None) -> xr.Da
         west, south, east, north = _box(entry.get("polygons"))
         rows.append(
             (
-                pd.Timestamp(entry["time_start"]).tz_convert(None).floor("s"),
-                pd.Timestamp(entry["time_end"]).tz_convert(None).floor("s"),
+                _naive(entry["time_start"]).floor("s"),
+                _naive(entry["time_end"]).floor("s"),
                 name,
                 int(found["orbit"]) if found else -1,
                 found["dir"] if found else "",
@@ -136,19 +154,29 @@ def index_day(day: pd.Timestamp, collection: str = "nrt", entries=None) -> xr.Da
     return ds
 
 
-def append_day(repo, day: pd.Timestamp, collection: str = "nrt", entries=None) -> int:
-    """Append one day's index unless the store already holds it; returns granules added."""
-    from planetary_datasets.providers.observations._points import (
-        append_point_observations,
-        stored_windows,
-    )
+def append_day(repo, day: pd.Timestamp, collection: str = "nrt", entries=None, now=None) -> int:
+    """Append one day of half-orbits; a day still being filled is completed on later runs.
 
+    Rows go in through :func:`~planetary_datasets.common.period_index.append_period`: a day that
+    ended more than three days ago is marked complete, a partial day gets only its new granules
+    (kept in time order; one that arrives too late is counted under ``late`` in the store's
+    ``periods`` attribute).
+
+    Returns:
+        Granules added.
+    """
     day = pd.Timestamp(day).normalize()
-    if stored_windows(repo, [(day, day + pd.Timedelta(days=1))])[0]:
-        return 0
     ds = index_day(day, collection, entries)
-    append_point_observations(repo, ds, message=f"smap {collection} index {day:%Y-%m-%d}")
-    return int(ds.sizes["time"])
+    return append_period(
+        repo,
+        ds,
+        f"{day:%Y-%m-%d}",
+        day + pd.Timedelta(days=1),
+        "granule",
+        f"smap {collection} index {day:%Y-%m-%d}",
+        period_start=day,
+        now=now,
+    )
 
 
 def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
