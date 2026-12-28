@@ -96,6 +96,7 @@ TIME_COLUMN = "data_collection_log_timestamp"
 POLL_SECONDS = 10.0
 JOB_TIMEOUT_SECONDS = 3600.0
 JOB_PREFIX = "pd-sdr"
+DOWNLOAD_URL = re.compile(r"https?://[^\s'\"/]*amazonaws\.com/[^\s'\"]*")
 LINK_QUERY = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*")
 SIGNED_QUERY = re.compile(
     r"\?(?=(?:[^\s'\"]*(?:x-amz-|x-goog-signature|&sig=))|sig=)[^\s'\"]*", re.IGNORECASE
@@ -130,6 +131,7 @@ def scrub(text: str, *secrets: str) -> str:
     for secret in (key, *secrets):
         if secret:
             text = text.replace(secret, "<redacted>")
+    text = DOWNLOAD_URL.sub("<redacted>", text)
     return SIGNED_QUERY.sub("?<redacted>", LINK_QUERY.sub(r"\1<redacted>", text))
 
 

@@ -350,6 +350,8 @@ def test_scrub_catches_signed_queries_whole_and_case_insensitively():
     out = sdr.scrub("GET /x.zip?a=1&x-amz-signature=SIG&b=PLAIN failed; /y?sig=SECRET2&c=1")
     assert "SIG" not in out and "PLAIN" not in out and "SECRET2" not in out
     assert sdr.scrub("https://h/p?q=1") == "https://h/p<redacted>"
+    assert sdr.scrub(f"downloaded {LINK}") == "downloaded <redacted>"
+    assert sdr.scrub("got https://b.s3.eu-west-2.amazonaws.com/uuid.zip ok") == "got <redacted> ok"
 
 
 def test_a_fresh_sink_sees_only_scrubbed_messages_and_exception_text():
