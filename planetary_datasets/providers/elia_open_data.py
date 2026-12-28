@@ -26,18 +26,17 @@ from __future__ import annotations
 
 import io
 import pathlib
-import time
 from typing import List
 from urllib.parse import urlencode
 
 import numpy as np
 import pandas as pd
-import requests
 import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
-from planetary_datasets.common.store import existing_times
+from planetary_datasets.common.download import get_with_retries
+from planetary_datasets.common.store import existing_times, missing_windows
 
 BASE_URL = "https://opendata.elia.be/api/explore/v2.1/catalog/datasets"
 USER_AGENT = "planetary-datasets (elia-open-data)"
@@ -181,21 +180,17 @@ def export_csv(dataset_id: str, start: pd.Timestamp, end: pd.Timestamp, session=
         }
     )
     url = f"{BASE_URL}/{dataset_id}/exports/csv?{query}"
-    getter = session or requests
-    last: Exception | None = None
-    for attempt in range(5):
-        try:
-            resp = getter.get(url, headers={"User-Agent": USER_AGENT}, timeout=600)
-            if resp.status_code in (429, 503):
-                time.sleep(30 * (attempt + 1))
-                continue
-            resp.raise_for_status()
-            time.sleep(_SLEEP_S)
-            return resp.content.decode("utf-8-sig")
-        except requests.RequestException as exc:
-            last = exc
-            time.sleep(10 * (attempt + 1))
-    raise RuntimeError(f"Elia export of {dataset_id} failed: {last}")
+    resp = get_with_retries(
+        url,
+        session=session,
+        headers={"User-Agent": USER_AGENT},
+        timeout=600,
+        attempts=5,
+        retry_statuses=(429, 503),
+        error_wait=10,
+        pause=_SLEEP_S,
+    )
+    return resp.content.decode("utf-8-sig")
 
 
 def parse_csv(text: str, spec: dict) -> xr.Dataset:
@@ -277,9 +272,11 @@ class EliaOpenDataProvider(BaseProvider):
         """Partitions in ``desired`` whose first step is not yet in this dataset's group."""
         desired = list(desired)
         stored = existing_times(self.get_icechunk_repo(), append_dim="time", group=self.group)
-        if stored.size == 0:
-            return desired
-        return [t for t in desired if np.datetime64(self._key(t), "ns") not in stored]
+        return missing_windows(
+            stored,
+            desired,
+            lambda t: (self._key(t), pd.Timestamp(self._key(t)) + pd.Timedelta(1, "ns"), 1),
+        )
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         grid = _grid(self.spec, pd.Timestamp(it))

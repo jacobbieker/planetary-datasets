@@ -193,6 +193,67 @@ def _with_retries(
 with_retries = _with_retries
 
 
+def get_with_retries(
+    url: str,
+    *,
+    session=None,
+    params: dict | None = None,
+    headers: dict | None = None,
+    timeout: float = 300.0,
+    attempts: int = 4,
+    retry_statuses: Sequence[int] = (429,),
+    status_wait: float = 30.0,
+    error_wait: float = 5.0,
+    pause: float = 0.0,
+    wait_hint: Callable[[Any], float | None] | None = None,
+    none_on_404: bool = False,
+):
+    """GET ``url`` with retries, for keyless JSON/CSV APIs that throttle.
+
+    Args:
+        url: URL to fetch.
+        session: Optional ``requests.Session``; ``requests`` itself when ``None``.
+        params: Query parameters.
+        headers: Request headers.
+        timeout: Per-request timeout in seconds.
+        attempts: Number of tries.
+        retry_statuses: Statuses that mean "throttled, wait and retry".
+        status_wait: Base seconds waited after such a status, times the attempt number.
+        error_wait: Base seconds waited after a network error, times the attempt number.
+        pause: Seconds slept after a successful response, to space requests.
+        wait_hint: Gets a throttled response and returns the seconds the server asks us to wait,
+            or ``None`` to use ``status_wait``.
+        none_on_404: Return ``None`` for a 404 instead of raising.
+
+    Returns:
+        The successful ``requests.Response`` (``None`` for a 404 when ``none_on_404``).
+
+    Raises:
+        RuntimeError: When every attempt failed.
+    """
+    import requests
+
+    getter = session or requests
+    last: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            resp = getter.get(url, params=params, headers=headers, timeout=timeout)
+            if none_on_404 and resp.status_code == 404:
+                return None
+            if resp.status_code in retry_statuses:
+                hint = wait_hint(resp) if wait_hint else None
+                last = RuntimeError(f"HTTP {resp.status_code}")
+                time.sleep(hint if hint is not None else status_wait * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            time.sleep(pause)
+            return resp
+        except requests.RequestException as exc:
+            last = exc
+            time.sleep(error_wait * (attempt + 1))
+    raise RuntimeError(f"GET {url} failed after {attempts} attempts: {last}")
+
+
 def download_one(
     url: str,
     dest: str | os.PathLike,
