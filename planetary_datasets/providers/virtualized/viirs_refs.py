@@ -1,4 +1,4 @@
-r"""VIIRS Deep Blue and Dark Target aerosol (L2, LAADS) as chunk references, one group per granule.
+r"""VIIRS Deep Blue and Dark Target aerosol (L2, LAADS) as stacked chunk references.
 
 The granules of the NASA Atmosphere SIPS VIIRS aerosol products (``AERDB_L2_VIIRS_*``,
 ``AERDT_L2_VIIRS_*``; SNPP, NOAA-20, NOAA-21) are not copied. Each file's HDF5 chunks are
@@ -11,17 +11,18 @@ truncated ones are shorter) and the HDF5 chunk shape follows it.
 
 One store per product, platform and product version (``viirs_<product>_<platform>[_v2]``, see
 :data:`STREAMS`; version 2 and 2.1 are never mixed), at
-``bkr/polar/viirs_<stream>_virtual.icechunk``, with the layout::
+``bkr/polar/viirs_<stream>_virtual_stacked.icechunk``, with the layout::
 
-    /<year>/<month>/<day>/<HHMM>/<every group of the file, same paths>
+    /<year>/<month>/<day>/<shape class>/<every group of the file>   (granule, ...)
+    /<year>/<month>/<day>/<shape class>/granule_*                   (granule,)
 
-``HHMM`` is the granule start (UTC). A granule of a later production run under the same
-start (a reprocessing) is written as ``<HHMM>_<production>``. Every group and dataset of the
-file is written with all of its attributes, string and compact-layout datasets are inlined, and
-anything that cannot be referenced or inlined is refused (see ``tropomi_refs``). The node
-attributes are the ledger fields (``source_key``, ``source_url``,
-``start_time``, ``end_time``, ``granule``, ``production``, ``short_name``, ``version``,
-``size_bytes``) and ``file_attrs`` holds the file's root attributes. The href index
+The ``granule_*`` arrays hold the ledger fields (``granule_start_time``, ``granule_end_time``,
+``granule_source_key``, ``granule_source_url``, ``granule_granule``, ``granule_production``,
+``granule_short_name``, ``granule_version``), ``granule_file_attrs`` the file's root attributes
+and ``granule_group_attrs`` every group's attributes (JSON). A later production run of the same
+start is another granule. Every group and dataset of the file is written with all of its
+attributes, string and compact-layout datasets are inlined, and anything that cannot be
+referenced or inlined is refused (see ``tropomi_refs``). The href index
 (:mod:`planetary_datasets.providers.polar.modis_aerosol_index`) stays the ledger and time lookup.
 
 Reading the referenced bytes needs an Earthdata login, from anywhere: Icechunk's HTTP client
@@ -59,13 +60,12 @@ from loguru import logger
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
 from planetary_datasets.common.store import add_revision
 from planetary_datasets.providers.polar.modis_aerosol_index import COLLECTIONS, LICENSE
+from planetary_datasets.providers.virtualized import stacked_refs
 from planetary_datasets.providers.virtualized.earthdata_virtual import HTTPS_HOSTS, https_to_s3
 from planetary_datasets.providers.virtualized.tropomi_refs import (
     MAX_WORKERS,
     STRUCTURAL,
     granule_groups,
-    verify,
-    write_granule,
 )
 
 USER_AGENT = "planetary-datasets/viirs-refs"
@@ -83,13 +83,7 @@ Fetch = Callable[[str], bytes]
 
 def store_prefix(stream: str) -> str:
     """Store prefix of one stream."""
-    return f"bkr/polar/viirs_{stream}_virtual.icechunk"
-
-
-def group_path(start: pd.Timestamp, production: str | None = None) -> str:
-    """``<year>/<month>/<day>/<HHMM>``, suffixed ``_<production>`` for a later production run."""
-    name = f"{start:%H%M}" if production is None else f"{start:%H%M}_{production}"
-    return f"{start:%Y}/{start:%m}/{start:%d}/{name}"
+    return f"bkr/polar/viirs_{stream}_virtual_stacked.icechunk"
 
 
 @functools.lru_cache(maxsize=4)
@@ -179,122 +173,101 @@ def open_reader(stream: str, token_path: str | os.PathLike | None = None):
     )
 
 
-def _initialised(repo) -> bool:
-    """True once the store's root attributes were written (the first commit happened)."""
-    import zarr
-
-    try:
-        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    except zarr.errors.GroupNotFoundError:
-        return False
-    return "layout" in root.attrs
+def fetch_laads_key(key: str) -> bytes:
+    """The granule of a ``prod-lads/<key>`` source key (as stored in ``source_key``)."""
+    bucket, _, rest = key.partition("/")
+    return fetch_laads(f"{HTTPS_HOSTS[bucket]}/{bucket}/{rest}")
 
 
-def _day_groups(repo, day: pd.Timestamp) -> dict[str, Any]:
-    """``{group path: source_key}`` of the groups of one day only (cost of that day alone)."""
-    import zarr
-
-    try:
-        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
-        node = root[f"{day:%Y/%m/%d}"]
-    except (zarr.errors.GroupNotFoundError, KeyError):
-        return {}
-    return {f"{day:%Y/%m/%d}/{name}": g.attrs.get("source_key") for name, g in node.groups()}
-
-
-def append_day(
+def append_days(
     repo,
     stream: str,
-    day: pd.Timestamp,
+    days: Sequence[pd.Timestamp],
     *,
     fetch: Fetch = fetch_laads,
-    entries: Iterable[dict] | None = None,
+    entries: Callable[[pd.Timestamp], Iterable[dict]] | None = None,
     workers: int = 4,
     chunk_url: Callable[[str], str] | None = None,
 ) -> int:
-    """Write the day's granules of a stream that the store lacks, as one commit.
+    """Write the granules of ``days`` that the store lacks, as one commit.
 
     A commit that conflicts with another writer raises (``icechunk.ConflictError``) and the
-    day stays pending, so a rerun writes it.
+    batch stays pending, so a rerun writes it.
 
     Args:
         repo: The stream's store (:func:`open_repo`).
         stream: A key of :data:`STREAMS`.
-        day: The UTC day.
+        days: UTC days.
         fetch: Whole granule bytes of an HTTPS data link.
-        entries: CMR entries of the day (listed from CMR when omitted).
+        entries: CMR entries of a day (listed from CMR when omitted).
         workers: Concurrent fetches (at most ``MAX_WORKERS``).
         chunk_url: Maps a granule's HTTPS URL to where the references point (tests).
 
     Returns:
-        Granule groups written.
+        Granules written.
     """
     import zarr
 
     short_name, version, _ = STREAMS[stream]
-    day = pd.Timestamp(day).normalize()
-    if entries is None:
-        entries = granules(short_name, version, day, day + pd.Timedelta(days=1))
-    rows = []
-    for entry in entries:
-        href = _data_href(entry)
-        bucket, key, _ = https_to_s3(href)
-        found = _NAME.search(key)
-        start = pd.Timestamp(entry["time_start"]).tz_convert(None)
-        rows.append(
-            {
-                "href": href,
-                "key": f"{bucket}/{key}",
-                "url": href,
-                "start": start,
-                "end": pd.Timestamp(entry.get("time_end") or entry["time_start"]).tz_convert(None),
-                "granule": entry.get("title", key.rsplit("/", 1)[-1]),
-                "production": found["production"] if found else "",
-            }
-        )
-    rows.sort(key=lambda r: (r["start"], r["production"], r["key"]))
-    if not rows:
-        logger.info(f"viirs refs {stream} {day:%Y-%m-%d}: no granules")
-        return 0
-    first = not _initialised(repo)
-    todo, seen = [], _day_groups(repo, day)
-    for row in rows:
-        if row["key"] in seen.values():
-            continue
-        path = group_path(row["start"])
-        if path in seen:
-            path = group_path(row["start"], row["production"])
-        if path in seen:
-            raise RuntimeError(f"{path} already holds {seen[path]}, not {row['key']}")
-        seen[path] = row["key"]
-        todo.append((row, path))
-    if not todo:
-        return 0
-
-    def load(item):
-        url = item[0]["url"]
-        return granule_groups(chunk_url(url) if chunk_url else url, fetch(item[0]["href"]))
-
-    with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
-        parsed = list(pool.map(load, todo))
+    days = [pd.Timestamp(d).normalize() for d in days]
     session = repo.writable_session("main")
-    for (row, path), granule in zip(todo, parsed, strict=True):
-        write_granule(session, path, granule)
-        zarr.open_group(session.store, mode="a")[path].attrs.update(
-            {
-                "file_attrs": granule.group_attrs[""],
-                "source_key": row["key"],
-                "source_url": row["url"],
-                "start_time": f"{row['start']:%Y-%m-%dT%H:%M:%S}",
-                "end_time": f"{row['end']:%Y-%m-%dT%H:%M:%S}",
-                "granule": row["granule"],
-                "production": row["production"],
-                "short_name": short_name,
-                "version": version,
-            }
+    root = zarr.open_group(session.store, mode="a")
+    first = "layout" not in root.attrs
+    written = 0
+    for day in days:
+        listing = (
+            granules(short_name, version, day, day + pd.Timedelta(days=1))
+            if entries is None
+            else entries(day)
         )
+        rows = []
+        for entry in listing:
+            href = _data_href(entry)
+            bucket, key, _ = https_to_s3(href)
+            found = _NAME.search(key)
+            rows.append(
+                {
+                    "href": href,
+                    "key": f"{bucket}/{key}",
+                    "start": pd.Timestamp(entry["time_start"]).tz_convert(None),
+                    "end": pd.Timestamp(entry.get("time_end") or entry["time_start"]).tz_convert(
+                        None
+                    ),
+                    "granule": entry.get("title", key.rsplit("/", 1)[-1]),
+                    "production": found["production"] if found else "",
+                }
+            )
+        known = stacked_refs.day_keys(root, day)
+        todo = sorted(
+            (r for r in rows if r["key"] not in known),
+            key=lambda r: (r["start"], r["production"], r["key"]),
+        )
+        if not todo:
+            continue
+
+        def load(row):
+            url = chunk_url(row["href"]) if chunk_url else row["href"]
+            return stacked_refs.Item(
+                key=row["key"],
+                url=row["href"],
+                start=row["start"],
+                end=row["end"],
+                meta={
+                    "granule": row["granule"],
+                    "production": row["production"],
+                    "short_name": short_name,
+                    "version": version,
+                },
+                granule=granule_groups(url, fetch(row["href"])),
+            )
+
+        with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
+            items = list(pool.map(load, todo))
+        written += stacked_refs.stage_day(root, day, items)
+        logger.info(f"viirs refs {stream} {day:%Y-%m-%d}: {len(items)}")
+    if not written:
+        return 0
     if first:
-        root = zarr.open_group(session.store, mode="a")
         doi = f"10.5067/VIIRS/{short_name}.{'002' if version == '2' else '021'}"
         root.attrs.update(
             {
@@ -305,15 +278,26 @@ def append_day(
                 "license": LICENSE,
                 "attribution": f"NASA Atmosphere SIPS, {short_name} version {version}, "
                 f"LAADS DAAC, doi:{doi}",
-                "layout": "one node per granule: <year>/<month>/<day>/<HHMM>/<every group>",
+                "layout": "<year>/<month>/<day>/<shape class>/<every group>, arrays stacked on "
+                "a leading granule dimension",
                 "not_copied_attributes": ", ".join(STRUCTURAL),
                 "reading": "chunks are HTTPS URLs on LAADS: open the repository with a "
                 "container store carrying your Earthdata bearer token header",
             }
         )
         add_revision(root, "created", repo.lookup_branch("main"))
-    session.commit(f"viirs refs {stream} {day:%Y-%m-%d}: {len(todo)} granules")
-    return len(todo)
+    session.commit(
+        f"viirs refs {stream} {days[0]:%Y-%m-%d}..{days[-1]:%Y-%m-%d}: {written} granules"
+    )
+    return written
+
+
+def verify(repo, per_month: int = 2, *, fetch: Fetch = fetch_laads_key) -> dict[str, Any]:
+    """Compare sampled granules per month with a direct read of the source files."""
+    import zarr
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    return stacked_refs.verify(root, per_month, fetch)
 
 
 def _data_href(entry: dict[str, Any]) -> str:
@@ -330,11 +314,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--start", help="first day (default: the stream's first day)")
     parser.add_argument("--end", help="last day (default: yesterday, UTC)")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--batch-days", type=int, default=1, help="days per commit")
     parser.add_argument("--verify", type=int, metavar="PER_MONTH", help="read back and stop")
     args = parser.parse_args(argv)
     if args.verify is not None:
         repo = open_reader(args.stream)
-        result = verify(repo, args.verify, fetch=fetch_laads_key, depth=4)
+        result = verify(repo, args.verify)
         logger.info(f"viirs refs verify: {result}")
         raise SystemExit(1 if result["mismatches"] else 0)
     first_day = pd.Timestamp(STREAMS[args.stream][2])
@@ -347,22 +332,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     end = pd.Timestamp(args.end) if args.end else yesterday
     repo = open_repo(args.stream)
     failed = []
-    for day in pd.date_range(start, end, freq="D"):
+    for batch in stacked_refs.batches(pd.date_range(start, end, freq="D"), args.batch_days):
         try:
-            added = append_day(repo, args.stream, day, workers=args.workers)
-        except Exception as exc:  # noqa: BLE001 - one failed day must not abort the range
-            logger.error(f"viirs refs {args.stream} {day:%Y-%m-%d} failed: {exc}")
-            failed.append(day)
+            added = append_days(repo, args.stream, batch, workers=args.workers)
+        except Exception as exc:  # noqa: BLE001 - one failed batch must not abort the range
+            logger.error(f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}.. failed: {exc}")
+            failed.extend(batch)
             continue
-        logger.info(f"viirs refs {args.stream} {day:%Y-%m-%d}: {added}")
+        logger.info(f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}: {added}")
     if failed:
         raise SystemExit(f"{len(failed)} day(s) failed: {[f'{d:%Y-%m-%d}' for d in failed]}")
-
-
-def fetch_laads_key(key: str) -> bytes:
-    """The granule of a ``prod-lads/<key>`` source key (as stored in ``source_key``)."""
-    bucket, _, rest = key.partition("/")
-    return fetch_laads(f"{HTTPS_HOSTS[bucket]}/{bucket}/{rest}")
 
 
 if __name__ == "__main__":

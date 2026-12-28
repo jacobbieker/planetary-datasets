@@ -1,4 +1,6 @@
-"""VIIRS aerosol chunk references: ragged granules in day groups, nothing dropped, resume."""
+"""VIIRS aerosol chunk references: day-stacked shape classes, nothing dropped, resume."""
+
+import json
 
 import h5py
 import icechunk
@@ -7,7 +9,7 @@ import pandas as pd
 import pytest
 import zarr
 
-from planetary_datasets.providers.virtualized import tropomi_refs, viirs_refs
+from planetary_datasets.providers.virtualized import viirs_refs
 from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
 HOST = "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads"
@@ -76,14 +78,14 @@ def open_repo(local_config, base):
     )
 
 
-def run(repo, base, entries, files):
-    """``append_day`` over the given entries, reading chunks from the local directory."""
-    return viirs_refs.append_day(
+def run(repo, base, entries, files, days=("2018-01-05",)):
+    """``append_days`` over the given entries, reading chunks from the local directory."""
+    return viirs_refs.append_days(
         repo,
         STREAM,
-        pd.Timestamp("2018-01-05"),
+        [pd.Timestamp(d) for d in days],
         fetch=files.__getitem__,
-        entries=entries,
+        entries=lambda day: [e for e in entries if e["time_start"].startswith(f"{day:%Y-%m-%d}")],
         workers=1,
         chunk_url=lambda url: url.replace(f"{HOST.rsplit('/', 1)[0]}/", f"file://{base}/"),
     )
@@ -94,30 +96,34 @@ def stored(repo):
     return zarr.open_group(repo.readonly_session("main").store, mode="r")
 
 
+def classes(repo, day="2018/01/05"):
+    """``{class name: granule count}`` of a day."""
+    return {name: g["granule_source_key"].shape[0] for name, g in stored(repo)[day].groups()}
+
+
 def by_key(files):
     """Granule bytes by the stored ``prod-lads/...`` source key."""
     return lambda key: files[f"{viirs_refs.HTTPS_HOSTS['prod-lads']}/{key}"]
 
 
-def test_ragged_granules_are_day_groups_and_a_reprocessing_is_suffixed(local_config, source):
-    """Differing lengths sit in per-granule groups named by start time."""
+def test_ragged_granules_are_stacked_by_shape_and_a_reprocessing_is_a_granule(local_config, source):
+    """Equal lengths share arrays on a granule dimension; a different length is its own class."""
     base, entries, files = source
     repo = open_repo(local_config, base)
     assert run(repo, base, entries, files) == 3
-    assert tropomi_refs.stored_groups(repo, 4) == {
-        "2018/01/05/0030",
-        "2018/01/05/0036",
-        "2018/01/05/0030_2026200000000",
-    }
+    found = classes(repo)
+    assert sorted(found.values()) == [1, 2]
     root = stored(repo)
-    assert root["2018/01/05/0030/Latitude"].shape == (10, 4)
-    assert root["2018/01/05/0036/Latitude"].shape == (12, 4)
-    node = root["2018/01/05/0036"]
-    assert node.attrs["source_key"].startswith("prod-lads/AERDB_L2_VIIRS_NOAA20/")
-    assert node.attrs["source_url"].startswith(HOST)
-    assert node.attrs["start_time"] == "2018-01-05T00:36:00"
-    assert node.attrs["file_attrs"]["orbit"] == "12"
-    assert node.attrs["version"] == "2.1"
+    ten = next(n for n, c in found.items() if c == 2)
+    twelve = next(n for n, c in found.items() if c == 1)
+    assert root[f"2018/01/05/{ten}/Latitude"].shape == (2, 10, 4)
+    assert root[f"2018/01/05/{twelve}/Latitude"].shape == (1, 12, 4)
+    node = root[f"2018/01/05/{ten}"]
+    assert [str(k) for k in node["granule_production"][...]] == ["2026181154749", "2026200000000"]
+    assert str(node["granule_source_key"][0]).startswith("prod-lads/AERDB_L2_VIIRS_NOAA20/")
+    assert str(node["granule_source_url"][0]).startswith(HOST)
+    assert json.loads(str(node["granule_file_attrs"][0]))["orbit"] == "12"
+    assert str(node["granule_version"][0]) == "2.1"
     assert "doi" in root.attrs
     assert "reading" in root.attrs
 
@@ -129,10 +135,11 @@ def test_a_rerun_writes_nothing_and_the_store_reads_back_equal(local_config, sou
     assert run(repo, base, entries[:2], files) == 2
     assert run(repo, base, entries[:2], files) == 0
     assert run(repo, base, entries, files) == 1
-    result = tropomi_refs.verify(repo, 3, fetch=by_key(files), depth=4)
+    result = viirs_refs.verify(repo, 3, fetch=by_key(files))
     assert result["mismatches"] == []
-    assert result["sampled"] == 3
-    attrs = stored(repo)["2018/01/05/0030/Latitude"].attrs
+    assert result["sampled"] >= 2
+    klass = next(g for _, g in stored(repo)["2018/01/05"].groups() if g["Latitude"].shape[0] == 2)
+    attrs = klass["Latitude"].attrs
     assert attrs["scale_factor"] == 0.001
     assert attrs["units"] == "1"
 
@@ -157,7 +164,7 @@ def test_a_lost_commit_race_leaves_the_day_pending(local_config, source):
 
     with pytest.raises(icechunk.ConflictError):
         run(Racing(), base, entries, files)
-    assert tropomi_refs.stored_groups(repo, 4) == set()
+    assert "layout" not in stored(repo).attrs and "2018" not in stored(repo)
     assert run(repo, base, entries, files) == 3
 
 
@@ -194,7 +201,8 @@ def test_streams_cover_both_products_and_versions():
     assert viirs_refs.STREAMS["aerdb_snpp"][2] == "2026-06-12"
     assert "aerdt_noaa21" in viirs_refs.STREAMS
     assert (
-        viirs_refs.store_prefix("aerdb_noaa20") == "bkr/polar/viirs_aerdb_noaa20_virtual.icechunk"
+        viirs_refs.store_prefix("aerdb_noaa20")
+        == "bkr/polar/viirs_aerdb_noaa20_virtual_stacked.icechunk"
     )
 
 
@@ -269,12 +277,12 @@ def spy_store_operations(monkeypatch, calls):
             if name.startswith("list"):
 
                 def wrapper(self, *args, **kwargs):
-                    calls.append((name, args))
+                    calls.append((name, args, kwargs))
                     return original(self, *args, **kwargs)
             else:
 
                 async def wrapper(self, *args, **kwargs):
-                    calls.append((name, args))
+                    calls.append((name, args, kwargs))
                     return await original(self, *args, **kwargs)
 
             return wrapper
@@ -297,19 +305,12 @@ def test_a_day_does_not_read_the_attributes_of_other_days(local_config, source, 
         files[new["links"][0]["href"]] = files[old["links"][0]["href"]]
     calls = []
     spy_store_operations(monkeypatch, calls)
-    written = viirs_refs.append_day(
-        repo,
-        STREAM,
-        pd.Timestamp("2018-01-06"),
-        fetch=files.__getitem__,
-        entries=later,
-        workers=1,
-        chunk_url=lambda url: url.replace(f"{HOST.rsplit('/', 1)[0]}/", f"file://{base}/"),
-    )
+    written = run(repo, base, later, files, days=("2018-01-06",))
     assert written == 2
     assert calls
     assert not [c for c in calls if "2018/01/05" in str(c)]
-    assert ("list", ()) not in calls and ("list_prefix", ("",)) not in calls
+    assert not [c for c in calls if c[0] == "list" and not c[1] and not c[2]]
+    assert not [c for c in calls if c[0].startswith("list") and not (c[1] or c[2].get("prefix"))]
 
 
 def test_authorization_is_not_forwarded_across_a_redirect_to_another_host(tmp_path):
@@ -395,7 +396,21 @@ def test_start_before_the_streams_first_day_is_refused_and_a_missing_start_defau
     days = []
     monkeypatch.setattr(viirs_refs, "open_repo", lambda stream: None)
     monkeypatch.setattr(
-        viirs_refs, "append_day", lambda repo, stream, day, **kwargs: days.append(day) or 0
+        viirs_refs, "append_days", lambda repo, stream, batch, **kwargs: days.extend(batch) or 0
     )
     viirs_refs.main(["--stream", "aerdb_noaa20", "--end", "2018-01-06"])
     assert days == [pd.Timestamp("2018-01-05"), pd.Timestamp("2018-01-06")]
+
+
+def test_a_missing_end_defaults_to_yesterday_utc(monkeypatch):
+    """Without --end the range stops at yesterday (UTC), never today."""
+    days = []
+    monkeypatch.setattr(viirs_refs, "open_repo", lambda stream: None)
+    monkeypatch.setattr(
+        viirs_refs, "append_days", lambda repo, stream, batch, **kwargs: days.extend(batch) or 0
+    )
+    yesterday = pd.Timestamp.now("UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+    viirs_refs.main(
+        ["--stream", "aerdb_noaa20", "--start", f"{yesterday - pd.Timedelta(days=1):%Y-%m-%d}"]
+    )
+    assert days == [yesterday - pd.Timedelta(days=1), yesterday]
