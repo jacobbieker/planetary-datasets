@@ -172,7 +172,7 @@ class TCPrimedIndexProvider(PointObservationProvider):
 
     name = "tcprimed_index"
     append_dim = "time"
-    store_prefix = "bkr/noaa/tcprimed_index.icechunk"
+    store_prefix = "bkr/obs/tc/tcprimed_index.icechunk"
     partition_freq = "YS"
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
