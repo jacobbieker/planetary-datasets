@@ -213,7 +213,11 @@ def append_month(repo, year: int, month: int, client=None) -> int:
     start = pd.Timestamp(year=year, month=month, day=1)
     if stored_windows(repo, [(start, start + pd.offsets.MonthBegin(1))])[0]:
         return 0
-    ds = index_month(year, month, client)
+    try:
+        ds = index_month(year, month, client)
+    except ValueError:
+        logger.info(f"landsat c2l2: no scenes in {year}-{month:02d}")
+        return 0
     append_point_observations(repo, ds, message=f"landsat c2l2 index {year}-{month:02d}")
     return int(ds.sizes["time"])
 
