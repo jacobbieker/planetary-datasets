@@ -125,6 +125,8 @@ def system_ids(root: str = ROOT, fs=None) -> list[int]:
         lambda: fs.get_file_info(pafs.FileSelector(f"{root}/pvdata", recursive=False)),
         f"{root}/pvdata",
     )
+    if infos is None:
+        raise FileNotFoundError(f"{root}/pvdata")
     return sorted(
         int(i.base_name.split("=")[1]) for i in infos if i.base_name.startswith("system_id=")
     )
@@ -235,7 +237,8 @@ def _fragments(sid: int, root: str, fs):
     return [months[k] for k in sorted(months)]
 
 
-def _read(fragments, columns, workers: int) -> pd.DataFrame:
+def _read(fragments, columns, workers: int, missing: list | None = None) -> pd.DataFrame:
+    """Read fragments concurrently; those that no longer exist are warned about and listed."""
     from concurrent.futures import ThreadPoolExecutor
 
     import pyarrow as pa
@@ -244,7 +247,15 @@ def _read(fragments, columns, workers: int) -> pd.DataFrame:
         return retried(lambda: f.to_table(columns=columns), f.path)
 
     with ThreadPoolExecutor(workers) as ex:
-        parts = [p for p in ex.map(one, fragments) if p is not None]
+        results = list(ex.map(one, fragments))
+    parts = []
+    for fragment, part in zip(fragments, results):
+        if part is None:
+            logger.warning(f"fragment {fragment.path} is missing upstream; its rows are not read")
+            if missing is not None:
+                missing.append(fragment.path)
+        else:
+            parts.append(part)
     return pa.concat_tables(parts).to_pandas() if parts else pd.DataFrame(columns=columns)
 
 
@@ -256,15 +267,19 @@ def read_metric_ids(sid: int, root: str = ROOT, fs=None, workers: int = 32) -> l
     return sorted(ids)
 
 
-def read_system(sid: int, root: str = ROOT, fs=None, workers: int = 32) -> Iterator[pd.DataFrame]:
+def read_system(
+    sid: int, root: str = ROOT, fs=None, workers: int = 32, missing: list | None = None
+) -> Iterator[pd.DataFrame]:
     """``(measured_on, metric_id, value)`` rows of a system, one year-month partition at a time.
+
+    Paths of fragments that vanished upstream are appended to ``missing``.
 
     A system can have ~2.5M rows by 100+ metrics, so it is never held whole; the many small
     files of a partition are read concurrently.
     """
     cols = ["measured_on", "metric_id", "value"]
     for fragments in _fragments(sid, root, fs):
-        frame = _read(fragments, cols, workers)
+        frame = _read(fragments, cols, workers, missing)
         if not frame.empty:
             yield frame
 
@@ -426,9 +441,12 @@ def write_chunk(repo, group: str, ds: xr.Dataset, attrs: dict | None = None) -> 
     if fresh.sizes["time"]:
         first = present.size == 0
         overrides = {
-            name: {"chunks": (CHUNK_STEPS,)} for name in [*ds.data_vars, "time", "time_utc"]
+            name: {"chunks": (CHUNK_STEPS,)}
+            for name in [*ds.data_vars, "time", "time_utc"]
+            if name in ds.variables
         }
-        overrides["time_utc"].update(TIME_ENCODING)
+        if "time_utc" in overrides:
+            overrides["time_utc"].update(TIME_ENCODING)
         ok = write_to_icechunk(
             repo,
             fresh.assign_attrs(attrs or {}) if first else fresh,
@@ -438,7 +456,10 @@ def write_chunk(repo, group: str, ds: xr.Dataset, attrs: dict | None = None) -> 
             encoding_overrides=overrides,
         )
         if not ok:
-            raise RuntimeError(f"{group}: write refused (variable set differs from the store)")
+            raise RuntimeError(
+                f"{group}: write refused (variable set differs from the store; a group that "
+                "predates time_utc needs add_time_utc(repo, group, tz) before it is appended to)"
+            )
         appended = fresh.sizes["time"]
     revised = 0
     if overlap.any():
@@ -507,6 +528,11 @@ def add_time_utc(
     return True
 
 
+def group_message(group: str) -> str:
+    """Commit message of an attributes-only commit."""
+    return f"PVDAQ {group}: attributes"
+
+
 def write_system(
     repo,
     sid: int,
@@ -517,8 +543,16 @@ def write_system(
     tz: str | None = None,
     tz_method: str = "",
     tz_source: str = "",
+    missing: list | None = None,
 ) -> tuple[int, int]:
-    """Write one system chunk by chunk; returns ``(appended times, revised values)``."""
+    """Write one system chunk by chunk; returns ``(appended times, revised values)``.
+
+    ``missing`` is the list ``chunks`` appends the paths of vanished source fragments to; its
+    length after the run is the ``missing_fragments`` attribute, so a gap in the read data is
+    visible on the group (and reset by the next complete run).
+    """
+    from planetary_datasets.common.store import holds_data
+
     group = f"system_{sid}"
     first_attrs = {**attrs, "license": LICENSE, "citation": CITATION}
     appended = revised = 0
@@ -529,6 +563,7 @@ def write_system(
         a, r = write_chunk(repo, group, ds, first_attrs)
         appended += a
         revised += r
+    missing = missing if missing is not None else []
     if appended or revised:
         info = {
             **attrs,
@@ -538,7 +573,11 @@ def write_system(
         }
         if tz:
             info.update(local_time_report(repo, group, tz))
-        _commit_attrs(repo, group, info, f"PVDAQ {group}: attributes")
+        _commit_attrs(
+            repo, group, {**info, "missing_fragments": len(missing)}, group_message(group)
+        )
+    elif holds_data(repo, group):
+        _commit_attrs(repo, group, {"missing_fragments": len(missing)}, group_message(group))
     return appended, revised
 
 
@@ -575,16 +614,18 @@ def run(repo, systems=None, root: str = ROOT, fs=None, timezones: dict | None = 
                 continue
             names = variable_names(ids, mine)
         tz, method, source = system_timezone(sid, tables, timezones)
+        missing: list = []
         appended, revised = write_system(
             repo,
             sid,
-            read_system(sid, root, fs),
+            read_system(sid, root, fs, missing=missing),
             mine,
             system_attrs(sid, tables),
             names,
             tz,
             method,
             source,
+            missing,
         )
         if appended or revised:
             logger.info(f"system {sid}: +{appended} times, {revised} revised, {len(names)} metrics")

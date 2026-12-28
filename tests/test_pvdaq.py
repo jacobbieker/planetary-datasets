@@ -280,3 +280,29 @@ def test_large_system_is_written_in_chunks(tmp_path, repo, monkeypatch):
     assert g.sizes["time"] == len(t)
     assert g.time.to_index().is_monotonic_increasing and g.time.to_index().is_unique
     assert g.ac_power__1.dtype == np.float32
+
+
+def test_missing_fragment_is_counted_and_not_silent(tmp_path, repo, monkeypatch):
+    root = tmp_path / "pvdaq"
+    make_tables(root)
+    write_rows(root, 10, pd.date_range("2020-06-01", periods=3, freq="5min"), (1, 2))
+    write_rows(root, 10, pd.date_range("2020-07-01", periods=3, freq="5min"), (1, 2))
+    real = pvdaq.retried
+
+    def gone(fn, uri):
+        return None if "month=7" in uri else real(fn, uri)
+
+    monkeypatch.setattr(pvdaq, "retried", gone)
+    assert pvdaq.run(repo, [10], root=str(root)) == 1
+    g = open_group(repo)
+    assert g.sizes["time"] == 3 and g.attrs["missing_fragments"] == 1
+    monkeypatch.setattr(pvdaq, "retried", real)
+    assert pvdaq.run(repo, [10], root=str(root)) == 1
+    g = open_group(repo)
+    assert g.sizes["time"] == 6 and g.attrs["missing_fragments"] == 0
+
+
+def test_system_ids_raises_when_listing_is_missing(monkeypatch):
+    monkeypatch.setattr(pvdaq, "retried", lambda fn, uri: None)
+    with pytest.raises(FileNotFoundError):
+        pvdaq.system_ids("nowhere")
