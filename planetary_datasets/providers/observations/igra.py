@@ -231,7 +231,7 @@ class IGRACDSProvider(PointObservationProvider):
 
     name = "igra_cds"
     append_dim = "time"
-    store_prefix = "bkr/observation/igra_cds.icechunk"
+    store_prefix = "bkr/obs/igra_cds.icechunk"
     partition_freq = "MS"
 
     def __init__(
@@ -533,7 +533,7 @@ class IGRAStationArchive:
     """
 
     name = "igra_stations"
-    default_store_prefix = "bkr/observation/igra_v2_16_levels.icechunk"
+    default_store_prefix = "bkr/obs/igra_v2_16_levels.icechunk"
 
     def __init__(
         self,
