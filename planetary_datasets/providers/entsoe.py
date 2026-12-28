@@ -24,8 +24,9 @@ Of the datasets here only the day-ahead load forecast (6.1.B) and the physical f
 wind and solar forecasts (14.1.D), installed capacity (14.1.A) and day-ahead prices (12.1.D)
 are not, so reuse beyond the Terms of Use is not clearly allowed: those are research
 opt-in. A provider for one of them refuses to run unless built with ``allow_research=True``
-or ``ENTSOE_ALLOW_RESEARCH=1``. Moldova and Turkey are not in the zone table, and flows on
-the France-GB and Belgium-GB borders (IFA, Nemo Link) are not fetched.
+or ``ENTSOE_ALLOW_RESEARCH=1``. Moldova and Turkey are not in the zone table, Ukraine rows
+are left out of the open datasets, and flows on the France-GB and Belgium-GB borders (IFA,
+Nemo Link) are not fetched.
 
 Store ``bkr/obs/grid/entsoe.icechunk``, one Zarr group per dataset, UTC naive ``time`` on a
 15-minute grid (coarser upstream steps repeat across their slots; where a zone publishes
@@ -37,7 +38,7 @@ both 15 and 60 minute series the 15 minute one wins)::
     generation_forecast_da  14.1.D    (time, zone, psr_type)   wind and solar
     installed_capacity      14.1.A    (time, zone, psr_type)   one step per year (Jan 1)
     flows                   12.1.G    (time, zone, to_zone)    zone -> to_zone
-    prices_da               12.1.D    (time, zone)             per MWh, currency in attrs
+    prices_da               12.1.D    (time, zone)             per MWh, ISO currency per value in ``currency``
 
 Values are MW (prices: currency per MWh), float32. Daily windows are written only once
 complete upstream (see :meth:`EntsoeProvider.is_complete`).
@@ -922,13 +923,15 @@ class EntsoeProvider(BaseProvider):
                 f"{self.name}: dropping {int((~keep).sum())} rows outside the zone/type axes"
             )
         rows = rows[keep]
-        if spec.scope == "price":
-            eur = rows["currency"].fillna("EUR") == "EUR"
-            if not eur.all():
-                logger.warning(
-                    f"{self.name}: dropping non-EUR prices of {sorted(set(rows['zone'][~eur]))}"
-                )
-            rows = rows[eur]
+        if spec.open_reuse:
+            # The CC-BY list excludes data from Ukraine, so its zone and borders are not
+            # stored in the open datasets.
+            ukraine = rows["zone"].eq("UA")
+            if spec.scope == "border":
+                ukraine |= rows["to_zone"].eq("UA")
+            if ukraine.any():
+                logger.info(f"{self.name}: leaving out {int(ukraine.sum())} Ukraine rows")
+            rows = rows[~ukraine]
         if rows.empty:
             return xr.Dataset()
         dims = ["time", "zone"]
@@ -961,6 +964,13 @@ class EntsoeProvider(BaseProvider):
                 ok = np.all([i >= 0 for i in idx], axis=0)
                 arr[tuple(i[ok] for i in idx)] = ser.to_numpy()[ok]
             data[name] = (dims, arr, {"units": spec.units})
+        if spec.scope == "price":
+            part = rows.drop_duplicates(dims, keep="last")
+            labels = np.full((len(grid), len(ZONE_CODES)), "", dtype="<U3")
+            idx = [pd.Index(axes[d]).get_indexer(part[d]) for d in dims]
+            ok = np.all([i >= 0 for i in idx], axis=0)
+            labels[tuple(i[ok] for i in idx)] = part["currency"].fillna("EUR").to_numpy()[ok]
+            data["currency"] = (dims, labels, {"long_name": "ISO currency of the price"})
         ds = xr.Dataset(data, coords={d: np.asarray(axes[d]) for d in dims})
         ds["time"] = ds["time"].astype("datetime64[ns]")
         ds.attrs.update(self._attrs(lo, hi, rows))
@@ -988,7 +998,7 @@ class EntsoeProvider(BaseProvider):
         if spec.scope == "border":
             attrs["flow_direction"] = "zone -> to_zone"
         if spec.scope == "price":
-            attrs["currency"] = "EUR"  # zones that price in another currency are not stored
+            attrs["currency_note"] = "per-value currency is in the `currency` variable"
         return attrs
 
     def run_partition(self, it, check_present: bool = True) -> bool:

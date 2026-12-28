@@ -479,7 +479,8 @@ def test_flows_prices_and_capacity(local_config):
     p.zones = ["DE_LU"]
     assert p.run_partition(DAY)
     ds = _open(p)
-    assert float(ds["price"].sel(zone="DE_LU").isel(time=8)) == 82 and ds.attrs["currency"] == "EUR"
+    assert float(ds["price"].sel(zone="DE_LU").isel(time=8)) == 82
+    assert str(ds["currency"].sel(zone="DE_LU").isel(time=8).values) == "EUR"
 
     cap = _ts(
         "inBiddingZone_Domain",
@@ -603,7 +604,7 @@ def test_refused_request_is_skipped_but_all_refused_fails(local_config):
         )
 
 
-def test_non_eur_prices_are_dropped(local_config):
+def test_non_eur_prices_are_kept_with_their_currency(local_config):
     pl = m.ZONES["PL"][0]
     mk = lambda z, cur: _ts(
         "in_Domain",
@@ -619,9 +620,23 @@ def test_non_eur_prices_are_dropped(local_config):
     p.zones = ["DE_LU", "PL"]
     assert p.run_partition(DAY)
     ds = _open(p)
-    assert bool(ds["price"].sel(zone="PL").isnull().all()) and not bool(
-        ds["price"].sel(zone="DE_LU").isnull().all()
+    assert not bool(ds["price"].sel(zone="PL").isnull().all())
+    assert str(ds["currency"].sel(zone="PL").isel(time=0).values) == "PLN"
+    assert str(ds["currency"].sel(zone="DE_LU").isel(time=0).values) == "EUR"
+
+
+def test_ukraine_is_left_out_of_the_open_datasets(local_config):
+    ua = m.ZONES["UA"][0]
+    flow = _ts(
+        "in_Domain",
+        ua,
+        [("2023-06-01T00:00Z", "2023-06-02T00:00Z", "PT60M", [(i + 1, 7) for i in range(24)])],
+        extra=f"<out_Domain.mRID>{m.ZONES["PL"][0]}</out_Domain.mRID>",
     )
+    p = _provider(
+        "flows", _Client({("A11", ua, m.ZONES["PL"][0]): _doc(flow)}), local_config, zones=["PL", "UA"]
+    )
+    assert not p.run_partition(DAY)  # every row involves Ukraine: nothing to store
 
 
 def test_backfill_zones_need_partial_ok():
