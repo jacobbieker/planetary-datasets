@@ -989,3 +989,27 @@ def test_jpss_atms_pair_worker_returns_none_for_a_bad_granule(jpss, monkeypatch)
 
     monkeypatch.setattr(jpss, "process_granule", broken)
     assert _process_pair(("a.h5", "b.h5"), jpss) is None
+
+
+def test_mhs_creates_stores_with_few_orbits_per_chunk_and_appends_to_them(local_config):
+    """A new MHS store is chunked finely; appends of any length extend it."""
+    from planetary_datasets.providers.polar import MetopMhsProvider
+
+    mhs = MetopMhsProvider(config=local_config)
+
+    def orbits(start: str, count: int) -> xr.Dataset:
+        times = pd.date_range(start, periods=count, freq="100min")
+        data = np.ones((count, 5, 3), dtype="float32")
+        return xr.Dataset(
+            {"radiance": (("time", "y", "x"), data), "start_time": ("time", times)},
+            coords={"time": times},
+        )
+
+    repo = mhs.get_icechunk_repo()
+    assert mhs.write_to_icechunk(repo, orbits("2026-09-01", 6))
+    assert mhs.write_to_icechunk(repo, orbits("2026-09-02", 7))
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert stored.sizes["time"] == 13
+    assert stored["radiance"].encoding["chunks"] == (4, 5, 3)
+    assert stored["start_time"].encoding["chunks"] == (4,)
+    assert stored["radiance"].values.sum() == 13 * 15
