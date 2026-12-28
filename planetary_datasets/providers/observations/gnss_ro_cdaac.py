@@ -1,0 +1,243 @@
+"""GNSS radio-occultation profiles from the UCAR CDAAC, appended to the ``gnss_ro_v2`` store.
+
+The AWS Earth Radio Occultation archive behind :mod:`gnss_ro` stopped at 2025-07-29. The
+UCAR COSMIC Data Analysis and Archive Center keeps publishing, over open HTTPS with no
+login: one ``atmPrf`` tarball per day and product, each holding one NetCDF file per
+occultation (Abel-retrieved refractivity, dry pressure and ionosphere-corrected bending
+angle).
+
+Products read (``https://data.cosmic.ucar.edu/gnss-ro/``):
+
+- ``cosmic2/nrt/level2``: COSMIC-2, about 1.7 GB and 4,800 profiles a day, within hours.
+- ``planetiq/noaa/nrt/level2``: PlanetiQ (NOAA data buy), the same layout. The 2024-09-18 to
+  2025-09-18 delivery has artificial noise added by PlanetiQ (see the CDAAC README), so the
+  profile is kept as published and the date is recorded in the store attributes.
+- ``metopb|metopc/postProc/level2``: Metop-B and C GRAS reprocessed by CDAAC, small (about
+  30 MB a day) and months behind real time.
+
+Rows are written in the column layout of :class:`GnssRoProvider`, so they append to the same
+store. Columns the CDAAC file does not carry (geopotential, optimized bending angle) are NaN,
+as they already are for the AWS COSMIC-2 rows. ``setting`` comes from the file's ``irs`` flag
+(1 setting, -1 rising; checked against 4,575 AWS profiles of 2025-05-02, no mismatch).
+As in the AWS layout the bending-angle arrays are stored in the file's top-down order against
+the bottom-up altitude, so the pair at one ``level_index`` is not at the same height;
+``impact_parameter - radius_of_curvature - geoid_undulation`` is the bending angle's height.
+
+Licence: UCAR data repositories are CC BY 4.0
+(https://www.ucar.edu/terms-of-use/data): "a license to use such material, unless otherwise
+stated, subject to the terms and conditions of the Creative Commons Attribution 4.0
+International license"; the recommended citation must be used (:data:`CITATION`). No
+non-commercial or research-only clause.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import tarfile
+from typing import List
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+from loguru import logger
+
+from planetary_datasets.common.download import download_ranged, url_status
+from planetary_datasets.providers.observations.gnss_ro import (
+    GnssRoProvider,
+    profiles_to_dataset,
+    thin_levels,
+)
+
+ROOT = "https://data.cosmic.ucar.edu/gnss-ro"
+#: Product path, tarball tag and mission name.
+PRODUCTS = {
+    "cosmic2_nrt": ("cosmic2/nrt/level2", "nrt", "cosmic2"),
+    "planetiq_nrt": ("planetiq/noaa/nrt/level2", "nrt", "planetiq"),
+    "metopb_postproc": ("metopb/postProc/level2", "postProc", "metop"),
+    "metopc_postproc": ("metopc/postProc/level2", "postProc", "metop"),
+}
+DEFAULT_PRODUCTS = tuple(PRODUCTS)
+#: First day the AWS archive no longer covers.
+START = pd.Timestamp("2025-07-30")
+CITATION = (
+    "GNSS radio occultation level 2 atmPrf profiles from the UCAR COSMIC Data Analysis and "
+    "Archive Center (CDAAC), https://data.cosmic.ucar.edu/gnss-ro/ (COSMIC-2, doi:10.5067/"
+    "XWYNF9VAP6TE; PlanetiQ and Metop GRAS as processed by CDAAC). CC BY 4.0, "
+    "https://www.ucar.edu/terms-of-use/data."
+)
+LICENSE = "CC BY 4.0 (https://www.ucar.edu/terms-of-use/data)"
+_STAMP = re.compile(r"^(?P<rx>[A-Z0-9]{4})\.\d{4}\.\d{3}\.\d\d\.\d\d\.(?P<tx>\w+)$")
+_COSMIC2 = re.compile(r"^C2E(\d)$")
+_METOP = re.compile(r"^MTP([ABC])$")
+KM = 1000.0
+
+
+def receiver_of(stamp: str, mission: str) -> tuple[str, str]:
+    """``(receiver, transmitter)`` for a CDAAC file stamp such as ``C2E1.2026.361.00.00.E27``.
+
+    COSMIC-2 (``C2E1``) and Metop (``MTPB``) receivers get the names the AWS rows use
+    (``cosmic2e1``, ``metopb``); any other receiver code (PlanetiQ's ``GN04``, ``YM08``) is
+    the lower-cased code behind the mission name.
+    """
+    found = _STAMP.match(stamp)
+    if not found:
+        raise ValueError(f"unrecognised CDAAC file stamp {stamp!r}")
+    code = found["rx"]
+    for pattern, name in ((_COSMIC2, "cosmic2e"), (_METOP, "metop")):
+        hit = pattern.match(code)
+        if hit:
+            return f"{name}{hit[1].lower()}", found["tx"]
+    return f"{mission}{code.lower()}", found["tx"]
+
+
+def read_cdaac_profile(raw: bytes, spacing_m: float, tag: str, mission: str) -> dict | None:
+    """Decode one ``atmPrf`` NetCDF profile into the thinned column arrays of the level table.
+
+    Args:
+        raw: The NetCDF file contents.
+        spacing_m: Altitude spacing of the retained levels in metres, 0 for all.
+        tag: ``nrt`` or ``postProc``, written into ``profile_id``.
+        mission: Mission name of the product (``cosmic2``, ``planetiq``, ``metop``).
+
+    Returns:
+        The dict :func:`profiles_to_dataset` takes, or None when no level has an altitude.
+    """
+    import netCDF4
+
+    def column(nc, name: str, scale: float = 1.0, dtype: str = "float32") -> np.ndarray:
+        return np.ma.filled(nc[name][:].astype("float64") * scale, np.nan).astype(dtype)
+
+    with netCDF4.Dataset("profile.nc", memory=raw) as nc:
+        stamp = str(nc.getncattr("fileStamp"))
+        receiver, transmitter = receiver_of(stamp, mission)
+        altitude = column(nc, "MSL_alt", KM, "float64")[::-1]
+        keep = np.flatnonzero(np.isfinite(altitude))
+        keep = keep[thin_levels(altitude[keep], spacing_m)]
+        if keep.size == 0:
+            return None
+        radius = float(nc.getncattr("rfict")) * KM
+        undulation = float(nc.getncattr("rgeoid")) * KM
+        impact = column(nc, "Impact_height", KM, "float64") + radius + undulation
+        nan = np.full(keep.size, np.nan, dtype="float32")
+        out = {
+            "altitude": altitude[keep].astype("float32"),
+            "geopotential": nan,
+            "latitude": column(nc, "Lat")[::-1][keep],
+            "longitude": column(nc, "Lon")[::-1][keep],
+            "refractivity": column(nc, "Ref")[::-1][keep],
+            "dry_pressure": column(nc, "Pres", 100.0)[::-1][keep],
+            "quality": nan,
+            "impact_parameter": impact[keep],
+            "bending_angle": column(nc, "Bend_ang", dtype="float64")[keep],
+            "optimized_bending_angle": np.full(keep.size, np.nan),
+            "bending_angle_uncertainty": column(nc, "Bend_ang_stdv", dtype="float64")[keep],
+        }
+        stamp_time = pd.Timestamp(
+            year=int(nc.getncattr("year")),
+            month=int(nc.getncattr("month")),
+            day=int(nc.getncattr("day")),
+            hour=int(nc.getncattr("hour")),
+            minute=int(nc.getncattr("minute")),
+        ) + pd.Timedelta(float(nc.getncattr("second")), unit="s")
+        meta = {
+            "mission": mission,
+            "receiver": receiver,
+            "transmitter": transmitter,
+            "processing_center": "ucar",
+            "data_use_license": LICENSE,
+            "profile_id": f"cdaac_{mission}_ucar_{tag}_{stamp}",
+            "setting": 1 if int(nc.getncattr("irs")) == 1 else 0,
+            "reference_latitude": float(nc.getncattr("lat")),
+            "reference_longitude": float(nc.getncattr("lon")),
+            "radius_of_curvature": radius,
+            "geoid_undulation": undulation,
+        }
+    return {"time": stamp_time, "columns": out, "meta": meta}
+
+
+def iter_tarball(path: pathlib.Path, spacing_m: float, tag: str, mission: str):
+    """Decode every profile of one gzip tarball, skipping members with no usable level."""
+    with tarfile.open(path, "r:gz") as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            raw = tar.extractfile(member).read()
+            try:
+                profile = read_cdaac_profile(raw, spacing_m, tag, mission)
+            except (OSError, KeyError, ValueError, AttributeError) as exc:
+                raise RuntimeError(f"cannot decode {member.name} in {path.name}: {exc}") from exc
+            if profile:
+                yield profile
+
+
+class GnssRoCdaacProvider(GnssRoProvider):
+    """Daily CDAAC radio-occultation profiles, appended to ``bkr/obs/gnss_ro_v2.icechunk``."""
+
+    name = "gnss-ro-cdaac"
+    #: Product keys of :data:`PRODUCTS` read by default.
+    products: tuple[str, ...] = DEFAULT_PRODUCTS
+    #: Parallel range requests per tarball (CDAAC serves about 250 kB/s per connection).
+    connections = 32
+
+    @staticmethod
+    def tarball_url(product: str, day: pd.Timestamp) -> str:
+        """URL of the day's ``atmPrf`` tarball of ``product``."""
+        path, tag, _ = PRODUCTS[product]
+        doy = f"{day.dayofyear:03d}"
+        return f"{ROOT}/{path}/{day.year}/{doy}/atmPrf_{tag}_{day.year}_{doy}.tar.gz"
+
+    def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
+        """The tarball URLs CDAAC has for the day (HTTP 200), nothing before :data:`START`."""
+        start, _ = self.partition_bounds(it)
+        if start < START:
+            return []
+        urls = []
+        for product in self.products:
+            url = self.tarball_url(product, start)
+            status = url_status(url)
+            if status == 200:
+                urls.append(url)
+            elif status not in (404, 403, 410):
+                raise RuntimeError(f"{self.name}: HTTP {status} listing {url}")
+        return urls
+
+    def process(
+        self,
+        input_files: List[str],
+        it: pd.Timestamp,
+        temp_dir: pathlib.Path | None = None,
+        **kwargs,
+    ) -> xr.Dataset:
+        """Download each tarball by ranges, decode its profiles and clip them to the day."""
+        start, end = self.partition_bounds(it)
+        scratch = pathlib.Path(temp_dir) if temp_dir else self.local_dir("gnss_ro_cdaac")
+        profiles = []
+        missions = {self.tarball_url(p, start): PRODUCTS[p] for p in self.products}
+        for url in input_files:
+            _, tag, mission = missions[url]
+            dest = scratch / pathlib.PurePosixPath(url).name
+            got = download_ranged(
+                url, dest, connections=self.connections, piece_size=8 << 20, overwrite=True
+            )
+            if got is None:
+                raise RuntimeError(f"{self.name}: {url} listed but not downloadable")
+            try:
+                profiles.extend(iter_tarball(dest, self.level_spacing_m, tag, mission))
+            finally:
+                dest.unlink(missing_ok=True)
+            logger.info(f"{self.name}: {url.rsplit('/', 1)[-1]} -> {len(profiles)} profiles so far")
+        in_window = [p for p in profiles if start <= p["time"] < end]
+        if not in_window:
+            raise ValueError(f"no radio-occultation profiles in {start} .. {end}")
+        ds = profiles_to_dataset(in_window)
+        ds.attrs.update(
+            source="UCAR CDAAC https://data.cosmic.ucar.edu/gnss-ro/ (level 2 atmPrf)",
+            source_url="https://data.cosmic.ucar.edu/gnss-ro/",
+            attribution=CITATION,
+            data_use_license=LICENSE,
+        )
+        return ds.chunk({"time": ds.sizes["time"]})
+
+
+__all__ = ["GnssRoCdaacProvider", "read_cdaac_profile", "receiver_of", "iter_tarball"]
