@@ -75,6 +75,8 @@ CONTAINER = f"s3://{BUCKET}/"
 CYCLES = ("00", "06", "12", "18")
 #: Cycles per manifest split and per commit: one month of four cycles a day.
 SPLIT_CYCLES = 124
+#: Source request timeouts: a stalled range read fails and is retried rather than hanging.
+CLIENT_OPTIONS = {"timeout": "120s", "connect_timeout": "20s"}
 LICENSE = (
     "NOAA data disseminated through NODD are open to the public and can be used as desired; "
     "NOAA requests attribution and no implied endorsement"
@@ -267,9 +269,9 @@ def make_registry(store=None):
     from obspec_utils.registry import ObjectStoreRegistry
     from obstore.store import S3Store
 
-    return ObjectStoreRegistry(
-        {CONTAINER: store or S3Store(BUCKET, region=REGION, skip_signature=True)}
-    )
+    if store is None:
+        store = S3Store(BUCKET, region=REGION, skip_signature=True, client_options=CLIENT_OPTIONS)
+    return ObjectStoreRegistry({CONTAINER: store})
 
 
 def virtual_config(store=None, split_cycles: int = SPLIT_CYCLES):
@@ -582,7 +584,9 @@ def append_cycles(
     if not todo and not newer:
         return 0
     with ThreadPoolExecutor(workers) as pool:
-        opened = list(pool.map(lambda tu: open_cycle(tu[1], kind, registry), todo))
+        opened = list(
+            pool.map(lambda tu: _with_retries(lambda: open_cycle(tu[1], kind, registry)), todo)
+        )
 
     root = zarr.open_group(session.store, path=base, mode="a")
     known = encodings(session, base)
@@ -750,11 +754,12 @@ def _with_retries(read, attempts: int = 4):
     import time
 
     import icechunk
+    from obstore.exceptions import BaseError
 
     for attempt in range(1, attempts + 1):
         try:
             return read()
-        except (icechunk.IcechunkError, OSError) as exc:
+        except (icechunk.IcechunkError, OSError, BaseError) as exc:
             if attempt == attempts:
                 raise
             logger.warning(f"read failed ({type(exc).__name__}); retry {attempt}")
