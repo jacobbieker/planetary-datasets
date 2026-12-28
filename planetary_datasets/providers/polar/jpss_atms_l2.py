@@ -132,6 +132,13 @@ class JpssNdeL2Provider(JpssProductProvider):
 
     product: str
     granule_chunk = 32
+    #: Shape every granule is padded to, and the source dimensions renamed to its two axes.
+    granule_shape: Dict[str, int] = GRANULE_SHAPE
+    dim_renames: Dict[str, str] = DIM_RENAMES
+    #: Instrument named in the group's attributes.
+    instrument = "ATMS"
+    #: Source variables not read at all.
+    drop_variables: Tuple[str, ...] = ()
 
     key_of = staticmethod(nde_granule_key)
     start_of = staticmethod(nde_granule_start)
@@ -211,6 +218,13 @@ class JpssNdeL2Provider(JpssProductProvider):
 
     # ------------------------------------------------------------------ process
 
+    def read_granule(self, path: str) -> xr.Dataset:
+        """One granule's file, loaded and decoded, without :attr:`drop_variables`."""
+        with xr.open_dataset(
+            path, decode_times=False, decode_timedelta=False, drop_variables=self.drop_variables
+        ) as src:
+            return src.load()
+
     def process_granule(self, path: str) -> xr.Dataset | None:
         """Read one granule into a one-granule dataset, or None if it is oversized.
 
@@ -218,8 +232,7 @@ class JpssNdeL2Provider(JpssProductProvider):
         granule's id, for :meth:`process` to check against the group's.
         """
         name = pathlib.Path(path).name
-        with xr.open_dataset(path, decode_times=False, decode_timedelta=False) as src:
-            ds = src.load()
+        ds = self.read_granule(path)
 
         ds = ds.drop_vars([v for v in ds.data_vars if ds[v].ndim == 0])
         static = [v for v in STATIC_COORDS if v in ds.data_vars]
@@ -228,7 +241,7 @@ class JpssNdeL2Provider(JpssProductProvider):
         ds = ds.reset_coords(moved).rename(
             {c: c.lower() for c in ("Latitude", "Longitude") if c in ds.variables}
         )
-        ds = ds.rename_dims({k: v for k, v in DIM_RENAMES.items() if k in ds.dims})
+        ds = ds.rename_dims({k: v for k, v in self.dim_renames.items() if k in ds.dims})
 
         packing: Dict[str, Dict[str, Any]] = {}
         for var in ds.data_vars:
@@ -238,7 +251,7 @@ class JpssNdeL2Provider(JpssProductProvider):
             if ds[var].attrs.get("units") in DURATION_UNITS:
                 ds[var].attrs["time_component_units"] = ds[var].attrs.pop("units")
 
-        ds = self.fit_to_shape(ds, GRANULE_SHAPE)
+        ds = self.fit_to_shape(ds, self.granule_shape)
         if ds is None:
             return None
 
@@ -248,7 +261,7 @@ class JpssNdeL2Provider(JpssProductProvider):
         self._granule_packing[self.id_of(name)] = packing
 
         attrs = {key: ds.attrs[key] for key in KEPT_ATTRS if key in ds.attrs}
-        ds.attrs = {**attrs, **self.group_attrs("ATMS")}
+        ds.attrs = {**attrs, **self.group_attrs(self.instrument)}
         for var in ds.variables:
             ds[var].encoding = {}
         return serialize_dataset_attrs(ds)

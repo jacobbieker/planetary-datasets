@@ -819,7 +819,10 @@ def test_dagster_assets_load():
     )
     keys = {spec.key.to_user_string() for spec in defs.resolve_all_asset_specs()}
     # One asset per product: each writes all three spacecraft into its group.
-    rolling = {"jpss-viirs-mband", "jpss-atms-sfr", "jpss-mirs-img", "jpss-mirs-snd"}
+    rolling = {"jpss-viirs-mband", "jpss-atms-sfr", "jpss-mirs-img", "jpss-mirs-snd"} | {
+        f"jpss-viirs-jrr-cloud-{p}"
+        for p in ("mask", "phase", "height", "base", "layers", "dcomp", "ncomp")
+    }
     assert keys == rolling | {
         "jpss-atms",
         "metop-amsua",

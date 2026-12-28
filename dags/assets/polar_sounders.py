@@ -30,6 +30,13 @@ from planetary_datasets.providers.polar import (
     JpssAtmsSfrProvider,
     JpssMirsImgProvider,
     JpssMirsSndProvider,
+    JpssViirsJrrCloudBaseProvider,
+    JpssViirsJrrCloudDcompProvider,
+    JpssViirsJrrCloudHeightProvider,
+    JpssViirsJrrCloudLayersProvider,
+    JpssViirsJrrCloudMaskProvider,
+    JpssViirsJrrCloudNcompProvider,
+    JpssViirsJrrCloudPhaseProvider,
     JpssViirsMbandProvider,
     MetopAmsuaProvider,
     MetopAscatProvider,
@@ -176,6 +183,21 @@ jpss_nde_l2_assets = [
     )
 ]
 
+#: One hour of VIIRS JRR swaths from three spacecraft, read whole and decoded to float.
+VIIRS_JRR_MEMORY_GB = 16.0
+jpss_viirs_jrr_assets = [
+    _rolling_asset(provider_cls, what, VIIRS_JRR_MEMORY_GB)
+    for provider_cls, what in (
+        (JpssViirsJrrCloudMaskProvider, "VIIRS JRR cloud mask"),
+        (JpssViirsJrrCloudPhaseProvider, "VIIRS JRR cloud phase and type"),
+        (JpssViirsJrrCloudHeightProvider, "VIIRS JRR cloud height (ACHA)"),
+        (JpssViirsJrrCloudBaseProvider, "VIIRS JRR cloud base"),
+        (JpssViirsJrrCloudLayersProvider, "VIIRS JRR cloud cover layers"),
+        (JpssViirsJrrCloudDcompProvider, "VIIRS JRR daytime cloud optical properties"),
+        (JpssViirsJrrCloudNcompProvider, "VIIRS JRR night cloud optical properties"),
+    )
+]
+
 
 def _epct_assets(name: str, provider_cls, description: str):
     """Download/tailor in the ``docker/epct`` image, then publish on the host."""
@@ -303,6 +325,7 @@ polar_sounder_assets = [
     jpss_atms_asset,
     jpss_viirs_mband_asset,
     *jpss_nde_l2_assets,
+    *jpss_viirs_jrr_assets,
     metop_amsua_download,
     metop_amsua_asset,
     metop_ascat_download,

@@ -350,6 +350,13 @@ LANES: dict[str, Lane] = {
             ("jpss_atms_sfr", "JpssAtmsSfrProvider"),
             ("jpss_mirs_img", "JpssMirsImgProvider"),
             ("jpss_mirs_snd", "JpssMirsSndProvider"),
+            ("jpss_viirs_jrr_cloud_mask", "JpssViirsJrrCloudMaskProvider"),
+            ("jpss_viirs_jrr_cloud_phase", "JpssViirsJrrCloudPhaseProvider"),
+            ("jpss_viirs_jrr_cloud_height", "JpssViirsJrrCloudHeightProvider"),
+            ("jpss_viirs_jrr_cloud_base", "JpssViirsJrrCloudBaseProvider"),
+            ("jpss_viirs_jrr_cloud_layers", "JpssViirsJrrCloudLayersProvider"),
+            ("jpss_viirs_jrr_cloud_dcomp", "JpssViirsJrrCloudDcompProvider"),
+            ("jpss_viirs_jrr_cloud_ncomp", "JpssViirsJrrCloudNcompProvider"),
         )
     },
     # AMPS (WRF24, from 2017-10-10T12; DRAKE and NZ from 2020-08-08), first 48 h of each
