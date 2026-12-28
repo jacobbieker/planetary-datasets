@@ -301,6 +301,30 @@ def bitround_dataset(ds: xr.Dataset, keepbits) -> xr.Dataset:
     return out
 
 
+def missing_windows(stored: np.ndarray, desired, window) -> list:
+    """The ``desired`` partitions whose window is not completely present in ``stored``.
+
+    Args:
+        stored: Times already in the store, as from :func:`existing_times`.
+        desired: Partition keys.
+        window: Function mapping a key to ``(start, end, expected)``: the half-open time
+            window it covers (end exclusive) and how many stored times a complete one holds.
+
+    Returns:
+        The keys whose window holds fewer than ``expected`` stored times.
+    """
+    desired = list(desired)
+    if stored.size == 0:
+        return desired
+    out = []
+    for key in desired:
+        start, end, expected = window(key)
+        inside = (stored >= np.datetime64(start, "ns")) & (stored < np.datetime64(end, "ns"))
+        if int(inside.sum()) < expected:
+            out.append(key)
+    return out
+
+
 def existing_times(
     repo: icechunk.Repository, append_dim: str = "time", group: str | None = None
 ) -> np.ndarray:

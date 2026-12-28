@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import xarray as xr
 
 from planetary_datasets.providers import smard as m
 
@@ -55,3 +56,94 @@ def test_process_attrs(monkeypatch, tmp_path):
     assert "CC BY 4.0" in ds.attrs["license"] and "No Derivative" in ds.attrs["site_license"]
     assert ds["price_day_ahead"].attrs["units"] == "EUR/MWh"
     assert ds.sizes["time"] == len(grid)
+
+
+def _stub_series(monkeypatch, skip=None):
+    """fetch_series stub: 15-minute values over the month, optionally without ``skip`` times."""
+
+    def fake(filter_id, region, start, end, session=None):
+        index = pd.date_range(start, end, freq="15min", inclusive="left")
+        if skip is not None:
+            index = index.difference(skip)
+        return pd.Series(np.float32(filter_id), index=index)
+
+    monkeypatch.setattr(m, "fetch_series", fake)
+
+
+def _open(p):
+    return xr.open_zarr(
+        p.get_icechunk_repo().readonly_session("main").store, group=p.group, consolidated=False
+    )
+
+
+def test_partial_month_is_not_present_and_gets_completed(local_config, monkeypatch, tmp_path):
+    month = pd.Timestamp("2026-01-01")
+    p = m.SmardProvider("DE-LU")
+    _stub_series(monkeypatch)
+    files = p.fetch(month, temp_dir=tmp_path)
+    full = p.process(files, month)
+    repo = p.get_icechunk_repo()
+    # An interrupted earlier write left the first 1000 steps only.
+    assert p.write_to_icechunk(
+        p.store_for(full.isel(time=slice(0, 1000)), repo), full.isel(time=slice(0, 1000))
+    )
+    assert p.missing_timesteps([month]) == [month]
+    assert p.run_partition(month)
+    ds = _open(p)
+    assert ds.sizes["time"] == 2976 and ds.time.to_index().is_unique
+    assert p.missing_timesteps([month]) == []
+    assert not p.run_partition(month)
+
+
+def test_upstream_gap_is_stored_as_nan(local_config, monkeypatch):
+    month = pd.Timestamp("2026-01-01")
+    missing = pd.date_range("2026-01-10", periods=8, freq="15min")
+    _stub_series(monkeypatch, skip=missing)
+    p = m.SmardProvider("DE-LU")
+    assert p.run_partition(month)
+    ds = _open(p)
+    assert ds.sizes["time"] == 2976 and int(ds["load_total"].isnull().sum()) == 8
+    assert p.missing_timesteps([month]) == []
+
+
+def test_complete_month_is_skipped(local_config, monkeypatch):
+    month = pd.Timestamp("2026-02-01")
+    _stub_series(monkeypatch)
+    p = m.SmardProvider("DE")
+    assert p.run_partition(month) and not p.run_partition(month)
+    assert _open(p).sizes["time"] == 28 * 96
+
+
+def test_dst_week_file_has_extra_hour(monkeypatch):
+    start = pd.Timestamp("2025-10-26")
+    week = int(pd.Timestamp("2025-10-19T22:00").value // 10**6)
+    points = 676  # the week of the autumn clock change is 169 hours long
+
+    def get_json(url, session=None):
+        if url.endswith("index_quarterhour.json"):
+            return {"timestamps": [week]}
+        return {"series": [[week + i * 900_000, float(i)] for i in range(points)]}
+
+    monkeypatch.setattr(m, "_get_json", get_json)
+    out = m.fetch_series(410, "DE", pd.Timestamp("2025-10-19T22:00"), pd.Timestamp("2025-10-27"))
+    assert len(out) == points - 0 and out.index.is_unique
+    assert out.index[-1] == pd.Timestamp("2025-10-26T22:45")
+    assert start in out.index
+
+
+def test_duplicate_timestamps_are_logged(monkeypatch):
+    start = pd.Timestamp("2026-01-01")
+    week = int(start.value // 10**6)
+
+    def get_json(url, session=None):
+        if url.endswith("index_quarterhour.json"):
+            return {"timestamps": [week]}
+        return {"series": [[week, 1.0], [week, 2.0], [week + 900_000, 3.0]]}
+
+    monkeypatch.setattr(m, "_get_json", get_json)
+    messages = []
+    sink = m.logger.add(messages.append, level="WARNING")
+    out = m.fetch_series(410, "DE", start, start + pd.Timedelta("1h"))
+    m.logger.remove(sink)
+    assert len(out) == 2 and float(out.iloc[0]) == 2.0
+    assert any("differing" in str(x) for x in messages)

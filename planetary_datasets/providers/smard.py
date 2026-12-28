@@ -14,12 +14,21 @@ Store ``bkr/obs/grid/smard.icechunk``, one Zarr group per region (``DE``: German
 15-minute grid. Generation, load and forecast values are MWh per 15-minute step as published
 (multiply by 4 for MW); prices are EUR/MWh. Gaps are NaN. Months are written once complete,
 three days after they end (day-ahead prices and forecasts run past the end of the data).
+
+Price (``price_day_ahead``, SMARD filter 4169). SMARD serves it only for the DE-LU bidding zone and
+only from 2018-10-01 (every region code returns the same series), so it is NaN in the ``DE``
+group before then; the earlier DE-AT-LU zone price is not served. Before 2025-10-01 the day-ahead
+market had hourly products, so each hourly price appears four times (once per quarter-hour);
+from 2025-10-01 it has genuine 15-minute prices. The DE and DE-LU groups overlap from 2018-10:
+they hold the same price, while load and generation differ by Luxembourg.
+
+A month counts as written only when all of its 15-minute steps are stored; a partly written month is
+completed by writing just the missing steps.
 """
 
 from __future__ import annotations
 
 import pathlib
-import time
 from typing import List
 
 import numpy as np
@@ -29,7 +38,8 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.base import BaseProvider
-from planetary_datasets.common.store import existing_times
+from planetary_datasets.common.download import get_with_retries
+from planetary_datasets.common.store import existing_times, missing_windows
 
 BASE_URL = "https://www.smard.de/app/chart_data"
 USER_AGENT = "planetary-datasets (smard)"
@@ -64,7 +74,11 @@ SERIES = {
     410: ("load_total", "Grid load, total", "MWh"),
     4359: ("load_residual", "Residual load", "MWh"),
     4387: ("load_pumped_storage", "Pumped-storage consumption", "MWh"),
-    4169: ("price_day_ahead", "Day-ahead wholesale price, DE-LU zone", "EUR/MWh"),
+    4169: (
+        "price_day_ahead",
+        "Day-ahead wholesale price, DE-LU bidding zone (2018-10 on; hourly x4 before 2025-10-01)",
+        "EUR/MWh",
+    ),
     3791: ("forecast_wind_offshore", "Forecast generation: wind offshore", "MWh"),
     123: ("forecast_wind_onshore", "Forecast generation: wind onshore", "MWh"),
     125: ("forecast_solar", "Forecast generation: photovoltaics", "MWh"),
@@ -77,23 +91,18 @@ REGIONS = {"DE": "2015-01", "DE-LU": "2018-10"}
 
 def _get_json(url: str, session=None) -> dict | None:
     """GET ``url`` as JSON with retries; ``None`` on 404 (no such series or week)."""
-    getter = session or requests
-    last: Exception | None = None
-    for attempt in range(5):
-        try:
-            resp = getter.get(url, headers={"User-Agent": USER_AGENT}, timeout=60)
-            if resp.status_code == 404:
-                return None
-            if resp.status_code in (429, 503):
-                time.sleep(20 * (attempt + 1))
-                continue
-            resp.raise_for_status()
-            time.sleep(_SLEEP_S)
-            return resp.json()
-        except (requests.RequestException, ValueError) as exc:
-            last = exc
-            time.sleep(5 * (attempt + 1))
-    raise RuntimeError(f"SMARD request failed: {url}: {last}")
+    resp = get_with_retries(
+        url,
+        session=session,
+        headers={"User-Agent": USER_AGENT},
+        timeout=60,
+        attempts=5,
+        retry_statuses=(429, 503),
+        status_wait=20,
+        pause=_SLEEP_S,
+        none_on_404=True,
+    )
+    return None if resp is None else resp.json()
 
 
 def week_starts(filter_id: int, region: str, session=None) -> np.ndarray:
@@ -133,12 +142,27 @@ def fetch_series(
                 stamps.append(stamp)
                 values.append(np.nan if value is None else value)
     index = pd.to_datetime(np.asarray(stamps, dtype="int64"), unit="ms")
-    return pd.Series(np.asarray(values, dtype="float32"), index=index).groupby(level=0).last()
+    series = pd.Series(np.asarray(values, dtype="float32"), index=index)
+    duplicated = series.index.duplicated(keep=False)
+    if duplicated.any():
+        spread = series[duplicated].groupby(level=0).nunique(dropna=False)
+        logger.warning(
+            f"SMARD {filter_id}/{region}: {int(duplicated.sum())} rows share "
+            f"{int(spread.size)} timestamps, {int((spread > 1).sum())} with differing values; "
+            "keeping the last"
+        )
+    return series[~series.index.duplicated(keep="last")]
 
 
 def _window(start: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
     a = pd.Timestamp(start)
     return a, a + pd.offsets.MonthBegin(1)
+
+
+def _month_window(start) -> tuple[pd.Timestamp, pd.Timestamp, int]:
+    """The month at ``start``, its end, and the number of 15-minute steps it holds."""
+    a, b = _window(pd.Timestamp(start))
+    return a, b, int((b - a) / pd.Timedelta("15min"))
 
 
 class SmardProvider(BaseProvider):
@@ -170,17 +194,9 @@ class SmardProvider(BaseProvider):
         )
 
     def missing_timesteps(self, desired):
-        """Partitions in ``desired`` with no stored time inside their month."""
-        desired = list(desired)
+        """Partitions in ``desired`` whose month does not hold every 15-minute step yet."""
         stored = existing_times(self.get_icechunk_repo(), append_dim="time", group=self.group)
-        if stored.size == 0:
-            return desired
-        out = []
-        for t in desired:
-            a, b = _window(pd.Timestamp(t))
-            if not ((stored >= np.datetime64(a, "ns")) & (stored < np.datetime64(b, "ns"))).any():
-                out.append(t)
-        return out
+        return missing_windows(stored, desired, _month_window)
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         a, b = _window(pd.Timestamp(it))
@@ -201,6 +217,11 @@ class SmardProvider(BaseProvider):
         ds = xr.Dataset.from_dataframe(frame.astype("float32"))
         for filter_id, (name, long_name, units) in SERIES.items():
             ds[name].attrs.update(long_name=long_name, units=units, smard_filter_id=filter_id)
+        ds["price_day_ahead"].attrs.update(
+            bidding_zone="DE-LU",
+            first_available="2018-10-01",
+            resolution_note="hourly price repeated per quarter-hour before 2025-10-01",
+        )
         ds.attrs.update(
             title=f"SMARD market data, {self.region}",
             source="SMARD chart-data JSON (Bundesnetzagentur)",
@@ -216,7 +237,7 @@ class SmardProvider(BaseProvider):
         return ds
 
     def run_partition(self, it, check_present: bool = True) -> bool:
-        """As the base, but an empty month is nothing to do."""
+        """As the base, but an empty month is nothing to do and only missing steps are written."""
         repo = self.get_icechunk_repo()
         if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
             return False
@@ -226,4 +247,8 @@ class SmardProvider(BaseProvider):
                 logger.info(f"{self.name}: nothing for {it}")
                 return False
             ds = self.process(files, it, temp_dir=temp_dir)
+            stored = existing_times(repo, append_dim="time", group=self.group)
+            ds = ds.sel(time=~ds.time.isin(stored.astype("datetime64[ns]")))
+            if ds.sizes["time"] == 0:
+                return False
             return self.write_to_icechunk(self.store_for(ds, repo), self.prepare_names(ds, repo))
