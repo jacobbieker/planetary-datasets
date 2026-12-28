@@ -179,7 +179,7 @@ def test_nan_upstream_never_overwrites(tmp_path, repo):
     assert pvdaq._revise(repo, "system_10", ds, "x") == 0
 
 
-def test_time_utc_and_dst_edges(tmp_path, repo):
+def test_time_utc_is_nat_on_dst_edges():
     # US Pacific: 2021-03-14 02:00 does not exist, 2021-11-07 01:00-02:00 happens twice.
     local = np.array(
         [
@@ -193,36 +193,52 @@ def test_time_utc_and_dst_edges(tmp_path, repo):
         dtype="datetime64[ns]",
     )
     utc, ambiguous, nonexistent = pvdaq.utc_times(local, "America/Los_Angeles")
-    assert (ambiguous, nonexistent) == (1, 1)
+    assert (ambiguous, nonexistent) == (1, 1) and len(utc) == len(local)  # nothing dropped
+    assert np.isnat(utc[1]) and np.isnat(utc[4]) and np.isnat(utc).sum() == 2
     assert str(utc[0]) == "2021-03-14T09:30:00.000000000"  # PST, UTC-8
     assert str(utc[2]) == "2021-03-14T10:00:00.000000000"  # PDT, UTC-7
     assert str(utc[3]) == "2021-11-07T07:30:00.000000000"  # PDT
-    assert str(utc[4]) == "2021-11-07T08:30:00.000000000"  # first occurrence, PDT
     assert str(utc[5]) == "2021-11-07T10:00:00.000000000"  # PST
-    assert pd.Index(utc).is_monotonic_increasing
-    assert len(utc) == len(local)  # nothing dropped
 
+
+def test_arizona_has_no_dst():
+    assert pvdaq.lookup_timezone(33.45, -112.07) == "America/Phoenix"
+    local = np.array(["2021-03-14 02:30", "2021-07-01 12:00", "2021-11-07 01:30"], "M8[ns]")
+    utc, ambiguous, nonexistent = pvdaq.utc_times(local, "America/Phoenix")
+    assert (ambiguous, nonexistent) == (0, 0)
+    assert (utc - local == np.timedelta64(7, "h")).all()
+
+
+def test_time_utc_round_trips_nat_through_the_store(tmp_path, repo):
     root = tmp_path / "pvdaq"
     make_tables(root, sites=((10, "36.1", "-115.1"), (11, "46.6", "-68.0")))
     write_rows(root, 10, pd.date_range("2021-03-14 01:00", periods=6, freq="30min"), (1,))
     write_rows(root, 10, pd.date_range("2021-11-07 00:30", periods=6, freq="30min"), (1,))
     pvdaq.run(repo, [10], root=str(root))
-    g = open_group(repo)
+    g = open_group(repo).load()
     assert g.attrs["source_timezone"] == "America/Los_Angeles"
+    assert g.attrs["timezone_method"] == "timezonefinder(lat,lon)"
     assert "DST" in g.attrs["time_convention"]
     assert g.attrs["ambiguous_local_times"] == 2 and g.attrs["nonexistent_local_times"] == 2
-    assert "time_utc" in g.coords and g.time_utc.dims == ("time",)
+    assert g.sizes["time"] == 12 and "time_utc" in g.coords and g.time_utc.dims == ("time",)
+    assert int(np.isnat(g.time_utc.values).sum()) == 4
     assert str(g.time.values[0]) == "2021-03-14T01:00:00.000000000"  # as published
     assert str(g.time_utc.values[0]) == "2021-03-14T09:00:00.000000000"
     assert g.time.to_index().is_unique and g.time.to_index().is_monotonic_increasing
 
 
-def test_estimate_timezone():
-    assert pvdaq.estimate_timezone(36.2, -115.2) == "America/Los_Angeles"
-    assert pvdaq.estimate_timezone(39.7, -105.2) == "America/Denver"
-    assert pvdaq.estimate_timezone(30.0, -90.1) == "America/Chicago"
-    assert pvdaq.estimate_timezone(40.0, -75.0) == "America/New_York"
-    assert pvdaq.estimate_timezone(51.5, -0.1) is None
+def test_timezone_override_and_lookup():
+    assert pvdaq.lookup_timezone(36.2, -115.2) == "America/Los_Angeles"
+    assert pvdaq.lookup_timezone(39.7, -105.2) == "America/Denver"
+    assert pvdaq.lookup_timezone(30.0, -90.1) == "America/Chicago"
+    tables = {
+        "site": pd.DataFrame({"system_id": [10], "latitude": ["39.7"], "longitude": ["-105.2"]})
+    }
+    assert pvdaq.system_timezone(10, tables)[:2] == ("America/Denver", pvdaq.TIMEZONE_METHOD)
+    assert pvdaq.system_timezone(10, tables, {10: "America/Phoenix"})[:2] == (
+        "America/Phoenix",
+        "caller override",
+    )
 
 
 def test_add_time_utc_to_a_stored_group(tmp_path, repo):
