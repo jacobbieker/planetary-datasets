@@ -636,6 +636,25 @@ def test_viirs_collections_are_indexed_like_modis():
     assert "mod04" not in m.SUFFIXES
 
 
+def test_deep_blue_version_2_is_its_own_store_and_snpp_21_starts_when_cmr_does():
+    """v2 and v2.1 are separate stores and cross-referenced; v2.1 SNPP starts 2026-06-12."""
+    assert m.COLLECTIONS["aerdb_snpp"][3] == "2026-06-12"
+    assert m.COLLECTIONS["aerdb_noaa20"][3] == "2018-01-05"
+    for platform, first in (("snpp", "2012-03-04"), ("noaa20", "2018-02-17")):
+        short, version, prefix, day, ref = m.COLLECTIONS[f"aerdb_{platform}_v2"]
+        assert version == "2" and day == first and ref == "Latitude"
+        assert prefix == f"bkr/polar/viirs_aerdb_{platform}_v2_index.icechunk"
+        assert prefix != m.COLLECTIONS[f"aerdb_{platform}"][2]
+        assert m.SUFFIXES[f"aerdb_{platform}_v2"] == ".nc"
+        v2, v21 = m.attrs_for(f"aerdb_{platform}_v2"), m.attrs_for(f"aerdb_{platform}")
+        assert v2["doi"] == f"10.5067/VIIRS/{short}.002" and v21["doi"].endswith(".021")
+        assert v2["collection"].endswith("v2") and v21["collection"].endswith("v2.1")
+        assert m.COLLECTIONS[f"aerdb_{platform}"][2] in v2["other_version"]
+        assert prefix in v21["other_version"]
+    assert "other_version" not in m.attrs_for("aerdt_snpp")
+    assert "other_version" not in m.attrs_for("mod04")
+
+
 def test_viirs_index_rows_use_the_nc_suffix():
     """The granule name drops ``.nc`` and the href is the https ``.nc`` link."""
     stem = "AERDB_L2_VIIRS_SNPP.A2024153.0000.021.2024153123456"
