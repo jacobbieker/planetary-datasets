@@ -1,0 +1,249 @@
+"""The hres_analysis repair on a small store with the same defects as the real one."""
+
+from __future__ import annotations
+
+import json
+
+import icechunk
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+import zarr
+from icechunk.xarray import to_icechunk
+
+from planetary_datasets.common.densify import axis_problems
+from planetary_datasets.common.hres_repair import (
+    DuplicatesDiffer,
+    RepairError,
+    fill_slots,
+    find_flip_boundary,
+    flip_slabs,
+    find_flipped,
+    is_flipped,
+    sort_to_grid,
+)
+
+GRID = pd.date_range("2026-01-01", periods=24, freq="6h")  # six days
+LEVELS = np.array([1.0, 10.0, 500.0, 1000.0])
+LAT, LON = 3, 5
+
+
+def _slab(time: pd.Timestamp, flipped: bool = False, salt: float = 0.0):
+    base = (time - pd.Timestamp("2026-01-01")) / pd.Timedelta(hours=1)
+    z = np.array([47000.0, 31000.0, 5500.0, 100.0])[:, None, None] + base + np.zeros((4, LAT, LON))
+    t = (base + np.arange(4.0))[:, None, None] + np.zeros((4, LAT, LON))
+    s2 = np.full((LAT, LON), base + salt)
+    if flipped:
+        z, t = z[::-1], t[::-1]
+    return z.astype("float32"), t.astype("float16"), s2.astype("float16")
+
+
+def _dataset(times, flipped=(), salt=None):
+    salt = salt or {}
+    dims3 = ("time", LEVEL, "latitude", "longitude")
+    parts = [_slab(t, t in flipped, salt.get(t, 0.0)) for t in times]
+    return xr.Dataset(
+        {
+            "geopotential": (dims3, np.stack([p[0] for p in parts])),
+            "temperature": (dims3, np.stack([p[1] for p in parts])),
+            "t2m": (("time", "latitude", "longitude"), np.stack([p[2] for p in parts])),
+        },
+        coords={
+            "time": np.array(times, dtype="datetime64[ns]"),
+            LEVEL: LEVELS,
+            "latitude": np.arange(LAT, dtype="float64"),
+            "longitude": np.arange(LON, dtype="float64"),
+        },
+    )
+
+
+LEVEL = "pressure_level"
+
+
+def _build(tmp_path, order, duplicate=None, flipped=(), salt=None):
+    """Write each day of ``order`` (list of day timestamps) as a block of four steps."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path)))
+    first = True
+    for day in order:
+        times = [day + pd.Timedelta(hours=6 * i) for i in range(4)]
+        ds = _dataset(times, flipped=flipped, salt=salt if day is duplicate else None)
+        session = repo.writable_session("main")
+        encoding = {"time": {"units": "milliseconds since 1970-01-01", "chunks": (4,)}}
+        if first:
+            for name in ("geopotential", "temperature"):
+                encoding[name] = {"chunks": (1, 4, LAT, LON)}
+            encoding["t2m"] = {"chunks": (1, LAT, LON)}
+            to_icechunk(ds.chunk({"time": 1}), session, encoding=encoding)
+            first = False
+        else:
+            to_icechunk(ds.chunk({"time": 1}), session, append_dim="time", mode="a-")
+        session.commit(f"day {day}")
+    return repo
+
+
+def _days():
+    return list(pd.date_range("2026-01-01", periods=6, freq="D"))
+
+
+def _read(repo):
+    return xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+
+
+def test_sort_dedupes_identical_days_and_fills_a_missing_slot(tmp_path):
+    days = _days()
+    order = [days[2], days[0], days[0], days[4], days[1], days[5]]  # day 3 missing, day 0 twice
+    repo = _build(tmp_path, order)
+    grid = GRID
+    _, summary = sort_to_grid(repo, grid)
+    assert summary["missing"] == [str(t) for t in grid[12:16]]
+    assert [d[0] for d in summary["dropped"]][:1] == [str(days[0])]
+    out = _read(repo)
+    assert out.sizes["time"] == len(grid)
+    assert (out.time.values == grid.values).all()
+    for i, t in enumerate(grid):
+        if 12 <= i < 16:
+            assert np.isnan(out.t2m.values[i]).all()
+        else:
+            expected = _slab(t)
+            np.testing.assert_array_equal(out.geopotential.values[i], expected[0])
+            np.testing.assert_array_equal(out.t2m.values[i], expected[2])
+    assert axis_problems(repo) == []
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    revision = json.loads(root.attrs["revisions"])[-1]
+    assert revision["missing_times"] == [str(t) for t in grid[12:16]]
+    assert len(list(repo.ancestry(branch="main"))) > len(order)
+
+
+def test_duplicates_that_differ_are_not_dropped(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, [days[0], days[1], days[0], days[2], days[3], days[4], days[5]],
+                  duplicate=days[0], salt={days[0]: 0.0})
+    # the second copy of day 0 was written with salt=0.0 as well: make them differ
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    root["t2m"][8] = np.float16(-1.0)
+    session.commit("make the second copy differ")
+    before = repo.lookup_branch("main")
+    with pytest.raises(DuplicatesDiffer):
+        sort_to_grid(repo, GRID)
+    assert repo.lookup_branch("main") == before
+
+
+def test_a_dry_run_writes_nothing(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, [days[1], days[0], days[2], days[3], days[4], days[5]])
+    before = repo.lookup_branch("main")
+    _, summary = sort_to_grid(repo, GRID, commit=False)
+    assert summary["moved"] > 0
+    assert repo.lookup_branch("main") == before
+    assert any("not ascending" in problem for problem in axis_problems(repo))
+
+
+def test_flipped_slabs_are_found_bisected_and_rewritten(tmp_path):
+    days = _days()
+    flipped = tuple(t for d in days[3:] for t in [d + pd.Timedelta(hours=6 * i) for i in range(4)])
+    repo = _build(tmp_path, days, flipped=flipped)
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert not is_flipped(group, 0) and is_flipped(group, 23)
+    boundary = find_flip_boundary(group, 0, 23)
+    assert boundary == 12
+    tail, found = find_flipped(group, 8, stride_below=1)
+    assert tail == 12 and found == list(range(12, 24))
+    done = flip_slabs(repo, found)
+    assert done == list(range(12, 24))
+    out = _read(repo)
+    for i, t in enumerate(GRID):
+        expected = _slab(t)
+        np.testing.assert_array_equal(out.geopotential.values[i], expected[0])
+        np.testing.assert_array_equal(out.temperature.values[i], expected[1])
+    assert flip_slabs(repo, [12, 13]) == []  # already in order: a re-run does nothing
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert find_flipped(group, 8, stride_below=1) == (None, [])  # complete: nothing to do
+
+
+def test_bisect_refuses_bad_bounds(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, days)
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    with pytest.raises(RepairError):
+        find_flip_boundary(group, 0, 23)
+
+
+def test_a_missing_day_is_filled_into_its_empty_slots_only(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, [days[1], days[0], days[0], days[2], days[4], days[5]])
+    sort_to_grid(repo, GRID)
+    day = [days[3] + pd.Timedelta(hours=6 * i) for i in range(4)]
+    assert fill_slots(repo, _dataset(day)) == 4
+    out = _read(repo)
+    for i, t in enumerate(GRID):
+        np.testing.assert_array_equal(out.geopotential.values[i], _slab(t)[0])
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert len(json.loads(root.attrs["revisions"])) == 2
+    with pytest.raises(RepairError, match="not recorded as missing"):
+        fill_slots(repo, _dataset(day))
+
+
+def test_the_sort_refuses_while_a_slab_is_flipped_even_below_the_tail(tmp_path):
+    days = _days()
+    stray = tuple(days[1] + pd.Timedelta(hours=6 * i) for i in range(4))
+    tail = tuple(t for d in days[4:] for t in [d + pd.Timedelta(hours=6 * i) for i in range(4)])
+    repo = _build(tmp_path, days, flipped=stray + tail)
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    boundary, found = find_flipped(group, 8, stride_below=1)
+    assert boundary == 16 and found[:4] == [4, 5, 6, 7]
+    before = repo.lookup_branch("main")
+    with pytest.raises(RepairError, match="reversed levels"):
+        sort_to_grid(repo, GRID, flip_stride=1)
+    assert repo.lookup_branch("main") == before
+
+
+def test_a_grid_shorter_than_the_stored_axis_keeps_every_row(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, [days[2], days[0], days[0], days[1], days[3], days[4], days[5]])
+    _, summary = sort_to_grid(repo, flip_stride=1, grid_start="2026-01-01")
+    out = _read(repo)
+    assert summary["rows_before"] == 28 and out.sizes["time"] == 24
+    for i, t in enumerate(GRID):
+        np.testing.assert_array_equal(out.geopotential.values[i], _slab(t)[0])
+
+
+def test_fill_refuses_float32_into_a_float16_store_and_unrecorded_slots(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, [days[1], days[0], days[2], days[4], days[5]])
+    sort_to_grid(repo, GRID)
+    day = [days[3] + pd.Timedelta(hours=6 * i) for i in range(4)]
+    wide = _dataset(day).astype("float32")
+    with pytest.raises(RepairError, match="float16"):
+        fill_slots(repo, wide)
+    elsewhere = [days[1] + pd.Timedelta(hours=6 * i) for i in range(4)]
+    with pytest.raises(RepairError, match="not recorded as missing"):
+        fill_slots(repo, _dataset(elsewhere))
+    assert fill_slots(repo, _dataset(day)) == 4
+
+
+def test_a_day_prepared_the_providers_way_is_accepted(tmp_path):
+    from planetary_datasets.providers.ifs import to_float16_except
+
+    days = _days()
+    repo = _build(tmp_path, [days[1], days[0], days[2], days[4], days[5]])
+    sort_to_grid(repo, GRID)
+    day = [days[3] + pd.Timedelta(hours=6 * i) for i in range(4)]
+    source = _dataset(day).astype("float32")  # what the archive decodes to
+    with pytest.raises(RepairError, match="float16"):
+        fill_slots(repo, source)
+    prepared = to_float16_except(source, keep={"geopotential"})
+    assert fill_slots(repo, prepared) == 4
+    out = _read(repo)
+    for i in range(12, 16):
+        np.testing.assert_array_equal(out.temperature.values[i], _slab(GRID[i])[1])
+
+
+def test_the_sort_records_what_it_scanned(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, days)
+    _, summary = sort_to_grid(repo, GRID, flip_stride=5, flip_offset=2)
+    assert summary["flip_scan"]["stride"] == 5 and summary["flip_scan"]["offset"] == 2
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert json.loads(root.attrs["revisions"])[-1]["flip_scan"]["slabs"] == 24

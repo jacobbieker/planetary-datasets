@@ -52,6 +52,7 @@ HTTPS_HOSTS = {
     "gesdisc-cumulus-prod-protected": "https://data.gesdisc.earthdata.nasa.gov",
     # LAADS: ``s3://prod-lads/<key>`` is ``<host>/prod-lads/<key>``.
     "prod-lads": "https://data.laadsdaac.earthdatacloud.nasa.gov",
+    "lp-prod-protected": "https://data.lpdaac.earthdatacloud.nasa.gov",
 }
 #: GES DISC serves its data under ``/data/<key>`` (not ``/<bucket>/<key>``); the same objects
 #: are ``s3://gesdisc-cumulus-prod-protected/<key>`` inside us-west-2.

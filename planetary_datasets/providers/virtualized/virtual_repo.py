@@ -25,7 +25,12 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
 import numpy as np
 from loguru import logger
 
-from planetary_datasets.config import Config, get_config
+from planetary_datasets.config import (
+    Config,
+    bounded_handle_config,
+    cached_chunk_refs_for,
+    get_config,
+)
 
 if TYPE_CHECKING:
     import icechunk
@@ -184,15 +189,22 @@ def open_virtual_repo(
         {url_prefix: _container_credentials(url_prefix) for url_prefix in url_prefixes}
     )
 
+    # Bounded caches for this handle only: a lane keeps it across many commits.
+    handle = bounded_handle_config(None, cached_chunk_refs_for(prefix))
     logger.info(f"opening virtual store {cfg.store_path(prefix)} over {', '.join(url_prefixes)}")
     if not create:
-        return icechunk.Repository.open(storage, authorize_virtual_chunk_access=virtual_credentials)
+        return icechunk.Repository.open(
+            storage, config=handle, authorize_virtual_chunk_access=virtual_credentials
+        )
 
     repo = icechunk.Repository.open_or_create(
         storage, repo_config, authorize_virtual_chunk_access=virtual_credentials
     )
+    # Saved before the bound is applied, so the persisted config never carries caching.
     repo.save_config()
-    return repo
+    return repo.reopen(
+        config=repo.config.merge(handle), authorize_virtual_chunk_access=virtual_credentials
+    )
 
 
 def _as_url_prefix(bucket: str) -> str:

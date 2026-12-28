@@ -363,7 +363,10 @@ def read_frame(path: pathlib.Path, product: Product) -> xr.Dataset:
 
 
 def concat_frames(frames: list[xr.Dataset], product: Product, first_index: int) -> xr.Dataset:
-    """Frames of one product, end to end, with each track row's frame index."""
+    """Frames of one product, end to end, with each track row's frame index.
+
+    ``frames`` is emptied (:func:`planetary_datasets.common.multidim.concat_frames`).
+    """
     return multidim.concat_frames(frames, product.prefix, first_index)
 
 
@@ -597,6 +600,8 @@ class EarthCAREProvider(BaseProvider):
             return 0
         layout = stored_layout(self._group())
         frames = [write_beside(frame, layout) for frame in frames]
+        count = len(frames)
+        # Empties frames as it joins them, so the day's files are freed once in ds.
         ds = concat_frames(frames, product, first_index)
         repo = self.get_icechunk_repo()
         ds = naming.prepare_for_store(ds, self.store_prefix, naming.stored_arrays(repo), raw=True)
@@ -612,7 +617,7 @@ class EarthCAREProvider(BaseProvider):
             ],
             label=f"{self.name} {product.code}",
         )
-        return len(frames)
+        return count
 
     def run_product_day(self, product: Product, day: pd.Timestamp, pool: ThreadPoolExecutor) -> int:
         """Write the day's frames of one product not yet stored. Returns frames written."""
