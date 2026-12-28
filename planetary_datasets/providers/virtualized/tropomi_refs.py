@@ -326,20 +326,24 @@ def write_granule(session, path: str, granule: Granule) -> None:
             root[_at(path, group, name)].attrs.update(extra)
 
 
-def stored_groups(repo) -> set[str]:
-    """Paths (``year/month/name``) of the granule groups in the store."""
+def stored_groups(repo, depth: int = 3) -> set[str]:
+    """Paths of the granule groups (``depth`` levels below the root) in the store."""
     import zarr
 
     try:
         root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     except zarr.errors.GroupNotFoundError:
         return set()
-    return {
-        f"{year}/{month}/{name}"
-        for year, yg in root.groups()
-        for month, mg in yg.groups()
-        for name, _ in mg.groups()
-    }
+
+    def walk(group, prefix: str, level: int):
+        for name, child in group.groups():
+            path = f"{prefix}{name}"
+            if level == 1:
+                yield path
+            else:
+                yield from walk(child, f"{path}/", level - 1)
+
+    return set(walk(root, "", depth))
 
 
 def _paths(rows: list[dict[str, Any]], taken: set[str]) -> list[str]:
@@ -470,7 +474,9 @@ def _contains(stored: dict[str, Any], direct: dict[str, Any]) -> bool:
     return all(k in stored and _same(stored[k], v) for k, v in direct.items())
 
 
-def verify(repo, per_month: int = 2, *, fetch: Fetch = fetch_s3) -> dict[str, Any]:
+def verify(
+    repo, per_month: int = 2, *, fetch: Fetch = fetch_s3, depth: int = 3
+) -> dict[str, Any]:
     """Compare sampled granules per month with a direct read of the source files.
 
     For each sampled granule every group of the file must exist with equal attributes, and
@@ -486,8 +492,8 @@ def verify(repo, per_month: int = 2, *, fetch: Fetch = fetch_s3) -> dict[str, An
     session = repo.readonly_session("main")
     root = zarr.open_group(session.store, mode="r")
     months: dict[str, list[str]] = {}
-    for path in sorted(stored_groups(repo)):
-        months.setdefault(path.rsplit("/", 1)[0], []).append(path)
+    for path in sorted(stored_groups(repo, depth)):
+        months.setdefault("/".join(path.split("/")[:2]), []).append(path)
     sampled, mismatches = 0, []
     for paths in months.values():
         picks = sorted({paths[i] for i in np.linspace(0, len(paths) - 1, per_month).astype(int)})
