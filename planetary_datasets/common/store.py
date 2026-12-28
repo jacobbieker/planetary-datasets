@@ -28,7 +28,17 @@ from loguru import logger
 from planetary_datasets.common.dataset import coords_match, snap_coords_to
 
 # Coordinates that must line up with the existing store or an append will corrupt it.
-ALIGNMENT_COORDS = ("latitude", "longitude", "level", "isobaricInhPa", "height")
+# ``pressure_level`` and ``model_level`` are what the naming tables rename ``level`` and
+# ``isobaricInhPa`` to; leaving them out let a reversed level axis append under the stored labels.
+ALIGNMENT_COORDS = (
+    "latitude",
+    "longitude",
+    "level",
+    "isobaricInhPa",
+    "pressure_level",
+    "model_level",
+    "height",
+)
 
 # Errors that mean "this store has nothing in it yet" when the repository is also empty.
 STORE_READ_ERRORS = (ValueError, KeyError, FileNotFoundError, icechunk.IcechunkError)
@@ -1079,6 +1089,59 @@ def sort_append_axis(
     raise RuntimeError("unreachable")
 
 
+def axis_lengths(group: zarr.Group, append_dim: str) -> dict[str, int]:
+    """Length along ``append_dim`` of every array in ``group`` that spans it."""
+    return {path: array.shape[axis] for path, array, axis in _axis_arrays(group, append_dim)}
+
+
+def axis_problems(repo: icechunk.Repository, append_dim: str = "time") -> list[str]:
+    """Why the append axis of the store's tip is not sound; empty when it is.
+
+    Checks that every array spanning ``append_dim`` has the same length (a partial append
+    leaves them unequal and the store unopenable), and that the axis itself is strictly
+    increasing and free of duplicates. Meant as the readback after a backfill.
+    """
+    store = repo.readonly_session("main").store
+    group = zarr.open_group(store, mode="r", zarr_format=3)
+    problems = []
+    lengths = axis_lengths(group, append_dim)
+    if len(set(lengths.values())) > 1:
+        odd = {path: n for path, n in lengths.items() if n != lengths.get(append_dim)}
+        problems.append(f"{append_dim} lengths differ across arrays: {dict(list(odd.items())[:5])}")
+    if append_dim in group:
+        axis = pd.Index(group[append_dim][:])
+        if axis.has_duplicates:
+            problems.append(f"{append_dim} holds {int(axis.duplicated().sum())} duplicate value(s)")
+        if not axis.is_monotonic_increasing:
+            problems.append(f"{append_dim} is not increasing")
+    return problems
+
+
+def record_revision(
+    repo: icechunk.Repository, change: str, attrs: Mapping[str, object] | None = None
+) -> str:
+    """Commit root attributes and append ``change`` to the ``revisions`` attribute.
+
+    An attribute-only commit: no data moves and the earlier state stays in history. Each
+    revision records its date, what changed and the snapshot it was made from.
+
+    Returns:
+        The new snapshot id.
+    """
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    revisions = list(root.attrs.get("revisions", []))
+    revisions.append(
+        {
+            "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
+            "change": change,
+            "from_snapshot": session.snapshot_id,
+        }
+    )
+    root.attrs.update({**(attrs or {}), "revisions": revisions})
+    return session.commit(f"revision: {change}"[:200])
+
+
 def write_to_icechunk(
     repo: icechunk.Repository,
     ds: xr.Dataset,
@@ -1241,6 +1304,15 @@ def _write_once(
             f"only in store: {sorted(only_old)}"
         )
         return False
+
+    root = zarr.open_group(session.store, mode="r", zarr_format=3)
+    lengths = axis_lengths(root[group] if group else root, append_dim)
+    if len(set(lengths.values())) > 1:
+        raise StoreReadError(
+            f"arrays of the store differ in length along {append_dim} "
+            f"({sorted(set(lengths.values()))[:4]}); refusing to append on top of a partial "
+            "write. Repair it first."
+        )
 
     ds, snapped = snap_coords_to(existing, ds, tuple(alignment_coords), coord_atol)
     if snapped:

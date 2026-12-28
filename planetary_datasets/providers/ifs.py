@@ -253,6 +253,42 @@ def _with_suffix(names: Iterable[str], suffix: str) -> set[str]:
     return names | {f"{name}{suffix}" for name in names}
 
 
+#: Root attributes of ``bkr/ifs/hres_analysis*`` stores. The terms are the archive's own and
+#: have not been verified, which the text says.
+HRES_LICENCE = {
+    "license": (
+        "Source: ECMWF HRES analysis via NCAR RDA ds113.1; terms: see "
+        "https://rda.ucar.edu/datasets/ds113.1 (unverified)"
+    ),
+    "attribution": "ECMWF operational analysis, distributed by NSF NCAR RDA ds113.1",
+    "source": "https://rda.ucar.edu/datasets/ds113.1",
+}
+
+
+def check_level_order(ds: xr.Dataset, level_dim: str = "pressure_level") -> None:
+    """Raise when geopotential does not fall with pressure along ``level_dim``.
+
+    A pressure-level axis can arrive in either order and a descending slab appended under
+    ascending labels is silent; geopotential must rise as pressure falls, so its global
+    mean at the first and last level shows which way the data runs.
+
+    Raises:
+        ValueError: The data runs the other way to the labels.
+    """
+    name = next((n for n in ("geopotential", "z") if n in ds.data_vars), None)
+    if name is None or level_dim not in ds[name].dims or ds[level_dim].size < 2:
+        return
+    labels = ds[level_dim].values
+    ends = ds[name].isel({level_dim: [0, -1]})
+    other = [d for d in ends.dims if d != level_dim]
+    first, last = (float(v) for v in ends.mean(other).values.ravel()[:2])
+    if (first > last) != bool(labels[0] < labels[-1]):
+        raise ValueError(
+            f"{name} at {level_dim}={labels[0]:g} is {first:.0f} and at {labels[-1]:g} is "
+            f"{last:.0f}: the level axis is reversed against its labels"
+        )
+
+
 def to_float16_except(ds: xr.Dataset, keep: Iterable[str] = ()) -> xr.Dataset:
     """Downcast every data variable to float16 except the named ones.
 
@@ -322,6 +358,10 @@ class IFSAnalysisProvider(BaseProvider):
     #: A day of N1280 analysis is far larger than memory, but it is dask-backed and
     #: written chunk by chunk, so the whole-dataset size check does not apply.
     guard_memory = False
+
+    #: The store is kept in time order; a missing day is filled by region write, not append.
+    require_monotonic = True
+    licence = HRES_LICENCE
 
     def __init__(
         self,
@@ -499,6 +539,9 @@ class IFSAnalysisProvider(BaseProvider):
             processed = processed.isel({axis: positions})
             if processed.chunks:
                 processed = processed.chunk({axis: -1})
+        for level_dim in ("pressure_level", "isobaricInhPa", "level"):
+            if level_dim in processed.dims:
+                check_level_order(processed, level_dim)
         return processed
 
     def _open_atmosphere(self, atmosphere_files: List[str]) -> xr.Dataset:

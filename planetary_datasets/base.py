@@ -77,6 +77,15 @@ class BaseProvider(ABC):
     #: upstream whose grid values wobble by float rounding. 0 requires an exact match.
     coord_atol: float = 0.0
 
+    #: Drop-and-log incoming steps at or before the store's last instead of appending them out
+    #: of order. For dense, sorted stores that must stay sorted; a gap is then filled by a
+    #: dedicated region write rather than an append.
+    require_monotonic: bool = False
+
+    #: ``license``/``attribution``/``source`` root attributes written when the store is
+    #: created. Required, when set, so that a new store cannot appear without them.
+    licence: dict[str, str] | None = None
+
     def __init__(self, config: Config | None = None):
         """Build a provider, using ``config`` or else the process-wide configuration."""
         self._config = config
@@ -211,6 +220,11 @@ class BaseProvider(ABC):
         """
         if self.keepbits is not None or self.keepbits_by_variable:
             processed = _bitround_dataset(processed, self.keepbits_for)
+        if self.licence is not None:
+            missing = {"license", "attribution"} - set(self.licence)
+            if missing:
+                raise ValueError(f"{self.name}: licence attributes lack {sorted(missing)}")
+            processed = processed.assign_attrs({**self.licence, **processed.attrs})
         return processed
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
@@ -227,6 +241,7 @@ class BaseProvider(ABC):
             # writer itself tolerates.
             message=f"{self.name}: {np.atleast_1d(processed[self.append_dim].values)[0]}",
             alignment_coords=self.alignment_coords,
+            require_monotonic=self.require_monotonic,
             coord_atol=self.coord_atol,
             encoding_overrides=self.encoding_overrides,
             group=self.group,
