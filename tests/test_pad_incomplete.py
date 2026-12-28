@@ -384,23 +384,53 @@ def test_metadata_only_copy_passes_positions(tmp_path, monkeypatch):
     assert _script().main() == 0
 
 
-def test_first_finds_the_smallest_true_index_with_few_probes():
-    """The outward search agrees with a bisection and touches few indexes near the start."""
-    from planetary_datasets.common.pad_incomplete import _History
+def _plain_bisection(predicate, start, length):
+    """Reference: smallest index in [start, length) where the monotone predicate holds."""
+    low, high = start, length
+    while low < high:
+        mid = (low + high) // 2
+        if predicate(mid):
+            high = mid
+        else:
+            low = mid + 1
+    return low
 
-    class Fake(_History):
-        def __init__(self, n):
-            self.ids = list(range(n))
 
-    for n, change in [(1, 0), (10, 0), (10, 3), (1000, 1), (1000, 700), (1000, 999)]:
-        probes = []
+class _Fake:
+    """A history of ``n`` snapshots with no store behind it."""
 
-        def predicate(i, change=change, probes=probes):
-            probes.append(i)
-            return i >= change
+    def __init__(self, n):
+        from planetary_datasets.common.pad_incomplete import _History
 
-        assert Fake(n).first(predicate, start=0) == change
+        self.ids = list(range(n))
+        self.first = _History.first.__get__(self)
+
+    def __len__(self):
+        return len(self.ids)
+
+
+def test_first_equals_plain_bisection_exhaustively():
+    """The outward search returns what a plain bisection does, for every small case."""
+    for n in range(41):
+        for start in range(n + 2):
+            for change in range(start, n + 2):
+
+                def predicate(i, change=change):
+                    return i >= change
+
+                assert _Fake(n).first(predicate, start) == _plain_bisection(predicate, start, n)
+
+
+def test_first_probes_few_indexes_near_the_start():
+    """A change just after ``start`` takes a couple of probes, never one beyond the end."""
     probes = []
-    assert Fake(1000).first(lambda i: probes.append(i) or i >= 501, start=500) == 501
-    assert len(probes) <= 3
-    assert Fake(10).first(lambda i: False, start=4) == 10
+
+    def predicate(i):
+        probes.append(i)
+        return i >= 501
+
+    assert _Fake(1000).first(predicate, start=500) == 501
+    assert len(probes) <= 3 and max(probes) < 1000
+    probes.clear()
+    assert _Fake(10).first(lambda i: probes.append(i) or False, start=4) == 10
+    assert max(probes) < 10
