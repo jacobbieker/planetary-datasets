@@ -185,3 +185,31 @@ def test_the_wait_between_windows_logs_every_hour(caplog):
     sleeps = [v for k, v in slept if k == "sleep"]
     assert max(sleeps) <= 3600 and sum(sleeps) == 11.5 * 3600
     assert sum(1 for k, _ in slept if k == "log") == len(sleeps) - 1
+
+
+def test_each_target_hands_its_freed_heap_back_before_the_next(monkeypatch):
+    """The heap is released, and RSS logged, after every target in turn."""
+    import planetary_datasets.memory as memory
+
+    events = []
+
+    class Target:
+        def __init__(self, name):
+            self.name = name
+
+        def finish(self, start, end, partition):
+            events.append(f"finish {self.name}")
+            return {"rows": 1}
+
+    monkeypatch.setattr(memory, "release_freed_memory", lambda what: events.append(what))
+    summaries = wis2._finish_targets(
+        None,
+        "bucket",
+        "bkr/obs/wis2/wis2_20261029T1200Z.tar",
+        [Target("a"), Target("b")],
+        None,
+        None,
+        None,
+    )
+    assert summaries == {"a": {"rows": 1}, "b": {"rows": 1}}
+    assert events == ["finish a", "wis2 a", "finish b", "wis2 b"]

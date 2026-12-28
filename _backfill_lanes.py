@@ -633,6 +633,7 @@ def main(argv) -> int:
 
     import planetary_datasets
     from planetary_datasets.common.known_bad import known_bad
+    from planetary_datasets.memory import release_freed_memory
 
     dask.config.set(scheduler="threads", num_workers=args.threads)
     provider = lane.provider()
@@ -718,6 +719,7 @@ def main(argv) -> int:
                     if stager:
                         provider.discard_staged(it, settled=did_write)
                 except Exception as exc:  # noqa: BLE001 - one bad partition must not stop the rest
+                    release_freed_memory(log=False)
                     failed += 1
                     consecutive += 1
                     print(
@@ -731,6 +733,11 @@ def main(argv) -> int:
                         return EXIT_FAILURE_STREAK
                     continue
                 consecutive = 0
+                if did_write:
+                    # glibc keeps a partition's freed heap in its arenas; without this a
+                    # lane holds its largest partition's peak for good (EarthCARE 13-17 GB,
+                    # AVHRR 18-21 GB on 2026-12-28).
+                    release_freed_memory(log=False)
                 written += did_write
                 empty += not did_write
                 print(
