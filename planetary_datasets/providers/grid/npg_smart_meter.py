@@ -10,6 +10,9 @@ has a ``time`` axis of the month's half-hours (UTC; the 30 March 2025 file holds
 hour, so the stamps are not local clock time) and a ``feeder`` (or ``substation``) axis holding
 the units in that month's file. Values are blank where fewer than five meters responded (about
 29% of the July 2025 feeder rows); they stay NaN, as do unit-times absent from the file.
+Rows whose unit id and time repeat (the November 2023 substation file has 4,320 such pairs,
+two units sharing one id) cannot be attributed and are dropped, counted in
+``ambiguous_rows_dropped``.
 
 Import only. The data are the active IMPORT register (Wh) and the reactive import register
 (VArh) of the smart meters, summed. No export register is published, so behind-the-meter
@@ -155,8 +158,9 @@ def to_dataset(frame: pd.DataFrame, level: str, month: pd.Timestamp) -> xr.Datas
     axis = level
     keys = ["secondary_substation_id"] + (["lv_feeder_id"] if level == "feeder" else [])
     month = pd.Timestamp(month).to_period("M").to_timestamp()
-    if frame.duplicated(keys + ["time"]).any():
-        raise ValueError(f"duplicate {level}/time rows in the {month:%Y-%m} file")
+    repeated = frame.duplicated(keys + ["time"], keep=False)
+    ambiguous = int(repeated.sum())
+    frame = frame[~repeated]
     outside = (frame["time"] < month) | (frame["time"] >= month + pd.offsets.MonthBegin(1))
     if outside.any():
         raise ValueError(f"{int(outside.sum())} rows fall outside {month:%Y-%m}")
@@ -207,6 +211,11 @@ def to_dataset(frame: pd.DataFrame, level: str, month: pd.Timestamp) -> xr.Datas
         "generation_netting": (
             "not netted: import register only, no export register is published; "
             "behind-the-meter generation only reduces the import"
+        ),
+        "ambiguous_rows_dropped": ambiguous,
+        "ambiguous_rows_note": (
+            "rows whose unit id and time occur more than once with different values "
+            "(two units sharing an id) cannot be attributed and are left out"
         ),
         "minimum_meters": "values are published only where at least five meters responded",
     }

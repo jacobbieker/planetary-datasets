@@ -87,11 +87,13 @@ def test_dense_layout_na_and_attrs(tmp_path):
     assert "2026-12-28" in ds.attrs["license_note"]
 
 
-def test_duplicates_and_out_of_month_rows_raise(tmp_path):
+def test_repeated_unit_times_are_dropped_and_out_of_month_rows_raise(tmp_path):
     dup = tmp_path / "d.zip"
-    dup.write_bytes(make_zip(FEEDER_HEADER + feeder_row("1", "A", "01/07/2025") * 2))
-    with pytest.raises(ValueError, match="duplicate"):
-        npg.to_dataset(npg.read_csv(dup, "feeder"), "feeder", pd.Timestamp("2025-07-01"))
+    rows = feeder_row("1", "A", "01/07/2025") * 2 + feeder_row("1", "B", "01/07/2025")
+    dup.write_bytes(make_zip(FEEDER_HEADER + rows))
+    ds = npg.to_dataset(npg.read_csv(dup, "feeder"), "feeder", pd.Timestamp("2025-07-01"))
+    assert ds.attrs["ambiguous_rows_dropped"] == 2
+    assert ds.sizes["feeder"] == 1 and list(ds["feeder_id"].values) == ["B"]
     out = tmp_path / "o.zip"
     out.write_bytes(make_zip(FEEDER_HEADER + feeder_row("1", "A", "01/08/2025")))
     with pytest.raises(ValueError, match="outside"):
