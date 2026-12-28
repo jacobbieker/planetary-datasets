@@ -454,16 +454,68 @@ def test_a_failing_day_stops_the_month(monkeypatch):
         l2a._service_ids(Down(), 2026, 12)
 
 
-def test_an_oversized_hull_and_a_bad_geometry_abort_the_month(local_config):
+def test_a_bad_geometry_aborts_the_month(local_config):
     repo = local_config.icechunk_repo("test/s2_bad.icechunk")
-    import math
-
-    circle = [[math.cos(t * 2 * math.pi / 40), math.sin(t * 2 * math.pi / 40)] for t in range(40)]
-    circle.append(circle[0])
-    many = ring_item("H", at(11), 5.0, circle)
-    with pytest.raises(ValueError):
-        l2a.append_month(repo, 2026, 12, IndexClient([many]), now=NOW)
     point = index_item("P", at(11), 5.0)
     point.geometry = {"type": "Point", "coordinates": [0, 0]}
     with pytest.raises(ValueError):
         l2a.append_month(repo, 2026, 12, IndexClient([point]), now=NOW)
+
+
+def _polygon(count, radius=1.0):
+    import math
+
+    return [
+        [
+            10 + radius * math.cos(2 * math.pi * k / count),
+            50 + radius * math.sin(2 * math.pi * k / count),
+        ]
+        for k in range(count)
+    ]
+
+
+def _contains(polygon, point, tolerance=1e-9):
+    """Whether the convex counter-clockwise ``polygon`` contains ``point``."""
+    n = len(polygon)
+    for i in range(n):
+        a, b = polygon[i], polygon[(i + 1) % n]
+        cross = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+        if cross < -tolerance:
+            return False
+    return True
+
+
+def test_a_hull_over_the_vertex_limit_is_enclosed_not_cut_and_flagged():
+    ring = _polygon(60)
+    ring.append(ring[0])
+    fp = l2a.footprint({"type": "Polygon", "coordinates": [ring]})
+    original = l2a._hull([tuple(p) for p in ring])
+    assert len(original) == 60 and fp["simplified"] and len(fp["hull"]) <= l2a.MAX_VERTICES
+    assert all(_contains(fp["hull"], p) for p in original)
+    small = l2a.footprint({"type": "Polygon", "coordinates": [[*_polygon(8), _polygon(8)[0]]]})
+    assert not small["simplified"] and len(small["hull"]) == 8
+
+
+def test_a_nearly_degenerate_hull_falls_back_to_the_box():
+    sliver = [(float(k), 0.0001 * (k - 17) ** 2) for k in range(34)]
+    hull = l2a._hull(sliver)
+    reduced = l2a._enclosing(hull, 32)
+    assert len(reduced) <= 32 and all(_contains(reduced, p) for p in hull)
+
+
+def test_a_simplified_scene_is_written_and_old_stores_gain_the_flag(local_config):
+    import zarr
+
+    repo = local_config.icechunk_repo("test/s2_hull.icechunk")
+    many = ring_item("H", at(11), 5.0, [*_polygon(60), _polygon(60)[0]])
+    plain = index_item("P", at(3), 5.0)
+    assert l2a.append_month(repo, 2026, 12, IndexClient([plain]), now=NOW) == 1
+    # the store as it was before the flag: drop it, then append a month that needs it
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").__delitem__("hull_simplified")
+    session.commit("simulate an older store")
+    ds = l2a.index_month(2026, 12, IndexClient([many]))
+    assert bool(ds["hull_simplified"].values[0])
+    assert l2a.ensure_hull_flag(repo) is True and l2a.ensure_hull_flag(repo) is False
+    got = zarr.open_group(repo.readonly_session("main").store, mode="r")["hull_simplified"][:]
+    assert got.tolist() == [False]

@@ -236,6 +236,42 @@ def _hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return lower[:-1] + upper[:-1]
 
 
+def _enclosing(hull: list[tuple[float, float]], limit: int) -> list[tuple[float, float]]:
+    """A convex polygon of at most ``limit`` vertices that contains the convex ``hull``.
+
+    The edge whose removal adds the least area is dropped by extending its two neighbouring
+    edges until they meet (every step only adds area, so the result always contains the
+    original and never shrinks it). If no edge can be removed that way, the hull's bounding
+    box is returned, which also contains it.
+    """
+    points = list(hull)
+    while len(points) > limit:
+        n, best = len(points), None
+        for i in range(n):
+            a, b, c, d = points[i - 1], points[i], points[(i + 1) % n], points[(i + 2) % n]
+            ab, dc = (b[0] - a[0], b[1] - a[1]), (c[0] - d[0], c[1] - d[1])
+            det = ab[0] * dc[1] - ab[1] * dc[0]
+            if abs(det) < 1e-15:
+                continue
+            t = ((d[0] - a[0]) * dc[1] - (d[1] - a[1]) * dc[0]) / det
+            u = ((d[0] - a[0]) * ab[1] - (d[1] - a[1]) * ab[0]) / det
+            if t < 1.0 or u < 1.0:  # the lines meet behind an edge: it cannot be bridged
+                continue
+            p = (a[0] + t * ab[0], a[1] + t * ab[1])
+            added = abs((c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])) / 2.0
+            if best is None or added < best[0]:
+                best = (added, i, p)
+        if best is None:
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            return [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))]
+        _, i, p = best
+        if i + 1 < n:
+            points = [*points[:i], p, *points[i + 2 :]]
+        else:  # the removed edge wraps around the end of the list
+            points = [p, *points[1:i]]
+    return points
+
+
 def _rings(geometry: dict | None) -> list[list[tuple[float, float]]]:
     """Exterior rings of a Polygon or MultiPolygon as ``(lon, lat)`` lists."""
     if not geometry:
@@ -257,7 +293,9 @@ def footprint(geometry: dict | None, bbox=None) -> dict:
     longitudes get +360, so ``east`` may exceed 180 and always ``west <= east``. A footprint
     that encloses a pole spans every longitude and reaches 90 degrees of latitude on that side.
     ``corner_lon`` and ``corner_lat`` are the hull vertices (at most ``MAX_VERTICES``, padded
-    with NaN). Without a geometry the item's ``bbox`` is used and the hull is empty.
+    with NaN); a hull with more vertices is replaced by an enclosing polygon of ``MAX_VERTICES``
+    (``simplified`` true; it only ever grows the footprint). Without a geometry the item's
+    ``bbox`` is used and the hull is empty.
     """
     rings = _rings(geometry)
     if not rings:
@@ -266,7 +304,13 @@ def footprint(geometry: dict | None, bbox=None) -> dict:
             box = [box[0], box[1], box[3], box[4]]
         if box[0] > box[2]:  # crosses the antimeridian: east goes into the +360 frame
             box[2] += 360.0
-        return {"box": tuple(box), "hull": [], "crosses": False, "polar": False}
+        return {
+            "box": tuple(box),
+            "hull": [],
+            "crosses": False,
+            "polar": False,
+            "simplified": False,
+        }
     polar = False
     for ring in rings:
         lons = np.array([p[0] for p in ring])
@@ -278,20 +322,28 @@ def footprint(geometry: dict | None, bbox=None) -> dict:
     if polar:
         pole = 90.0 if np.mean(lats) > 0 else -90.0
         south, north = (min(lats), pole) if pole > 0 else (pole, max(lats))
-        return {"box": (-180.0, south, 180.0, north), "hull": [], "crosses": False, "polar": True}
+        return {
+            "box": (-180.0, south, 180.0, north),
+            "hull": [],
+            "crosses": False,
+            "polar": True,
+            "simplified": False,
+        }
     lons = [p[0] for p in points]
     crosses = max(lons) - min(lons) > 180.0
     if crosses:
         points = [(lon + 360.0 if lon < 0 else lon, lat) for lon, lat in points]
     xs = [p[0] for p in points]
     hull = _hull(points)
-    if len(hull) > MAX_VERTICES:
-        raise ValueError(f"footprint hull has {len(hull)} vertices (limit {MAX_VERTICES})")
+    simplified = len(hull) > MAX_VERTICES
+    if simplified:
+        hull = _enclosing(hull, MAX_VERTICES)
     return {
         "box": (min(xs), min(lats), max(xs), max(lats)),
         "hull": hull,
         "crosses": crosses,
         "polar": False,
+        "simplified": simplified,
     }
 
 
@@ -331,6 +383,7 @@ def _index_rows(items) -> tuple[list[dict], int]:
                 "north": fp["box"][3],
                 "crosses_antimeridian": fp["crosses"],
                 "polar": fp["polar"],
+                "hull_simplified": fp["simplified"],
                 "corner_lon": [p[0] for p in fp["hull"]],
                 "corner_lat": [p[1] for p in fp["hull"]],
                 "crs": _text(props.get("proj:code"), "crs", what),
@@ -436,6 +489,7 @@ def index_month(
             },
             "crosses_antimeridian": ("time", frame["crosses_antimeridian"].to_numpy(bool)),
             "polar": ("time", frame["polar"].to_numpy(bool)),
+            "hull_simplified": ("time", frame["hull_simplified"].to_numpy(bool)),
             **{
                 col: ("time", frame[col].to_numpy().astype("float32"))
                 for col in (
@@ -470,6 +524,37 @@ def index_month(
     return ds
 
 
+def ensure_hull_flag(repo) -> bool:
+    """Give a store written before ``hull_simplified`` existed that variable (all False).
+
+    The rows already stored were never simplified (a hull over the limit raised), so the new
+    array is created empty with fill value False, in a commit of its own; no stored data is
+    touched. Returns True when it was added.
+    """
+    import zarr
+
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        like = group["polar"]
+    except (zarr.errors.GroupNotFoundError, KeyError):
+        return False
+    if "hull_simplified" in group:
+        return False
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, mode="r+")
+    group.create_array(
+        "hull_simplified",
+        shape=like.shape,
+        chunks=like.chunks,
+        dtype=bool,
+        fill_value=False,
+        dimension_names=("time",),
+        compressors=like.compressors,
+    )
+    session.commit("sentinel2 l2a index: add hull_simplified (all False for rows written before)")
+    return True
+
+
 def append_month(repo, year: int, month: int, client=None, now=None) -> int:
     """Append one month of the index once it has settled; later scenes are never dropped.
 
@@ -493,6 +578,7 @@ def append_month(repo, year: int, month: int, client=None, now=None) -> int:
     except NoScenes:
         logger.info(f"sentinel2 l2a: no scenes in {year}-{month:02d}")
         return 0
+    ensure_hull_flag(repo)
     extra = {"incomplete": int(ds.attrs.pop("incomplete")), "matched": int(ds.attrs.pop("matched"))}
     return append_period(
         repo,
