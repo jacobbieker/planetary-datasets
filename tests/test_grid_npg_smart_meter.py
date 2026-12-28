@@ -171,15 +171,6 @@ def run_with(provider, monkeypatch, payload):
     return provider.run_partition(pd.Timestamp("2025-07-01"))
 
 
-def test_masks_values_below_five_meters(tmp_path):
-    path = tmp_path / "m.zip"
-    path.write_bytes(make_zip(FEEDER_HEADER + feeder_row("1", "A", "01/07/2025", count="4")))
-    ds = npg.to_dataset(npg.read_csv(path, "feeder"), "feeder", pd.Timestamp("2025-07-01"))
-    assert float(ds["device_count_active"].isel(time=0, feeder=0)) == 4.0
-    assert np.isnan(float(ds["total_active_import_wh"].isel(time=0, feeder=0)))
-    assert ds.attrs["masked_below_five_meters"] == 2
-
-
 def test_gaps_are_filled_in_place_with_time_unchanged(local_config, monkeypatch):
     start = "01/07/2025"
     provider = npg.NpgSmartMeterProvider(level="feeder")

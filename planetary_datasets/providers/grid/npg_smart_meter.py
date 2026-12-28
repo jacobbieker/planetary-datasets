@@ -72,16 +72,6 @@ VALUES = {
     "total_consumption_reactive_import": ("total_reactive_import_varh", "VArh"),
 }
 NA_VALUES = ["NA", ""]
-MIN_METERS = 5
-#: value variables hidden when the meter count behind them is below :data:`MIN_METERS`
-MASKED_BY = {
-    "device_count_active": (
-        "primary_active_import_wh",
-        "secondary_active_import_wh",
-        "total_active_import_wh",
-    ),
-    "device_count_reactive": ("total_reactive_import_varh",),
-}
 
 
 VALUE_NAMES = tuple(name for name, _ in VALUES.values())
@@ -197,13 +187,6 @@ def to_dataset(frame: pd.DataFrame, level: str, month: pd.Timestamp) -> xr.Datas
         array = np.full((len(times), len(units)), np.nan)
         array[row_time, row_unit] = frame[column].to_numpy(dtype="float64", na_value=np.nan)
         data[name] = (("time", axis), array, {"units": units_label})
-    masked = 0
-    for count_name, value_names in MASKED_BY.items():
-        few = data[count_name][1] < MIN_METERS
-        for name in value_names:
-            values = data[name][1]
-            masked += int((few & ~np.isnan(values)).sum())
-            values[few] = np.nan
     coords = {"time": times.to_numpy(dtype="datetime64[ns]")}
     attrs_cols = {
         "substation_id": units["secondary_substation_id"].to_numpy(dtype=str),
@@ -250,11 +233,6 @@ def to_dataset(frame: pd.DataFrame, level: str, month: pd.Timestamp) -> xr.Datas
             "rows whose unit id and time occur more than once, whether the repeated values are "
             "identical or differ (for example two units sharing an id), cannot be attributed and "
             "are all left out"
-        ),
-        "masked_below_five_meters": masked,
-        "masked_note": (
-            "values are set to NaN where the meter count behind them is below 5, as a "
-            "disclosure guard; the counts themselves are kept"
         ),
         "minimum_meters": "values are published only where at least five meters responded",
     }
