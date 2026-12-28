@@ -436,3 +436,176 @@ def test_a_follow_lane_gives_back_its_parsers_and_heap_between_passes(
         glm_file(root, later + dt.timedelta(seconds=20 * i), events=3, groups=2, flashes=1)
     assert gp.run_prefix(19, "GLM-L2-LCFA", local_config, now=NOW, store=src) == 12
     assert gp._PARSER is not None and gp._PARSER is not pool
+
+
+def _glm_partitions(root, days=2):
+    """Two six-hour GLM partitions a day, two files each."""
+    for d in range(days):
+        for hour in (0, 12):
+            start = dt.datetime(2026, 10, 27 + d, hour)
+            for i in range(2):
+                glm_file(root, start + dt.timedelta(seconds=20 * i), events=2, groups=1, flashes=1)
+
+
+def test_freed_heap_is_released_after_every_partition(archive, local_config, monkeypatch):
+    """Regression: a lane kept each partition's freed heap and crept to ~20 GB.
+
+    The points lanes skip BaseProvider.run_range and its per-partition trim. A partition
+    that fails is released too.
+    """
+    root, src = archive
+    _glm_partitions(root)
+    calls = []
+    monkeypatch.setattr(gp, "release_freed_memory", lambda *a, **k: calls.append(k))
+    write = gp.write_partition
+
+    def fail_one(repo, group, partition, bodies, **kwargs):
+        if partition == f"{DAY}T12":
+            raise ConnectionError("lost the store")
+        return write(repo, group, partition, bodies, **kwargs)
+
+    monkeypatch.setattr(gp, "write_partition", fail_one)
+    assert gp.run_prefix(19, "GLM-L2-LCFA", local_config, now=NOW, store=src) == 6
+    assert calls == [{"log": False}] * 4
+
+
+def test_the_lane_does_not_hold_a_partitions_bodies_while_writing(
+    archive, local_config, monkeypatch
+):
+    """The downloaded files are emptied once parsed, before the partition is written."""
+    root, src = archive
+    _glm_partitions(root, days=1)
+    held = []
+    append = gp.multidim.append_partition
+    seen = {}
+    real_write = gp.write_partition
+
+    def spy_write(repo, group, partition, bodies, **kwargs):
+        seen["bodies"] = bodies
+        return real_write(repo, group, partition, bodies, **kwargs)
+
+    def spy_append(repo, ds, partition, **kwargs):
+        held.append(len(seen["bodies"]))
+        return append(repo, ds, partition, **kwargs)
+
+    monkeypatch.setattr(gp, "write_partition", spy_write)
+    monkeypatch.setattr(gp.multidim, "append_partition", spy_append)
+    assert gp.run_prefix(19, "GLM-L2-LCFA", local_config, now=NOW, store=src) == 4
+    assert held == [0, 0], "bodies emptied once parsed"
+
+
+def test_write_partition_keeps_the_callers_bodies_by_default(archive, local_config):
+    """Only the lane asks for its bodies to be emptied."""
+    root, _ = archive
+    path = glm_file(root, dt.datetime(2026, 10, 27, 0), events=2, groups=1, flashes=1)
+    repo = local_config.icechunk_repo(gp.store_prefix(19))
+    gp.ensure_root(repo, 19)
+    bodies = [(path.name, path.read_bytes())]
+    assert gp.write_partition(repo, "glm_lcfa", f"{DAY}T00", bodies) == 1
+    assert len(bodies) == 1
+
+
+def test_parser_processes_are_recycled(real_pool):
+    """Workers are replaced after PARSER_TASKS jobs, not kept with their largest heap."""
+    pool = gp._parser()
+    assert pool._max_tasks_per_child == gp.PARSER_TASKS
+    assert pool._mp_context.get_start_method() != "fork"
+
+
+def test_parser_context_avoids_fork(monkeypatch):
+    """max_tasks_per_child refuses fork, so forkserver is used where fork is the default."""
+    import multiprocessing
+
+    monkeypatch.setattr(multiprocessing, "get_context", _FakeContexts())
+    assert gp._parser_context().get_start_method() == "forkserver"
+
+
+class _FakeContexts:
+    """``multiprocessing.get_context`` where the default start method is fork."""
+
+    def __call__(self, method=None):
+        name = method or "fork"
+        return type("Context", (), {"get_start_method": lambda self: name})()
+
+
+def _dmw_parsed(**changes):
+    attrs = {"scale_factor": np.float32(0.5), "add_offset": np.float32(0.0)}
+    parsed = {
+        "speed": (("wind",), np.arange(3, dtype="int16"), dict(attrs)),
+        "flag": (("wind", "bit"), np.zeros((3, 2), "int8"), {}),
+        "name": (("file", "char"), np.array([["ab"]], dtype=object), {}),
+        "label": (("file",), np.array(["x"]), {}),
+        "lat": (("wind",), np.array([1.0, 2.0, 3.0]), {}),
+    }
+    parsed.update(changes)
+    return parsed
+
+
+def test_combined_attrs_are_those_of_combine():
+    """The packing check before combining sees exactly the variables combine makes."""
+    cases = [
+        [_dmw_parsed()],
+        [_dmw_parsed(lat=(("wind",), np.array([1.0, 2.0, 3.0]), {"units": "deg"})), _dmw_parsed()],
+        [
+            _dmw_parsed(),
+            _dmw_parsed(
+                flag=(("wind", "bit"), np.zeros((3, 4), "int8"), {}),
+                name=(("file", "char"), np.array([["a", "b", "c"]], dtype=object), {}),
+                label=(("file",), np.array([b"yy"]), {}),
+                extra=(("wind",), np.ones(3, "float32"), {"units": "hPa"}),
+            ),
+        ],
+        [
+            {k: v for k, v in _dmw_parsed().items() if k != "speed"},
+            _dmw_parsed(speed=(("wind",), np.arange(3, dtype="int32"), {})),
+        ],
+    ]
+    for files in cases:
+        ds = gp.combine(files, first_file=3)
+        expected = [(n, v.dtype, v.attrs) for n, v in ds.variables.items()]
+        assert gp._combined_attrs(files) == expected
+
+
+def _old_target(repo, group, partition, parsed):
+    """_target as it was: combine for every generation tried."""
+    generations = gp.generations_of(repo, group)
+    for name in generations:
+        ds = gp.combine(parsed, gp.stored_files(repo, name))
+        try:
+            gp.check_packing(ds, gp.stored_packing(repo, name), name)
+        except gp.PackingChanged:
+            continue
+        return name, ds
+    name = gp._generation_name(group, partition)
+    return name, gp.combine(parsed, gp.stored_files(repo, name))
+
+
+def test_a_partition_is_combined_once_into_the_same_dataset(archive, local_config, monkeypatch):
+    """A partition is combined once, into what combining per generation gave.
+
+    GOES-19 GLM has a second generation: a partition packed like it was combined twice,
+    two copies held, before the first generation was rejected.
+    """
+    root, src = archive
+    glm_file(root, dt.datetime(2026, 10, 27, 0), events=2, groups=1, flashes=1)
+    glm_file(root, dt.datetime(2026, 10, 27, 7), events=2, groups=1, flashes=1, energy_scale=3e-17)
+    gp.run_prefix(19, "GLM-L2-LCFA", local_config, now=NOW, store=src)
+    repo = local_config.icechunk_repo(gp.store_prefix(19))
+    assert len(gp.generations_of(repo, "glm_lcfa")) == 2
+    for when, scale in [(13, 1.9024e-17), (19, 3e-17), (20, 5e-17)]:
+        path = glm_file(
+            root, dt.datetime(2026, 10, 28, when), events=3, groups=2, flashes=1, energy_scale=scale
+        )
+        parsed = [gp.read_file(path.read_bytes(), path.name)]
+        partition = f"2026-10-28T{when - when % 6:02d}"
+        expected_name, expected = _old_target(repo, "glm_lcfa", partition, parsed)
+        combined = []
+        real = gp.combine
+        monkeypatch.setattr(gp, "combine", lambda *a: combined.append(1) or real(*a))
+        name, ds = gp._target(repo, "glm_lcfa", partition, parsed)
+        monkeypatch.setattr(gp, "combine", real)
+        assert combined == [1]
+        assert name == expected_name, "matched, matched second, new generation"
+        xr.testing.assert_identical(ds, expected)
+        for var in ds.variables:
+            assert ds[var].dtype == expected[var].dtype

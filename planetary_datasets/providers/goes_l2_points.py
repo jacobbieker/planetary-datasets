@@ -302,25 +302,11 @@ def combine(files: Sequence[dict], first_file: int) -> xr.Dataset:
     Raises:
         PackingChanged: The files' packing of one variable differs.
     """
-    names: dict[str, tuple] = {}
-    for parsed in files:
-        for name, (dims, values, attrs) in parsed.items():
-            names.setdefault(name, (dims, attrs, values.dtype))
-    for parsed in files:
-        for name, (_, _, attrs) in parsed.items():
-            first = names[name][1]
-            if not all(_agrees(k, attrs.get(k), first.get(k)) for k in PACKING):
-                raise PackingChanged(f"{name}: packing differs between files of one partition")
-            if first.get("units") is None and attrs.get("units") is not None:
-                dims, _, dtype = names[name]
-                names[name] = (dims, {**first, "units": attrs["units"]}, dtype)
-    ragged = sorted({d[0] for d, _, _ in names.values() if d and d[0] in RAGGED.values()})
+    names = _layout(files)
     variables = {}
     for name, (dims, attrs, dtype) in names.items():
         lead = dims[0]
-        trailing = [
-            max(p[name][1].shape[i] for p in files if name in p) for i in range(1, len(dims))
-        ]
+        trailing = _trailing(files, name, dims)
         fill = multidim.pad_value(attrs, np.dtype(dtype))
         parts = []
         for parsed in files:
@@ -337,16 +323,78 @@ def combine(files: Sequence[dict], first_file: int) -> xr.Dataset:
                 values = np.full((_rows(parsed, lead), *trailing), fill, dtype=dtype)
             parts.append(values)
         variables[name] = (dims, np.concatenate(parts), attrs)
-    for dim in ragged:
+    for dim in _ragged(names):
         index = np.concatenate(
             [np.full(_rows(p, dim), first_file + i, dtype="int32") for i, p in enumerate(files)]
         )
-        variables[f"{dim}_file_index"] = (
-            (dim,),
-            index,
-            {"long_name": f"index into {FILE_DIM} of this {dim}'s file"},
-        )
+        variables[f"{dim}_file_index"] = ((dim,), index, _file_index_attrs(dim))
     return xr.Dataset({n: xr.Variable(d, v, a) for n, (d, v, a) in variables.items()})
+
+
+def _layout(files: Sequence[dict]) -> dict[str, tuple]:
+    """The ``{name: (dims, attrs, dtype)}`` of what :func:`combine` makes of ``files``.
+
+    Each is taken from the first file holding it, with the first units any file states.
+
+    Raises:
+        PackingChanged: The files' packing of one variable differs.
+    """
+    names: dict[str, tuple] = {}
+    for parsed in files:
+        for name, (dims, values, attrs) in parsed.items():
+            names.setdefault(name, (dims, attrs, values.dtype))
+    for parsed in files:
+        for name, (_, _, attrs) in parsed.items():
+            first = names[name][1]
+            if not all(_agrees(k, attrs.get(k), first.get(k)) for k in PACKING):
+                raise PackingChanged(f"{name}: packing differs between files of one partition")
+            if first.get("units") is None and attrs.get("units") is not None:
+                dims, _, dtype = names[name]
+                names[name] = (dims, {**first, "units": attrs["units"]}, dtype)
+    return names
+
+
+def _ragged(names: dict[str, tuple]) -> list[str]:
+    return sorted({d[0] for d, _, _ in names.values() if d and d[0] in RAGGED.values()})
+
+
+def _trailing(files: Sequence[dict], name: str, dims: tuple) -> list[int]:
+    """The widest extent of each of ``name``'s fixed dimensions across ``files``."""
+    return [max(p[name][1].shape[i] for p in files if name in p) for i in range(1, len(dims))]
+
+
+def _file_index_attrs(dim: str) -> dict:
+    return {"long_name": f"index into {FILE_DIM} of this {dim}'s file"}
+
+
+def _combined_attrs(files: Sequence[dict]) -> list[tuple[str, np.dtype, dict]]:
+    """The ``(name, dtype, attrs)`` of each variable of ``combine(files)``, in its order.
+
+    Nothing is concatenated. The dtype is the one :func:`combine`'s concatenation
+    produces: strings it pads become objects, and files lacking a variable contribute its
+    first dtype.
+
+    Raises:
+        PackingChanged: The files' packing of one variable differs.
+    """
+    names = _layout(files)
+    out = []
+    for name, (dims, attrs, dtype) in names.items():
+        trailing = _trailing(files, name, dims)
+        kinds = []
+        for parsed in files:
+            if name not in parsed:
+                kinds.append(np.dtype(dtype))
+                continue
+            values = parsed[name][1]
+            padded = any(t > s for t, s in zip(trailing, values.shape[1:]))
+            kinds.append(
+                np.dtype(object) if padded and values.dtype.kind in "OUS" else values.dtype
+            )
+        out.append((name, np.result_type(*kinds), attrs))
+    for dim in _ragged(names):
+        out.append((f"{dim}_file_index", np.dtype("int32"), _file_index_attrs(dim)))
+    return out
 
 
 # ----------------------------------------------------------------------------- store
@@ -397,12 +445,17 @@ def stored_packing(repo: icechunk.Repository, group: str) -> dict[str, dict]:
 
 def check_packing(ds: xr.Dataset, stored: dict[str, dict], group: str) -> None:
     """Packed values only append where they are packed as the group stores them."""
-    for name, var in ds.variables.items():
+    _check_attrs(((n, v.dtype, v.attrs) for n, v in ds.variables.items()), stored, group)
+
+
+def _check_attrs(variables, stored: dict[str, dict], group: str) -> None:
+    """:func:`check_packing` over ``(name, dtype, attrs)`` triples."""
+    for name, dtype, attrs in variables:
         # Times and strings are encoded by the writer, not carried packed.
-        if name not in stored or var.dtype.kind in "MmOUST":
+        if name not in stored or dtype.kind in "MmOUST":
             continue
         for key in PACKING:
-            new, old = var.attrs.get(key), stored[name].get(key)
+            new, old = attrs.get(key), stored[name].get(key)
             if not _agrees(key, new, old):
                 raise PackingChanged(f"{group}/{name}: {key} {old!r} stored, {new!r} incoming")
 
@@ -410,6 +463,10 @@ def check_packing(ds: xr.Dataset, stored: dict[str, dict], group: str) -> None:
 #: Processes that parse files: HDF5 reading holds the GIL, so threads do not help (180
 #: ms a lightning file on 8 threads, 20 ms on 8 processes).
 PARSE_WORKERS = 8
+#: Jobs a parser process runs before it is replaced. A worker otherwise kept the heap of
+#: the largest files it ever parsed for the life of the lane. 200 jobs is 1,600 files,
+#: so the cost of a replacement (starting a process, importing this module) is rare.
+PARSER_TASKS = 200
 _PARSER = None
 _PARSER_LOCK = threading.Lock()
 
@@ -420,8 +477,24 @@ def _parser():
         if _PARSER is None:
             from concurrent.futures import ProcessPoolExecutor
 
-            _PARSER = ProcessPoolExecutor(PARSE_WORKERS)
+            _PARSER = ProcessPoolExecutor(
+                PARSE_WORKERS, mp_context=_parser_context(), max_tasks_per_child=PARSER_TASKS
+            )
         return _PARSER
+
+
+def _parser_context():
+    """The default start method, or forkserver where it is fork.
+
+    ``max_tasks_per_child`` refuses fork. The default is forkserver on Linux from Python
+    3.14 and spawn on macOS, so this changes nothing there.
+    """
+    import multiprocessing
+
+    context = multiprocessing.get_context()
+    if context.get_start_method() == "fork":
+        return multiprocessing.get_context("forkserver")
+    return context
 
 
 def release_between_passes(what: str = "goes points") -> None:
@@ -575,15 +648,18 @@ def _target(repo: icechunk.Repository, group: str, partition: str, parsed: list)
         PackingChanged: A new generation is needed but one of its name already exists,
             packed differently; writing into it would mix packings.
     """
+    # Each generation is checked against the attributes combine would give the files, so
+    # the files are combined once, for the generation they go to: combining for each
+    # generation tried held two partition-sized copies when the first did not match.
+    variables = _combined_attrs(parsed)
     generations = generations_of(repo, group)
     for name in generations:
-        ds = combine(parsed, stored_files(repo, name))
         try:
-            check_packing(ds, stored_packing(repo, name), name)
+            _check_attrs(variables, stored_packing(repo, name), name)
         except PackingChanged as exc:
             logger.info(f"{name}: {partition} is packed differently ({exc})")
             continue
-        return name, ds
+        return name, combine(parsed, stored_files(repo, name))
     name = _generation_name(group, partition)
     if name in generations:
         raise PackingChanged(f"{name}: needed for {partition}, but exists packed differently")
@@ -624,16 +700,22 @@ def write_partition(
     partition: str,
     bodies: Sequence[tuple[str, bytes]],
     read=None,
+    release_bodies: bool = False,
 ) -> int:
     """Copy one partition's files into ``group``, or the generation of it they are packed
     like; one commit. Returns files written.
 
     ``read`` parses one ``(key, body)`` as :func:`_read_safely` does (the default); see
-    :func:`_parse`.
+    :func:`_parse`. With ``release_bodies``, the list ``bodies`` is emptied once parsed, so
+    the downloaded files are not held while the partition is combined and written.
     """
+    keys = [k for k, _ in bodies]
+    results = _parse(bodies, read)
+    if release_bodies:
+        bodies.clear()
     parsed = []
     crashed = []
-    for key, result in zip((k for k, _ in bodies), _parse(bodies, read)):
+    for key, result in zip(keys, results):
         if result == CRASHED:
             crashed.append(key)
             logger.warning(f"{group}: {key}: {result}; left out")
@@ -646,30 +728,38 @@ def write_partition(
             )
         else:
             parsed.append(result)
+    del results
     if crashed:
         # Such a file can never be stored, so the partition is still ledgered as written.
         logger.warning(
-            f"{group}: {partition}: crashed_files={len(crashed)} of {len(bodies)} left out: "
+            f"{group}: {partition}: crashed_files={len(crashed)} of {len(keys)} left out: "
             + ", ".join(crashed)
         )
     if not parsed:
         multidim.mark_written(repo, partition, label=group, group=group)
         return 0
-    runs = packing_runs(parsed)
+    written = len(parsed)
+    runs: list = packing_runs(parsed)
+    del parsed
     done: set[str] = set()
     if len(runs) > 1:
         logger.info(f"{group}: {partition} changes packing within it; writing {len(runs)} runs")
         done = written_partitions(repo, group)
     # The partition is ledgered by its last run, so one interrupted between runs is
     # written again from the first run not yet in, under ``<partition>#<n>``.
-    for number, run in enumerate(runs, 1):
+    for number in range(1, len(runs) + 1):
+        # Each run's parsed files are dropped once combined, so only the dataset being
+        # written is held, not every run's raw lists as well.
+        run, runs[number - 1] = runs[number - 1], None
         label = partition if number == len(runs) else f"{partition}#{number}"
         if label in done:
             continue
         target, ds = _target(repo, group, partition, run)
+        del run
         fixed = [d for d in ds.dims if d != FILE_DIM and d not in RAGGED.values()]
         multidim.append_partition(repo, ds, label, fixed_dims=fixed, label=target, group=target)
-    return len(parsed)
+        del ds
+    return written
 
 
 # ----------------------------------------------------------------------------- lane
@@ -736,13 +826,20 @@ def run_prefix(
             if partition in ledgers[group]:
                 continue
             try:
-                total += write_partition(repo, group, partition, fetch(store, members))
+                bodies = fetch(store, members)
+                total += write_partition(repo, group, partition, bodies, release_bodies=True)
                 ledgers[group].add(partition)
                 logger.info(f"goes{satellite} {group} {partition}: {len(members)} file(s)")
             except Exception as exc:  # noqa: BLE001 - one bad partition must not stop the rest
                 logger.exception(
                     f"goes{satellite} {group} {partition}: {type(exc).__name__}: {exc}"
                 )
+            finally:
+                # The lane does not go through BaseProvider.run_range, whose per-partition
+                # trim it would otherwise get: without this glibc kept every partition's
+                # freed bodies, lists and manifests, and a lane crept to ~20 GB.
+                bodies = None
+                release_freed_memory(log=False)
     return total
 
 

@@ -216,7 +216,9 @@ def test_finalise_keeps_full_precision_by_default(cams_zip, tmp_path):
 def test_float16_refused_for_values_below_its_normal_range():
     """float16 is refused for a variable with non-zero values under 2**-14, allowed otherwise."""
     tiny = xr.Dataset({"mr": (("x",), np.array([0.0, 1e-9, 1e-3], dtype="float32"))})
-    assert cams.float16_unsafe(tiny) == pytest.approx({"mr": 1e-9})
+    assert cams.float16_unsafe(tiny)["mr"][0] == pytest.approx(1e-9)
+    big = xr.Dataset({"flux": (("x",), np.array([1.0, 7e4], dtype="float32"))})
+    assert "flux" in cams.float16_unsafe(big)
     with pytest.raises(cams.Float16Underflow):
         cams.finalise(tiny, float16=True)
     fine = xr.Dataset({"aod": (("x",), np.array([0.0, 0.01, 1.0], dtype="float32"))})
