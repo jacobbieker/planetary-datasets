@@ -56,6 +56,16 @@ COMMIT_ATTEMPTS = 5
 _TIMEDELTA_DECODE_WARNING = "In a future version, xarray will not decode the variable"
 
 
+class MisalignedVariables(ValueError):
+    """An append would create a variable that spans only part of the append axis.
+
+    ``to_icechunk(append_dim=...)`` makes a variable the store does not hold yet as long as
+    the incoming partition only, so it ends up shorter than the axis and its rows sit at the
+    wrong steps (see :mod:`planetary_datasets.common.densify`). Adding a variable to a
+    populated store has to be a backfill over the whole axis, not an append.
+    """
+
+
 class StoreReadError(RuntimeError):
     """A store that is known to hold data could not be read.
 
@@ -426,19 +436,27 @@ def month_steps(start, step: str) -> tuple[pd.Timestamp, pd.Timestamp, int]:
 
 
 class RefreshRecentMixin:
-    """``refresh_recent`` for a provider with monthly ``partitions`` and ``run_partition``."""
+    """``refresh_recent`` for a provider with monthly ``partitions`` and ``run_partition``.
 
-    def refresh_recent(self, now=None, months: int = 3) -> int:
+    Attributes:
+        revision_months: How many of the most recent final months ``refresh_recent`` rechecks.
+    """
+
+    revision_months: int = 3
+
+    def refresh_recent(self, now=None, months: int | None = None) -> int:
         """Re-fetch the last ``months`` final months and apply upstream revisions.
 
         Args:
             now: Reference time, naive UTC (default: the current time).
-            months: How many of the most recent final months to recheck.
+            months: How many of the most recent final months to recheck (default:
+                ``revision_months``).
 
         Returns:
             The number of months in which something was written.
         """
-        recent = self.partitions(end=now)[-months:]
+        count = months if months is not None else self.revision_months
+        recent = self.partitions(end=now)[-count:]
         return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
 
 
@@ -1094,29 +1112,6 @@ def axis_lengths(group: zarr.Group, append_dim: str) -> dict[str, int]:
     return {path: array.shape[axis] for path, array, axis in _axis_arrays(group, append_dim)}
 
 
-def axis_problems(repo: icechunk.Repository, append_dim: str = "time") -> list[str]:
-    """Why the append axis of the store's tip is not sound; empty when it is.
-
-    Checks that every array spanning ``append_dim`` has the same length (a partial append
-    leaves them unequal and the store unopenable), and that the axis itself is strictly
-    increasing and free of duplicates. Meant as the readback after a backfill.
-    """
-    store = repo.readonly_session("main").store
-    group = zarr.open_group(store, mode="r", zarr_format=3)
-    problems = []
-    lengths = axis_lengths(group, append_dim)
-    if len(set(lengths.values())) > 1:
-        odd = {path: n for path, n in lengths.items() if n != lengths.get(append_dim)}
-        problems.append(f"{append_dim} lengths differ across arrays: {dict(list(odd.items())[:5])}")
-    if append_dim in group:
-        axis = pd.Index(group[append_dim][:])
-        if axis.has_duplicates:
-            problems.append(f"{append_dim} holds {int(axis.duplicated().sum())} duplicate value(s)")
-        if not axis.is_monotonic_increasing:
-            problems.append(f"{append_dim} is not increasing")
-    return problems
-
-
 def record_revision(
     repo: icechunk.Repository, change: str, attrs: Mapping[str, object] | None = None
 ) -> str:
@@ -1304,6 +1299,18 @@ def _write_once(
             f"only in store: {sorted(only_old)}"
         )
         return False
+
+    new_variables = sorted(
+        str(name)
+        for name, variable in ds.data_vars.items()
+        if name not in existing.variables and append_dim in variable.dims
+    )
+    if new_variables:
+        raise MisalignedVariables(
+            f"{len(new_variables)} variable(s) are not in the store and would be created "
+            f"shorter than the {append_dim} axis, e.g. {new_variables[:3]}; backfill a new "
+            f"variable over the whole axis instead of appending it"
+        )
 
     root = zarr.open_group(session.store, mode="r", zarr_format=3)
     lengths = axis_lengths(root[group] if group else root, append_dim)

@@ -10,10 +10,10 @@ import zarr
 
 from planetary_datasets.common.store import (
     StoreReadError,
-    axis_problems,
     record_revision,
     write_to_icechunk,
 )
+from planetary_datasets.common.densify import axis_problems
 from planetary_datasets.providers.ifs import check_level_order
 
 LEVELS = np.array([1.0, 500.0, 1000.0])
@@ -52,14 +52,14 @@ def test_a_partial_append_is_not_built_on(tmp_path):
     session.commit("partial append")
     with pytest.raises(StoreReadError):
         write_to_icechunk(repo, day(2))
-    assert any("lengths differ" in problem for problem in axis_problems(repo))
+    assert any("differ from the time length" in problem for problem in axis_problems(repo))
 
 
 def test_axis_problems_names_unsorted_and_duplicated_time(tmp_path):
     repo = repo_at(tmp_path)
     for t in (0, 2, 1):
         assert write_to_icechunk(repo, day(t))
-    assert axis_problems(repo) == ["time is not increasing"]
+    assert any("not ascending" in problem for problem in axis_problems(repo))
     repo = repo_at(tmp_path / "ok")
     for t in (0, 1):
         write_to_icechunk(repo, day(t))

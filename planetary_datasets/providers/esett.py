@@ -58,10 +58,6 @@ LICENSE = "All data is provided in accordance with the Creative Commons CC Zero 
 LICENSE_URL = "https://opendata.esett.com/"
 ATTRIBUTION = "eSett Oy (opendata.esett.com), CC0 1.0"
 LAG = pd.Timedelta("3D")
-#: Months re-fetched on every scheduled run to pick up upstream revisions. eSett settles and
-#: corrects values after first publication (no formal lag is documented), so the last three
-#: months are rechecked.
-REVISION_MONTHS = 3
 HORIZON = "2030-01-01"
 CHUNK_STEPS = 672
 STEP = "15min"
@@ -169,6 +165,11 @@ class EsettProvider(RefreshRecentMixin, BaseProvider):
         dataset: Key of :data:`DATASETS`.
     """
 
+    #: Months re-fetched on every scheduled run to pick up upstream revisions. eSett settles and
+    #: corrects values after first publication (no formal lag is documented), so the last three
+    #: months are rechecked.
+    revision_months = 3
+
     name = "esett"
     append_dim = "time"
     store_prefix = "bkr/obs/grid/esett.icechunk"
@@ -199,7 +200,7 @@ class EsettProvider(RefreshRecentMixin, BaseProvider):
         stored = ingested_times(self.get_icechunk_repo(), self.group)
         return missing_windows(stored, desired, _month_window)
 
-    def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
+    def refresh_recent(self, now=None, months: int | None = None) -> int:
         """Recheck the last months; 0 for a closed group, whose months are final."""
         if self.spec["last"]:
             return 0
