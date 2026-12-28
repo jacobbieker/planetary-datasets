@@ -60,3 +60,22 @@ def test_naive_and_aware_timestamps():
     aware = pd.to_datetime(["2026-12-01T00:00:00+00:00"])
     naive = pd.to_datetime(["2026-12-01T00:00:00"])
     assert pi.to_naive_utc(aware)[0] == pi.to_naive_utc(naive)[0] == pd.Timestamp("2026-12-01")
+
+
+def test_a_period_written_before_the_ledger_is_adopted_not_duplicated(repo):
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    start, end = pd.Timestamp("2026-12-01"), pd.Timestamp("2027-01-01")
+    append_point_observations(repo, _rows(["a", "b"], [10, 20]), message="legacy")
+    assert pi.read_ledger(repo) == {}
+    added = pi.append_period(
+        repo,
+        _rows(["a", "b", "c"], [10, 20, 30]),
+        "2026-12",
+        end,
+        "scene",
+        "m",
+        period_start=start,
+        now=pd.Timestamp("2026-12-15"),
+    )
+    assert added == 1 and pi.read_ledger(repo)["2026-12"]["rows"] == 3
