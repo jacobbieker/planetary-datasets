@@ -193,3 +193,12 @@ def test_a_real_open_error_in_write_day_leaves_the_store_unchanged(
     repo = v.open_store(local_config, "n21")
     assert repo.lookup_branch("main") == tip
     assert v.written_days(repo, "n21/lst") == ledger == ["2026-12-20"]
+
+
+@pytest.mark.parametrize("product,folder", [("aod", "VIIRS-JRR-AOD"), ("adp", "VIIRS-JRR-ADP")])
+def test_aerosol_products_are_known_and_their_names_parse(product, folder):
+    """The JRR aerosol optical depth and detection products are 768 x 3200 swaths."""
+    assert v.PRODUCTS[product] == (folder, (768, 3200))
+    name = f"{folder[5:]}_v3r2_n21_s202612200027204_e202612200028450_c202612200054175.nc"
+    match = v._NAME.match(name)
+    assert match["prod"] == folder[5:] and match["version"] == "v3r2" and match["sat"] == "n21"

@@ -138,6 +138,7 @@ def write_index(
     overwrite: bool = False,
     local_dir=None,
     revision_note: str | None = None,
+    root_update=None,
 ) -> str | None:
     """Build the index of a repository's granule axis and commit it as a new group.
 
@@ -154,6 +155,9 @@ def write_index(
         overwrite: Rewrite an existing group (needs ``revision_note``).
         local_dir: Dry run: write the index arrays as ``.npy`` files here and commit nothing.
         revision_note: What an overwrite corrects, recorded in ``revisions``.
+        root_update: Called with the writable root group after the index is written and
+            before the commit, to put further changes (or checks of the index) in the same
+            commit; an exception it raises abandons the commit.
 
     Returns:
         The new snapshot id, or None for a dry run.
@@ -231,6 +235,8 @@ def write_index(
             **({"revisions": revisions} if revisions else {}),
         }
     )
+    if root_update is not None:
+        root_update(root)
     return session.commit(
         f"{group}: time-sorted index of {len(key)} granules, source snapshot {source_snapshot}, "
         f"code {code_sha}"
