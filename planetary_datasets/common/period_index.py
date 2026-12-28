@@ -63,6 +63,26 @@ def _raw(group, time: pd.Timestamp) -> int:
     )
 
 
+def record_empty(
+    repo, period: str, period_end: pd.Timestamp, now=None, settle=pd.Timedelta(days=3)
+):
+    """Record a period the source returned nothing for, so it is not queried on every run.
+
+    Until ``settle`` after ``period_end`` it stays incomplete and is looked at again.
+    """
+    import zarr
+
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    ledger = read_ledger(repo)
+    entry = {"rows": 0, "complete": bool(now >= period_end + settle), "late": 0}
+    if ledger.get(period) == entry:
+        return
+    ledger[period] = entry
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="a").attrs[LEDGER_ATTR] = ledger
+    session.commit(f"period ledger: {period} empty complete={entry['complete']}")
+
+
 def append_period(
     repo,
     ds: xr.Dataset,
@@ -99,31 +119,28 @@ def append_period(
 
     from planetary_datasets.providers.observations._points import append_point_observations
 
-    now = now or pd.Timestamp.now()
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
     ledger = read_ledger(repo)
     entry = ledger.get(period)
-    if entry is None and period_start is not None:
-        have, _ = stored_ids(repo, id_variable, period_start, period_end)
-        if have:
-            entry = {"rows": len(have), "complete": bool(now >= period_end + settle), "late": 0}
     if entry and entry.get("complete"):
         return 0
-    late = 0
-    if entry:
-        start = pd.Timestamp(ds["time"].values.min())
-        have, last = stored_ids(repo, id_variable, start - pd.Timedelta(days=366), period_end)
-        new = ~np.isin(ds[id_variable].values, list(have))
-        newer = ds["time"].values.astype("datetime64[s]").astype("int64") >= last
-        late = int((new & ~newer).sum())
-        ds = ds.isel(time=np.flatnonzero(new & newer))
+    # The store, not the ledger, says what is already there: a crash between the data commit
+    # and the ledger commit leaves the ledger behind, and the next run catches up from here.
+    window_start = period_start or pd.Timestamp(ds["time"].values.min()) - pd.Timedelta(days=366)
+    have, last = stored_ids(repo, id_variable, window_start, period_end)
+    new = ~np.isin(ds[id_variable].values, list(have))
+    newer = ds["time"].values.astype("datetime64[s]").astype("int64") >= last
+    late_ids = {*(entry or {}).get("late_ids", []), *ds[id_variable].values[new & ~newer].tolist()}
+    ds = ds.isel(time=np.flatnonzero(new & newer))
     rows = int(ds.sizes["time"])
     if rows:
         append_point_observations(repo, ds, message=message)
     previous = dict(entry) if entry else None
     ledger[period] = {
-        "rows": int(entry["rows"]) + rows if entry else rows,
+        "rows": len(have) + rows,
         "complete": bool(now >= period_end + settle),
-        "late": (int(entry.get("late", 0)) if entry else 0) + late,
+        "late": len(late_ids),
+        **({"late_ids": sorted(late_ids)} if late_ids else {}),
         **(extra or {}),
     }
     if rows == 0 and previous == ledger[period]:
