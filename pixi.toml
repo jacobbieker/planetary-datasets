@@ -84,6 +84,9 @@ satpy = ">=0.59.0,<0.60"
 ruff = ">=0.14.5,<0.15"
 harp = ">=1.28.1,<2"
 eccodes = ">=2.44.0,<3"
+# jasper 4.3.0 changed its soname (libjasper.so.8). The eccodes build still links libjasper.so.7.
+# Lift this pin once conda-forge has an eccodes build against jasper 4.3.
+jasper = ">=4.2,<4.3"
 
 metview-python = ">=1.16.2,<2"
 metview = ">=5.26.2,<6"
