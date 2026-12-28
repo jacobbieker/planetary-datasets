@@ -108,6 +108,48 @@ def update_ledger(repo, period: str, fields: dict, message: str) -> None:
     session.commit(message)
 
 
+def adopt_period(
+    repo,
+    period: str,
+    id_variable: str,
+    period_start: pd.Timestamp,
+    period_end: pd.Timestamp,
+    settle: pd.Timedelta,
+    now: pd.Timestamp | None = None,
+    extra: dict | None = None,
+) -> bool:
+    """Adopt a period an earlier writer left in the store without a current ledger entry.
+
+    The rows stored in ``[period_start, period_end)`` are counted into a ledger entry marked
+    ``adopted`` (``complete`` once ``settle`` has passed), keeping the fields of an existing
+    entry and adding ``extra``, in a commit of its own. Nothing is rewritten; scenes the old
+    writer left out are then added with :func:`append_late`.
+
+    Returns:
+        True if the period holds stored rows or an entry (and is now in the ledger).
+    """
+    import zarr
+
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    ids = stored_ids(repo, id_variable, period_start, period_end)[0]
+    ledger = read_ledger(repo)
+    entry = ledger.get(period)
+    if not ids and entry is None:
+        return False
+    ledger[period] = {
+        "late": 0,
+        **(entry or {}),
+        "rows": len(ids),
+        "complete": bool(now >= period_end + settle),
+        "adopted": True,
+        **(extra or {}),
+    }
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
+    session.commit(f"period ledger: {period} adopted rows={len(ids)}")
+    return True
+
+
 def late_rows(late_repo, period: str, id_variable: str) -> tuple[list, np.ndarray]:
     """``(ids, arrival times)`` of the late rows reconciled for ``period``."""
     import zarr
@@ -136,6 +178,24 @@ def _last_arrival(late_repo) -> np.datetime64 | None:
         return None
     step = {"seconds": "s", "milliseconds": "ms", "days": "D", "hours": "h"}[unit]
     return raw.astype(f"datetime64[{step}]")[0] if len(raw) else None
+
+
+def _late_tip(late_repo) -> tuple[int, np.datetime64 | None]:
+    """``(row count, newest arrival)`` of the late store: what a concurrent writer would move."""
+    import zarr
+
+    try:
+        group = zarr.open_group(late_repo.readonly_session("main").store, mode="r")
+        return int(group["time"].shape[0]), _last_arrival(late_repo)
+    except (GroupNotFoundError, KeyError):
+        return 0, None
+
+
+def catch_up_revisions(repo, late_repo, period: str, id_variable: str) -> None:
+    """Bring a period's ledger revisions note in step with the late store (a no-op if it is)."""
+    if period not in read_ledger(repo):
+        raise ValueError(f"period {period} was never indexed in this store")
+    _sync_revisions(repo, late_repo, period, id_variable)
 
 
 def _sync_revisions(repo, late_repo, period: str, id_variable: str) -> None:
@@ -181,7 +241,10 @@ def append_late(
     ``REVISIONS_KEPT`` kept, ``revisions_dropped`` and ``revisions_oldest_dropped`` for the
     rest) and ``revisions_total`` are derived from the data and written in a commit of their
     own; a crash before it is caught up by the next call. Nothing is dropped or rewritten; a
-    reader takes the main store and the late store together.
+    reader takes the main store and the late store together. Reconciles must run serially:
+    the call refuses (``RuntimeError``) when the store's row count or newest arrival moved
+    between reading it and appending, or when the row count after the append is not the
+    expected one, but icechunk's own commit conflict is the only hard lock.
 
     Args:
         repo: The main index store (holds the ledger).
@@ -213,7 +276,8 @@ def append_late(
     rows = int(new.sum())
     if rows:
         chosen = ds.isel(time=np.flatnonzero(new))
-        last = _last_arrival(late_repo)
+        tip = _late_tip(late_repo)
+        last = tip[1]
         if last is not None and np.datetime64(now, "s") < last:
             raise ValueError("the late store has rows later than now; the clock went back")
         stamp = np.datetime64(now, "ns")
@@ -221,7 +285,14 @@ def append_late(
             scene_time=("time", chosen["time"].values),
             period=("time", np.full(rows, period, dtype="<U16")),
         ).assign_coords(time=("time", np.full(rows, stamp)))
+        if _late_tip(late_repo) != tip:
+            raise RuntimeError("the late store changed during the call; run reconciles serially")
         append_point_observations(late_repo, late, message=message)
+        if _late_tip(late_repo)[0] != tip[0] + rows:
+            raise RuntimeError(
+                "the late store changed during the call (another writer?); "
+                "run reconciles serially and check it for duplicate rows"
+            )
     _sync_revisions(repo, late_repo, period, id_variable)
     return rows
 

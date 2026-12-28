@@ -23,6 +23,16 @@ Licence: USGS Landsat data are in the public domain; credit "Landsat-8/9 imagery
 the U.S. Geological Survey" (https://www.usgs.gov/centers/eros/data-citation), DOI 10.5066/P9OGBGM6
 for Landsat 8-9.
 
+Index store and migration: months are indexed once, oldest first, ``SETTLE`` after they end
+(ledger field ``settle_days``), and scenes that appear later go to the late store. A month that
+an earlier writer left in the store (rows with no ledger entry, or an entry without
+``settle_days``, possibly incomplete and with scenes it skipped) is *adopted*, never raised on:
+its rows are counted into a ledger entry marked ``adopted`` and everything the source lists that
+the store lacks goes to the late store through
+:func:`~planetary_datasets.common.period_index.append_late`. After the code is deployed run
+``--reconcile`` once over the whole indexed range so those old-writer skipped and late scenes
+land in the late store; then run reconciles monthly and serially.
+
 Environment: ``pystac-client`` and ``rasterio``; no credentials.
 """
 
@@ -35,7 +45,16 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.common.period_index import append_period, to_naive_utc
+from planetary_datasets.common.period_index import (
+    adopt_period,
+    append_late,
+    append_period,
+    catch_up_revisions,
+    read_ledger,
+    record_empty,
+    to_naive_utc,
+    update_ledger,
+)
 from planetary_datasets.providers.imagery import _cog
 from planetary_datasets.providers.imagery.sentinel1_rtc import (
     STAC_URL,
@@ -47,6 +66,13 @@ from planetary_datasets.providers.imagery.sentinel1_rtc import (
 COLLECTION = "landsat-c2-l2"
 ACCOUNT, CONTAINER = "landsateuwest", "landsat-c2"
 STORE_PREFIX = "bkr/obs/landsat_c2l2_index.icechunk"
+LATE_PREFIX = "bkr/obs/landsat_c2l2_index_late.icechunk"
+#: Widths of the text columns; a longer value raises instead of being cut.
+WIDTHS = {"scene_id": 40, "platform": 12, "category": 4, "crs": 12, "href": 200}
+#: Days after a month ends before it is indexed. PC ``created`` minus acquisition time was a
+#: median of 4 to 15 days and at most 16 days on four sampled days (2025-06 to 2026-12), with a
+#: 134-day case on 2026-06-10; later scenes go through :func:`reconcile_month`.
+SETTLE = pd.Timedelta(days=20)
 LICENSE = "Public domain (USGS Landsat data policy)"
 CITATION = (
     "Landsat Collection 2 Level-2 courtesy of the U.S. Geological Survey, "
@@ -66,16 +92,28 @@ RESOLUTION = 30.0
 INDEX_BANDS = ("lwir11", "red", "qa_pixel")
 
 
-def _rows(items) -> tuple[list[dict], int]:
-    rows, skipped = [], 0
+def _rows(items, keep_incomplete: bool = False) -> tuple[list[dict], int]:
+    """One row per scene id (repeats are dropped).
+
+    A scene without a projection, a footprint or any band is left out, and counted, when
+    ``keep_incomplete`` is false (the reader needs all three); with it true the scene is kept
+    with empty fields and only counted. Returns the rows and that count.
+    """
+    rows, seen, incomplete = [], set(), 0
     for item in items:
+        if item.id in seen:
+            continue
+        seen.add(item.id)
         props = item.properties
         bands = [b for b in BANDS if b in item.assets]
-        if not props.get("proj:code") or not bands or item.geometry is None:
-            skipped += 1
-            continue
-        ring = item.geometry["coordinates"][0][:4]
-        west, south, east, north = item.bbox
+        complete = bool(props.get("proj:code") and bands and item.geometry is not None)
+        if not complete:
+            incomplete += 1
+            if not keep_incomplete:
+                continue
+        ring = item.geometry["coordinates"][0][:4] if item.geometry is not None else []
+        ring = [*ring, *[(np.nan, np.nan)] * (4 - len(ring))]
+        west, south, east, north = item.bbox if item.bbox else [np.nan] * 4
         rows.append(
             {
                 "id": item.id,
@@ -86,19 +124,38 @@ def _rows(items) -> tuple[list[dict], int]:
                 "north": north,
                 "corner_lon": [float(p[0]) for p in ring],
                 "corner_lat": [float(p[1]) for p in ring],
-                "crs": props["proj:code"],
+                "crs": props.get("proj:code") or "",
                 "platform": props.get("platform"),
                 "wrs_path": int(props.get("landsat:wrs_path", -1)),
                 "wrs_row": int(props.get("landsat:wrs_row", -1)),
-                "cloud_cover": float(props.get("eo:cloud_cover", np.nan)),
-                "cloud_cover_land": float(props.get("landsat:cloud_cover_land", np.nan)),
-                "sun_elevation": float(props.get("view:sun_elevation", np.nan)),
-                "off_nadir": float(props.get("view:off_nadir", np.nan)),
+                "cloud_cover": _number(props.get("eo:cloud_cover")),
+                "cloud_cover_land": _number(props.get("landsat:cloud_cover_land")),
+                "sun_elevation": _number(props.get("view:sun_elevation")),
+                "off_nadir": _number(props.get("view:off_nadir")),
                 "category": props.get("landsat:collection_category"),
                 **{f"href_{b}": item.assets[b].href for b in bands},
             }
         )
-    return rows, skipped
+    return rows, incomplete
+
+
+class NoScenes(Exception):
+    """The service lists no scene for the month."""
+
+
+def _fit(values, name: str) -> np.ndarray:
+    """``values`` as fixed-width text; a value longer than the column raises ``ValueError``."""
+    width = WIDTHS[name]
+    array = np.asarray(values).astype(str)
+    longest = max((len(v) for v in array), default=0)
+    if longest > width:
+        raise ValueError(f"a {name} value is {longest} characters, longer than the {width} column")
+    return array.astype(f"<U{width}")
+
+
+def _number(value) -> float:
+    """``value`` as a float; a missing property becomes NaN."""
+    return np.nan if value is None else float(value)
 
 
 def _frame(rows: list[dict]) -> pd.DataFrame:
@@ -155,22 +212,41 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         client = pystac_client.Client.open(STAC_URL)
     first = pd.Timestamp(year=year, month=month, day=1)
     last = first + pd.offsets.MonthBegin(1)
+    window = f"{first:%Y-%m-%dT%H:%M:%SZ}/{last - pd.Timedelta(seconds=1):%Y-%m-%dT%H:%M:%SZ}"
     found = client.search(
         collections=[COLLECTION],
-        datetime=f"{first:%Y-%m-%dT%H:%M:%SZ}/{last - pd.Timedelta(seconds=1):%Y-%m-%dT%H:%M:%SZ}",
+        datetime=window,
         limit=page,
     )
-    rows, skipped = _rows(found.items())
+    items = list(found.items())
+    matched = found.matched()
+    # Compared before de-duplication: the service counts every item it returns, repeats too.
+    if matched is None:
+        raise RuntimeError(f"landsat c2l2: the service gave no count for {year}-{month:02d}")
+    if len(items) != matched:
+        raise RuntimeError(
+            f"landsat c2l2: {year}-{month:02d} returned {len(items)} scenes, "
+            f"service counts {matched}"
+        )
+    rows, incomplete = _rows(items, keep_incomplete=True)
     frame = _frame(rows)
     if frame.empty:
-        raise ValueError(f"no Landsat scenes in {year}-{month:02d}")
+        recount = client.search(
+            collections=[COLLECTION],
+            datetime=window,
+        ).matched()
+        if recount != 0:
+            raise RuntimeError(
+                f"landsat c2l2: {year}-{month:02d} came back empty but the service counts {recount}"
+            )
+        raise NoScenes(f"no Landsat scenes in {year}-{month:02d}")
     time_values = to_naive_utc(frame["datetime"]).dt.floor("s").to_numpy("datetime64[ns]")
     ds = xr.Dataset(
         {
-            "scene_id": ("time", frame["id"].to_numpy().astype("<U40")),
-            "platform": ("time", frame["platform"].fillna("").to_numpy().astype("<U12")),
-            "category": ("time", frame["category"].fillna("").to_numpy().astype("<U4")),
-            "crs": ("time", frame["crs"].to_numpy().astype("<U12")),
+            "scene_id": ("time", _fit(frame["id"], "scene_id")),
+            "platform": ("time", _fit(frame["platform"].fillna(""), "platform")),
+            "category": ("time", _fit(frame["category"].fillna(""), "category")),
+            "crs": ("time", _fit(frame["crs"], "crs")),
             "wrs_path": ("time", frame["wrs_path"].to_numpy().astype("int16")),
             "wrs_row": ("time", frame["wrs_row"].to_numpy().astype("int16")),
             "cloud_cover": ("time", frame["cloud_cover"].to_numpy().astype("float32")),
@@ -182,10 +258,10 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
             **{
                 f"href_{b}": (
                     "time",
-                    frame.get(f"href_{b}", pd.Series("", index=frame.index))
-                    .fillna("")
-                    .to_numpy()
-                    .astype("<U200"),
+                    _fit(
+                        frame.get(f"href_{b}", pd.Series("", index=frame.index)).fillna(""),
+                        "href",
+                    ),
                 )
                 for b in INDEX_BANDS
             },
@@ -199,39 +275,130 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
         "attribution": CITATION,
         "note": "An index only: no pixels. Links are unsigned blob URLs; read pixels with "
         "planetary_datasets.providers.imagery.landsat_c2l2.read (SAS token at read time).",
-        "skipped": skipped,
+        "incomplete": incomplete,
     }
     return ds
 
 
-def append_month(repo, year: int, month: int, client=None, now=None) -> int:
-    """Append one month of the index; a month still being filled is completed on later runs.
+def _adopt_legacy(repo, year: int, month: int, now: pd.Timestamp) -> bool:
+    """Adopt a month an earlier writer left behind; True if it is (now) a legacy month.
 
-    Rows go in through :func:`~planetary_datasets.common.period_index.append_period`: a month
-    that ended more than three days ago is marked complete, an earlier run's partial month gets
-    only its new scenes. The scenes skipped for lacking projection or assets are counted per
-    month in the store attribute ``periods``.
+    A legacy month has stored rows but no ledger entry, or an entry without ``settle_days``
+    (written before the settle rule, possibly marked incomplete).
+    """
+    key = f"{year}-{month:02d}"
+    first = pd.Timestamp(year=year, month=month, day=1)
+    entry = read_ledger(repo).get(key)
+    if entry is not None and "settle_days" in entry:
+        return False
+    return adopt_period(
+        repo,
+        key,
+        "scene_id",
+        first,
+        first + pd.offsets.MonthBegin(1),
+        SETTLE,
+        now,
+        {"settle_days": SETTLE.days},
+    )
+
+
+def append_month(repo, year: int, month: int, client=None, now=None, late_repo=None) -> int:
+    """Append one month of the index once it has settled; a scene is never left out.
+
+    A month is indexed only ``SETTLE`` after it ended, so it is complete when written; an
+    earlier month is left for a later run (0 is returned). Rows go in through
+    :func:`~planetary_datasets.common.period_index.append_period` with ``late="raise"``: a scene
+    older than the store's newest row raises instead of being counted and dropped. Scenes that
+    lack a projection, a footprint or a band are indexed with empty fields and counted per month
+    as ``incomplete`` in the store attribute ``periods``. A month the service lists nothing for
+    (confirmed by a second count) is recorded as empty. Scenes published after the month was
+    indexed are added by :func:`reconcile_month`.
+
+    A month left by an earlier writer (see the module notes) is adopted and its missing scenes
+    go to ``late_repo`` (required then) instead of raising.
 
     Returns:
         Scenes added.
     """
     first = pd.Timestamp(year=year, month=month, day=1)
+    end = first + pd.offsets.MonthBegin(1)
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    if now < end + SETTLE:
+        logger.info(f"landsat c2l2: {year}-{month:02d} has not settled yet")
+        return 0
+    if _adopt_legacy(repo, year, month, now):
+        if late_repo is None:
+            raise ValueError(f"{year}-{month:02d} was left by an earlier writer; pass late_repo")
+        return reconcile_month(repo, late_repo, year, month, client, now)
+    done = read_ledger(repo).get(f"{year}-{month:02d}")
+    if done and done.get("complete") and "settle_days" in done:
+        return 0
     try:
         ds = index_month(year, month, client)
-    except ValueError:
+    except NoScenes:
         logger.info(f"landsat c2l2: no scenes in {year}-{month:02d}")
+        record_empty(repo, f"{year}-{month:02d}", end, now=now, settle=SETTLE)
+        update_ledger(repo, f"{year}-{month:02d}", {"settle_days": SETTLE.days}, "landsat empty")
         return 0
-    skipped = ds.attrs.pop("skipped")
+    incomplete = ds.attrs.pop("incomplete")
     return append_period(
         repo,
         ds,
         f"{year}-{month:02d}",
-        first + pd.offsets.MonthBegin(1),
+        end,
         "scene_id",
         f"landsat c2l2 index {year}-{month:02d}",
         period_start=first,
+        settle=SETTLE,
         now=now,
-        extra={"skipped": int(skipped)},
+        extra={"incomplete": int(incomplete), "settle_days": SETTLE.days},
+        late="raise",
+    )
+
+
+def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=None) -> int:
+    """Add the scenes of an indexed month that the source lists now and the index lacks.
+
+    Landsat scenes are published up to about two weeks after acquisition and a few months later
+    when reprocessed. The new rows go to ``late_repo`` (arrival time on its ``time`` axis, see
+    :func:`~planetary_datasets.common.period_index.append_late`) with a ``revisions`` note on the
+    month's ledger entry; the main store is not touched. A month left by an earlier writer is
+    adopted first (its skipped and late scenes land here too). Run it monthly and serially.
+
+    Raises:
+        ValueError: The month was never indexed or is not complete.
+
+    Returns:
+        Late scenes added.
+    """
+    key = f"{year}-{month:02d}"
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    _adopt_legacy(repo, year, month, now)
+    entry = read_ledger(repo).get(key)
+    if entry is None or not entry.get("complete"):
+        raise ValueError(f"{key} is not indexed and complete; run the append first")
+    first = pd.Timestamp(year=year, month=month, day=1)
+    try:
+        ds = index_month(year, month, client)
+    except NoScenes:
+        catch_up_revisions(repo, late_repo, key, "scene_id")
+        return 0
+    ds.attrs.pop("incomplete")
+    ds.attrs["note"] = (
+        "Scenes published after their month was indexed. time is the arrival (reconcile) time, "
+        "scene_time the scene's own time, period the month of the main index it belongs to."
+    )
+    return append_late(
+        repo,
+        late_repo,
+        ds,
+        key,
+        first,
+        first + pd.offsets.MonthBegin(1),
+        "scene_id",
+        f"landsat c2l2 late scenes {key}",
+        now=now,
     )
 
 
@@ -249,7 +416,13 @@ def read(
     A failed read raises ``RuntimeError`` naming the unsigned link only.
     """
     _cog.check_bbox(bbox)
-    unknown = [b for b in bands if b not in BANDS or pd.isna(scene.get(f"href_{b}"))]
+    if pd.isna(scene.get("crs")) or not scene.get("crs"):
+        raise ValueError(f"scene {scene['id']} has no projection (an incomplete index row)")
+    unknown = [
+        b
+        for b in bands
+        if b not in BANDS or pd.isna(scene.get(f"href_{b}")) or not scene.get(f"href_{b}")
+    ]
     if unknown:
         raise ValueError(f"scene {scene['id']} has no bands {unknown}")
     bounds = _cog.query_bounds(bbox, scene["crs"])
@@ -291,11 +464,18 @@ def read(
     )
 
 
-__all__ = ["search", "read", "index_month", "append_month"]
+__all__ = ["search", "read", "index_month", "append_month", "reconcile_month"]
 
 
 def main(argv=None) -> None:
-    """Append the index of every month from ``--start`` to ``--end`` (YYYY-MM), oldest first."""
+    """Append (or ``--reconcile``) the index of every month from ``--start`` to ``--end``.
+
+    The append run MUST go oldest first (a month older than the store's newest row raises);
+    reconciles run serially. Months an earlier writer left in the store (no ledger entry, or an
+    entry without ``settle_days``, perhaps incomplete) are adopted, not raised on, and their
+    missing scenes go to the late store. After deploying, run ``--reconcile`` once over the
+    whole indexed range so scenes the old writer skipped or that arrived late land there.
+    """
     import argparse
 
     from planetary_datasets.config import get_config
@@ -303,11 +483,17 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
+    parser.add_argument("--reconcile", action="store_true")
     args = parser.parse_args(argv)
     repo = get_config().icechunk_repo(STORE_PREFIX)
+    late_repo = get_config().icechunk_repo(LATE_PREFIX)
     for month in pd.period_range(args.start, args.end, freq="M"):
-        added = append_month(repo, month.year, month.month)
-        logger.info(f"landsat c2l2 index {month}: {added} scene(s) added")
+        if args.reconcile:
+            added = reconcile_month(repo, late_repo, month.year, month.month)
+            logger.info(f"landsat c2l2 index {month}: {added} late scene(s) added")
+        else:
+            added = append_month(repo, month.year, month.month, late_repo=late_repo)
+            logger.info(f"landsat c2l2 index {month}: {added} scene(s) added")
 
 
 if __name__ == "__main__":
