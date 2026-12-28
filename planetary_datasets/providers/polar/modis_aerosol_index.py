@@ -44,8 +44,13 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
-from planetary_datasets.common.period_index import append_period
-from planetary_datasets.providers.polar.smap_l2 import _box, _naive
+from planetary_datasets.common.period_index import (
+    append_period,
+    read_ledger,
+    record_empty,
+    stored_ids,
+)
+from planetary_datasets.providers.polar.smap_l2 import _naive
 
 #: Collection key -> (CMR short name, version, index store, first day, reference array).
 COLLECTIONS = {
@@ -85,7 +90,10 @@ def attrs_for(collection: str) -> dict:
         "reference_array": reference,
         "license": LICENSE,
         "attribution": f"NASA {short_name} version {version}, doi:{doi}",
-        "time_axis": "granule start, ascending; MCD19A2 tiles of one day share a start",
+        "time_axis": "granule start, non-decreasing (MCD19A2 tiles of one day share a start); "
+        "the key of a row is (time, granule)",
+        "collection_version": "as published by CMR: "
+        + ("061" if collection == "mcd19a2" else "6.1 (Collection 6.1)"),
     }
 
 
@@ -113,30 +121,105 @@ def _registry(href: str, store: Any | None = None):
     return ObjectStoreRegistry({root: store or EarthdataHttpStore(root)})
 
 
+def _manifest_group(href: str, store: Any | None = None):
+    """The granule as a zarr group read through VirtualiZarr's HDF4 parser (byte ranges)."""
+    import virtualizarr as vz
+    import zarr
+
+    manifest = vz.parsers.HDF4Parser()(href, _registry(href, store))
+    return manifest, zarr.open_group(manifest, mode="r")
+
+
 def reference_shape(href: str, collection: str, store: Any | None = None) -> tuple[int, int, int]:
     """Shape of the collection's reference array in one granule, padded with -1 to three axes."""
-    import virtualizarr as vz
-
-    shape = (
-        vz.parsers.HDF4Parser()(href, _registry(href, store))
-        ._group.arrays[COLLECTIONS[collection][4]]
-        .shape
-    )
+    _, group = _manifest_group(href, store)
+    shape = group[COLLECTIONS[collection][4]].shape
     return tuple([*shape, -1, -1, -1][:3])
 
 
-def index_day(
-    day: pd.Timestamp,
-    collection: str,
-    entries=None,
-    shapes: bool = True,
-    store: Any | None = None,
-    workers: int = WORKERS,
-) -> xr.Dataset:
-    """One day's granules as an index dataset sorted by start (whole seconds).
+class NoGranules(Exception):
+    """The source lists no granules for the day."""
 
-    With ``shapes=False`` the shape columns are all ``-1`` (unread); such a dataset can be
-    looked at but :func:`append_day` refuses to store it.
+
+#: Widths of the fixed-width string columns; a longer value is refused, never cut.
+GRANULE_WIDTH = 80
+HREF_WIDTH = 240
+#: Days after a day's end before it is indexed, so the source has listed all its granules.
+SETTLE = pd.Timedelta(days=3)
+
+
+def _rings(polygons) -> list[list[tuple[float, float]]]:
+    """Exterior rings of CMR polygons as ``(lat, lon)`` pairs (holes are ignored)."""
+    rings = []
+    for polygon in polygons or []:
+        text = polygon[0] if isinstance(polygon, (list, tuple)) else polygon
+        values = [float(v) for v in str(text).split()]
+        if len(values) >= 6:
+            rings.append(list(zip(values[0::2], values[1::2])))
+    return rings
+
+
+def _winding(ring: list[tuple[float, float]]) -> float:
+    """Net longitude travelled round a ring, in degrees: about +-360 if it encloses a pole."""
+    lon = np.array([p[1] for p in ring])
+    step = (np.diff(lon, append=lon[:1]) + 180.0) % 360.0 - 180.0
+    return float(step.sum())
+
+
+def footprint_box(polygons) -> tuple[float, float, float, float]:
+    """``(west, south, east, north)`` covering CMR polygons, NaN when there are none.
+
+    A ring that encloses a pole (its longitude winds a full turn, whatever its extent) gets all
+    longitudes and reaches that pole (the one on the side of its mean latitude). A ring across
+    the antimeridian gets western longitudes +360, so ``east`` may exceed 180; rings of one
+    footprint are brought into the same frame before they are combined.
+    """
+    rings = _rings(polygons)
+    if not rings:
+        return (np.nan,) * 4
+    west, south, east, north = [], [], [], []
+    pole = None
+    shifted = False
+    for ring in rings:
+        lat = np.array([p[0] for p in ring])
+        lon = np.array([p[1] for p in ring])
+        if abs(_winding(ring)) > 180.0:
+            pole = max(pole or 0, 1) if lat.mean() >= 0 else min(pole or 0, -1)
+            south.append(lat.min())
+            north.append(lat.max())
+            continue
+        if lon.max() - lon.min() > 180:
+            lon = np.where(lon < 0, lon + 360, lon)
+            shifted = True
+        west.append(lon.min())
+        east.append(lon.max())
+        south.append(lat.min())
+        north.append(lat.max())
+    if shifted:
+        # a ring wholly in the western hemisphere joins the shifted frame
+        west = [w + 360 if e < 0 else w for w, e in zip(west, east)]
+        east = [e + 360 if e < 0 else e for e in east]
+    if pole is not None:
+        return (
+            -180.0,
+            -90.0 if pole < 0 else float(min(south)),
+            180.0,
+            90.0 if pole > 0 else float(max(north)),
+        )
+    return float(min(west)), float(min(south)), float(max(east)), float(max(north))
+
+
+def _check_width(name: str, value: str, width: int) -> str:
+    if len(value) > width:
+        raise ValueError(f"{name} {value!r} is longer than the {width} characters stored")
+    return value
+
+
+def index_day(day: pd.Timestamp, collection: str, entries=None) -> xr.Dataset:
+    """One day's granules as an index dataset sorted by (start, name); shapes are unread (-1).
+
+    Raises:
+        NoGranules: The source lists no granule for the day.
     """
     short_name, version, _, _, _ = COLLECTIONS[collection]
     day = pd.Timestamp(day).normalize()
@@ -149,12 +232,12 @@ def index_day(
     for entry in entries:
         name = entry["producer_granule_id"]
         tile = _TILE.search(name)
-        west, south, east, north = _box(entry.get("polygons"))
+        west, south, east, north = footprint_box(entry.get("polygons"))
         rows.append(
             (
                 _naive(entry["time_start"]).floor("s"),
                 _naive(entry["time_end"]).floor("s"),
-                name.removesuffix(".hdf"),
+                _check_width("granule", name.removesuffix(".hdf"), GRANULE_WIDTH),
                 int(tile["h"]) if tile else -1,
                 int(tile["v"]) if tile else -1,
                 float(entry.get("granule_size", np.nan)),
@@ -162,27 +245,20 @@ def index_day(
                 south,
                 east,
                 north,
-                _link(entry),
+                _check_width("href", _link(entry), HREF_WIDTH),
             )
         )
     if not rows:
-        raise ValueError(f"no {collection} granules on {day:%Y-%m-%d}")
+        raise NoGranules(f"no {collection} granules on {day:%Y-%m-%d}")
     frame = pd.DataFrame(
         rows,
         columns="time end_time granule h v size_mb west south east north href".split(),
     ).sort_values(["time", "granule"])
-    if shapes:
-        with ThreadPoolExecutor(workers) as pool:
-            found = list(
-                pool.map(lambda h: reference_shape(h, collection, store), frame["href"].tolist())
-            )
-    else:
-        found = [(-1, -1, -1)] * len(frame)
-    shape = np.array(found, dtype="int32").reshape(len(frame), 3)
+    unread = np.full(len(frame), -1, dtype="int32")
     ds = xr.Dataset(
         {
             "end_time": ("time", frame["end_time"].to_numpy("datetime64[ns]")),
-            "granule": ("time", frame["granule"].to_numpy().astype("<U80")),
+            "granule": ("time", frame["granule"].to_numpy().astype(f"<U{GRANULE_WIDTH}")),
             "tile_h": ("time", frame["h"].to_numpy().astype("int16")),
             "tile_v": ("time", frame["v"].to_numpy().astype("int16")),
             "size_mb": ("time", frame["size_mb"].to_numpy().astype("float32")),
@@ -190,15 +266,36 @@ def index_day(
             "south": ("time", frame["south"].to_numpy().astype("float64")),
             "east": ("time", frame["east"].to_numpy().astype("float64")),
             "north": ("time", frame["north"].to_numpy().astype("float64")),
-            "shape0": ("time", shape[:, 0]),
-            "shape1": ("time", shape[:, 1]),
-            "shape2": ("time", shape[:, 2]),
-            "href": ("time", frame["href"].to_numpy().astype("<U240")),
+            "shape0": ("time", unread.copy()),
+            "shape1": ("time", unread.copy()),
+            "shape2": ("time", unread.copy()),
+            "href": ("time", frame["href"].to_numpy().astype(f"<U{HREF_WIDTH}")),
         },
         coords={"time": frame["time"].to_numpy("datetime64[ns]")},
     )
     ds.attrs = attrs_for(collection)
     return ds
+
+
+def fill_shapes(
+    ds: xr.Dataset,
+    collection: str,
+    rows: np.ndarray | None = None,
+    store: Any | None = None,
+    workers: int = WORKERS,
+) -> xr.Dataset:
+    """``ds`` with the shape columns read from the files of ``rows`` (a boolean mask; all)."""
+    rows = np.ones(ds.sizes["time"], dtype=bool) if rows is None else np.asarray(rows)
+    index = np.flatnonzero(rows)
+    hrefs = ds["href"].values[index].tolist()
+    with ThreadPoolExecutor(workers) as pool:
+        found = list(pool.map(lambda h: reference_shape(h, collection, store), hrefs))
+    out = ds.copy(deep=True)
+    for axis in range(3):
+        values = out[f"shape{axis}"].values.copy()
+        values[index] = [shape[axis] for shape in found]
+        out[f"shape{axis}"] = ("time", values.astype("int32"))
+    return out
 
 
 def _stored_group(repo):
@@ -217,42 +314,74 @@ def append_day(
     collection: str,
     entries=None,
     store: Any | None = None,
-    now=None,
+    now: pd.Timestamp | None = None,
     workers: int = WORKERS,
+    settle: pd.Timedelta = SETTLE,
 ) -> int:
-    """Append one day of granules through ``period_index.append_period`` (idempotent).
+    """Append one settled day of granules, each with its real shape; returns granules added.
 
-    Returns:
-        Granules added.
+    A day is indexed once, ``settle`` after it ended, in one commit, so granules are never
+    appended out of order. Nothing is written for a day that has not settled. A day already
+    complete in the ledger costs nothing; shapes are read only for granules not yet stored. A
+    granule that turns up after its day was written (later than the store's last row, or a day
+    that had settled) is not dropped quietly: the run raises.
+
+    Raises:
+        RuntimeError: Granules of the day were found too late to append in order.
+        Exception: Any error reading a granule's shape (nothing partial is written).
     """
     day = pd.Timestamp(day).normalize()
-    try:
-        ds = index_day(day, collection, entries, True, store, workers)
-    except ValueError:
-        logger.info(f"{collection}: no granules on {day:%Y-%m-%d}")
+    period, end = f"{day:%Y-%m-%d}", day + pd.Timedelta(days=1)
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    if now < end + settle:
+        logger.info(f"{collection}: {period} has not settled; not indexed yet")
         return 0
-    if (ds["shape0"].values < 0).any():
-        raise ValueError(f"{collection} {day:%Y-%m-%d}: granule shapes were not read")
+    if read_ledger(repo).get(period, {}).get("complete"):
+        return 0
+    try:
+        ds = index_day(day, collection, entries)
+    except NoGranules:
+        logger.info(f"{collection}: no granules on {period}")
+        record_empty(repo, period, end, now=now, settle=settle)
+        return 0
+    have, _ = stored_ids(repo, "granule", day, end)
+    new = ~np.isin(ds["granule"].values, list(have))
+    if new.any():
+        ds = fill_shapes(ds, collection, new, store, workers)
+        if (ds["shape0"].values[new] < 0).any():
+            raise ValueError(f"{collection} {period}: granule shapes were not read")
     group = _stored_group(repo)
     if group is not None:
         for name in ds.data_vars:
             if name in group and ds[name].dtype.kind == "f" and group[name].dtype != ds[name].dtype:
                 ds[name] = ds[name].astype(group[name].dtype)
         ds.attrs["revisions"] = list(group.attrs.get("revisions", []))
-    return append_period(
+    added = append_period(
         repo,
         ds,
-        f"{day:%Y-%m-%d}",
-        day + pd.Timedelta(days=1),
+        period,
+        end,
         "granule",
-        f"{collection} index {day:%Y-%m-%d}",
+        f"{collection} index {period}",
         period_start=day,
+        settle=settle,
         now=now,
     )
+    late = read_ledger(repo).get(period, {}).get("late_ids", [])
+    if late:
+        raise RuntimeError(
+            f"{collection} {period}: {len(late)} granule(s) arrived after later rows were "
+            f"stored and cannot be appended in order: {late[:5]}"
+        )
+    return added
 
 
 def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
-    """One granule, every array as published, read by byte range through the Earthdata login.
+    """One granule, every array and attribute exactly as published, read by byte range.
+
+    Nothing is decoded: times stay numbers, fills stay in the data and ``_FillValue``, scale
+    factors stay attributes. The link read is kept in ``ds.encoding["source"]`` (not an
+    attribute, so the granule's own attributes are untouched).
 
     Args:
         href: The ``href`` of an index row.
@@ -262,14 +391,21 @@ def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
     Returns:
         The dataset; arrays load lazily, a chunk at a time.
     """
-    import virtualizarr as vz
-
-    manifest = vz.parsers.HDF4Parser()(href, _registry(href, store))
-    ds = xr.open_zarr(
-        manifest, consolidated=False, zarr_format=3, mask_and_scale=False, chunks=None
-    )
-    ds.attrs["granule"] = href.rsplit("/", 1)[-1]
+    manifest, _ = _manifest_group(href, store)
+    ds = xr.open_zarr(manifest, consolidated=False, zarr_format=3, decode_cf=False, chunks=None)
+    ds.encoding["source"] = href
     return ds
+
+
+def verify_day(repo, day: pd.Timestamp, collection: str, entries=None) -> list[str]:
+    """Granules the source lists for ``day`` that the store lacks (raise-worthy late arrivals)."""
+    day = pd.Timestamp(day).normalize()
+    try:
+        ds = index_day(day, collection, entries)
+    except NoGranules:
+        return []
+    have, _ = stored_ids(repo, "granule", day, day + pd.Timedelta(days=1))
+    return sorted(set(ds["granule"].values.tolist()) - have)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -279,11 +415,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--workers", type=int, default=WORKERS, help="threads reading shapes")
+    parser.add_argument(
+        "--verify", action="store_true", help="list granules missing from the index"
+    )
     args = parser.parse_args(argv)
     from planetary_datasets.config import get_config
 
     repo = get_config().icechunk_repo(COLLECTIONS[args.collection][2])
     for day in pd.date_range(args.start, args.end, freq="D"):
+        if args.verify:
+            missing = verify_day(repo, day, args.collection)
+            logger.info(f"{args.collection} {day:%Y-%m-%d}: {len(missing)} missing {missing[:3]}")
+            continue
         added = append_day(repo, day, args.collection, workers=args.workers)
         logger.info(f"{args.collection} index {day:%Y-%m-%d}: {added}")
 
