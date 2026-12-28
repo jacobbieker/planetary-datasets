@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Sequence
 
@@ -43,6 +44,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common import earthdata
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
 from planetary_datasets.common.period_index import (
     append_period,
@@ -146,6 +148,37 @@ GRANULE_WIDTH = 80
 HREF_WIDTH = 240
 #: Days after a day's end before it is indexed, so the source has listed all its granules.
 SETTLE = pd.Timedelta(days=3)
+#: Seconds to wait before asking CMR again about a day it listed nothing for.
+RETRY_DELAY = 30.0
+
+
+def _cmr_hits(collection: str, day: pd.Timestamp) -> int:
+    """Granule count CMR reports for the day through a second query form (``CMR-Hits``)."""
+    import requests
+
+    short_name, version, *_ = COLLECTIONS[collection]
+    reply = requests.get(
+        earthdata.CMR_GRANULES,
+        params={
+            "short_name": short_name,
+            "version": version,
+            "temporal": f"{day:%Y-%m-%dT00:00:00Z},{day:%Y-%m-%dT23:59:59Z}",
+            "page_size": 1,
+        },
+        timeout=120,
+    )
+    reply.raise_for_status()
+    return int(reply.headers["CMR-Hits"])
+
+
+def _confirm_empty(day: pd.Timestamp, collection: str) -> bool:
+    """True only if a second look, after a pause, and the hits count both say no granules."""
+    time.sleep(RETRY_DELAY)
+    try:
+        index_day(day, collection)
+    except NoGranules:
+        return _cmr_hits(collection, day) == 0
+    return False
 
 
 def _rings(polygons) -> list[list[tuple[float, float]]]:
@@ -169,44 +202,42 @@ def _winding(ring: list[tuple[float, float]]) -> float:
 def footprint_box(polygons) -> tuple[float, float, float, float]:
     """``(west, south, east, north)`` covering CMR polygons, NaN when there are none.
 
-    A ring that encloses a pole (its longitude winds a full turn, whatever its extent) gets all
-    longitudes and reaches that pole (the one on the side of its mean latitude). A ring across
-    the antimeridian gets western longitudes +360, so ``east`` may exceed 180; rings of one
+    CMR rings run counter-clockwise seen from outside the sphere. A ring that encloses a pole
+    winds a full turn in longitude, and the sign of the turn says which pole: positive (longitude
+    increasing) is the north pole, negative the south. Such a ring gets all longitudes and
+    reaches its pole; opposite rings of one footprint keep both poles. A ring across the
+    antimeridian gets western longitudes +360, so ``east`` may exceed 180; rings of one
     footprint are brought into the same frame before they are combined.
     """
     rings = _rings(polygons)
     if not rings:
         return (np.nan,) * 4
     west, south, east, north = [], [], [], []
-    pole = None
+    poles = set()
     shifted = False
     for ring in rings:
         lat = np.array([p[0] for p in ring])
         lon = np.array([p[1] for p in ring])
-        if abs(_winding(ring)) > 180.0:
-            pole = max(pole or 0, 1) if lat.mean() >= 0 else min(pole or 0, -1)
-            south.append(lat.min())
-            north.append(lat.max())
+        south.append(lat.min())
+        north.append(lat.max())
+        turn = _winding(ring)
+        if abs(turn) > 180.0:
+            poles.add("north" if turn > 0 else "south")
             continue
         if lon.max() - lon.min() > 180:
             lon = np.where(lon < 0, lon + 360, lon)
             shifted = True
         west.append(lon.min())
         east.append(lon.max())
-        south.append(lat.min())
-        north.append(lat.max())
     if shifted:
         # a ring wholly in the western hemisphere joins the shifted frame
         west = [w + 360 if e < 0 else w for w, e in zip(west, east)]
         east = [e + 360 if e < 0 else e for e in east]
-    if pole is not None:
-        return (
-            -180.0,
-            -90.0 if pole < 0 else float(min(south)),
-            180.0,
-            90.0 if pole > 0 else float(max(north)),
-        )
-    return float(min(west)), float(min(south)), float(max(east)), float(max(north))
+    low = -90.0 if "south" in poles else float(min(south))
+    high = 90.0 if "north" in poles else float(max(north))
+    if poles:
+        return -180.0, low, 180.0, high
+    return float(min(west)), low, float(max(east)), high
 
 
 def _check_width(name: str, value: str, width: int) -> str:
@@ -229,8 +260,14 @@ def index_day(day: pd.Timestamp, collection: str, entries=None) -> xr.Dataset:
         else entries
     )
     rows = []
+    seen: set[str] = set()
+    duplicates = 0
     for entry in entries:
         name = entry["producer_granule_id"]
+        if name in seen:
+            duplicates += 1
+            continue
+        seen.add(name)
         tile = _TILE.search(name)
         west, south, east, north = footprint_box(entry.get("polygons"))
         rows.append(
@@ -248,6 +285,8 @@ def index_day(day: pd.Timestamp, collection: str, entries=None) -> xr.Dataset:
                 _check_width("href", _link(entry), HREF_WIDTH),
             )
         )
+    if duplicates:
+        logger.warning(f"{collection} {day:%Y-%m-%d}: CMR listed {duplicates} granule(s) twice")
     if not rows:
         raise NoGranules(f"no {collection} granules on {day:%Y-%m-%d}")
     frame = pd.DataFrame(
@@ -308,6 +347,19 @@ def _stored_group(repo):
         return None
 
 
+def _last_time(repo) -> np.datetime64 | None:
+    """The store's newest row time, or ``None`` for an empty store."""
+    group = _stored_group(repo)
+    if group is None or "time" not in group or group["time"].shape[0] == 0:
+        return None
+    units, _, since = (
+        group["time"].attrs.get("units", "seconds since 1970-01-01").partition(" since ")
+    )
+    step = {"seconds": "s", "milliseconds": "ms", "days": "D", "hours": "h"}[units]
+    epoch = np.datetime64(since.strip() or "1970-01-01", "ns")
+    return epoch + np.timedelta64(int(group["time"][-1]), step)
+
+
 def append_day(
     repo,
     day: pd.Timestamp,
@@ -341,11 +393,31 @@ def append_day(
     try:
         ds = index_day(day, collection, entries)
     except NoGranules:
+        if not _confirm_empty(day, collection):
+            raise RuntimeError(
+                f"{collection} {period}: CMR listed nothing at first but granules exist on a "
+                "second look; not recording the day as empty (run it again)"
+            ) from None
         logger.info(f"{collection}: no granules on {period}")
         record_empty(repo, period, end, now=now, settle=settle)
         return 0
+    ledger = read_ledger(repo)
+    if any(other > period and v.get("rows", 0) > 0 for other, v in ledger.items()):
+        # a later day is in the store: this one would be appended out of order
+        raise RuntimeError(
+            f"{collection} {period}: later days are already indexed; run days oldest first "
+            "(an older day can only be added through a revision)"
+        )
     have, _ = stored_ids(repo, "granule", day, end)
     new = ~np.isin(ds["granule"].values, list(have))
+    last = _last_time(repo)
+    older = new & (ds["time"].values < last) if last is not None else new & False
+    if older.any():
+        late = ds["granule"].values[older].tolist()
+        raise RuntimeError(
+            f"{collection} {period}: {len(late)} granule(s) are older than the store's last "
+            f"row and cannot be appended in order (nothing written): {late[:5]}"
+        )
     if new.any():
         ds = fill_shapes(ds, collection, new, store, workers)
         if (ds["shape0"].values[new] < 0).any():
@@ -356,7 +428,7 @@ def append_day(
             if name in group and ds[name].dtype.kind == "f" and group[name].dtype != ds[name].dtype:
                 ds[name] = ds[name].astype(group[name].dtype)
         ds.attrs["revisions"] = list(group.attrs.get("revisions", []))
-    added = append_period(
+    return append_period(
         repo,
         ds,
         period,
@@ -367,13 +439,6 @@ def append_day(
         settle=settle,
         now=now,
     )
-    late = read_ledger(repo).get(period, {}).get("late_ids", [])
-    if late:
-        raise RuntimeError(
-            f"{collection} {period}: {len(late)} granule(s) arrived after later rows were "
-            f"stored and cannot be appended in order: {late[:5]}"
-        )
-    return added
 
 
 def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
@@ -397,9 +462,23 @@ def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
     return ds
 
 
-def verify_day(repo, day: pd.Timestamp, collection: str, entries=None) -> list[str]:
-    """Granules the source lists for ``day`` that the store lacks (raise-worthy late arrivals)."""
+def verify_day(
+    repo,
+    day: pd.Timestamp,
+    collection: str,
+    entries=None,
+    now: pd.Timestamp | None = None,
+    settle: pd.Timedelta = SETTLE,
+) -> list[str]:
+    """Granules the source lists for ``day`` that the store lacks (raise-worthy late arrivals).
+
+    Raises:
+        ValueError: The day has not settled, so a missing granule may simply not be listed yet.
+    """
     day = pd.Timestamp(day).normalize()
+    now = now or pd.Timestamp.now("UTC").tz_localize(None)
+    if now < day + pd.Timedelta(days=1) + settle:
+        raise ValueError(f"{collection} {day:%Y-%m-%d} has not settled; nothing to verify yet")
     try:
         ds = index_day(day, collection, entries)
     except NoGranules:
@@ -422,6 +501,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     from planetary_datasets.config import get_config
 
     repo = get_config().icechunk_repo(COLLECTIONS[args.collection][2])
+    stored = _last_time(repo)
+    if (
+        stored is not None
+        and not args.verify
+        and pd.Timestamp(args.start) < pd.Timestamp(stored).normalize()
+    ):
+        # a restart inside stored days is fine (complete days cost nothing); starting before
+        # the first unfinished day is what append_day refuses day by day
+        logger.info(f"store holds rows to {pd.Timestamp(stored):%Y-%m-%d}; completed days skipped")
     for day in pd.date_range(args.start, args.end, freq="D"):
         if args.verify:
             missing = verify_day(repo, day, args.collection)

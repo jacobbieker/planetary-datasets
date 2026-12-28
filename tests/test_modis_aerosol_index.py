@@ -55,6 +55,16 @@ def fake_shapes(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def cmr(monkeypatch):
+    """CMR as the second look sees it: no granules, zero hits, no pause."""
+    state = {"granules": [], "hits": 0}
+    monkeypatch.setattr(m, "RETRY_DELAY", 0.0)
+    monkeypatch.setattr(m, "granules", lambda *args, **kwargs: iter(state["granules"]))
+    monkeypatch.setattr(m, "_cmr_hits", lambda collection, day: state["hits"])
+    return state
+
+
 def test_index_rows_carry_name_box_link_and_unread_shapes():
     """One row per granule, ascending, footprint box, link, shapes -1 until read."""
     ds = m.index_day(
@@ -110,11 +120,23 @@ def test_tiles_share_a_start_and_are_keyed_by_time_and_granule(local_config, fak
     assert list(stored.granule.values[:2]) == sorted(stored.granule.values[:2])
 
 
-def test_empty_day_is_recorded_not_an_error(local_config, fake_shapes, monkeypatch):
+def test_empty_day_is_recorded_once_both_looks_agree(local_config, fake_shapes, cmr):
     """A day with no granules is written to the ledger once and not asked about again."""
     repo = local_config.icechunk_repo("test/modis_empty.icechunk")
     assert m.append_day(repo, "2024-06-01", "mod04", entries=[], now=NOW) == 0
     assert m.read_ledger(repo)["2024-06-01"] == {"rows": 0, "complete": True, "late": 0}
+
+
+def test_a_transient_empty_reply_is_not_recorded(local_config, fake_shapes, cmr):
+    """If the second look lists granules, or the hits count is above zero, nothing is recorded."""
+    repo = local_config.icechunk_repo("test/modis_transient.icechunk")
+    cmr["granules"] = [entry("2024-06-01T00:00")]
+    with pytest.raises(RuntimeError, match="not recording the day as empty"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=[], now=NOW)
+    cmr["granules"], cmr["hits"] = [], 12
+    with pytest.raises(RuntimeError, match="not recording the day as empty"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=[], now=NOW)
+    assert m.read_ledger(repo) == {}
 
 
 def test_other_errors_are_not_taken_for_an_empty_day(local_config, monkeypatch):
@@ -152,20 +174,46 @@ def test_shapes_are_read_only_for_new_granules(local_config, fake_shapes):
     assert int(stored.shape0[0]) == 203 and int(stored.shape1[0]) == 135
 
 
-def test_late_granules_are_refused_loudly(local_config, fake_shapes):
-    """A granule that appears after later rows were stored raises; verify lists it."""
+def test_late_granules_are_refused_before_anything_is_written(local_config, fake_shapes):
+    """A granule older than the store's last row stops the day: no write, no ledger entry."""
     repo = local_config.icechunk_repo("test/modis_late.icechunk")
     late = [entry("2024-06-01T12:00"), entry("2024-06-01T06:00")]
     m.append_day(repo, "2024-06-01", "mod04", entries=late[:1], now=NOW)
-    assert m.verify_day(repo, "2024-06-01", "mod04", late) == [
+    assert m.verify_day(repo, "2024-06-01", "mod04", late, now=NOW) == [
         "MOD04_L2.A2024153.0600.061.2024154011610"
     ]
-    # a crash between the data commit and the ledger commit leaves the day looking unfinished
+    # a lost ledger (crash between the data and ledger commits) makes the day look unfinished
     session = repo.writable_session("main")
     zarr.open_group(session.store, mode="r+").attrs["periods"] = {}
     session.commit("simulate a lost ledger")
     with pytest.raises(RuntimeError, match="cannot be appended in order"):
         m.append_day(repo, "2024-06-01", "mod04", entries=late, now=NOW)
+    assert m.read_ledger(repo) == {}
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert stored.sizes["time"] == 1
+
+
+def test_an_older_day_after_a_newer_one_is_refused(local_config, fake_shapes):
+    """Days go in oldest first; an older day cannot join once a later one is indexed."""
+    repo = local_config.icechunk_repo("test/modis_order.icechunk")
+    m.append_day(repo, "2024-06-02", "mod04", entries=[entry("2024-06-02T00:00")], now=NOW)
+    with pytest.raises(RuntimeError, match="oldest first"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00")], now=NOW)
+
+
+def test_duplicate_cmr_entries_become_one_row(local_config, fake_shapes):
+    """The same granule listed twice is stored once."""
+    ds = m.index_day(
+        "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00"), entry("2024-06-01T00:00")]
+    )
+    assert ds.sizes["time"] == 1
+
+
+def test_verify_refuses_an_unsettled_day(local_config):
+    """A missing granule on a day that has not settled may just not be listed yet."""
+    repo = local_config.icechunk_repo("test/modis_verify.icechunk")
+    with pytest.raises(ValueError, match="has not settled"):
+        m.verify_day(repo, "2024-06-01", "mod04", [], now=pd.Timestamp("2024-06-02"))
 
 
 def test_long_names_are_refused_not_truncated():
@@ -186,8 +234,15 @@ def test_long_names_are_refused_not_truncated():
             [["70 0 70 90 70 180 70 -90 70 0"]],
             (-180.0, 70.0, 180.0, 90.0),
         ),
-        # a ring around the south pole
-        ([["-70 0 -70 100 -70 -160 -70 -60 -70 0"]], (-180.0, -90.0, 180.0, -70.0)),
+        # a ring around the south pole: counter-clockwise from outside, longitude decreasing
+        ([["-70 0 -70 -100 -70 160 -70 60 -70 0"]], (-180.0, -90.0, 180.0, -70.0)),
+        # the same ring order near the equator decides the pole by its turn, not its latitude
+        ([["10 0 10 -100 10 160 10 60 10 0"]], (-180.0, -90.0, 180.0, 10.0)),
+        # opposite rings keep both poles
+        (
+            [["70 0 70 90 70 180 70 -90 70 0"], ["-70 0 -70 -100 -70 160 -70 60 -70 0"]],
+            (-180.0, -90.0, 180.0, 90.0),
+        ),
         # several rings: the union, in one frame
         (
             [["0 170 0 -170 10 -170 10 170 0 170"], ["20 -175 20 -165 30 -165 30 -175 20 -175"]],
