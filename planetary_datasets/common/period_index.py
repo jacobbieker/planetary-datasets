@@ -110,6 +110,18 @@ def update_ledger(repo, period: str, fields: dict, message: str) -> None:
     session.commit(message)
 
 
+def has_rows_from(repo, instant: pd.Timestamp) -> bool:
+    """Whether the store holds a row at or after ``instant`` (in the store's own time units)."""
+    import zarr
+
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        last = group["time"][-1:]
+    except (GroupNotFoundError, KeyError):
+        return False
+    return bool(len(last)) and int(last[0]) >= _raw(group, instant)
+
+
 def adopt_period(
     repo,
     period: str,
@@ -119,6 +131,7 @@ def adopt_period(
     settle: pd.Timedelta,
     now: pd.Timestamp | None = None,
     extra: dict | None = None,
+    force: bool = False,
 ) -> bool:
     """Adopt a period an earlier writer left in the store without a current ledger entry.
 
@@ -127,8 +140,13 @@ def adopt_period(
     entry and adding ``extra``, in a commit of its own. Nothing is rewritten; scenes the old
     writer left out are then added with :func:`append_late`.
 
+    With ``force`` a period with no stored rows is adopted too (as 0 rows): a gap the earlier
+    writer left behind, older than the store's newest row, whose scenes must go to the late
+    store.
+
     Returns:
-        True if the period holds stored rows or an entry (and is now in the ledger).
+        True if the period holds stored rows or an entry, or ``force`` (and is now in the
+        ledger).
     """
     import zarr
 
@@ -136,7 +154,7 @@ def adopt_period(
     ids = stored_ids(repo, id_variable, period_start, period_end)[0]
     ledger = read_ledger(repo)
     entry = ledger.get(period)
-    if not ids and entry is None:
+    if not ids and entry is None and not force:
         return False
     ledger[period] = {
         "late": 0,

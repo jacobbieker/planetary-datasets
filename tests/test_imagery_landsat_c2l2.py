@@ -314,3 +314,98 @@ def test_the_ledger_records_a_two_pass_check_and_an_empty_month_is_two_pass_too(
     entry = read_ledger(empty)["2026-12"]
     assert entry["count_check"] == "two-pass" and entry["pass_counts"] == [0, 0]
     assert entry["complete"] is True and entry["rows"] == 0
+
+
+def test_a_gap_month_older_than_the_stores_newest_row_is_adopted_empty_and_filled_late(
+    tmp_path, local_config
+):
+    from planetary_datasets.common import period_index as pi
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    repo = local_config.icechunk_repo("test/landsat_gap.icechunk")
+    late = local_config.icechunk_repo("test/landsat_gap_late.icechunk")
+    nov = make_item(tmp_path, "LC09_N", dt.datetime(2026, 11, 3, 10, tzinfo=dt.UTC))
+    dec = make_item(tmp_path, "LC09_D", dt.datetime(2026, 12, 3, 10, tzinfo=dt.UTC))
+    old = ls.index_month(2026, 12, FakeClient([dec]))
+    old.attrs.pop("incomplete")
+    for name in ("matched", "count_check", "pass_counts"):
+        old.attrs.pop(name)
+    append_point_observations(repo, old, message="old writer wrote December only")
+    # November has no rows and no entry, but December is stored: a gap
+    assert ls.reconcile_month(repo, late, 2026, 11, FakeClient([nov]), now=SETTLED) == 1
+    entry = pi.read_ledger(repo)["2026-11"]
+    assert entry["rows"] == 0 and entry["complete"] is True and entry["adopted"] is True
+    assert pi.late_rows(late, "2026-11", "scene_id")[0] == ["LC09_N"]
+    # a month newer than everything stored is not a gap and is still refused by reconcile
+    with pytest.raises(ValueError, match="not indexed"):
+        ls.reconcile_month(repo, late, 2027, 1, FakeClient([]), now=pd.Timestamp("2027-03-01"))
+
+
+def _store_with_december(tmp_path, local_config, name):
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    repo = local_config.icechunk_repo(f"test/{name}.icechunk")
+    late = local_config.icechunk_repo(f"test/{name}_late.icechunk")
+    dec = make_item(tmp_path, "LC09_D", dt.datetime(2026, 12, 3, 10, tzinfo=dt.UTC))
+    old = ls.index_month(2026, 12, FakeClient([dec]))
+    for key in ("incomplete", "matched", "count_check", "pass_counts"):
+        old.attrs.pop(key)
+    append_point_observations(repo, old, message="old writer wrote December only")
+    return repo, late
+
+
+def test_a_crash_between_adopting_a_hole_and_filling_it_is_resumed(
+    tmp_path, local_config, monkeypatch
+):
+    from planetary_datasets.common import period_index as pi
+
+    repo, late = _store_with_december(tmp_path, local_config, "landsat_crash")
+    nov = make_item(tmp_path, "LC09_N", dt.datetime(2026, 11, 3, 10, tzinfo=dt.UTC))
+    client = FakeClient([nov])
+    real = ls.append_late
+
+    def crash(*args, **kwargs):
+        raise OSError("down")
+
+    monkeypatch.setattr(ls, "append_late", crash)
+    with pytest.raises(OSError):
+        ls.reconcile_month(repo, late, 2026, 11, client, now=SETTLED)
+    entry = pi.read_ledger(repo)["2026-11"]
+    assert entry["pending_late"] is True and pi.late_rows(late, "2026-11", "scene_id")[0] == []
+    # the append run does not treat the pending month as done
+    monkeypatch.setattr(ls, "append_late", real)
+    assert ls.append_month(repo, 2026, 11, client, now=SETTLED, late_repo=late) == 1
+    entry = pi.read_ledger(repo)["2026-11"]
+    assert entry["pending_late"] is False and entry["count_check"] == "two-pass"
+    assert entry["pass_counts"] == [1, 1]
+    # a rerun adds nothing and does not duplicate
+    assert ls.reconcile_month(repo, late, 2026, 11, client, now=SETTLED) == 0
+    assert ls.append_month(repo, 2026, 11, client, now=SETTLED, late_repo=late) == 0
+    assert pi.late_rows(late, "2026-11", "scene_id")[0] == ["LC09_N"]
+
+
+def test_a_genuinely_empty_hole_and_consecutive_holes(tmp_path, local_config):
+    from planetary_datasets.common import period_index as pi
+
+    repo, late = _store_with_december(tmp_path, local_config, "landsat_holes")
+    oct_item = make_item(tmp_path, "LC09_O", dt.datetime(2026, 10, 5, 10, tzinfo=dt.UTC))
+    assert ls.reconcile_month(repo, late, 2026, 11, FakeClient([]), now=SETTLED) == 0
+    assert ls.reconcile_month(repo, late, 2026, 10, FakeClient([oct_item]), now=SETTLED) == 1
+    ledger = pi.read_ledger(repo)
+    for key, counts in (("2026-11", [0, 0]), ("2026-10", [1, 1])):
+        assert ledger[key]["rows"] == 0 and ledger[key]["pending_late"] is False
+        assert ledger[key]["count_check"] == "two-pass" and ledger[key]["pass_counts"] == counts
+    assert ls.append_month(repo, 2026, 11, FakeClient([]), now=SETTLED, late_repo=late) == 0
+    assert pi.late_rows(late, "2026-10", "scene_id")[0] == ["LC09_O"]
+
+
+def test_an_unsettled_hole_month_is_not_adopted(tmp_path, local_config):
+    from planetary_datasets.common import period_index as pi
+
+    repo, late = _store_with_december(tmp_path, local_config, "landsat_unsettled")
+    soon = pd.Timestamp("2026-12-10")  # November ended nine days ago, SETTLE is 20
+    with pytest.raises(ValueError, match="not indexed"):
+        ls.reconcile_month(repo, late, 2026, 11, FakeClient([]), now=soon)
+    assert "2026-11" not in pi.read_ledger(repo)
+    assert ls.append_month(repo, 2026, 11, FakeClient([]), now=soon, late_repo=late) == 0
+    assert "2026-11" not in pi.read_ledger(repo)
