@@ -7,12 +7,15 @@ import os
 from collections.abc import Sequence
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import rasterio
 from rasterio.merge import merge
 from rasterio.transform import Affine
 from rasterio.warp import transform_bounds
+
+from planetary_datasets.common.download import url_status
 
 GDAL_ENV = {
     "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
@@ -79,3 +82,28 @@ def grid(transform: Affine, height: int, width: int) -> tuple[np.ndarray, np.nda
     y = transform.f + (np.arange(height) + 0.5) * transform.e
     x = transform.c + (np.arange(width) + 0.5) * transform.a
     return y, x
+
+
+def check_tile_limit(count: int, max_tiles: int, what: str = "tiles") -> None:
+    """Raise ``ValueError`` before any request when a box needs more than ``max_tiles`` ``what``."""
+    if count > max_tiles:
+        raise ValueError(
+            f"the box covers {count} {what}, more than the limit of {max_tiles}; use a smaller box"
+        )
+
+
+def probe_tiles(
+    frame: pd.DataFrame,
+    ok: Sequence[int] = (200,),
+    absent: Sequence[int] = (403, 404),
+) -> pd.DataFrame:
+    """The rows of ``frame`` whose ``href`` answers a HEAD request with a status in ``ok``.
+
+    Rows answering a status in ``absent`` (tiles the host does not hold) are left out; any other
+    status raises ``RuntimeError`` naming the link.
+    """
+    status = frame["href"].map(url_status)
+    odd = status[~status.isin([*ok, *absent])]
+    if len(odd):
+        raise RuntimeError(f"unexpected status {odd.iloc[0]} for {frame['href'][odd.index[0]]}")
+    return frame[status.isin(ok)].reset_index(drop=True)

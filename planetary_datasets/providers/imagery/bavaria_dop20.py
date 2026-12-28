@@ -26,7 +26,6 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from planetary_datasets.common.download import url_status
 from planetary_datasets.providers.imagery import _cog
 
 BASE_URL = "https://download1.bayernwolke.de/a/dop20/data"
@@ -57,20 +56,12 @@ def tiles(bbox: Sequence[float], check: bool = True) -> pd.DataFrame:
     west, south, east, north = _cog.query_bounds(bbox, CRS)
     columns = range(math.floor(west / TILE_M), math.ceil(east / TILE_M))
     lines = range(math.floor(south / TILE_M), math.ceil(north / TILE_M))
-    if len(columns) * len(lines) > MAX_TILES:
-        raise ValueError(
-            f"the box covers {len(columns) * len(lines)} tiles of 1 km, more than the limit of "
-            f"{MAX_TILES}; use a smaller box"
-        )
+    _cog.check_tile_limit(len(columns) * len(lines), MAX_TILES, "tiles of 1 km")
     rows = [{"id": f"32{e:03d}_{n}", "href": tile_href(e, n)} for e in columns for n in lines]
     frame = pd.DataFrame(rows, columns=["id", "href"])
     if not check or frame.empty:
         return frame
-    status = frame["href"].map(url_status)
-    odd = status[~status.isin([200, 403, 404])]
-    if len(odd):
-        raise RuntimeError(f"unexpected status {odd.iloc[0]} for {frame['href'][odd.index[0]]}")
-    return frame[status == 200].reset_index(drop=True)
+    return _cog.probe_tiles(frame)
 
 
 def read(bbox: Sequence[float], tile_rows: pd.DataFrame) -> xr.DataArray:
