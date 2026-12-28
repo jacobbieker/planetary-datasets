@@ -207,7 +207,8 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
     matched = found.matched()
     if matched is not None and len(items) != matched:
         raise RuntimeError(
-            f"landsat c2l2: {year}-{month:02d} returned {len(items)} scenes, service counts {matched}"
+            f"landsat c2l2: {year}-{month:02d} returned {len(items)} scenes, "
+            f"service counts {matched}"
         )
     rows, incomplete = _rows(items, keep_incomplete=True)
     frame = _frame(rows)
