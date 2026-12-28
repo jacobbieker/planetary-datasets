@@ -122,7 +122,7 @@ def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
         return xr.Dataset()
     df["time"] = pd.to_datetime(df[spec["field"]])
     values = [c for c in df.columns if not _DROP.search(c) and c != "time"]
-    df[values] = df[values].apply(pd.to_numeric, errors="coerce").astype("float32")
+    df[values] = df[values].apply(pd.to_numeric, errors="coerce").astype("float64")
     grid = pd.date_range(start, end, freq=spec["step"], inclusive="left")
     keys = ["time", "area"] if spec["area"] else ["time"]
     if spec["area"]:
@@ -145,7 +145,7 @@ def to_dataset(records: list[dict], spec: dict, start, end) -> xr.Dataset:
         df = df.drop_duplicates(keys, keep="last")
     ds = xr.Dataset.from_dataframe(df.set_index(keys)[values])
     ds = ds.reindex(time=grid, area=AREAS) if spec["area"] else ds.reindex(time=grid)
-    return ds.astype("float32")
+    return ds.astype("float64")
 
 
 def _window(start: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
