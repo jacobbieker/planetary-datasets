@@ -17,7 +17,9 @@ and is named in the ``revisions`` attribute.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+import itertools
 import json
 from typing import Any
 
@@ -108,34 +110,48 @@ class _History:
 
 
 def check_monotone(history: _History, path: str, axis: int, probes: int = 64) -> None:
-    """Refuse when the sampled history shows the array or the axis shrinking.
+    """Refuse when the sampled history shows the array shrinking or catching up on the axis.
 
-    The bisection in :func:`locate_rows` is only valid while both lengths never decrease, so
-    an array that caught up (an earlier densify or pad) or was cut back is refused rather than
+    The bisection in :func:`locate_rows` is only valid while the array and the axis never
+    shrink and the array never gains on the axis (the number of steps it lacks never falls). An
+    array that caught up (an earlier densify or pad) or was cut back is refused rather than
     located wrongly.
 
     Raises:
-        PadError: A sampled length is lower than an older one.
+        PadError: A sampled length shrinks or the lag falls.
     """
     indexes = sorted({round(i * (len(history) - 1) / probes) for i in range(probes + 1)})
-    array_seen = axis_seen = 0
+    array_seen = axis_seen = lag_seen = 0
     for j in indexes:
         array_now = history.array_length(j, path, axis)
         axis_now = history.axis_length(j, path)
-        if array_now < array_seen or axis_now < axis_seen:
-            raise PadError(f"{path}: length shrinks in the history (snapshot {history.ids[j]})")
-        array_seen, axis_seen = array_now, axis_now
+        lag = axis_now - array_now
+        if array_now < array_seen or axis_now < axis_seen or lag < lag_seen:
+            raise PadError(f"{path}: not a plain partial append at snapshot {history.ids[j]}")
+        array_seen, axis_seen, lag_seen = array_now, axis_now, lag
 
 
-def present_rows(store, path: str, shape: tuple[int, ...], axis: int) -> list[int]:
-    """Rows along ``axis`` that hold a chunk (other indices at 0); absent rows read as fill."""
-    found = []
-    for row in range(shape[axis]):
-        index = ["0"] * len(shape)
-        index[axis] = str(row)
-        if sync(store.exists(f"{path}/c/" + "/".join(index))):
-            found.append(row)
-    return found
+def present_rows(store, path: str, shape: tuple[int, ...], chunks: tuple[int, ...], axis: int):
+    """Rows along ``axis`` holding at least one chunk; a row with none reads as fill.
+
+    Every chunk along the other dimensions is probed, in one batch per row.
+    """
+    other = [range(-(-n // c)) for i, (n, c) in enumerate(zip(shape, chunks)) if i != axis]
+    keys = list(itertools.product(*other))
+
+    async def probe() -> list[int]:
+        async def row_held(row: int) -> bool:
+            names = []
+            for key in keys:
+                index = list(key)
+                index.insert(axis, row)
+                names.append(f"{path}/c/" + "/".join(map(str, index)))
+            return any(await asyncio.gather(*(store.exists(name) for name in names)))
+
+        flags = await asyncio.gather(*(row_held(row) for row in range(shape[axis])))
+        return [row for row, held in enumerate(flags) if held]
+
+    return sync(probe())
 
 
 def locate_rows(history: _History, path: str, axis: int) -> list[int]:
@@ -157,6 +173,7 @@ def locate_rows(history: _History, path: str, axis: int) -> list[int]:
         PadError: A commit lengthened the array by more than it lengthened the axis.
     """
     last = len(history) - 1
+    logger.info(f"locating the rows of {path} over {len(history)} snapshot(s)")
     final = history.array_length(last, path, axis)
     behind = history.first(
         lambda j: history.array_length(j, path, axis) != history.axis_length(j, path)
@@ -180,6 +197,7 @@ def locate_rows(history: _History, path: str, axis: int) -> list[int]:
                 "steps to the axis"
             )
         positions.extend(range(axis_before, axis_before + grown))
+        logger.info(f"{path}: {len(positions)} row(s) located, step {step} of {last}")
         current = before + grown
         behind = step
     return positions
@@ -246,6 +264,8 @@ def pad_incomplete_axis(
     if COMPLETE in group:
         raise PadError(f"{COMPLETE!r} already exists")
     for path, array, axis in short:
+        if getattr(array.dtype, "kind", "O") in "OUSTV" or "str" in str(array.dtype):
+            raise PadError(f"{path} is a string array ({array.dtype}); it cannot be padded")
         if array.shape[axis] == 0:
             raise PadError(f"{path} holds no rows; its steps cannot be placed")
         if not _marks_absence(array):
@@ -351,9 +371,11 @@ def check_padding(
 ) -> list[str]:
     """Compare a padded ``store`` with the ``before`` group it corrects, row by row.
 
-    The rows are found from where chunks now sit, not from the history: the i-th row holding a
-    chunk must be the i-th row of the old array. Every row that moved is compared in full (when
-    ``values``), and every other position must hold no chunk, so it reads as fill.
+    The old rows that hold a chunk are probed in ``before`` the same way as the new ones, so a
+    step the source never wrote (an all-fill step, no chunk) does not count as a failure. The
+    rows holding a chunk after must be exactly the image of that set under the planned
+    positions, so every vacated or padded position holds no chunk and reads as fill. Every row
+    that moved is compared in full (when ``values``).
 
     Returns:
         One sentence per mismatch, empty when the store matches.
@@ -366,24 +388,23 @@ def check_padding(
         if new.shape[axis] != summary["steps"]:
             problems.append(f"{path}: length {new.shape[axis]}, expected {summary['steps']}")
             continue
-        held = present_rows(store, path, new.shape, axis)
-        expected = summary["rows"][path]
-        if len(held) == length and held != expected:
-            problems.append(f"{path}: chunks sit at steps {held[:3]}.., expected {expected[:3]}..")
-            continue
-        if len(held) != length:
-            problems.append(f"{path}: {len(held)} rows hold chunks, {length} before")
+        rows = summary["rows"][path]
+        written = present_rows(before.store, path, old.shape, old.chunks, axis)
+        wanted = [rows[i] for i in written]
+        held = present_rows(store, path, new.shape, new.chunks, axis)
+        if held != wanted:
+            problems.append(f"{path}: chunks sit at steps {held[:3]}.., expected {wanted[:3]}..")
             continue
         if not values:
             continue
-        for src, dst in enumerate(held):
-            if src == dst:
+        for src in written:
+            if src == rows[src]:
                 continue
             index = [slice(None)] * new.ndim
             index[axis] = src
             want = old[tuple(index)]
-            index[axis] = dst
+            index[axis] = rows[src]
             if not np.array_equal(want, new[tuple(index)], equal_nan=True):
-                problems.append(f"{path}: row {src} differs at step {dst}")
+                problems.append(f"{path}: row {src} differs at step {rows[src]}")
                 break
     return problems

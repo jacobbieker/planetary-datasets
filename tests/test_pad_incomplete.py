@@ -254,3 +254,131 @@ def test_record_revision_extends_text_revisions(tmp_path):
     record_revision(repo, "second")
     stored = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs["revisions"]
     assert [r.get("action") or r["change"] for r in json.loads(stored)] == ["first", "second"]
+
+
+def test_shrinking_array_refused(tmp_path):
+    """An array that was cut back, or gained on the axis, is not a plain partial append."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    root.create_array("time", shape=(2,), chunks=(1,), dtype="int64", dimension_names=("time",))
+    _array(root, "a", 2, 0)
+    _array(root, "b", 2, 0)
+    session.commit("first")
+    for step in range(3):
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+        _time(root, 2)
+        _grow(root, "a", 2, 10)
+        if step < 2:
+            _grow(root, "b", 2, 10)
+        if step == 2:
+            root["b"].resize((2, X))  # cut back
+        session.commit(f"append {step}")
+    with pytest.raises(PadError, match="plain partial append"):
+        pad_incomplete_axis(repo)
+
+
+def test_catching_up_array_refused(tmp_path):
+    """An array lagging the axis that later gains on it is refused."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    root.create_array("time", shape=(2,), chunks=(1,), dtype="int64", dimension_names=("time",))
+    _array(root, "a", 2, 0)
+    _array(root, "b", 2, 0)
+    session.commit("first")
+    for step in range(4):
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+        _time(root, 2)
+        _grow(root, "a", 2, 10)
+        if step != 0:
+            _grow(root, "b", 3 if step == 2 else 2, 10)
+        session.commit(f"append {step}")
+    with pytest.raises(PadError):
+        pad_incomplete_axis(repo)
+
+
+def test_failed_check_commits_nothing(tmp_path, monkeypatch):
+    """A failed check before the commit raises and leaves the branch where it was."""
+    from planetary_datasets.common import pad_incomplete
+
+    repo = build(tmp_path / "s")
+    tip = repo.lookup_branch("main")
+    monkeypatch.setattr(pad_incomplete, "check_padding", lambda *a, **k: ["boom"])
+    with pytest.raises(PadError, match="boom"):
+        pad_incomplete_axis(repo)
+    assert repo.lookup_branch("main") == tip
+
+
+def test_value_mismatch_in_a_moved_row_is_caught(tmp_path):
+    """check_padding compares values of moved rows with the corrected snapshot."""
+    from planetary_datasets.common.pad_incomplete import check_padding
+
+    repo = build(tmp_path / "s")
+    _, summary = pad_incomplete_axis(repo)
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+", zarr_format=3)["late"][4] = 999.0
+    session.commit("tamper")
+    before = zarr.open_group(
+        repo.readonly_session(snapshot_id=summary["snapshot"]).store, mode="r", zarr_format=3
+    )
+    problems = check_padding(repo.readonly_session("main").store, before, summary, "time")
+    assert any("late" in p and "differs" in p for p in problems)
+
+
+def test_branch_argument(tmp_path):
+    """Padding a named branch leaves main alone."""
+    repo = build(tmp_path / "s")
+    repo.create_branch("dev", repo.lookup_branch("main"))
+    tip = repo.lookup_branch("main")
+    _, summary = pad_incomplete_axis(repo, branch="dev")
+    assert repo.lookup_branch("main") == tip
+    assert repo.lookup_branch("dev") == summary["snapshot_after"]
+    assert any("differ" in p for p in axis_problems(repo, branch="main"))
+    assert axis_problems(repo, branch="dev") == []
+
+
+def test_row_without_a_chunk_is_not_a_failure(tmp_path):
+    """A step the source never wrote (no chunk) stays without one after the pad."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    root.create_array("time", shape=(4,), chunks=(1,), dtype="int64", dimension_names=("time",))
+    array = root.create_array(
+        "holey",
+        shape=(3, X),
+        chunks=(1, X),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("time", "x"),
+    )
+    array[0] = [1, 2]
+    array[2] = [5, 6]
+    session.commit("x")
+    _, summary = pad_incomplete_axis(repo)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root["holey"].shape[0] == 4 and np.isnan(root["holey"][1]).all()
+    assert summary["padded"]
+
+
+def test_string_array_refused(tmp_path):
+    """A string array is refused with a message, not a TypeError."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    root.create_array("time", shape=(3,), chunks=(1,), dtype="int64", dimension_names=("time",))
+    root.create_array("name", shape=(2,), chunks=(1,), dtype="str", dimension_names=("time",))
+    session.commit("x")
+    with pytest.raises(PadError, match="string"):
+        pad_incomplete_axis(repo)
+
+
+def test_metadata_only_copy_passes_positions(tmp_path, monkeypatch):
+    """A copy without chunks still answers the position and fill checks (--dir)."""
+    build(tmp_path / "src" / "store")
+    shutil.copytree(tmp_path / "src", tmp_path / "copy", ignore=shutil.ignore_patterns("chunks"))
+    assert not (tmp_path / "copy" / "store" / "chunks").exists()
+    monkeypatch.setattr(sys, "argv", ["x", "--apply", "--dir", str(tmp_path / "copy"), "store"])
+    assert _script().main() == 0
