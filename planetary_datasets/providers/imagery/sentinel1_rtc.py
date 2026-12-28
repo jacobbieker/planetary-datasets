@@ -166,9 +166,9 @@ def search(
     if cached is not None and not fresh and now - cached[0] < CACHE_TTL_S:
         return cached[1].copy()
     if client is None:
-        import pystac_client
+        from planetary_datasets.common.stac_client import open_client
 
-        client = pystac_client.Client.open(STAC_URL)
+        client = open_client(STAC_URL)
     found = client.search(
         collections=[COLLECTION], bbox=list(bbox), datetime=f"{start}/{end}", max_items=limit
     )

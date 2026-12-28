@@ -1021,10 +1021,10 @@ def list_s3aod_granules(
     dataset: Dataset, start: dt.datetime, end: dt.datetime
 ) -> list[dt.datetime]:
     """Nominal (mid-granule) times of the SYNERGY AOD granules in ``[start, end)``."""
-    from pystac_client import Client
+    from planetary_datasets.common.stac_client import open_client
 
     cls = _e2s_class(dataset.source)
-    client = Client.open(cls.STAC_API_URL)
+    client = open_client(cls.STAC_API_URL)
     search = client.search(
         collections=[cls.COLLECTION_ID],
         datetime=f"{start:%Y-%m-%dT%H:%M:%SZ}/{end:%Y-%m-%dT%H:%M:%SZ}",

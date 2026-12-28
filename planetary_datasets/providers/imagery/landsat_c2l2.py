@@ -57,7 +57,7 @@ from planetary_datasets.common.period_index import (
     update_ledger,
 )
 from planetary_datasets.providers.imagery import _cog
-from planetary_datasets.providers.imagery._stac import confirmed_items, item_time
+from planetary_datasets.providers.imagery._stac import confirmed_items, item_time, open_client
 from planetary_datasets.providers.imagery.sentinel1_rtc import (
     STAC_URL,
     quiet_gdal,
@@ -183,9 +183,7 @@ def search(
     """
     _cog.check_bbox(bbox)
     if client is None:
-        import pystac_client
-
-        client = pystac_client.Client.open(STAC_URL)
+        client = open_client(STAC_URL)
     query = {"eo:cloud_cover": {"lte": max_cloud}} if max_cloud is not None else None
     found = client.search(
         collections=[COLLECTION],
@@ -209,9 +207,7 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
     unsigned blob URLs of ``INDEX_BANDS`` only.
     """
     if client is None:
-        import pystac_client
-
-        client = pystac_client.Client.open(STAC_URL)
+        client = open_client(STAC_URL)
     first = pd.Timestamp(year=year, month=month, day=1)
     listing = confirmed_items(
         client, COLLECTION, first, first + pd.offsets.MonthBegin(1), page=page
