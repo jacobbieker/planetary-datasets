@@ -29,10 +29,16 @@ Subclasses set :attr:`short_name`, :attr:`version` and :attr:`bucket` and implem
 
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import tempfile
+import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any, Callable, List
+from urllib.parse import urlparse
 
 import icechunk
 import numpy as np
@@ -120,6 +126,27 @@ def virtual_dataset(path: pathlib.Path, **kwargs) -> xr.Dataset:
     return vz.open_virtual_dataset(f"file://{path}", registry=registry, parser=parser, **kwargs)
 
 
+_HOST_SLOTS: dict[str, threading.BoundedSemaphore] = {}
+_HOST_SLOTS_LOCK = threading.Lock()
+
+
+@contextmanager
+def host_slot(url: str):
+    """Hold one of at most ``EARTHDATA_HOST_CONNECTIONS`` (default 8) slots for ``url``'s host.
+
+    The limit is shared by every provider in the process, so several providers (or threads)
+    cannot together open more than that many fetches to one DAAC host. Separate processes,
+    such as parallel Dagster partitions, each have their own limit and add up.
+    """
+    host = urlparse(url).netloc or "unknown"
+    with _HOST_SLOTS_LOCK:
+        slot = _HOST_SLOTS.setdefault(
+            host, threading.BoundedSemaphore(int(os.environ.get("EARTHDATA_HOST_CONNECTIONS", "8")))
+        )
+    with slot:
+        yield
+
+
 class GranuleRefused(Exception):
     """One granule cannot join the store (out of order, or a different shape)."""
 
@@ -149,6 +176,10 @@ class EarthdataVirtualProvider(BaseProvider):
     attrs: dict[str, str] = {}
     #: Largest chunk-manifest split along ``time``.
     manifest_time_split = 366
+    #: Granules fetched and opened ahead of the one being committed (``EARTHDATA_PREFETCH``).
+    #: Parallel Dagster partitions each run their own pool, so the process-wide host cap below
+    #: applies per process only: N partition processes can open ``N x`` the cap connections.
+    prefetch = int(os.environ.get("EARTHDATA_PREFETCH", "8"))
 
     def __init__(
         self, config=None, fetcher: Callable[[str, pathlib.Path], pathlib.Path] | None = None
@@ -252,12 +283,31 @@ class EarthdataVirtualProvider(BaseProvider):
         written = 0
         refused: dict[str, str] = {}
         try:
-            for entry in entries:
-                try:
-                    written += self._add(entry, scratch)
-                except GranuleRefused as err:
-                    logger.error(f"{self.name}: {err}")
-                    refused[err.url] = str(err)
+            # Granules are fetched and opened ``prefetch`` at a time but committed in order:
+            # references append in ascending time, and a day is mostly waiting on the network.
+            self.get_icechunk_repo()  # opened once here, not racily from the workers
+            pending: deque = deque()
+            todo = iter(entries)
+            with ThreadPoolExecutor(self.prefetch) as pool:
+
+                def refill() -> None:
+                    while len(pending) < self.prefetch and (entry := next(todo, None)):
+                        pending.append(pool.submit(self._guarded, entry, scratch))
+
+                refill()
+                while pending:
+                    future = pending.popleft()
+                    try:
+                        prepared = future.result()
+                        written += 0 if prepared is None else self._commit(*prepared)
+                    except GranuleRefused as err:
+                        logger.error(f"{self.name}: {err}")
+                        refused[err.url] = str(err)
+                    except BaseException:
+                        for later in pending:
+                            later.cancel()
+                        raise
+                    refill()
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         if refused:
@@ -283,18 +333,39 @@ class EarthdataVirtualProvider(BaseProvider):
         root.attrs["refused_granules"] = json.dumps({**known, **refused}, sort_keys=True)
         session.commit(f"{self.name}: record {len(refused)} refused granule(s)")
 
-    def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+    def _guarded(
+        self, entry: dict[str, Any], scratch: pathlib.Path
+    ) -> tuple[xr.Dataset, str] | None:
+        """:meth:`_prepare` inside the process-wide slot of the granule's host."""
+        try:
+            link = data_link(entry)
+        except Exception:  # noqa: BLE001 - no link: nothing to fetch, let _prepare decide
+            link = ""
+        with host_slot(link):
+            return self._prepare(entry, scratch)
+
+    def _prepare(
+        self, entry: dict[str, Any], scratch: pathlib.Path
+    ) -> tuple[xr.Dataset, str] | None:
+        """The granule's references and link, or ``None`` if the store already holds it.
+
+        Runs in a worker thread: fetching and opening are the slow part, writing is not done here.
+        """
         if self.already_stored(entry):
-            return 0
+            return None
         url = data_link(entry)
         _, _, s3_url = https_to_s3(url)
         path = self._fetcher(url, scratch)
         try:
             vds = self.open_granule(path, entry)
-            vds = to_s3_paths(vds, path, s3_url)
-            return self._commit(vds, url)
+            return to_s3_paths(vds, path, s3_url), url
         finally:
             path.unlink(missing_ok=True)
+
+    def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+        """Prepare and commit one granule (1 if written)."""
+        prepared = self._prepare(entry, scratch)
+        return 0 if prepared is None else self._commit(*prepared)
 
     def _check_shapes(self, vds: xr.Dataset, url: str) -> None:
         """Refuse a granule whose arrays differ in shape from the stored ones."""

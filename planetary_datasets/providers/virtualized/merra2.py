@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import pathlib
 import re
+import threading
 from typing import Any, Sequence
 
 import h5py
@@ -183,6 +184,8 @@ class Merra2Provider(EarthdataVirtualProvider):
         super().__init__(config=config, fetcher=fetcher)
         self.access = "download" if fetcher is not None else access
         self._s3 = None
+        self._s3_lock = threading.Lock()
+        self._local = threading.local()
 
     def open_granule(self, path: pathlib.Path, entry: dict[str, Any]) -> xr.Dataset:
         """The file's variables as virtual arrays with a decoded ``time`` coordinate."""
@@ -210,7 +213,8 @@ class Merra2Provider(EarthdataVirtualProvider):
         if self.access == "s3":
             from obstore.store import S3Store
 
-            self._s3 = self._s3 or EarthdataS3("gesdisc", self.config)
+            with self._s3_lock:
+                self._s3 = self._s3 or EarthdataS3("gesdisc", self.config)
             credentials = self._s3.credentials()
             store = S3Store(
                 GESDISC_BUCKET,
@@ -221,8 +225,11 @@ class Merra2Provider(EarthdataVirtualProvider):
             )
             return ObjectStoreRegistry({f"s3://{GESDISC_BUCKET}": store}), url
         root = GESDISC_DATA.rstrip("/")
-        store = EarthdataHttpStore(root, self.config)
-        return ObjectStoreRegistry({root: store}), url
+        if getattr(self._local, "registry", None) is None:  # one login per worker thread
+            self._local.registry = ObjectStoreRegistry(
+                {root: EarthdataHttpStore(root, self.config)}
+            )
+        return self._local.registry, url
 
     def open_remote(self, url: str) -> xr.Dataset:
         """Virtual dataset of the file read by byte range (metadata only), at s3 paths."""
@@ -245,13 +252,16 @@ class Merra2Provider(EarthdataVirtualProvider):
         ds["time"].encoding = {}
         return ds
 
-    def _add(self, entry: dict[str, Any], scratch: pathlib.Path) -> int:
+    def _prepare(
+        self, entry: dict[str, Any], scratch: pathlib.Path
+    ) -> tuple[xr.Dataset, str] | None:
+        """The granule's references and link (read remotely unless downloading), or ``None``."""
         if self.access == "download":
-            return super()._add(entry, scratch)
+            return super()._prepare(entry, scratch)
         if self.already_stored(entry):
-            return 0
+            return None
         url = data_link(entry)
-        return self._commit(self.open_remote(url), url)
+        return self.open_remote(url), url
 
 
 class M2I3NVAER(Merra2Provider):
