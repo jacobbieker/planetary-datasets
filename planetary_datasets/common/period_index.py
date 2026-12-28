@@ -110,6 +110,18 @@ def update_ledger(repo, period: str, fields: dict, message: str) -> None:
     session.commit(message)
 
 
+def has_rows_from(repo, instant: pd.Timestamp) -> bool:
+    """Whether the store holds a row at or after ``instant`` (in the store's own time units)."""
+    import zarr
+
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        last = group["time"][-1:]
+    except (GroupNotFoundError, KeyError):
+        return False
+    return bool(len(last)) and int(last[0]) >= _raw(group, instant)
+
+
 def adopt_period(
     repo,
     period: str,

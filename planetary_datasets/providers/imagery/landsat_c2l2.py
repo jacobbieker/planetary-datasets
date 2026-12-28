@@ -50,9 +50,9 @@ from planetary_datasets.common.period_index import (
     append_late,
     append_period,
     catch_up_revisions,
+    has_rows_from,
     read_ledger,
     record_empty,
-    stored_ids,
     to_naive_utc,
     update_ledger,
 )
@@ -267,30 +267,33 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
 
 
 def _adopt_legacy(repo, year: int, month: int, now: pd.Timestamp) -> bool:
-    """Adopt a month an earlier writer left behind; True if it is (now) a legacy month.
+    """Adopt a settled month an earlier writer left behind; True if its late scenes are pending.
 
     A legacy month has stored rows but no ledger entry, or an entry without ``settle_days``
     (written before the settle rule, possibly marked incomplete), or no rows at all while the
-    store already holds later rows (a gap the earlier writer left, adopted as 0 rows).
+    store already holds later rows (a hole the earlier writer left, adopted as 0 rows). The
+    adopted entry carries ``pending_late`` until :func:`reconcile_month` has put the scenes
+    the store lacks into the late store, so a crash in between is resumed, never skipped. A
+    month that has not settled is not adopted.
     """
     key = f"{year}-{month:02d}"
     first = pd.Timestamp(year=year, month=month, day=1)
+    end = first + pd.offsets.MonthBegin(1)
     entry = read_ledger(repo).get(key)
     if entry is not None and "settle_days" in entry:
+        return bool(entry.get("pending_late"))
+    if now < end + SETTLE:
         return False
-    end = first + pd.offsets.MonthBegin(1)
-    newest = stored_ids(repo, "scene_id", first, end)[1]
-    gap = bool(newest) and newest >= int((end - pd.Timestamp("1970-01-01")).total_seconds())
     return adopt_period(
         repo,
         key,
         "scene_id",
         first,
-        first + pd.offsets.MonthBegin(1),
+        end,
         SETTLE,
         now,
-        {"settle_days": SETTLE.days},
-        force=gap,
+        {"settle_days": SETTLE.days, "pending_late": True},
+        force=has_rows_from(repo, end),
     )
 
 
@@ -323,7 +326,7 @@ def append_month(repo, year: int, month: int, client=None, now=None, late_repo=N
             raise ValueError(f"{year}-{month:02d} was left by an earlier writer; pass late_repo")
         return reconcile_month(repo, late_repo, year, month, client, now)
     done = read_ledger(repo).get(f"{year}-{month:02d}")
-    if done and done.get("complete") and "settle_days" in done:
+    if done and done.get("complete") and "settle_days" in done and not done.get("pending_late"):
         return 0
     try:
         ds = index_month(year, month, client)
@@ -372,23 +375,25 @@ def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=Non
     """
     key = f"{year}-{month:02d}"
     now = now or pd.Timestamp.now("UTC").tz_localize(None)
-    _adopt_legacy(repo, year, month, now)
+    pending = _adopt_legacy(repo, year, month, now)
     entry = read_ledger(repo).get(key)
     if entry is None or not entry.get("complete"):
         raise ValueError(f"{key} is not indexed and complete; run the append first")
     first = pd.Timestamp(year=year, month=month, day=1)
     try:
         ds = index_month(year, month, client)
-    except NoScenes:
+    except NoScenes as caught:
         catch_up_revisions(repo, late_repo, key, "scene_id")
+        if pending:
+            _finish_adoption(repo, key, caught.args[1] if len(caught.args) > 1 else {})
         return 0
-    for name in ("incomplete", "matched", "count_check", "pass_counts"):
-        ds.attrs.pop(name)
+    check = {name: ds.attrs.pop(name) for name in ("matched", "count_check", "pass_counts")}
+    ds.attrs.pop("incomplete")
     ds.attrs["note"] = (
         "Scenes published after their month was indexed. time is the arrival (reconcile) time, "
         "scene_time the scene's own time, period the month of the main index it belongs to."
     )
-    return append_late(
+    added = append_late(
         repo,
         late_repo,
         ds,
@@ -399,6 +404,14 @@ def reconcile_month(repo, late_repo, year: int, month: int, client=None, now=Non
         f"landsat c2l2 late scenes {key}",
         now=now,
     )
+    if pending:
+        _finish_adoption(repo, key, check)
+    return added
+
+
+def _finish_adoption(repo, key: str, check: dict) -> None:
+    """Clear ``pending_late`` once the month's scenes are in the late store; keep the check."""
+    update_ledger(repo, key, {**check, "pending_late": False}, f"landsat c2l2 {key} adoption done")
 
 
 def read(
