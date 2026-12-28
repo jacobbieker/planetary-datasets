@@ -52,6 +52,7 @@ from planetary_datasets.common.period_index import (
     catch_up_revisions,
     read_ledger,
     record_empty,
+    stored_ids,
     to_naive_utc,
     update_ledger,
 )
@@ -269,13 +270,17 @@ def _adopt_legacy(repo, year: int, month: int, now: pd.Timestamp) -> bool:
     """Adopt a month an earlier writer left behind; True if it is (now) a legacy month.
 
     A legacy month has stored rows but no ledger entry, or an entry without ``settle_days``
-    (written before the settle rule, possibly marked incomplete).
+    (written before the settle rule, possibly marked incomplete), or no rows at all while the
+    store already holds later rows (a gap the earlier writer left, adopted as 0 rows).
     """
     key = f"{year}-{month:02d}"
     first = pd.Timestamp(year=year, month=month, day=1)
     entry = read_ledger(repo).get(key)
     if entry is not None and "settle_days" in entry:
         return False
+    end = first + pd.offsets.MonthBegin(1)
+    newest = stored_ids(repo, "scene_id", first, end)[1]
+    gap = bool(newest) and newest >= int((end - pd.Timestamp("1970-01-01")).total_seconds())
     return adopt_period(
         repo,
         key,
@@ -285,6 +290,7 @@ def _adopt_legacy(repo, year: int, month: int, now: pd.Timestamp) -> bool:
         SETTLE,
         now,
         {"settle_days": SETTLE.days},
+        force=gap,
     )
 
 
