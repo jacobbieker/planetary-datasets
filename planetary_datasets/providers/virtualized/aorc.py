@@ -209,7 +209,7 @@ class AorcProvider(BaseProvider):
 
     name = "aorc-1km"
     append_dim = "time"
-    store_prefix = "bkr/noaa/aorc_1km.icechunk"
+    store_prefix = "bkr/obs/hydrology/aorc_1km.icechunk"
     guard_memory = False
     names_in_writer = True
     #: Bucket prefix the references point into.
