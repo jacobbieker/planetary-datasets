@@ -399,7 +399,8 @@ class QfedProvider(EarthdataVirtualProvider):
 
         Files already there with the manifest's size are kept, except those named in ``force``.
         Every copy is recorded in ``raw_dir/manifest.jsonl`` (name, bytes, SHA-256, source URL).
-        At most ``CONNECTIONS`` transfers run at once, each retried with jittered backoff (``Retry-After`` honoured).
+        At most ``CONNECTIONS`` transfers run at once, each retried with jittered
+        backoff (``Retry-After`` honoured).
         """
         import requests
 
