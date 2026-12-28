@@ -205,3 +205,15 @@ def test_refresh_applies_revision_and_keeps_history(local_config, monkeypatch):
     assert (_month(old)["TotalLoad"].sel(area="DK1").dropna("time") == 5.0).all()
     assert "TotalLoad" in _open(p).attrs["revisions"]
     assert not p.run_partition(JAN[0], refresh=True)
+
+
+def test_refresh_recent_rechecks_only_the_last_months(monkeypatch):
+    p = m.EnerginetProvider.__new__(m.EnerginetProvider)
+    p.spec = m.DATASETS["balance"]
+    seen = []
+    monkeypatch.setattr(
+        p, "run_partition", lambda month, refresh=False, **k: seen.append((month, refresh)) or True
+    )
+    assert p.refresh_recent(now=pd.Timestamp("2026-12-20")) == m.REVISION_MONTHS
+    assert [x[0] for x in seen] == [pd.Timestamp(f"2026-{k}-01") for k in (9, 10, 11)]
+    assert all(x[1] for x in seen)

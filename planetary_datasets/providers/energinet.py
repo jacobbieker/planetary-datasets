@@ -51,6 +51,10 @@ LICENSE = (
 LICENSE_URL = "https://www.energidataservice.dk/terms-and-conditions"
 ATTRIBUTION = "Source: Energinet (www.energidataservice.dk)"
 LAG = pd.Timedelta("3D")
+#: Months re-fetched on every scheduled run to pick up upstream revisions. Energinet corrects
+#: settled values for a while after first publication (no formal lag is documented), so the last
+#: three months are rechecked.
+REVISION_MONTHS = 3
 #: End of the preallocated time axis; a month past it needs the axis extended first.
 HORIZON = "2030-01-01"
 AREAS = ["DK1", "DK2"]
@@ -188,6 +192,19 @@ class EnerginetProvider(BaseProvider):
             return a, b, int((b - a) / step)
 
         return missing_windows(stored, desired, window)
+
+    def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
+        """Re-fetch the last ``months`` final months and apply upstream revisions.
+
+        Args:
+            now: Reference time, naive UTC (default: the current time).
+            months: How many of the most recent final months to recheck.
+
+        Returns:
+            The number of months in which something was written.
+        """
+        recent = self.partitions(end=now)[-months:]
+        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         a, b = _window(pd.Timestamp(it))
