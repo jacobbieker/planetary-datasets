@@ -207,6 +207,7 @@ def get_with_retries(
     pause: float = 0.0,
     wait_hint: Callable[[Any], float | None] | None = None,
     none_on_404: bool = False,
+    missing_statuses: Sequence[int] = (),
 ):
     """GET ``url`` with retries, for keyless JSON/CSV APIs that throttle.
 
@@ -224,11 +225,14 @@ def get_with_retries(
         wait_hint: Gets a throttled response and returns the seconds the server asks us to wait,
             or ``None`` to use ``status_wait``.
         none_on_404: Return ``None`` for a 404 instead of raising.
+        missing_statuses: Statuses that will not change on a retry (for example 401, 403, 404,
+            410); they raise ``FileNotFoundError`` at once, as the other downloaders here do.
 
     Returns:
         The successful ``requests.Response`` (``None`` for a 404 when ``none_on_404``).
 
     Raises:
+        FileNotFoundError: On a status in ``missing_statuses``.
         RuntimeError: When every attempt failed.
     """
     import requests
@@ -240,6 +244,8 @@ def get_with_retries(
             resp = getter.get(url, params=params, headers=headers, timeout=timeout)
             if none_on_404 and resp.status_code == 404:
                 return None
+            if resp.status_code in missing_statuses:
+                raise FileNotFoundError(f"{url}: HTTP {resp.status_code}")
             if resp.status_code in retry_statuses:
                 hint = wait_hint(resp) if wait_hint else None
                 last = RuntimeError(f"HTTP {resp.status_code}")
@@ -252,6 +258,12 @@ def get_with_retries(
             last = exc
             time.sleep(error_wait * (attempt + 1))
     raise RuntimeError(f"GET {url} failed after {attempts} attempts: {last}")
+
+
+def get_json_with_retries(url: str, **kwargs) -> Any:
+    """:func:`get_with_retries`, returning the decoded JSON body (``None`` for a 404 if allowed)."""
+    resp = get_with_retries(url, **kwargs)
+    return None if resp is None else resp.json()
 
 
 def download_one(
