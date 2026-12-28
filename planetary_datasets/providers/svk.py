@@ -35,7 +35,6 @@ import json
 import pathlib
 from typing import List
 
-import numpy as np
 import pandas as pd
 import xarray as xr
 from loguru import logger
@@ -43,10 +42,13 @@ from loguru import logger
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import get_json_with_retries
 from planetary_datasets.common.store import (
+    RefreshRecentMixin,
     add_group_count,
     dense_grid,
     ingested_times,
     missing_windows,
+    month_steps,
+    month_window,
     write_dense_region,
 )
 
@@ -59,7 +61,6 @@ LICENSE = (
 LICENSE_URL = "https://data.svk.se/about"
 ATTRIBUTION = "Source: Svenska kraftnat (data.svk.se)"
 LAG = pd.Timedelta("3D")
-REVISION_MONTHS = 3
 HORIZON = "2030-01-01"
 PAGE = 32000
 _SLEEP_S = 0.3
@@ -95,6 +96,12 @@ DATASETS = {
         title="mFRR capacity market",
     ),
 }
+
+
+def _utc(values):
+    """Timestamp strings (a scalar or a Series) as naive UTC; an offset or ``Z`` is converted."""
+    parsed = pd.to_datetime(values, utc=True, format="ISO8601")
+    return parsed.dt.tz_convert(None) if isinstance(parsed, pd.Series) else parsed.tz_convert(None)
 
 
 def _page(resource: str, offset: int, limit: int, session=None) -> list[dict]:
@@ -137,7 +144,7 @@ def first_offset(resource: str, start: pd.Timestamp, session=None) -> int:
     while low < high:
         mid = (low + high) // 2
         record = _page(resource, mid, 1, session)
-        if record and pd.Timestamp(record[0]["start_time_utc"]) < start:
+        if record and _utc(record[0]["start_time_utc"]) < start:
             low = mid + 1
         else:
             high = mid
@@ -155,7 +162,7 @@ def get_rows(resource: str, start, end, session=None) -> list[dict]:
             break
         offset += len(page)
         for row in page:
-            if pd.Timestamp(row["start_time_utc"]) >= end:
+            if _utc(row["start_time_utc"]) >= end:
                 return rows
             rows.append(row)
         if len(page) < PAGE:
@@ -183,7 +190,7 @@ def to_dataset(rows: list[dict], dataset: str, start, end) -> xr.Dataset:
     if not rows:
         return xr.Dataset(attrs={"coerced_to_nan": 0})
     df = pd.DataFrame(rows)
-    df["time"] = pd.to_datetime(df["start_time_utc"])
+    df["time"] = _utc(df["start_time_utc"])
     if dataset == "physical_flows":
         df["link"] = df["from_bidding_zone"] + ">" + df["to_bidding_zone"]
         unknown = sorted(set(df["link"]) - set(LINKS))
@@ -220,12 +227,7 @@ def to_dataset(rows: list[dict], dataset: str, start, end) -> xr.Dataset:
     return ds
 
 
-def _window(start) -> tuple[pd.Timestamp, pd.Timestamp]:
-    a = pd.Timestamp(start)
-    return a, a + pd.offsets.MonthBegin(1)
-
-
-class SvkProvider(BaseProvider):
+class SvkProvider(RefreshRecentMixin, BaseProvider):
     """One month of one Svenska kraftnat dataset per partition, written once complete.
 
     Args:
@@ -247,15 +249,14 @@ class SvkProvider(BaseProvider):
         self.name = f"svk_{dataset}"
 
     def _month_window(self, start) -> tuple[pd.Timestamp, pd.Timestamp, int]:
-        a, b = _window(start)
-        return a, b, int((b - a) / pd.Timedelta(self.spec["step"]))
+        return month_steps(start, self.spec["step"])
 
     def partitions(self, start=None, end=None) -> pd.DatetimeIndex:
         """Month starts from ``start`` (default: the first) to the last that are final."""
         start = pd.Timestamp(start or self.spec["first"] + "-01")
         end = pd.Timestamp(end) if end is not None else pd.Timestamp.now("UTC").tz_localize(None)
         return pd.DatetimeIndex(
-            [s for s in pd.date_range(start, end, freq="MS") if _window(s)[1] + LAG <= end]
+            [s for s in pd.date_range(start, end, freq="MS") if month_window(s)[1] + LAG <= end]
         )
 
     def missing_timesteps(self, desired):
@@ -263,17 +264,8 @@ class SvkProvider(BaseProvider):
         stored = ingested_times(self.get_icechunk_repo(), self.group)
         return missing_windows(stored, desired, self._month_window)
 
-    def refresh_recent(self, now=None, months: int = REVISION_MONTHS) -> int:
-        """Re-fetch the last ``months`` final months and apply upstream revisions.
-
-        Returns:
-            The number of months in which something was written.
-        """
-        recent = self.partitions(end=now)[-months:]
-        return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
-
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         rows = get_rows(self.spec["resource"], a, b)
         if not rows:
             return []
@@ -282,7 +274,7 @@ class SvkProvider(BaseProvider):
         return [str(path)]
 
     def process(self, input_files, it, temp_dir=None, **kwargs) -> xr.Dataset:
-        a, b = _window(pd.Timestamp(it))
+        a, b = month_window(pd.Timestamp(it))
         rows = json.loads(pathlib.Path(input_files[0]).read_text())
         ds = to_dataset(rows, self.dataset, a, b)
         ds.attrs.update(

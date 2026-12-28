@@ -284,3 +284,14 @@ def test_timezone_aware_partition_is_normalised(local_provider):
     # 2011-01-01 05:00 UTC still belongs to the 2011 season and is stored at the epoch
     # the naive store uses.
     assert local_provider.run_partition(pd.Timestamp("2011-01-01")) is False
+
+
+def test_store_prefix_and_licence_attributes(storms):
+    """The store lives under bkr/obs/tc and records its licence and source."""
+    provider = h2.HURDAT2Provider(basin="pacific")
+    assert provider.store_prefix == "bkr/obs/tc/hurdat2_pacific.icechunk"
+    season = pd.Timestamp("2011-01-01")
+    ds = h2.storms_to_dataset(storms[1:], season, "atlantic", source="https://example.invalid/x.txt")
+    assert "public domain" in ds.attrs["license"]
+    assert ds.attrs["source_url"] == "https://example.invalid/x.txt"
+    assert ds.attrs["attribution"].startswith("Landsea")
