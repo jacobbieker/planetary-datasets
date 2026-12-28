@@ -1,6 +1,6 @@
 """Pad the arrays a partial append left short, and flag the missing steps.
 
-    python scripts/pad_incomplete_stores.py [--apply] [--dir ROOT] [--append-dim DIM] PREFIX [PREFIX ...]
+    python scripts/pad_incomplete_stores.py [--apply] [--dir ROOT] [--append-dim DIM] PREFIX ...
 
 Without ``--apply`` every store gets a dry run: the plan is printed and nothing is written.
 With it, each store gets one new commit (see
