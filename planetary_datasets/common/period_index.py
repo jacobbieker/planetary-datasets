@@ -14,6 +14,8 @@ The ledger is the store attribute :data:`LEDGER_ATTR`, a mapping ``period -> {"r
 
 from __future__ import annotations
 
+from typing import Any, Callable
+
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -238,8 +240,12 @@ def append_period(
     now: pd.Timestamp | None = None,
     extra: dict | None = None,
     late: str = "count",
+    session_hook: Callable[[Any], None] | None = None,
 ) -> int:
     """Append ``ds`` (one period of rows, time ascending) and update the ledger.
+
+    The rows and the period's ledger entry are one commit (a crash leaves neither), and so is
+    whatever ``session_hook(session)`` writes into the same session (other store attributes).
 
     Args:
         repo: The index store.
@@ -260,6 +266,8 @@ def append_period(
             before anything is written.
         extra: Further ledger fields of the period (such as a count of skipped source items),
             replacing the same keys of an earlier entry.
+        session_hook: Called with the writable session just before the commit that holds the
+            rows and the ledger, to set further store attributes in that same commit.
 
     Returns:
         Rows appended; 0 when the period was complete already or had nothing new.
@@ -287,8 +295,6 @@ def append_period(
     late_ids = {*(entry or {}).get("late_ids", []), *ds[id_variable].values[new & ~newer].tolist()}
     ds = ds.isel(time=np.flatnonzero(new & newer))
     rows = int(ds.sizes["time"])
-    if rows:
-        append_point_observations(repo, ds, message=message)
     previous = dict(entry) if entry else None
     kept = {k: v for k, v in (entry or {}).items() if k not in OWN_FIELDS}
     ledger[period] = {
@@ -299,10 +305,19 @@ def append_period(
         **({"late_ids": sorted(late_ids)} if late_ids else {}),
         **(extra or {}),
     }
-    if rows == 0 and previous == ledger[period]:
+    if rows == 0 and previous == ledger[period] and session_hook is None:
         return 0
+
+    def stage(session) -> None:
+        zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
+        if session_hook is not None:
+            session_hook(session)
+
+    if rows:
+        append_point_observations(repo, ds, message=message, before_commit=stage)
+        return rows
     session = repo.writable_session("main")
-    zarr.open_group(session.store, mode="r+").attrs[LEDGER_ATTR] = ledger
+    stage(session)
     session.commit(
         f"period ledger: {period} rows={ledger[period]['rows']} "
         f"complete={ledger[period]['complete']}"

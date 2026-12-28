@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import pathlib
-from typing import List, Sequence
+from typing import Any, Callable, List, Sequence
 
 import icechunk
 import numpy as np
@@ -303,8 +303,12 @@ def append_point_observations(
     align_chunks: bool = False,
     clevel: int = 9,
     chunk_rows: int | None = None,
+    before_commit: Callable[[Any], None] | None = None,
 ) -> bool:
     """Create or append to a point store. Returns True when something was committed.
+
+    ``before_commit(session)`` runs on the session just before it is committed, so a caller
+    can put attributes (a ledger) in the same commit as the rows: either both land or neither.
 
     ``clevel`` is the zstd level the arrays are created with (kept by later appends).
     ``chunk_rows`` fixes the chunk length along the append dimension when the arrays are
@@ -361,6 +365,8 @@ def append_point_observations(
             root = zarr.open_group(session.store, mode="r+")
             root.attrs.update({**kept_attrs, **dict(root.attrs)})
         write_time_markers(session, ds, append_dim)
+        if before_commit is not None:
+            before_commit(session)
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
         return True
@@ -377,6 +383,8 @@ def append_point_observations(
     with quiet_timedelta_decoding():
         to_icechunk(ds, session, append_dim=append_dim, align_chunks=align_chunks)
     write_time_markers(session, ds, append_dim)
+    if before_commit is not None:
+        before_commit(session)
     session.commit(
         message or f"Append {count} observations from {first}",
         rebase_with=icechunk.ConflictDetector(),

@@ -48,6 +48,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Sequence
 
+import icechunk
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -162,6 +163,7 @@ UNREADABLE_STATUSES = (401, 403, 404, 410)
 UNREADABLE_ATTEMPTS = 3
 #: Largest fraction of a day's new granules that may be unreadable before the day stops.
 UNREADABLE_LIMIT = 0.01
+CONFLICTS = (icechunk.ConflictError, icechunk.RebaseFailedError)
 #: Seconds to wait before asking CMR again about a day it listed nothing for.
 RETRY_DELAY = 30.0
 
@@ -390,26 +392,58 @@ def fill_shapes(
     return out
 
 
-def _write_unreadable(repo, found: dict, now: pd.Timestamp, day: str) -> dict:
-    """Merge refused granules into the store's ``unreadable_granules`` attribute in a commit."""
-    import zarr
-
-    session = repo.writable_session("main")
-    group = zarr.open_group(session.store, mode="a")
-    known = dict(group.attrs.get(UNREADABLE_ATTR, {}))
+def _merged(known: dict, found: dict, now: pd.Timestamp, day: str) -> dict:
+    """``known`` with refused granules added or updated (first seen kept, attempts summed)."""
+    out = dict(known)
     stamp = f"{now:%Y-%m-%dT%H:%M:%S}"
     for granule, info in found.items():
-        old = known.get(granule, {})
-        known[granule] = {
+        old = out.get(granule, {})
+        out[granule] = {
+            **old,
             **info,
             "day": day,
             "first_seen": old.get("first_seen", stamp),
             "last_seen": stamp,
             "attempts": int(old.get("attempts", 0)) + int(info["attempts"]),
         }
-    group.attrs[UNREADABLE_ATTR] = known
-    session.commit(f"index: {len(found)} unreadable granule(s) recorded on {day}")
-    return known
+    return out
+
+
+def _resolved(known: dict, granules_: Sequence[str], now: pd.Timestamp) -> dict:
+    """``known`` with the given granules marked resolved (kept as history)."""
+    out = dict(known)
+    for granule in granules_:
+        if granule in out:
+            out[granule] = {**out[granule], "resolved_at": f"{now:%Y-%m-%dT%H:%M:%S}"}
+    return out
+
+
+def _update_unreadable(repo, change, message: str, revision: str | None = None, tries: int = 5):
+    """Read-modify-write of the ledger attribute, merging again after a commit conflict.
+
+    ``change(known)`` returns the new mapping from the one just read; on an Icechunk conflict
+    the attribute is read again (it holds the other writer's entries) and ``change`` is applied
+    to that, up to ``tries`` times.
+    """
+    import zarr
+
+    from planetary_datasets.common.store import add_revision
+
+    for attempt in range(1, tries + 1):
+        session = repo.writable_session("main")
+        group = zarr.open_group(session.store, mode="a")
+        known = change(dict(group.attrs.get(UNREADABLE_ATTR, {})))
+        if revision:
+            add_revision(group, revision, session.snapshot_id, attrs={UNREADABLE_ATTR: known})
+        else:
+            group.attrs[UNREADABLE_ATTR] = known
+        try:
+            session.commit(message)
+            return known
+        except CONFLICTS:
+            if attempt == tries:
+                raise
+            logger.warning(f"index ledger: commit conflict, merging again ({attempt}/{tries})")
 
 
 def ledgered_granules(repo, day: pd.Timestamp | None = None) -> dict:
@@ -461,9 +495,11 @@ def append_day(
 
     A day is indexed once, ``settle`` after it ended, in one commit, so granules are never
     appended out of order. Nothing is written for a day that has not settled. A day already
-    complete in the ledger costs nothing; shapes are read only for granules not yet stored. A
-    granule that turns up after its day was written (later than the store's last row, or a day
-    that had settled) is not dropped quietly: the run raises.
+    complete in the ledger costs nothing; shapes are read only for granules not yet stored.
+    Unreadable granules (see the module docstring) are ledgered in the same commit as the day's
+    rows; the day stops when strictly more than 1% of all the day's listed granules are
+    unreadable. A granule that turns up after its day was written (later than the store's last
+    row, or a day that had settled) is not dropped quietly: the run raises.
 
     Raises:
         RuntimeError: Granules of the day were found too late to append in order.
@@ -505,40 +541,73 @@ def append_day(
             f"{collection} {period}: {len(late)} granule(s) are older than the store's last "
             f"row and cannot be appended in order (nothing written): {late[:5]}"
         )
+    refused: dict = {}
     if new.any():
-        refused: dict = {}
         ds = fill_shapes(ds, collection, new, store, workers, unreadable=refused)
-        if refused:
-            share = len(refused) / int(new.sum())
-            if share > UNREADABLE_LIMIT:
-                raise RuntimeError(
-                    f"{collection} {period}: {len(refused)} of {int(new.sum())} new granules are "
-                    f"unreadable ({share:.1%} > {UNREADABLE_LIMIT:.0%}); not recording the day"
-                )
-            _write_unreadable(repo, refused, now, period)
-            for granule, info in refused.items():
-                logger.warning(f"{collection} {granule}: HTTP {info['status']}; ledgered")
-            keep = ~np.isin(ds["granule"].values, list(refused))
-            ds, new = ds.isel(time=np.flatnonzero(keep)), new[keep]
+        share = len(refused) / ds.sizes["time"]
+        if share > UNREADABLE_LIMIT:
+            raise RuntimeError(
+                f"{collection} {period}: {len(refused)} of the day's {ds.sizes['time']} granules "
+                f"are unreadable ({share:.1%} > {UNREADABLE_LIMIT:.0%}); not recording the day"
+            )
+        for granule, info in refused.items():
+            logger.warning(f"{collection} {granule}: HTTP {info['status']}; ledgered")
+        keep = ~np.isin(ds["granule"].values, list(refused))
+        ds, new = ds.isel(time=np.flatnonzero(keep)), new[keep]
         if (ds["shape0"].values[new] < 0).any():
             raise ValueError(f"{collection} {period}: granule shapes were not read")
+    back = [
+        g
+        for g in ledgered_granules(repo, day)
+        if g not in refused and g in set(ds["granule"].values)
+    ]
+
+    def stage_ledger(session) -> None:
+        """Put the day's ledger entries in the commit that holds its rows."""
+        import zarr
+
+        from planetary_datasets.common.store import add_revision
+
+        root = zarr.open_group(session.store, mode="r+")
+        known = _resolved(
+            _merged(dict(root.attrs.get(UNREADABLE_ATTR, {})), refused, now, period), back, now
+        )
+        if back:
+            add_revision(
+                root,
+                f"{len(back)} ledgered granule(s) of {period} readable again; indexed with the day",
+                session.snapshot_id,
+                attrs={UNREADABLE_ATTR: known},
+            )
+        else:
+            root.attrs[UNREADABLE_ATTR] = known
+
     group = _stored_group(repo)
     if group is not None:
         for name in ds.data_vars:
             if name in group and ds[name].dtype.kind == "f" and group[name].dtype != ds[name].dtype:
                 ds[name] = ds[name].astype(group[name].dtype)
         ds.attrs["revisions"] = list(group.attrs.get("revisions", []))
-    return append_period(
-        repo,
-        ds,
-        period,
-        end,
-        "granule",
-        f"{collection} index {period}",
-        period_start=day,
-        settle=settle,
-        now=now,
-    )
+    hook = stage_ledger if (refused or back) else None
+    for attempt in range(1, 4):
+        try:
+            return append_period(
+                repo,
+                ds,
+                period,
+                end,
+                "granule",
+                f"{collection} index {period}",
+                period_start=day,
+                settle=settle,
+                now=now,
+                session_hook=hook,
+            )
+        except CONFLICTS:
+            if attempt == 3:
+                raise
+            logger.warning(f"{collection} {period}: commit conflict; trying again ({attempt}/3)")
+    raise AssertionError("unreachable")
 
 
 def late_prefix(collection: str) -> str:
@@ -556,9 +625,12 @@ def retry_unreadable(
 ) -> int:
     """Try every ledgered granule again; one that is readable now goes to the late store.
 
-    The granule's row is appended to ``late_repo`` (arrival-time axis, with the day's ledger
-    ``revisions`` note) and the ledger entry gets ``resolved_at``; the main store's time axis
-    is never touched. A granule still refused has its attempts and ``last_seen`` updated.
+    The ledger is read once. A granule readable now has its row appended to ``late_repo``
+    (arrival-time axis, with the day's ledger ``revisions`` note), once per day with one CMR
+    listing per day, and its ledger entry gets ``resolved_at`` and a root ``revisions`` entry;
+    the main store's time axis is never touched. A granule still refused (401/403/404/410) has
+    its attempts and ``last_seen`` updated. A transient error (5xx, 429, a timeout) is logged
+    as a warning, counts one attempt, and the run carries on.
 
     Args:
         repo: The index store.
@@ -571,30 +643,56 @@ def retry_unreadable(
     Returns:
         Granules resolved.
     """
-    import zarr
+    import requests
 
     from planetary_datasets.common.period_index import append_late
 
     now = now or pd.Timestamp.now("UTC").tz_localize(None)
-    resolved = 0
-    still: dict[str, dict] = {}
-    for granule, info in ledgered_granules(repo).items():
-        found = _shape_or_status(info["href"], collection, store)
+    ledger = ledgered_granules(repo)
+    if not ledger:
+        return 0
+    attempted: dict[str, dict] = {}
+    readable: dict[str, tuple] = {}
+    for granule, info in ledger.items():
+        try:
+            found = _shape_or_status(info["href"], collection, store)
+        except (
+            earthdata.EarthdataHTTPError,
+            earthdata.EarthdataTransientError,
+            requests.RequestException,
+            TimeoutError,
+        ) as exc:
+            status = getattr(exc, "status", type(exc).__name__)
+            logger.warning(f"{collection} {granule}: not retried ({status}); kept in the ledger")
+            attempted[granule] = {"href": info["href"], "status": info["status"], "attempts": 1}
+            attempted[granule]["last_error"] = str(status)
+            continue
         if isinstance(found, int):
-            still[granule] = {
+            attempted[granule] = {
                 "href": info["href"],
                 "status": found,
                 "attempts": UNREADABLE_ATTEMPTS,
             }
-            continue
-        day = pd.Timestamp(info["day"])
+        else:
+            readable[granule] = found
+    resolved: list[str] = []
+    by_day: dict[str, list[str]] = {}
+    for granule in readable:
+        by_day.setdefault(ledger[granule]["day"], []).append(granule)
+    for period, names in by_day.items():
+        day = pd.Timestamp(period)
         ds = index_day(day, collection, None if entries_for is None else entries_for(day))
-        row = ds.isel(time=np.flatnonzero(ds["granule"].values == granule))
-        if row.sizes["time"] == 0:
-            logger.warning(f"{collection} {granule}: readable, but CMR no longer lists it")
+        listed = set(ds["granule"].values.tolist())
+        for gone in [g for g in names if g not in listed]:
+            logger.warning(f"{collection} {gone}: readable, but CMR no longer lists it")
+        names = [g for g in names if g in listed]
+        if not names:
             continue
+        row = ds.isel(time=np.flatnonzero(np.isin(ds["granule"].values, names)))
+        order = row["granule"].values.tolist()
         for axis in range(3):
-            row[f"shape{axis}"] = ("time", np.array([found[axis]], dtype="int32"))
+            shapes = np.array([readable[g][axis] for g in order], dtype="int32")
+            row[f"shape{axis}"] = ("time", shapes)
         if late_repo is None:
             from planetary_datasets.config import get_config
 
@@ -603,28 +701,30 @@ def retry_unreadable(
             repo,
             late_repo,
             row,
-            info["day"],
+            period,
             day,
             day + pd.Timedelta(days=1),
             "granule",
-            f"{collection} late granule {granule}",
+            f"{collection} late granules of {period}",
             now=now,
         )
-        session = repo.writable_session("main")
-        group = zarr.open_group(session.store, mode="a")
-        known = dict(group.attrs.get(UNREADABLE_ATTR, {}))
-        known[granule] = {**known[granule], "resolved_at": f"{now:%Y-%m-%dT%H:%M:%S}"}
-        group.attrs[UNREADABLE_ATTR] = known
-        session.commit(f"index: {granule} readable now; appended to the late store")
-        resolved += 1
-        logger.info(f"{collection} {granule}: readable now, added to the late store")
-    if still:
-        by_day = {}
-        for granule, info in still.items():
-            by_day.setdefault(ledgered_granules(repo)[granule]["day"], {})[granule] = info
-        for day, found in by_day.items():
-            _write_unreadable(repo, found, now, day)
-    return resolved
+        resolved += order
+        logger.info(f"{collection} {period}: {len(order)} granule(s) readable now, late store")
+
+    def change(known: dict) -> dict:
+        for granule, info in attempted.items():
+            known = _merged(known, {granule: info}, now, ledger[granule]["day"])
+        return _resolved(known, resolved, now)
+
+    if attempted or resolved:
+        note = f"{len(resolved)} ledgered granule(s) readable again; appended to the late store"
+        _update_unreadable(
+            repo,
+            change,
+            f"index: unreadable ledger pass ({len(resolved)} resolved)",
+            revision=note if resolved else None,
+        )
+    return len(resolved)
 
 
 def open_granule(href: str, store: Any | None = None) -> xr.Dataset:
@@ -655,10 +755,13 @@ def verify_day(
     entries=None,
     now: pd.Timestamp | None = None,
     settle: pd.Timedelta = SETTLE,
+    late_repo=None,
 ) -> list[str]:
-    """Granules the source lists for ``day`` that the store lacks (raise-worthy late arrivals).
+    """Granules the source lists for ``day`` that no store holds (raise-worthy late arrivals).
 
-    Granules in the unreadable ledger are not "missing": see :func:`ledgered_granules`.
+    Granules in the unreadable ledger are not "missing" (see :func:`ledgered_granules`), and
+    neither are those that became readable and live in the late store (``late_repo``; by
+    default the collection's late store if it exists, never created here).
 
     Raises:
         ValueError: The day has not settled, so a missing granule may simply not be listed yet.
@@ -672,7 +775,22 @@ def verify_day(
     except NoGranules:
         return []
     have, _ = stored_ids(repo, "granule", day, day + pd.Timedelta(days=1))
+    have |= _late_granules(collection, f"{day:%Y-%m-%d}", late_repo)
     return sorted(set(ds["granule"].values.tolist()) - have - set(ledgered_granules(repo, day)))
+
+
+def _late_granules(collection: str, period: str, late_repo=None) -> set[str]:
+    """Granule ids of ``period`` in the late store; empty when there is no late store."""
+    from planetary_datasets.common.period_index import late_rows
+
+    if late_repo is None:
+        from planetary_datasets.config import get_config
+
+        config = get_config()
+        if not icechunk.Repository.exists(config.icechunk_storage(late_prefix(collection))):
+            return set()
+        late_repo = config.icechunk_repo(late_prefix(collection))
+    return set(late_rows(late_repo, period, "granule")[0])
 
 
 def main(argv: Sequence[str] | None = None) -> None:

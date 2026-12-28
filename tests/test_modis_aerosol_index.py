@@ -372,3 +372,144 @@ def test_a_ledgered_granule_that_turns_readable_goes_to_the_late_store(local_con
     note = m.read_ledger(repo)["2024-06-01"]
     assert note["revisions_total"] == 1 and note["revisions"][0]["added"] == 1
     assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 0
+
+
+def ids_of(rows: list[dict]) -> list[str]:
+    """Granule ids of CMR entries, as the index stores them."""
+    return [r["producer_granule_id"].removesuffix(".hdf") for r in rows]
+
+
+def test_the_ledger_entry_and_the_rows_land_in_one_commit(local_config, monkeypatch):
+    """A failure after the rows are staged and before the commit leaves neither."""
+    from planetary_datasets.providers.observations import _points
+
+    rows = many(120)
+    bad = ids_of(rows)[7]
+    refusing(monkeypatch, {bad: 403})
+    repo = local_config.icechunk_repo("test/modis_atomic.icechunk")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("crash between staging and commit")
+
+    monkeypatch.setattr(_points, "write_time_markers", boom)
+    with pytest.raises(RuntimeError, match="crash"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+    assert m.ledgered_granules(repo) == {} and m.read_ledger(repo) == {}
+    assert m._last_time(repo) is None
+    monkeypatch.undo()
+    refusing(monkeypatch, {bad: 403})
+    assert m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW) == 119
+    assert list(m.ledgered_granules(repo)) == [bad]
+
+
+def test_a_commit_conflict_merges_the_other_writers_entries(local_config):
+    """Another writer's ledger entry committed first is kept when this write retries."""
+    repo = local_config.icechunk_repo("test/modis_conflict.icechunk")
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="a").attrs["x"] = 1
+    session.commit("init")
+
+    class Racing:
+        def __init__(self):
+            self.raced = False
+
+        def writable_session(self, branch):
+            session = repo.writable_session(branch)
+            if not self.raced:
+                self.raced = True
+                other = repo.writable_session(branch)
+                group = zarr.open_group(other.store, mode="a")
+                group.attrs[m.UNREADABLE_ATTR] = {"theirs": {"status": 403, "attempts": 3}}
+                other.commit("another writer")
+            return session
+
+    info = {"href": "h", "status": 404, "attempts": 3}
+    known = m._update_unreadable(
+        Racing(), lambda k: m._merged(k, {"mine": info}, NOW, "2024-06-01"), "mine"
+    )
+    assert set(known) == {"mine", "theirs"}
+    assert set(m.ledgered_granules(repo)) == {"mine", "theirs"}
+
+
+def test_429_and_timeouts_are_not_ledgered_and_stop_a_new_day(local_config, monkeypatch):
+    """Only 401/403/404/410 are unreadable; anything else raises as before."""
+    import requests
+
+    rows = many(5)
+    bad = ids_of(rows)[1]
+    for outcome in (429, requests.Timeout("slow")):
+        refusing(monkeypatch, {bad: outcome})
+        repo = local_config.icechunk_repo(f"test/modis_noledger_{type(outcome).__name__}.icechunk")
+        with pytest.raises((earthdata.EarthdataHTTPError, requests.Timeout)):
+            m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+        assert m.ledgered_granules(repo) == {} and m.read_ledger(repo) == {}
+
+
+def test_the_one_percent_limit_counts_all_the_days_granules(local_config, monkeypatch):
+    """1 of 150 passes (0.7%); 2 of 150 stops the day (1.3%); the limit is strict."""
+    rows = many(150)
+    ids = ids_of(rows)
+    refusing(monkeypatch, {ids[3]: 403, ids[90]: 403})
+    repo = local_config.icechunk_repo("test/modis_limit.icechunk")
+    with pytest.raises(RuntimeError, match="unreadable"):
+        m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+    refusing(monkeypatch, {ids[3]: 403})
+    assert m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW) == 149
+    href = m.ledgered_granules(repo)[ids[3]]["href"]
+    assert "?" not in href and "token" not in href.lower() and href.endswith(".hdf")
+
+
+def test_retry_survives_transient_errors_and_lists_each_day_once(local_config, monkeypatch):
+    """A 503 on a ledgered granule keeps its entry; recovery lists the day once for all."""
+    rows = many(150)
+    ids = ids_of(rows)
+    refusing(monkeypatch, {ids[3]: 403, ids[4]: 403})
+    repo = local_config.icechunk_repo("test/modis_pass.icechunk")
+    late = local_config.icechunk_repo("test/modis_pass_late.icechunk")
+    # two of 150 is over the limit, so ledger them over two days' worth of runs instead
+    refusing(monkeypatch, {ids[3]: 403})
+    m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+    refusing(monkeypatch, {ids[3]: earthdata.EarthdataTransientError("503 for x")})
+    later = NOW + pd.Timedelta(days=1)
+    assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 0
+    kept = m.ledgered_granules(repo)[ids[3]]
+    assert kept["attempts"] == 4 and kept["last_error"] == "EarthdataTransientError"
+    assert kept["status"] == 403
+    listings = []
+    real = m.index_day
+    monkeypatch.setattr(
+        m,
+        "index_day",
+        lambda day, collection, entries=None: listings.append(day)
+        or real(day, collection, entries),
+    )
+    refusing(monkeypatch, {})
+    assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 1
+    assert len(listings) == 1
+    changes = json_revisions(repo)
+    assert any("readable again" in c for c in changes)
+
+
+def json_revisions(repo) -> list[str]:
+    """The ``change`` text of the store's root ``revisions``."""
+    import json
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    raw = root.attrs.get("revisions", "[]")
+    return [r["change"] for r in (json.loads(raw) if isinstance(raw, str) else raw)]
+
+
+def test_verify_does_not_call_a_late_store_granule_missing(local_config, monkeypatch):
+    """A resolved granule lives in the late store; it is neither missing nor ledgered."""
+    rows = many(120)
+    bad = ids_of(rows)[7]
+    refusing(monkeypatch, {bad: 403})
+    repo = local_config.icechunk_repo("test/modis_verify_late.icechunk")
+    late = local_config.icechunk_repo("test/modis_verify_late_late.icechunk")
+    m.append_day(repo, "2024-06-01", "mod04", entries=rows, now=NOW)
+    assert m.verify_day(repo, "2024-06-01", "mod04", rows, now=NOW, late_repo=late) == []
+    refusing(monkeypatch, {})
+    later = NOW + pd.Timedelta(days=1)
+    assert m.retry_unreadable(repo, "mod04", late, entries_for=lambda d: rows, now=later) == 1
+    assert m.ledgered_granules(repo) == {}
+    assert m.verify_day(repo, "2024-06-01", "mod04", rows, now=later, late_repo=late) == []
