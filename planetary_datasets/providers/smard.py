@@ -65,10 +65,6 @@ SITE_LICENSE = (
 )
 ATTRIBUTION = "Bundesnetzagentur | SMARD.de"
 LAG = pd.Timedelta("3D")
-#: Months re-fetched on every scheduled run to pick up upstream revisions. SMARD republishes
-#: corrected generation and load values for a while after the first publication, in practice up
-#: to a couple of months (no formal settlement lag is documented), so three months are rechecked.
-REVISION_MONTHS = 3
 _SLEEP_S = 0.25
 
 #: SMARD filter id -> (variable, long name, units). Forecast ids checked against the published
@@ -183,6 +179,12 @@ class SmardProvider(RefreshRecentMixin, BaseProvider):
     Args:
         region: Key of :data:`REGIONS`.
     """
+
+    #: Months re-fetched on every scheduled run to pick up upstream revisions. SMARD republishes
+    #: corrected generation and load values for a while after the first publication, in practice
+    #: up to a couple of months (no formal settlement lag is documented), so three months are
+    #: rechecked.
+    revision_months = 3
 
     name = "smard"
     append_dim = "time"

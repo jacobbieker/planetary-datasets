@@ -513,6 +513,34 @@ def open_cams_zip(
     return open_cams_netcdfs(buffers, chunks=chunks, preproc=preproc)
 
 
+#: Smallest normal float16 (2**-14). Non-zero magnitudes below it lose precision or flush to zero.
+FLOAT16_NORMAL_MIN = float(np.finfo(np.float16).tiny)
+
+
+class Float16Underflow(ValueError):
+    """A variable has non-zero values below float16's normal range, so float16 would corrupt it."""
+
+
+def float16_unsafe(ds: xr.Dataset) -> dict[str, float]:
+    """Variables with non-zero magnitudes below the float16 normal range, and their smallest.
+
+    Args:
+        ds: Dataset about to be cast to float16.
+
+    Returns:
+        ``{variable: smallest non-zero magnitude}`` for each floating variable whose smallest
+        non-zero magnitude is under :data:`FLOAT16_NORMAL_MIN`.
+    """
+    unsafe = {}
+    for name, variable in ds.data_vars.items():
+        if not np.issubdtype(variable.dtype, np.floating):
+            continue
+        smallest = float(abs(variable).where(variable != 0).min(skipna=True))
+        if smallest < FLOAT16_NORMAL_MIN:
+            unsafe[str(name)] = smallest
+    return unsafe
+
+
 def finalise(ds: xr.Dataset, append_dim: str = "time", float16: bool = False) -> xr.Dataset:
     """Shape a merged CAMS dataset for writing: precision, coordinate order, chunking.
 
@@ -523,6 +551,13 @@ def finalise(ds: xr.Dataset, append_dim: str = "time", float16: bool = False) ->
     most of the space without the loss. Pass ``float16=True`` to reproduce the old dtype.
     """
     if float16:
+        unsafe = float16_unsafe(ds)
+        if unsafe:
+            raise Float16Underflow(
+                f"{len(unsafe)} variable(s) hold non-zero values below the float16 normal "
+                f"minimum {FLOAT16_NORMAL_MIN:.1e}, which float16 would flush to zero: "
+                f"{dict(list(unsafe.items())[:4])}. Write float32."
+            )
         ds = ds.astype(np.float16)
     ds = make_lat_lon_coords_consistent(ds)
     # Pressure levels descend towards the surface; the European ``level`` axis is metres
