@@ -271,19 +271,27 @@ class TCVitalsProvider(PointObservationProvider):
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the year's per-storm vitals files and return their paths."""
         year = naive_utc(it).year
-        names = list_year(year, self.base)
-        if not names:
-            logger.info(f"{self.name}: no tcvitals directory for {year}")
-            return []
-        directory = pathlib.Path(temp_dir) if temp_dir else self.local_dir("tcvitals", str(year))
         paths = []
-        for name in names:
-            response = _get(f"{self.base}/{year}/tcvitals/{name}")
-            if response.status_code != 200:
-                raise RuntimeError(f"could not download {name}: HTTP {response.status_code}")
-            path = directory / name
-            path.write_bytes(response.content)
-            paths.append(str(path))
+        # A storm is filed under the year it began, so the previous year's directory holds
+        # the January messages of storms that crossed the year boundary.
+        for filed in (year - 1, year):
+            names = list_year(filed, self.base)
+            if not names:
+                logger.info(f"{self.name}: no tcvitals directory for {filed}")
+                continue
+            directory = (
+                pathlib.Path(temp_dir) / str(filed)
+                if temp_dir
+                else self.local_dir("tcvitals", str(filed))
+            )
+            directory.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                response = _get(f"{self.base}/{filed}/tcvitals/{name}")
+                if response.status_code != 200:
+                    raise RuntimeError(f"could not download {name}: HTTP {response.status_code}")
+                path = directory / name
+                path.write_bytes(response.content)
+                paths.append(str(path))
         return paths
 
     def process(

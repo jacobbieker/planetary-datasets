@@ -78,3 +78,27 @@ def test_provider_round_trip(local_config, monkeypatch, tmp_path):
     assert store["max_wind"].attrs["units"] == "m s-1"
     assert "public domain" in store.attrs["license"]
     assert set(store["atcf_id"].values) == {"al112017"}
+
+
+def test_storm_filed_under_the_previous_year_reaches_the_next_partition(local_config, monkeypatch):
+    """January messages of a storm filed under December's year are not dropped."""
+    january = SOUTH
+    listing = '<a href="sh032016-tcvitals-arch.dat">x</a>'
+
+    class Response:
+        def __init__(self, status, text="", content=b""):
+            self.status_code, self.text, self.content = status, text, content
+
+    def fake_get(url, retries=3):
+        if url.endswith("/2016/tcvitals/"):
+            return Response(200, listing)
+        if url.endswith("sh032016-tcvitals-arch.dat"):
+            return Response(200, content=(january + "\n").encode())
+        return Response(404)
+
+    monkeypatch.setattr(tv, "_get", fake_get)
+    provider = tv.TCVitalsProvider()
+    assert provider.run_partition(pd.Timestamp("2017-01-01"))
+    store = read_store(provider).load()
+    assert store.sizes["time"] == 1
+    assert set(store["atcf_id"].values) == {"sh032016"}
