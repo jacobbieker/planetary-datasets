@@ -39,13 +39,6 @@ def anonymous_repo() -> icechunk.Repository:
     return icechunk.Repository.open(storage)
 
 
-def grid_to(repo: icechunk.Repository) -> pd.DatetimeIndex:
-    """The dense 6-hourly grid from 2016-01-01 to the store's latest time."""
-    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    last = repair._axis_values(group, "time").max()
-    return pd.date_range(GRID_START, last, freq="6h")
-
-
 def main() -> None:
     """Run one repair step."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -53,6 +46,7 @@ def main() -> None:
     parser.add_argument("--apply", action="store_true", help="commit (default is a dry run)")
     parser.add_argument("--start", type=int, default=15700, help="first write position to scan")
     parser.add_argument("--day", default="2017-06-27", help="day to fill (fill step)")
+    parser.add_argument("--stride", type=int, default=50, help="sample every Nth slab")
     args = parser.parse_args()
 
     writing = args.apply and args.step != "plan"
@@ -61,22 +55,25 @@ def main() -> None:
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
 
     if args.step == "plan":
-        boundary = repair.find_flip_boundary(group, args.start, group["time"].shape[0] - 1)
-        flipped = repair.flipped_positions(group, boundary)
-        logger.info(f"first flipped position {boundary}; {len(flipped)} flipped from there")
-        plan = repair.plan_time_axis(repair._axis_values(group, "time"), grid_to(repo))
+        boundary, flipped = repair.find_flipped(group, args.start, args.stride)
+        logger.info(f"flipped tail from {boundary}; {len(flipped)} flipped slab(s) found")
+        old = repair._axis_values(group, "time")
+        plan = repair.plan_time_axis(old, pd.date_range(GRID_START, old.max(), freq="6h"))
         logger.info(f"duplicates {plan['dropped']}, missing {list(plan['missing'])}")
         logger.info(f"duplicates differ in {repair.duplicates_identical(group, plan['dropped'])}")
     elif args.step == "flips":
-        boundary = repair.find_flip_boundary(group, args.start, group["time"].shape[0] - 1)
-        positions = repair.flipped_positions(group, boundary)
-        logger.info(f"{len(positions)} flipped slab(s) from position {boundary}")
+        boundary, positions = repair.find_flipped(group, args.start, args.stride)
+        if not positions:
+            raise SystemExit("no flipped slab found: nothing to do")
+        logger.info(f"{len(positions)} flipped slab(s); the tail starts at {boundary}")
         done = repair.flip_slabs(
             repo, positions, commit=args.apply, on_slab=lambda i, _: logger.info(f"slab {i} done")
         )
         logger.info(f"{len(done)} slab(s) {'corrected' if args.apply else 'would be corrected'}")
     elif args.step == "sort":
-        _, summary = repair.sort_to_grid(repo, grid_to(repo), commit=args.apply)
+        _, summary = repair.sort_to_grid(
+            repo, grid_start=GRID_START, flip_stride=args.stride, commit=args.apply
+        )
         logger.info(f"{summary}")
         if args.apply:
             logger.info(f"axis problems after: {axis_problems(repo)}")

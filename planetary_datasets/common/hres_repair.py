@@ -5,7 +5,7 @@ recorded in the root ``revisions`` attribute; nothing is deleted and the earlier
 stay in the history:
 
 * Some slabs hold their 25 pressure levels in descending order under the store's ascending
-  labels (:func:`flipped_positions`, :func:`flip_slabs`).
+  labels (:func:`find_flipped`, :func:`flip_slabs`).
 * The ``time`` axis is not ascending, holds one day twice and misses another
   (:func:`sort_to_grid`): every row is remapped onto the dense 6-hourly grid by rewriting the
   manifests only, so no chunk is read or copied.
@@ -101,7 +101,7 @@ def find_flip_boundary(group: zarr.Group, low: int, high: int) -> int:
 
     Assumes slab ``low`` is correct and ``high`` is flipped, and that the flips begin at one
     position and run to the end (the appends in write order). The caller still checks every
-    slab from the result on, so a stray interleaved one is found by :func:`flipped_positions`.
+    slab from the result on, so a stray interleaved one is found by :func:`find_flipped`.
 
     Raises:
         RepairError: ``low`` is flipped or ``high`` is not.
@@ -119,10 +119,43 @@ def find_flip_boundary(group: zarr.Group, low: int, high: int) -> int:
     return high
 
 
-def flipped_positions(group: zarr.Group, start: int, stop: int | None = None) -> list[int]:
-    """Every flipped write position in ``[start, stop)``, checked one slab at a time."""
+def scan_flipped(
+    group: zarr.Group, start: int = 0, stop: int | None = None, stride: int = 1
+) -> list[int]:
+    """Flipped write positions in ``[start, stop)``, looking at every ``stride``-th slab.
+
+    A slab is one chunk, so judging it reads the whole chunk (about 25 s) whatever level pair
+    is looked at; ``stride`` above 1 is therefore a sample, not proof.
+    """
     total = group[HEIGHT_VARIABLE].shape[0]
-    return [i for i in range(start, total if stop is None else stop) if is_flipped(group, i)]
+    end = total if stop is None else stop
+    return [i for i in range(start, end, stride) if is_flipped(group, i)]
+
+
+def find_flipped(
+    group: zarr.Group, start: int = 0, stride_below: int = 50
+) -> tuple[int | None, list[int]]:
+    """Every flipped slab to repair, and the position the contiguous flipped tail begins at.
+
+    If the last slab is in order the store is reported complete apart from strays: there is
+    no tail, and the whole axis is sampled every ``stride_below`` slabs. Otherwise the tail
+    start is bisected from ``start``, every slab from it on is checked, and the axis below it
+    is sampled the same way so a stray flipped slab there is reported rather than missed.
+
+    Returns:
+        The tail start (None when there is no flipped tail) and all flipped positions found.
+    """
+    total = group[HEIGHT_VARIABLE].shape[0]
+    if not is_flipped(group, total - 1):
+        return None, scan_flipped(group, 0, total, stride_below)
+    boundary = find_flip_boundary(group, start, total - 1)
+    below = scan_flipped(group, 0, boundary, stride_below)
+    return boundary, sorted(set(below) | set(scan_flipped(group, boundary)))
+
+
+def _tip(repo: icechunk.Repository) -> str:
+    """The snapshot id ``main`` points at."""
+    return repo.lookup_branch("main")
 
 
 def flip_slabs(
@@ -154,6 +187,7 @@ def flip_slabs(
     done = []
     for position in positions:
         session = repo.writable_session("main")
+        started = session.snapshot_id
         group = zarr.open_group(session.store, mode="r+", zarr_format=3)
         if not is_flipped(group, position):
             logger.info(f"slab {position} is already in order, skipping")
@@ -180,8 +214,12 @@ def flip_slabs(
                 "corrects_snapshot": session.snapshot_id,
             },
         )
-        session.commit(f"Reverse the level axis of slab {position}")
-        check = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
+        if _tip(repo) != started:
+            raise RepairError(f"main moved while slab {position} was rewritten; stop other writers")
+        snapshot = session.commit(f"Reverse the level axis of slab {position}")
+        check = zarr.open_group(
+            repo.readonly_session(snapshot_id=snapshot).store, mode="r", zarr_format=3
+        )
         for path, array, time_axis, _ in level_arrays(check):
             read = _slab(array, position, time_axis)
             if not np.array_equal(read, expected[path], equal_nan=True):
@@ -243,8 +281,10 @@ def duplicates_identical(group: zarr.Group, pairs: list[tuple[int, int]]) -> lis
 
 def sort_to_grid(
     repo: icechunk.Repository,
-    grid: pd.DatetimeIndex,
+    grid: pd.DatetimeIndex | None = None,
     *,
+    grid_start: str = "2016-01-01",
+    flip_stride: int = 50,
     commit: bool = True,
     message: str | None = None,
 ) -> tuple[icechunk.Session, dict[str, Any]]:
@@ -258,7 +298,12 @@ def sort_to_grid(
 
     Args:
         repo: The store; nothing else may write to it meanwhile.
-        grid: The dense, ascending time grid the store should end on.
+        grid: The dense, ascending time grid the store should end on. Default: 6-hourly from
+            ``grid_start`` to the last time of the session's own axis, so the grid and the
+            store come from one snapshot.
+        grid_start: First time of the default grid.
+        flip_stride: Every ``flip_stride``-th slab of the whole axis is checked for reversed
+            levels first; one found stops the sort (see :func:`find_flipped`).
         commit: Commit the result; False returns the uncommitted session for a dry run.
         message: Commit message.
 
@@ -268,12 +313,21 @@ def sort_to_grid(
 
     Raises:
         DuplicatesDiffer: Two rows of one time differ.
-        RepairError: A time is not on the grid, or an array is not chunked one step per chunk.
+        RepairError: A time is not on the grid, a flipped slab remains, an array is not
+            chunked one step per chunk, or ``main`` moved before the commit.
     """
     session = repo.writable_session("main")
     corrected = session.snapshot_id
     group = zarr.open_group(session.store, mode="r+", zarr_format=3)
     old = _axis_values(group, "time")
+    if grid is None:
+        grid = pd.date_range(grid_start, old.max(), freq="6h")
+    flipped = find_flipped(group, stride_below=flip_stride)[1]
+    if flipped:
+        raise RepairError(
+            f"{len(flipped)} slab(s) still have reversed levels, e.g. {flipped[:5]}; run the "
+            "level repair before sorting, which moves the slabs"
+        )
     plan = plan_time_axis(old, grid)
     if plan["dropped"]:
         differing = duplicates_identical(group, plan["dropped"])
@@ -288,12 +342,12 @@ def sort_to_grid(
     for path, array, axis in _axis_arrays(group, "time"):
         if path != "time" and array.chunks[axis] != 1:
             raise RepairError(f"{path} holds {array.chunks[axis]} steps per chunk")
+    longest = max(len(grid), len(old))
     for path, array, axis in _axis_arrays(group, "time"):
         shape = list(array.shape)
-        shape[axis] = len(grid)
+        shape[axis] = longest
         array.resize(tuple(shape))
         if path == "time":
-            array[:] = _encode_axis(array, grid.values)
             continue
         moved += sum(1 for src, dst in forward_map.items() if src != dst)
 
@@ -314,6 +368,14 @@ def sort_to_grid(
             return coord
 
         session.reindex_array(f"/{path}", forward, backward)
+    for path, array, axis in _axis_arrays(group, "time"):
+        # Shrink only now that every chunk has moved: a smaller grid cannot drop a reference
+        # that was still waiting to move.
+        shape = list(array.shape)
+        shape[axis] = len(grid)
+        array.resize(tuple(shape))
+        if path == "time":
+            array[:] = _encode_axis(array, grid.values)
     summary = {
         "snapshot": corrected,
         "rows_before": len(old),
@@ -333,52 +395,72 @@ def sort_to_grid(
         },
     )
     if commit:
+        if _tip(repo) != corrected:
+            raise RepairError("main moved during the sort; stop other writers and run it again")
         session.commit(message or f"Sort time onto the dense grid: correct snapshot {corrected}")
         logger.info(f"sorted time onto {len(grid)} steps, corrected {corrected}")
     return session, summary
 
 
+def _recorded_missing(group: zarr.Group) -> set[pd.Timestamp]:
+    """Times the sort recorded as empty and no fill has yet recorded as filled."""
+    stored = group.attrs.get("revisions", "[]")
+    revisions = json.loads(stored) if isinstance(stored, str) else list(stored)
+    missing = {pd.Timestamp(t) for r in revisions for t in r.get("missing_times", [])}
+    filled = {pd.Timestamp(t) for r in revisions for t in r.get("filled_times", [])}
+    return missing - filled
+
+
 def fill_slots(repo: icechunk.Repository, ds: xr.Dataset, *, message: str | None = None) -> int:
-    """Write ``ds`` into the empty time slots of the dense store it already holds.
+    """Write ``ds`` into the slots the sort recorded as missing, and only those.
 
     ``ds`` must be named, ordered and typed as the store keeps it (see
     :meth:`planetary_datasets.base.BaseProvider.prepare_names` and
-    ``IFSAnalysisProvider.prepare_for_write``) and cover whole slots. The slots must exist,
-    be consecutive, and be empty: a non-NaN value already there stops the write, so stored
-    data is never overwritten. The slot gets a ``revisions`` entry.
+    ``IFSAnalysisProvider.prepare_for_write``) and cover whole slots. A slot is writable only
+    if its time is in the ``missing_times`` of a ``revisions`` entry and not yet in a
+    ``filled_times``: the list, not the stored values, decides, so a slot that holds data is
+    never overwritten. Every variable's dtype must equal the store's, so float32 source data
+    is refused by a float16 store. The commit adds a ``revisions`` entry.
 
     Returns:
         The number of time steps written.
 
     Raises:
-        RepairError: A time is not in the store, the steps are not consecutive, or a slot is
-            not empty.
+        RepairError: A time is not a recorded missing slot, the steps are not consecutive, a
+            dtype differs from the store's, or ``main`` moved before the commit.
     """
     session = repo.writable_session("main")
+    started = session.snapshot_id
     group = zarr.open_group(session.store, mode="r+", zarr_format=3)
     axis = _axis_values(group, "time")
-    positions = axis.get_indexer(pd.DatetimeIndex(ds["time"].values))
+    times = pd.DatetimeIndex(ds["time"].values)
+    positions = axis.get_indexer(times)
     if (positions < 0).any() or not (np.diff(positions) == 1).all():
         raise RepairError("the times are not a consecutive run of the store's axis")
+    not_missing = [str(t) for t in times if t not in _recorded_missing(group)]
+    if not_missing:
+        raise RepairError(f"{not_missing[:4]} are not recorded as missing slots of this store")
     start, stop = int(positions[0]), int(positions[-1]) + 1
     for name in ds.data_vars:
         if "time" not in ds[name].dims:
             continue
-        stored = group[name]
-        index = [slice(None)] * stored.ndim
-        index[tuple(stored.metadata.dimension_names).index("time")] = slice(start, stop)
-        if not np.isnan(stored[tuple(index)].astype("float64")).all():
-            raise RepairError(f"{name} already holds data in slots {start}..{stop - 1}")
+        if name not in group:
+            raise RepairError(f"{name} is not in the store")
+        if ds[name].dtype != group[name].dtype:
+            raise RepairError(
+                f"{name} is {ds[name].dtype} but the store holds {group[name].dtype}"
+            )
     with_time = ds.drop_vars([v for v in ds.variables if "time" not in ds[v].dims])
     to_icechunk(with_time, session, region={"time": slice(start, stop)})
     group = zarr.open_group(session.store, mode="r+", zarr_format=3)
     _append_revision(
         group,
         {
-            "action": f"filled the empty slots {[str(t) for t in axis[start:stop]]} from the "
-            "ds113.1 archive",
-            "filled_times": [str(t) for t in axis[start:stop]],
+            "action": f"filled the empty slots {[str(t) for t in times]} from the ds113.1 archive",
+            "filled_times": [str(t) for t in times],
         },
     )
-    session.commit(message or f"Fill the empty slots {axis[start]}..{axis[stop - 1]}")
+    if _tip(repo) != started:
+        raise RepairError("main moved while the slots were written; stop other writers")
+    session.commit(message or f"Fill the empty slots {times[0]}..{times[-1]}")
     return stop - start

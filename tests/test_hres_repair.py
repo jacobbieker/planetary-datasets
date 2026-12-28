@@ -19,7 +19,7 @@ from planetary_datasets.common.hres_repair import (
     fill_slots,
     find_flip_boundary,
     flip_slabs,
-    flipped_positions,
+    find_flipped,
     is_flipped,
     sort_to_grid,
 )
@@ -148,8 +148,9 @@ def test_flipped_slabs_are_found_bisected_and_rewritten(tmp_path):
     assert not is_flipped(group, 0) and is_flipped(group, 23)
     boundary = find_flip_boundary(group, 0, 23)
     assert boundary == 12
-    assert flipped_positions(group, 8) == list(range(12, 24))
-    done = flip_slabs(repo, flipped_positions(group, 8))
+    tail, found = find_flipped(group, 8, stride_below=1)
+    assert tail == 12 and found == list(range(12, 24))
+    done = flip_slabs(repo, found)
     assert done == list(range(12, 24))
     out = _read(repo)
     for i, t in enumerate(GRID):
@@ -157,6 +158,8 @@ def test_flipped_slabs_are_found_bisected_and_rewritten(tmp_path):
         np.testing.assert_array_equal(out.geopotential.values[i], expected[0])
         np.testing.assert_array_equal(out.temperature.values[i], expected[1])
     assert flip_slabs(repo, [12, 13]) == []  # already in order: a re-run does nothing
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert find_flipped(group, 8, stride_below=1) == (None, [])  # complete: nothing to do
 
 
 def test_bisect_refuses_bad_bounds(tmp_path):
@@ -178,5 +181,43 @@ def test_a_missing_day_is_filled_into_its_empty_slots_only(tmp_path):
         np.testing.assert_array_equal(out.geopotential.values[i], _slab(t)[0])
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert len(json.loads(root.attrs["revisions"])) == 2
-    with pytest.raises(RepairError, match="already holds data"):
+    with pytest.raises(RepairError, match="not recorded as missing"):
         fill_slots(repo, _dataset(day))
+
+
+def test_the_sort_refuses_while_a_slab_is_flipped_even_below_the_tail(tmp_path):
+    days = _days()
+    stray = tuple(days[1] + pd.Timedelta(hours=6 * i) for i in range(4))
+    tail = tuple(t for d in days[4:] for t in [d + pd.Timedelta(hours=6 * i) for i in range(4)])
+    repo = _build(tmp_path, days, flipped=stray + tail)
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    boundary, found = find_flipped(group, 8, stride_below=1)
+    assert boundary == 16 and found[:4] == [4, 5, 6, 7]
+    before = repo.lookup_branch("main")
+    with pytest.raises(RepairError, match="reversed levels"):
+        sort_to_grid(repo, GRID, flip_stride=1)
+    assert repo.lookup_branch("main") == before
+
+
+def test_a_grid_shorter_than_the_stored_axis_keeps_every_row(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, [days[2], days[0], days[0], days[1], days[3], days[4], days[5]])
+    _, summary = sort_to_grid(repo, flip_stride=1, grid_start="2026-01-01")
+    out = _read(repo)
+    assert summary["rows_before"] == 28 and out.sizes["time"] == 24
+    for i, t in enumerate(GRID):
+        np.testing.assert_array_equal(out.geopotential.values[i], _slab(t)[0])
+
+
+def test_fill_refuses_float32_into_a_float16_store_and_unrecorded_slots(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, [days[1], days[0], days[2], days[4], days[5]])
+    sort_to_grid(repo, GRID)
+    day = [days[3] + pd.Timedelta(hours=6 * i) for i in range(4)]
+    wide = _dataset(day).astype("float32")
+    with pytest.raises(RepairError, match="float16"):
+        fill_slots(repo, wide)
+    elsewhere = [days[1] + pd.Timedelta(hours=6 * i) for i in range(4)]
+    with pytest.raises(RepairError, match="not recorded as missing"):
+        fill_slots(repo, _dataset(elsewhere))
+    assert fill_slots(repo, _dataset(day)) == 4

@@ -1107,9 +1107,8 @@ def record_revision(
 
     An attribute-only commit: no data moves and the earlier state stays in history. Each
     revision records its date, what changed and the snapshot it was made from. The list is
-    kept as a JSON string, the form :func:`~planetary_datasets.common.densify.
-    densify_append_axis` writes. A commit that
-    races another writer is redone from the new tip.
+    kept as a JSON string, the form ``densify_append_axis`` in ``common/densify.py`` writes.
+    A commit that races another writer is redone from the new tip.
 
     Returns:
         The new snapshot id.
