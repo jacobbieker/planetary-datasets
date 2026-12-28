@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 
 import numpy as np
+import pandas as pd
 import pystac
 import pytest
 import rasterio
@@ -123,3 +124,97 @@ def test_limit_is_passed_to_the_search(tmp_path):
     client = FakeClient([make_item(tmp_path)])
     l2a.search(box(), "2024-06-01", "2024-06-30", limit=7, client=client)
     assert client.calls[0]["max_items"] == 7
+
+
+class IndexClient:
+    def __init__(self, items):
+        self.items = items
+
+    def search(self, **kwargs):
+        start, end = (pd.Timestamp(t) for t in kwargs["datetime"].split("/"))
+        hit = [i for i in self.items if start <= pd.Timestamp(i.datetime) <= end]
+        return type("R", (), {"items": lambda s: iter(hit)})()
+
+
+def index_item(name, when, cloud, west=-0.5, with_scl=True):
+    ring = [[west, 51.0], [west + 1, 51.0], [west + 1, 52.0], [west, 52.0], [west, 51.0]]
+    item = pystac.Item(
+        id=name,
+        geometry={"type": "Polygon", "coordinates": [ring]},
+        bbox=[west, 51.0, west + 1, 52.0],
+        datetime=when,
+        properties={
+            "eo:cloud_cover": cloud,
+            "proj:code": ZONE,
+            "grid:code": "MGRS-30UXC",
+            "platform": "sentinel-2b",
+            "s2:processing_baseline": "05.10",
+            "s2:nodata_pixel_percentage": 1.5,
+        },
+    )
+    item.add_asset("red", pystac.Asset(href=f"s3://sentinel-cogs/{name}/B04.tif"))
+    if with_scl:
+        item.add_asset("scl", pystac.Asset(href=f"s3://sentinel-cogs/{name}/SCL.tif"))
+    return item
+
+
+def test_month_index_has_footprints_and_no_pixels_and_appends_once(local_config):
+    import xarray as xr
+
+    items = [
+        index_item("B", dt.datetime(2026, 12, 11, 11, 0, 5, tzinfo=dt.UTC), 80.0),
+        index_item("A", dt.datetime(2026, 12, 3, 11, 0, 0, tzinfo=dt.UTC), 5.0, west=10.0),
+        index_item("C", dt.datetime(2026, 12, 4, 11, 0, 0, tzinfo=dt.UTC), 5.0, with_scl=False),
+    ]
+    repo = local_config.icechunk_repo("test/s2_index.icechunk")
+    assert l2a.append_month(repo, 2026, 12, IndexClient(items)) == 2
+    assert l2a.append_month(repo, 2026, 12, IndexClient(items)) == 0
+    got = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+    assert got.scene_id.values.tolist() == ["A", "B"]
+    assert got.corner_lat.shape == (2, 4) and got.cloud_cover.values.tolist() == [5.0, 80.0]
+    assert got.href_B04.values[0].startswith("s3://sentinel-cogs/")
+    assert got.mgrs.values[0] == "MGRS-30UXC" and got.baseline.values[0] == "05.10"
+    from planetary_datasets.common.period_index import read_ledger
+
+    assert read_ledger(repo)["2026-12"]["skipped"] == 1
+
+
+def test_from_index_filters_by_box_time_and_cloud():
+    items = [
+        index_item("B", dt.datetime(2026, 12, 11, 11, 0, 5, tzinfo=dt.UTC), 80.0),
+        index_item("A", dt.datetime(2026, 12, 3, 11, 0, 0, tzinfo=dt.UTC), 5.0, west=10.0),
+        index_item("D", dt.datetime(2026, 12, 20, 11, 0, 0, tzinfo=dt.UTC), 5.0),
+    ]
+    index = l2a.index_month(2026, 12, IndexClient(items))
+    got = l2a.from_index(index, (-0.2, 51.2, 0.2, 51.8))
+    assert got["scene_id"].tolist() == ["B", "D"]
+    got = l2a.from_index(index, (-0.2, 51.2, 0.2, 51.8), max_cloud=10.0)
+    assert got["scene_id"].tolist() == ["D"]
+    got = l2a.from_index(index, (-0.2, 51.2, 0.2, 51.8), end="2026-12-15")
+    assert got["scene_id"].tolist() == ["B"]
+    assert l2a.from_index(index, (30.0, 0.0, 31.0, 1.0)).empty
+    with pytest.raises(ValueError):
+        l2a.index_month(2026, 12, IndexClient([]))
+
+
+def test_a_failing_day_is_retried_and_then_raises(monkeypatch):
+    monkeypatch.setattr(l2a.time, "sleep", lambda seconds: None)
+
+    class Flaky:
+        calls = 0
+
+        def search(self, **kwargs):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise RuntimeError("Internal server error")
+            return type("R", (), {"items": lambda s: iter([])})()
+
+    rows, skipped = l2a._day_rows(Flaky(), pd.Timestamp("2026-12-01"), 1000)
+    assert rows == [] and Flaky.calls == 2
+
+    class Down:
+        def search(self, **kwargs):
+            raise RuntimeError("down")
+
+    with pytest.raises(RuntimeError, match="failed 4 times"):
+        l2a._day_rows(Down(), pd.Timestamp("2026-12-01"), 1000)
