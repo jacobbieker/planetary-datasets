@@ -43,8 +43,11 @@ def stored_ids(repo, id_variable: str, start: pd.Timestamp, end: pd.Timestamp) -
     """``(ids, last_time)`` of the stored rows in ``[start, end)`` and the store's last time."""
     import zarr
 
-    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    times = group["time"][:]
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        times = group["time"][:]
+    except (GroupNotFoundError, KeyError):
+        return set(), 0
     lo, hi = np.searchsorted(times, [_raw(group, start), _raw(group, end)])
     ids = set(group[id_variable][lo:hi].tolist()) if hi > lo else set()
     return ids, int(times[-1]) if len(times) else 0
@@ -66,6 +69,7 @@ def append_period(
     period: str,
     period_end: pd.Timestamp,
     id_variable: str,
+    period_start: pd.Timestamp | None = None,
     message: str,
     settle: pd.Timedelta = pd.Timedelta(days=3),
     now: pd.Timestamp | None = None,
@@ -79,6 +83,9 @@ def append_period(
         period: Ledger key of the period, such as ``2026-12``.
         period_end: First instant after the period.
         id_variable: Per-row unique id (a scene id, a granule name).
+        period_start: First instant of the period. Given, a period with rows in the store but
+            no ledger entry (written before the ledger) is adopted as partial or complete
+            instead of being appended a second time.
         message: Commit message of the append.
         settle: How long after ``period_end`` the source is taken to be complete.
         now: The current time (for tests).
@@ -95,6 +102,10 @@ def append_period(
     now = now or pd.Timestamp.now()
     ledger = read_ledger(repo)
     entry = ledger.get(period)
+    if entry is None and period_start is not None:
+        have, _ = stored_ids(repo, id_variable, period_start, period_end)
+        if have:
+            entry = {"rows": len(have), "complete": bool(now >= period_end + settle), "late": 0}
     if entry and entry.get("complete"):
         return 0
     late = 0
