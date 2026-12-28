@@ -6,8 +6,9 @@ B25040 (house heating fuel), estimate and margin of error, for every census trac
 level 140) in ``bkr/obs/demographics/acs5_tract.icechunk``.
 
 Layout: a ragged table on ``time`` (the vintage, the first day of the 5-year period's last
-year), one row per tract per vintage, with ``geoid`` (``1400000US`` + 11-digit FIPS), ``state_fips``, ``county_fips`` and one float32 variable per
-table cell: ``B25040_E002`` (estimate) and ``B25040_M002`` (margin of error). Census
+year), one row per tract per vintage, with ``geoid`` (``1400000US`` + 11-digit FIPS),
+``state_fips``, ``county_fips`` and one float32 variable per table cell: ``B25040_E002``
+(estimate) and ``B25040_M002`` (margin of error). Census
 annotation codes (e.g. -666666666, no sample) are stored as NaN. Vintages available from the
 table-based summary file: 2021 onward. Tract boundaries change between vintages: join on
 ``geoid`` within a vintage.
@@ -118,7 +119,10 @@ def to_dataset(
     ds["time"].attrs = {"long_name": "ACS 5-year vintage (January 1 of the last year)"}
     ds["geoid"].attrs = {"long_name": "tract GEO_ID, 1400000US + state+county+tract FIPS"}
     ds.attrs = {
-        "title": "ACS 5-year tract tables (B01001, B11001, B19013, B25001, B25003, B25024, B25034, B25040)",
+        "title": (
+            "ACS 5-year tract tables "
+            "(B01001, B11001, B19013, B25001, B25003, B25024, B25034, B25040)"
+        ),
         "source": "U.S. Census Bureau ACS table-based summary file",
         "source_url": f"{base_url(vintage)}/data/5YRData/",
         "license": LICENSE,
