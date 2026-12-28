@@ -2,10 +2,10 @@
 
 The Bayerische Vermessungsverwaltung publishes Bavaria-wide aerial orthophotos at 20 cm as
 1 km x 1 km GeoTIFF tiles (EPSG:25832, 3-band uint8, 256 px internal tiles, LZW, no overviews)
-at ``https://download1.bayernwolke.de/a/dop20/data/<E>_<N>.tif``, where E and N are the tile's
-south-west corner in kilometres. Tiles are named by position, so no index is needed: ``tiles``
-computes the names that cover a box. Nothing is copied; ``read`` range-reads only the pixels of
-the box.
+at ``https://download1.bayernwolke.de/a/dop20/data/32<E>_<N>.tif``, where E and N are the tile's
+south-west corner in kilometres (the leading 32 is the UTM zone, so 698000 m east is
+``32698``). Tiles are named by position, so no index is needed: ``tiles`` computes the names that
+cover a box. Nothing is copied; ``read`` range-reads only the pixels of the box.
 
 Licence: CC BY 4.0, from the product record of the open-data catalogue
 (https://geodaten.bayern.de/opengeodata/json/opengeodata_datensaetze.json, product ``dop20rgb``,
@@ -42,7 +42,7 @@ BANDS = ("red", "green", "blue")
 
 def tile_href(east_km: int, north_km: int) -> str:
     """URL of the tile whose south-west corner is at (``east_km``, ``north_km``) in EPSG:25832."""
-    return f"{BASE_URL}/{east_km}_{north_km}.tif"
+    return f"{BASE_URL}/32{east_km:03d}_{north_km}.tif"
 
 
 def tiles(bbox: Sequence[float], check: bool = True) -> pd.DataFrame:
@@ -54,7 +54,7 @@ def tiles(bbox: Sequence[float], check: bool = True) -> pd.DataFrame:
     _cog.check_bbox(bbox)
     west, south, east, north = _cog.query_bounds(bbox, CRS)
     rows = [
-        {"id": f"{e}_{n}", "href": tile_href(e, n)}
+        {"id": f"32{e:03d}_{n}", "href": tile_href(e, n)}
         for e in range(math.floor(west / TILE_M), math.ceil(east / TILE_M))
         for n in range(math.floor(south / TILE_M), math.ceil(north / TILE_M))
     ]

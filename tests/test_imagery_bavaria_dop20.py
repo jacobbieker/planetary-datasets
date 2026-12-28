@@ -22,16 +22,16 @@ def box(west, south, east, north):
 
 def test_tile_names_cover_the_box_across_a_tile_edge():
     frame = dop.tiles(box(EAST - 100, NORTH - 900, EAST + 100, NORTH - 700), check=False)
-    assert list(frame["id"]) == ["697_5330", "698_5330"]
-    assert frame["href"][1] == "https://download1.bayernwolke.de/a/dop20/data/698_5330.tif"
+    assert list(frame["id"]) == ["32697_5330", "32698_5330"]
+    assert frame["href"][1] == "https://download1.bayernwolke.de/a/dop20/data/32698_5330.tif"
     with pytest.raises(ValueError):
         dop.tiles((2.0, 1.0, 1.0, 2.0))
 
 
 def test_availability_probe_keeps_only_held_tiles(monkeypatch):
     area = box(EAST - 100, NORTH - 900, EAST + 100, NORTH - 700)
-    monkeypatch.setattr(dop, "url_status", lambda url: 200 if "698_" in url else 404)
-    assert list(dop.tiles(area)["id"]) == ["698_5330"]
+    monkeypatch.setattr(dop, "url_status", lambda url: 200 if "32698_" in url else 404)
+    assert list(dop.tiles(area)["id"]) == ["32698_5330"]
     monkeypatch.setattr(dop, "url_status", lambda url: 500)
     with pytest.raises(RuntimeError, match="unexpected status 500"):
         dop.tiles(area)
