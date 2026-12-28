@@ -101,3 +101,84 @@ def test_a_backup_switched_off_mid_catch_up_starts_no_more_stores(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert len(started.read_text().splitlines()) == 1
     assert "the backup is off" in proc.stderr
+
+
+def _noon_with_memory(tmp_path, available_gb: int, settings: str) -> tuple[list[int], str]:
+    """Run ``noon`` with MemAvailable at ``available_gb``; each store's count of running stores.
+
+    Also returns the loop's stdout.
+    """
+    running = tmp_path / "running"
+    running.mkdir()
+    peak = tmp_path / "peak"
+    pixi = tmp_path / "pixi"
+    pixi.write_text(
+        "#!/bin/bash\n"
+        f'touch "{running}/$$"\n'
+        f'n=$(ls "{running}" | wc -l); echo "$n" >> "{peak}"\n'
+        "sleep 0.3\n"
+        f'rm "{running}/$$"\n'
+    )
+    pixi.chmod(0o755)
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        f"MemTotal:       {128 * 1048576} kB\nMemAvailable:   {available_gb * 1048576} kB\n"
+    )
+    config = tmp_path / ".config/planetary-box"
+    config.mkdir(parents=True)
+    (config / "role").write_text("live\n")
+    (config / "host.env").write_text(
+        f"PIXI={pixi}\nMEMINFO={meminfo}\nNOON_MEMORY_POLL=0.05\n{settings}"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("BOX_ROLE", "MEMINFO")}
+    proc = subprocess.run(
+        ["bash", str(ROOT / "_backfill_box.sh"), "noon"],
+        env={**env, "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    counts = [int(n) for n in peak.read_text().split()]
+    # The gate only ever delays a store; every one of them still runs.
+    assert len(counts) == len(_box_list("NOON_STORES"))
+    return counts, proc.stdout
+
+
+def test_short_memory_holds_a_store_back_until_the_running_one_ends(tmp_path):
+    """Below NOON_MIN_AVAILABLE_GB the stores run one at a time, whatever NOON_PARALLEL."""
+    counts, stdout = _noon_with_memory(tmp_path, 1, "NOON_PARALLEL=3\nNOON_MIN_AVAILABLE_GB=10\n")
+    assert max(counts) == 1
+    assert "waits for 10 GB available (1 GB)" in stdout
+
+
+def test_spare_memory_leaves_the_parallel_slots_alone(tmp_path):
+    """Above the gate, NOON_PARALLEL alone decides how many run together."""
+    counts, stdout = _noon_with_memory(tmp_path, 100, "NOON_PARALLEL=3\nNOON_MIN_AVAILABLE_GB=10\n")
+    assert 1 < max(counts) <= 3
+    assert "waits for" not in stdout
+
+
+def test_the_memory_gate_is_off_by_default(tmp_path):
+    """Without NOON_MIN_AVAILABLE_GB the catch-up runs as it did before the gate."""
+    counts, stdout = _noon_with_memory(tmp_path, 1, "NOON_PARALLEL=3\n")
+    assert 1 < max(counts) <= 3
+    assert "waits for" not in stdout
+
+
+def test_memory_freeing_up_lets_the_next_store_start(tmp_path):
+    """The gate re-reads MemAvailable while it waits, not only when a store ends."""
+    meminfo = tmp_path / "meminfo"
+    # A second loop raises MemAvailable once the first store is under way.
+    script = (
+        f'while [[ ! -s "{tmp_path}/peak" ]]; do sleep 0.02; done; '
+        f'sed -i.bak "s/^MemAvailable:.*/MemAvailable: {100 * 1048576} kB/" "{meminfo}"'
+    )
+    raiser = subprocess.Popen(["bash", "-c", script])
+    try:
+        counts, stdout = _noon_with_memory(
+            tmp_path, 1, "NOON_PARALLEL=0\nNOON_MIN_AVAILABLE_GB=10\n"
+        )
+    finally:
+        raiser.wait(timeout=60)
+    assert max(counts) > 1

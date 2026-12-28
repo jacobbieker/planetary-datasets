@@ -78,6 +78,15 @@ class BaseProvider(ABC):
     #: upstream whose grid values wobble by float rounding. 0 requires an exact match.
     coord_atol: float = 0.0
 
+    #: Drop-and-log incoming steps at or before the store's last instead of appending them out
+    #: of order. For dense, sorted stores that must stay sorted; a gap is then filled by a
+    #: dedicated region write rather than an append.
+    require_monotonic: bool = False
+
+    #: ``license``/``attribution``/``source`` root attributes written when the store is
+    #: created. Required, when set, so that a new store cannot appear without them.
+    licence: dict[str, str] | None = None
+
     def __init__(self, config: Config | None = None):
         """Build a provider, using ``config`` or else the process-wide configuration."""
         self._config = config
@@ -158,7 +167,9 @@ class BaseProvider(ABC):
         filling in. The data is correct either way; until :meth:`sort_axis` runs, a
         ``.sel`` over a *slice* of the store is unreliable.
         """
-        return axis_is_sorted(self.get_icechunk_repo(), append_dim=self.append_dim)
+        return axis_is_sorted(
+            self.get_icechunk_repo(), append_dim=self.append_dim, group=self.group
+        )
 
     def axis_problems(self) -> List[str]:
         """What is wrong with the store's append axis; empty when it is sound.
@@ -180,7 +191,9 @@ class BaseProvider(ABC):
         separate ``<name>-reorder`` asset, which shares the ingest's concurrency pool so
         the two cannot overlap, and which a human materialises when a backfill is done.
         """
-        return _sort_append_axis(self.get_icechunk_repo(), append_dim=self.append_dim)
+        return _sort_append_axis(
+            self.get_icechunk_repo(), append_dim=self.append_dim, group=self.group
+        )
 
     #: Mantissa bits to keep in floating point fields, or None to store them exactly. See
     #: :func:`~planetary_datasets.common.store.bitround`. Declared per provider because
@@ -220,6 +233,11 @@ class BaseProvider(ABC):
         """
         if self.keepbits is not None or self.keepbits_by_variable:
             processed = _bitround_dataset(processed, self.keepbits_for)
+        if self.licence is not None:
+            missing = {"license", "attribution"} - set(self.licence)
+            if missing:
+                raise ValueError(f"{self.name}: licence attributes lack {sorted(missing)}")
+            processed = processed.assign_attrs({**self.licence, **processed.attrs})
         return processed
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
@@ -236,6 +254,7 @@ class BaseProvider(ABC):
             # writer itself tolerates.
             message=f"{self.name}: {np.atleast_1d(processed[self.append_dim].values)[0]}",
             alignment_coords=self.alignment_coords,
+            require_monotonic=self.require_monotonic,
             coord_atol=self.coord_atol,
             encoding_overrides=self.encoding_overrides,
             group=self.group,
@@ -287,7 +306,13 @@ class BaseProvider(ABC):
                 processed = self.process(input_files, it, temp_dir=temp_dir)
 
             target = self.store_for(processed, repo)
-            return self.write_to_icechunk(target, self.prepare_names(processed, target))
+            try:
+                return self.write_to_icechunk(target, self.prepare_names(processed, target))
+            finally:
+                # Only the write reads it; kept, it would pin this partition's dataset
+                # (open sources, dask graph) until the next one replaced it. Removed rather
+                # than set to None, so getattr(self, "source_processed", default) falls back.
+                self.__dict__.pop("source_processed", None)
 
     def prepare_names(self, processed: xr.Dataset, repo: icechunk.Repository) -> xr.Dataset:
         """``processed`` named, and in units, as this provider's store keeps them.

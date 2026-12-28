@@ -407,6 +407,14 @@ NOON_MAKE_ROOM="himawari_500m_3 himawari_500m_2 himawari_500m_1 himawari_1000m_3
 NOON_TIMEOUT=23h
 #: How many noon stores catch up at once; 0 runs them all together.
 NOON_PARALLEL=${NOON_PARALLEL:-0}
+#: A noon store starts beside the ones still running only once this much memory is
+#: available (GB); 0 is off. A store with none of its own beside it always starts, so the
+#: gate can slow the catch-up but never stall it.
+NOON_MIN_AVAILABLE_GB=${NOON_MIN_AVAILABLE_GB:-0}
+#: Seconds between memory checks while a store waits for NOON_MIN_AVAILABLE_GB.
+NOON_MEMORY_POLL=${NOON_MEMORY_POLL:-60}
+#: Where the noon gate reads MemAvailable.
+MEMINFO=${MEMINFO:-/proc/meminfo}
 #: Rotation, for a box too small to run every backfill at once (set in host.env; off while
 #: ROTATE_SLOTS is 0): the ROTATE_LANES take turns, at most ROTATE_SLOTS at a time, each for
 #: ROTATE_HOURS before the next in line takes its place. A turn starts only with
@@ -805,9 +813,20 @@ noon)
   done
   # One flock per store: a store still catching up at the next noon is left to finish.
   for store in $NOON_STORES; do
-    if (( NOON_PARALLEL > 0 )); then
-      while (( $(jobs -rp | wc -l) >= NOON_PARALLEL )); do wait -n; done
-    fi
+    gated=
+    while :; do
+      if (( NOON_PARALLEL > 0 )); then
+        while (( $(jobs -rp | wc -l) >= NOON_PARALLEL )); do wait -n; done
+      fi
+      (( NOON_MIN_AVAILABLE_GB > 0 )) && [[ -n $(jobs -rp) ]] || break
+      available=$(awk '/MemAvailable/ {print int($2 / 1048576)}' "$MEMINFO")
+      (( available >= NOON_MIN_AVAILABLE_GB )) && break
+      [[ -n $gated ]] || echo "noon: $(date -u '+%F %T') $store waits for" \
+        "${NOON_MIN_AVAILABLE_GB} GB available (${available} GB)"
+      gated=1
+      # A store finishing frees a slot and its memory; either way the loop checks again.
+      sleep "$NOON_MEMORY_POLL"
+    done
     # The backup may have been switched off while this loop waited for noon.lock or a slot.
     if [[ $BOX_ROLE == backup && ! -f $BACKUP_ON ]]; then
       echo "noon: the backup is off; not starting $store" >&2

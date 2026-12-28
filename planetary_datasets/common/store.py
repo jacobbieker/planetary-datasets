@@ -694,6 +694,11 @@ def _backoff(attempt: int) -> None:
     time.sleep(min(2**attempt, 30) * (0.5 + random.random()))
 
 
+def _group_path(group: str | None) -> str:
+    """``group`` as a Zarr path inside the store ('' for the root)."""
+    return (group or "").strip("/")
+
+
 def _axis_arrays(group: zarr.Group, append_dim: str) -> list[tuple[str, zarr.Array, int]]:
     """Every array in ``group`` that spans ``append_dim``, with the axis it spans it on.
 
@@ -726,20 +731,23 @@ def _rewritten(array: zarr.Array, axis: int) -> bool:
     return array.chunks[axis] != 1
 
 
-def unreorderable_reason(repo: icechunk.Repository, append_dim: str = "time") -> str | None:
+def unreorderable_reason(
+    repo: icechunk.Repository, append_dim: str = "time", group: str | None = None
+) -> str | None:
     """Why this store's append axis cannot be reordered, or None when it can be.
 
     Reordering remaps chunks through :meth:`icechunk.Session.reindex_array`, which moves
     whole chunks. An array holding several steps per chunk along ``append_dim`` is
     rewritten instead (see :func:`_rewrite_sorted`), which costs a read and a write of it;
-    one larger than :data:`REORDER_REWRITE_LIMIT_BYTES` is refused here.
+    one larger than :data:`REORDER_REWRITE_LIMIT_BYTES` is refused here. ``group`` names the
+    Zarr group holding the axis, for a store with several datasets (None is the root).
     """
     session = repo.readonly_session("main")
     try:
-        group = zarr.open_group(session.store, mode="r", zarr_format=3)
+        opened = zarr.open_group(session.store, path=_group_path(group), mode="r", zarr_format=3)
     except STORE_READ_ERRORS as exc:
         return f"store could not be opened ({type(exc).__name__}: {exc})"
-    for path, array, axis in _axis_arrays(group, append_dim):
+    for path, array, axis in _axis_arrays(opened, append_dim):
         if path == append_dim:
             continue
         if _rewritten(array, axis) and array.nbytes > REORDER_REWRITE_LIMIT_BYTES:
@@ -820,6 +828,7 @@ def _reorder_axis(
     new: pd.Index,
     source: zarr.Group | None = None,
     only: Mapping[str, tuple[int, int, int] | None] | None = None,
+    group: str | None = None,
 ) -> None:
     """Move the append axis from ``old`` to ``new``, taking existing chunks with it.
 
@@ -835,6 +844,9 @@ def _reorder_axis(
     other axis; the rest stay where they are. A large reorder is split over several
     commits that way. Chunks whose position does not change are not touched.
 
+    ``group`` is the Zarr group holding the axis (None for the root); ``source`` must be that
+    same group in the earlier snapshot.
+
     Nothing is committed here, and nothing else may be writing to the store while it runs;
     see :func:`sort_append_axis`, its only caller.
     """
@@ -843,8 +855,9 @@ def _reorder_axis(
     # A pure append leaves every existing chunk exactly where it is.
     moved = not np.array_equal(forward_map, np.arange(len(old)))
 
-    group = zarr.open_group(session.store, mode="r+", zarr_format=3)
-    for path, array, axis in _axis_arrays(group, append_dim):
+    prefix = f"{_group_path(group)}/" if _group_path(group) else ""
+    opened = zarr.open_group(session.store, path=_group_path(group), mode="r+", zarr_format=3)
+    for path, array, axis in _axis_arrays(opened, append_dim):
         if only is not None and path not in only:
             continue
         shape = list(array.shape)
@@ -889,12 +902,16 @@ def _reorder_axis(
             coord[axis] = source
             return coord
 
-        session.reindex_array(f"/{path}", forward, backward)
+        session.reindex_array(f"/{prefix}{path}", forward, backward)
 
 
-def axis_is_sorted(repo: icechunk.Repository, append_dim: str = "time") -> bool:
-    """True when the store's append axis is in order, so it needs no reordering."""
-    return pd.Index(existing_times(repo, append_dim=append_dim)).is_monotonic_increasing
+def axis_is_sorted(
+    repo: icechunk.Repository, append_dim: str = "time", group: str | None = None
+) -> bool:
+    """True when the append axis (of ``group``, if given) is in order, so it needs no reordering."""
+    return pd.Index(
+        existing_times(repo, append_dim=append_dim, group=group)
+    ).is_monotonic_increasing
 
 
 #: Most chunk references one sort commit may move. Icechunk records every moved
@@ -973,6 +990,7 @@ def _sort_staged(
     old: pd.Index,
     batches: list[dict[str, tuple[int, int, int] | None]],
     source: zarr.Group,
+    group: str | None = None,
 ) -> None:
     """Sort on a scratch branch a batch of arrays per commit, then move ``main`` to it.
 
@@ -1003,7 +1021,9 @@ def _sort_staged(
     try:
         for i, batch in enumerate(batches[done:], done + 1):
             session = repo.writable_session(branch)
-            _reorder_axis(session, append_dim, old, old.sort_values(), source=source, only=batch)
+            _reorder_axis(
+                session, append_dim, old, old.sort_values(), source=source, only=batch, group=group
+            )
             session.commit(f"{message}, part {i}/{len(batches)}")
             logger.info(f"sorted {append_dim}: part {i}/{len(batches)} {batch}")
     except BaseException:
@@ -1023,6 +1043,7 @@ def sort_append_axis(
     append_dim: str = "time",
     attempts: int = COMMIT_ATTEMPTS,
     refs_per_commit: int = SORT_REFS_PER_COMMIT,
+    group: str | None = None,
 ) -> bool:
     """Sort a store's append axis in place, moving existing chunks to match.
 
@@ -1046,12 +1067,20 @@ def sort_append_axis(
     step; see :func:`_sort_staged`. One commit moving every reference of a large store
     overflows Icechunk's change set.
 
+    ``group`` names the Zarr group whose axis is sorted, for a repository holding several
+    datasets (None sorts the root, as before); the other groups are not touched.
+
     Returns True when the axis was changed, False when it was already sorted.
     """
     for attempt in range(attempts):
         session = repo.writable_session("main")
         old = pd.Index(
-            xr.open_zarr(session.store, consolidated=False, decode_timedelta=True)
+            xr.open_zarr(
+                session.store,
+                group=_group_path(group) or None,
+                consolidated=False,
+                decode_timedelta=True,
+            )
             .coords[append_dim]
             .values
         )
@@ -1065,21 +1094,22 @@ def sort_append_axis(
                 f"{duplicated[0]}; sorting would leave two chunks claiming one position. "
                 "Resolve the duplicates before reordering."
             )
-        blocked = unreorderable_reason(repo, append_dim)
+        blocked = unreorderable_reason(repo, append_dim, group)
         if blocked is not None:
             raise ValueError(f"cannot reorder {append_dim}: {blocked}")
 
         before = zarr.open_group(
             repo.readonly_session(snapshot_id=session.snapshot_id).store,
+            path=_group_path(group),
             mode="r",
             zarr_format=3,
         )
         batches = _sort_batches(before, append_dim, refs_per_commit)
         if len(batches) > 1:
-            _sort_staged(repo, append_dim, session.snapshot_id, old, batches, before)
+            _sort_staged(repo, append_dim, session.snapshot_id, old, batches, before, group)
             logger.info(f"sorted {append_dim} over {len(old)} step(s) in {len(batches)} parts")
             return True
-        _reorder_axis(session, append_dim, old, old.sort_values(), source=before)
+        _reorder_axis(session, append_dim, old, old.sort_values(), source=before, group=group)
         try:
             session.commit(f"Sort {append_dim} over {len(old)} step(s)")
         except RACE_ERRORS:
@@ -1094,6 +1124,42 @@ def sort_append_axis(
             continue
         logger.info(f"sorted {append_dim} over {len(old)} step(s)")
         return True
+    raise RuntimeError("unreachable")
+
+
+def record_revision(
+    repo: icechunk.Repository,
+    change: str,
+    attrs: Mapping[str, object] | None = None,
+    attempts: int = COMMIT_ATTEMPTS,
+) -> str:
+    """Commit root attributes and append ``change`` to the ``revisions`` attribute.
+
+    An attribute-only commit: no data moves and the earlier state stays in history. Each
+    revision records its date, what changed and the snapshot it was made from. A commit that
+    races another writer is redone from the new tip.
+
+    Returns:
+        The new snapshot id.
+    """
+    for attempt in range(attempts):
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+        revisions = list(root.attrs.get("revisions", []))
+        revisions.append(
+            {
+                "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
+                "change": change,
+                "from_snapshot": session.snapshot_id,
+            }
+        )
+        root.attrs.update({**(attrs or {}), "revisions": revisions})
+        try:
+            return session.commit(f"revision: {change}"[:200])
+        except RACE_ERRORS:
+            if attempt == attempts - 1:
+                raise
+            _backoff(attempt)
     raise RuntimeError("unreachable")
 
 

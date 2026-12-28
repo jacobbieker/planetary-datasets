@@ -14,6 +14,8 @@ Source: ``s3://dmi-opendata/forecastdata/HARMONIE_IG_<TYPE>/HARMONIE_IG_<TYPE>_<
 
 from __future__ import annotations
 
+import math
+import os
 import pathlib
 from typing import List
 
@@ -27,6 +29,7 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.generations import GenerationalStoreMixin
 from planetary_datasets.common.grib import open_grib_datasets
 from planetary_datasets.common.lazy_fields import bounded_compute
+from planetary_datasets.memory import largest_chunk_gb
 from planetary_datasets.providers.regional_lam_common import (
     chunk_present,
     download_with_filesystem,
@@ -56,6 +59,17 @@ _HEIGHT_BY_LEVEL_TYPE = {
 #: Short names that appear on several near-surface level stacks and so need a height
 #: suffix to stay distinct.
 _MULTI_LEVEL_SHORT_NAMES = ("t", "u", "v", "q", "gh", "r", "cc")
+
+#: Overrides :attr:`_DMIHarmonieBase.write_memory_gb` for every HARMONIE store.
+WRITE_MEMORY_ENV = "DMI_HARMONIE_WRITE_MEMORY_GB"
+#: Overrides :attr:`_DMIHarmonieBase.write_threads` for every HARMONIE store.
+WRITE_THREADS_ENV = "DMI_HARMONIE_WRITE_THREADS"
+
+#: Peak resident bytes one in-flight write task costs, as a multiple of its chunk. On the
+#: live box a model-level init time (0.71 GiB chunks) peaked at 52 GB with 48 threads,
+#: 21.7 GB with 24 and 16.4 GB with 16 (2026-11-27): 1.2-1.4x a chunk per thread, the
+#: fixed baseline included. 1.5 keeps the budget an upper bound.
+WRITE_OVERHEAD_FACTOR = 1.5
 
 
 def _open_grib(path: str | pathlib.Path) -> list[xr.Dataset]:
@@ -259,17 +273,47 @@ class _DMIHarmonieBase(BaseProvider):
     forecast_steps: tuple[int, ...] = (0, 1, 2)
     #: Chunking applied to the assembled dataset.
     chunks: dict[str, int] = {"time": 1, "step": 1, "y": -1, "x": -1}
-    #: Dask tasks writing at once. Fields are decoded during the write (see
-    #: :func:`_open_grib`), so this bounds how many are in memory; a model-level chunk is
-    #: one step of one variable on all 90 levels, 0.77 GB. Dask's default is one thread
-    #: per core, 48 on the live box. On that box a model-level init time took 306 s and
-    #: peaked at 52 GB that way; 24 threads took 247 s at 21.7 GB, 16 took 370 s at 16.4 GB
-    #: (2026-11-27).
+    #: Most dask tasks writing at once (:data:`WRITE_THREADS_ENV` overrides). Fields are
+    #: decoded during the write (see :func:`_open_grib`), so this bounds how many are in
+    #: memory. Dask's default is one thread per core, 48 on the live box.
     write_threads: int = 24
+    #: GiB of in-flight chunks the write may hold (:data:`WRITE_MEMORY_ENV` overrides); 0
+    #: lifts the budget and leaves only :attr:`write_threads`. A model-level chunk is one
+    #: step of one variable on all 90 levels, 0.71 GiB. On the live box 24 threads wrote an
+    #: init time in 247 s at 21.7 GB and 16 in 370 s at 16.4 GB (2026-11-27); at 24 the
+    #: noon catch-up drew 8 of the box's 10 OOM kills in the week to 2026-12-28. 8 GiB is
+    #: seven chunks. Surface and pressure-level chunks are small enough to stay at
+    #: write_threads.
+    write_memory_gb: float = 8.0
+
+    def write_workers(self, processed: xr.Dataset) -> int:
+        """Dask tasks to write ``processed`` with, within the thread and memory bounds.
+
+        :attr:`write_threads`, or fewer when that many of the largest chunk would not fit
+        in :attr:`write_memory_gb`. Never less than one: a chunk larger than the whole
+        budget is written on its own.
+        """
+        threads = int(os.environ.get(WRITE_THREADS_ENV) or self.write_threads)
+        budget = float(os.environ.get(WRITE_MEMORY_ENV) or self.write_memory_gb)
+        if threads < 1:
+            raise ValueError(f"{self.name}: write_threads must be at least 1, got {threads}")
+        per_task = largest_chunk_gb(processed) * WRITE_OVERHEAD_FACTOR
+        if budget <= 0 or per_task <= 0:
+            return threads
+        return max(1, min(threads, math.floor(budget / per_task)))
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
-        """Write one init time, at most :attr:`write_threads` dask tasks at a time."""
-        with bounded_compute(self.write_threads):
+        """Write one init time, at most :meth:`write_workers` dask tasks at a time.
+
+        Concurrency changes only how many chunks are in flight; each chunk is encoded and
+        stored the same way, so the store's bytes do not depend on it.
+        """
+        workers = self.write_workers(processed)
+        logger.debug(
+            f"{self.name}: writing with {workers} thread(s), largest chunk "
+            f"{largest_chunk_gb(processed):.2f} GiB"
+        )
+        with bounded_compute(workers):
             return super().write_to_icechunk(repo, processed)
 
     def _filesystem(self):
