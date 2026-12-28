@@ -274,6 +274,11 @@ class GnssRoCdaacProvider(GnssRoProvider):
             source_url="https://data.cosmic.ucar.edu/gnss-ro/",
             attribution=CITATION,
             data_use_license=LICENSE,
+            planetiq_noisy_window=(f"{PLANETIQ_NOISY[0]:%Y-%m-%d}/{PLANETIQ_NOISY[1]:%Y-%m-%d}"),
+            planetiq_noisy_note=(
+                "PlanetiQ profiles in this window have artificial noise added by PlanetiQ "
+                "(CDAAC README); each is flagged in its own data_use_license value"
+            ),
         )
         self.products_written = [
             p for p in self.products if self.tarball_url(p, start) in input_files

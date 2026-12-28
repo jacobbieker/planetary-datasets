@@ -112,6 +112,8 @@ def test_provider_appends_day_and_clips(tmp_path, monkeypatch):
     assert ds.sizes["time"] == 180 and (np.diff(ds.time.values.astype("int64")) >= 0).all()
     assert ds.time.values[-1] == np.datetime64("2026-12-28T00:01:20")
     assert provider.fetch(pd.Timestamp("2025-07-29")) == []
+    assert ds.attrs["planetiq_noisy_window"] == "2024-09-18/2025-09-18"
+    assert "artificial noise" in ds.attrs["planetiq_noisy_note"]
 
 
 def _serve(monkeypatch, tarball, available):
