@@ -97,6 +97,7 @@ POLL_SECONDS = 10.0
 JOB_TIMEOUT_SECONDS = 3600.0
 JOB_PREFIX = "pd-sdr"
 LINK_QUERY = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*")
+SIGNED_QUERY = re.compile(r"[?&]X-Amz-[^\s'\"]*")
 
 
 def store_prefix(dno: str) -> str:
@@ -127,12 +128,18 @@ def scrub(text: str, *secrets: str) -> str:
     for secret in (key, *secrets):
         if secret:
             text = text.replace(secret, "<redacted>")
-    return LINK_QUERY.sub(r"\1<redacted>", text)
+    return SIGNED_QUERY.sub("?<redacted>", LINK_QUERY.sub(r"\1<redacted>", text))
 
 
 def scrub_record(record) -> None:
     """Loguru patcher: remove the key and presigned-link queries from every log message."""
     record["message"] = scrub(record["message"])
+    if record["exception"] is not None:
+        error = record["exception"]
+        record["message"] += scrub(
+            f" ({getattr(error.type, '__name__', error.type)}: {error.value})"
+        )
+        record["exception"] = None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -531,6 +538,8 @@ class SdrSmartMeterProvider(BaseProvider):
 
     def fetch(self, it, temp_dir: pathlib.Path | None = None, **kwargs) -> list[str]:
         """Download the month's table (the full one, else the partial); [] if neither exists."""
+        if temp_dir is None:
+            raise ValueError("temp_dir is required: the download is removed with it")
         month = pd.Timestamp(it).to_period("M").to_timestamp()
         for partial in (False, True):
             table = table_name(self.dno, month, partial)
@@ -602,8 +611,9 @@ class SdrSmartMeterProvider(BaseProvider):
         """
         repo = self.get_icechunk_repo()
         group = self.group_for(it)
-        session = repo.writable_session("main")
-        stored = xr.open_zarr(session.store, group=group, consolidated=False).attrs
+        stored = xr.open_zarr(
+            repo.readonly_session("main").store, group=group, consolidated=False
+        ).attrs
         if "repeats_rows" in stored or stored.get("source_partial"):
             return False
         with self.local_tempdir() as temp_dir:
@@ -613,6 +623,7 @@ class SdrSmartMeterProvider(BaseProvider):
             processed = self.process(files, it, temp_dir)
         if processed.attrs["source_table"] != stored.get("source_table"):
             return False
+        session = repo.writable_session("main")
         if processed.attrs["repeats_rows"]:
             repeats = stray_dataset(self.repeats, self.units)
             repeats.to_zarr(session.store, group=f"{group}/{REPEATS}", mode="w", consolidated=False)

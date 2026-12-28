@@ -299,7 +299,7 @@ def test_only_own_job_is_read_and_secrets_never_surface(monkeypatch):
     assert "SIGSECRET" not in out and KEY not in out
 
 
-def test_a_job_that_errors_returns_none(monkeypatch):
+def test_a_job_that_errors_raises(monkeypatch):
     job = {"job_id": "J", "job_status": "error", "download_link": None}
     monkeypatch.setattr(
         sdr.OPENER, "open", lambda request, timeout=0: io.BytesIO(json.dumps([job]).encode())
@@ -344,3 +344,18 @@ def test_unknown_table_is_skipped_on_a_404(monkeypatch):
 
     monkeypatch.setattr(sdr.OPENER, "open", refuse)
     assert sdr.SenseClient().submit("ssen", "ssen_march2020", "n") is None
+
+
+def test_scrub_catches_path_only_signed_queries_and_exception_text():
+    assert "SIG" not in sdr.scrub("GET /x.zip?X-Amz-Signature=SIG&X-Amz-Date=1 failed")
+    seen = {}
+    record = {"message": "download failed", "exception": None}
+    try:
+        raise RuntimeError(f"bad {LINK}")
+    except RuntimeError as exc:
+        import types
+
+        record["exception"] = types.SimpleNamespace(type=type(exc), value=exc, traceback=None)
+    sdr.scrub_record(record)
+    seen.update(record)
+    assert "SIGSECRET" not in seen["message"] and seen["exception"] is None
