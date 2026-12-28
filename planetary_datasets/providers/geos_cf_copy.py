@@ -3,28 +3,45 @@ r"""Copies of the NASA GEOS-CF v2 forecast bytes that NCCS rotates away.
 The NCCS portal keeps the v2 forecast files of every collection but ``aqc`` for about 16
 days, so the virtual references of ``bkr/geos/geos_cf_v2_fcst.icechunk`` go dead. This copier
 saves the part of each 09Z run that bridges to the next analysis, the first day of leads
-(valid time after the run's start, up to 24 hours later), into real chunks::
+(valid after the run's start, up to 24 hours later), as real chunks::
 
     bkr/geos/geos_cf_v2_fcst_copy.icechunk    root attribute era = "copy"
 
 Each collection is a group (``met_tavg_1hr_slv``...) of ``(init_time, step, [level],
 latitude, longitude)`` arrays with a ``valid_time`` coordinate, named as the virtual store
 names them (:mod:`.virtualized.geos_cf_names`). ``aqc`` and the analysis streams stay
-references and are not copied. The store never shares an axis with the references: it is a
-separate store with its own era marker.
+references. The store never shares an axis with the references.
+
+Layout and fidelity:
+
+* ``init_time`` is a DENSE daily axis from the store's ``first_day`` (a root attribute),
+  extended by whole days up to today. A run is written into its own index, never appended, so
+  a catch-up in any order, a run that expired or a day skipped leaves fill, never a hole or a
+  time that goes back.
+* The source is read undecoded (``mask_and_scale=False``) and stored as it is: its dtype
+  (packed integers stay packed), ``_FillValue`` (the arrays' fill value), ``scale_factor``,
+  ``add_offset`` and attributes. A lead that was never copied reads as that fill value.
+* A run is written a few files at a time and a file a few levels at a time, never whole: the
+  peak a worker holds in memory is :data:`LEVEL_CHUNK` levels of one variable of one file
+  (about 17 MB on the 0.25 degree grid); on disk it holds the downloads of one batch of
+  :data:`BATCH_FILES` files.
+* After each commit the written values are read back from the store and compared, with
+  dtype, to the downloaded file before it is deleted; the result is in the ledger.
 
 Ledgers, all attributes, so nothing is silent:
 
-* group attribute :data:`COPIED_ATTR`: per run, the files copied, the bytes, the leads the
-  portal no longer had, and when;
-* root attribute :data:`UNAVAILABLE_ATTR`: per collection, the runs that expired on the portal
-  before they were copied (or only in part), with the number of leads lost.
+* group attribute :data:`COPIED_ATTR`: per run, each lead copied (bytes, verified), the leads
+  the portal no longer had, and whether the run is complete;
+* root attribute :data:`UNAVAILABLE_ATTR`: per collection, the runs that expired before they
+  were copied. A run goes there only after two separate listing passes at least
+  :data:`MIN_GAP` apart both found it absent on a page that listed other entries; a 404, an
+  empty page or an error is "unknown", not "absent". A run that reappears is taken out again,
+  with a revisions entry. Sightings so far are in :data:`SIGHTINGS_ATTR`.
 
 The NCCS portal serves about 0.2 MB/s a stream, so a day of all nine collections cannot be
 fetched in a day. Collections are ranked (:data:`TIERS`): the six small ones are always
-copied, whatever it takes; the three large ones (``met_inst``, ``chm_inst``, ``sat_inst``, in
-that order) only while the pass has time left (``--budget-minutes``), oldest run first, which
-is the run that expires first.
+copied; the three large ones (``met_inst``, ``chm_inst``, ``sat_inst``, in that order) only
+while the pass has time left (``--budget-minutes``), oldest run first, the first to expire.
 
     python -m planetary_datasets.providers.geos_cf_copy --budget-minutes 600
 """
@@ -34,27 +51,34 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import email.utils
+import html
+import json
 import pathlib
+import random
 import shutil
 import subprocess
 import sys
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from typing import Sequence
+from typing import Callable, Sequence
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
+from planetary_datasets.common.store import add_revision
 from planetary_datasets.config import get_config
 from planetary_datasets.providers.virtualized.geos_cf import (
+    _HREF,
     PORTAL,
     STREAMS,
     Collection,
     Portal,
     SourceFile,
-    day_dirs,
-    day_files,
+    latest_revisions,
+    parse_name,
 )
 from planetary_datasets.providers.virtualized.geos_cf_names import variable_names
 
@@ -62,6 +86,7 @@ STORE_PREFIX = "bkr/geos/geos_cf_v2_fcst_copy.icechunk"
 ERA = "copy"
 COPIED_ATTR = "geos_cf_copied"
 UNAVAILABLE_ATTR = "geos_cf_unavailable"
+SIGHTINGS_ATTR = "geos_cf_absent_sightings"
 #: First day with every collection on the portal, the start of what the copier can save.
 DEFAULT_SINCE = dt.date(2026, 12, 12)
 #: Hours of leads copied from each run.
@@ -85,10 +110,36 @@ REFERENCED = ("aqc_",)
 #: A pass waits while the machine's free memory is under this percentage.
 MEMORY_FLOOR = 25
 USER_AGENT = "planetary-datasets-geos-copier"
-DOWNLOAD_RETRIES = 4
+#: Tries at a download or listing, and the cap on a pause between them, in seconds.
+MAX_TRIES = 6
+BACKOFF_BASE = 5.0
+BACKOFF_CAP = 300.0
+#: Levels of a variable held in memory at once, also the chunk along the level axis.
 LEVEL_CHUNK = 4
+#: Files downloaded, written, committed and read back at once.
+BATCH_FILES = 4
+#: Separate listing passes must be at least this far apart to call a run absent.
+MIN_GAP = dt.timedelta(hours=6)
+#: A run is only called absent once this many days have passed since it started.
+SETTLE_DAYS = 2
+
+LICENSE = "NASA GMAO open data (GEOS-CF)"
+LICENSE_NOTE = (
+    "Stated as NASA GMAO open data; no licence page has been cited for it, so this is not a "
+    "verified statement of the licence terms."
+)
+CITATION = (
+    "Keller, C. A., Knowland, K. E., Duncan, B. N., et al. (2021). Description of the NASA GEOS "
+    "Composition Forecast Modeling System GEOS-CF v1.0. Geoscientific Model Development, 14, "
+    "5193-5247. https://doi.org/10.5194/gmd-14-5193-2021"
+)
 
 STREAM = STREAMS["v2_fcst"]
+_TIME_UNITS = {"units": "seconds since 1970-01-01", "calendar": "proleptic_gregorian"}
+_INT_NAT = int(np.iinfo(np.int64).min)
+
+
+# ----------------------------------------------------------------------------- planning
 
 
 @dataclasses.dataclass(frozen=True)
@@ -100,27 +151,37 @@ class Task:
         day: The run's day.
         collection: The collection, as the portal names it.
         files: The files of the bridge that the portal still has.
-        expected: Files a complete bridge has.
+        lost: Leads (minutes) of the bridge that a successfully read listing did not have.
     """
 
     tier: int
     day: dt.date
     collection: str
     files: tuple[SourceFile, ...]
-    expected: int
+    lost: tuple[int, ...]
 
     @property
     def key(self) -> str:
         """The run's key in the ledgers."""
-        return f"{self.day:%Y%m%d}_{RUN_HOUR:02d}z"
+        return run_key(self.day)
 
 
-def in_bridge(collection: Collection, f: SourceFile) -> bool:
+def run_key(day: dt.date) -> str:
+    """The key of a day's run in the ledgers."""
+    return f"{day:%Y%m%d}_{RUN_HOUR:02d}z"
+
+
+def lead_minutes(f: SourceFile) -> int:
+    """A file's lead in minutes."""
+    return int((f.valid - f.init) / pd.Timedelta(minutes=1))
+
+
+def in_bridge(f: SourceFile) -> bool:
     """Whether a file is a lead within :data:`BRIDGE` of its run."""
     return (
         f.init is not None
         and f.init.hour == RUN_HOUR
-        and (pd.Timedelta(0) < f.valid - f.init <= BRIDGE)
+        and pd.Timedelta(0) < f.valid - f.init <= BRIDGE
     )
 
 
@@ -130,58 +191,155 @@ def expected_steps(collection: Collection) -> pd.TimedeltaIndex:
     return steps[steps <= BRIDGE]
 
 
+def step_minutes(collection: Collection) -> np.ndarray:
+    """The bridge's leads in minutes."""
+    return (expected_steps(collection) / pd.Timedelta(minutes=1)).astype("int64").to_numpy()
+
+
 def wanted(name: str) -> bool:
     """Whether the collection is copied, rather than left as references."""
     return name in TIERS and not name.startswith(REFERENCED)
 
 
-def plan(
-    portal: Portal, since: dt.date, today: dt.date
-) -> tuple[list[Task], dict[str, dict[str, dict]]]:
-    """What to copy, and what has expired.
+def backoff(attempt: int, retry_after: float | None = None) -> float:
+    """Seconds to wait before retry ``attempt`` (0-based): jittered, capped, ``Retry-After``."""
+    pause = min(BACKOFF_CAP, BACKOFF_BASE * 2**attempt) * random.uniform(0.5, 1.0)
+    return min(BACKOFF_CAP, max(pause, retry_after or 0.0))
+
+
+def retry_after(response) -> float | None:
+    """The pause a ``Retry-After`` header asks for, in seconds."""
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    if value.isdigit():
+        return float(value)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return max((when - dt.datetime.now(when.tzinfo)).total_seconds(), 0.0)
+
+
+def _http_get(session, url: str, sleep: Callable[[float], None], **kwargs):
+    """GET with retries on 429, 5xx, no status and timeouts; any other status is returned."""
+    import requests
+
+    for attempt in range(MAX_TRIES):
+        pause = None
+        try:
+            response = session.get(url, timeout=(30, 300), **kwargs)
+            if response.status_code == 429 or response.status_code >= 500:
+                pause = retry_after(response)
+                error = f"HTTP {response.status_code}"
+                response.close()
+            else:
+                return response
+        except requests.RequestException as exc:
+            error = repr(exc)
+        if attempt == MAX_TRIES - 1:
+            raise OSError(f"{url}: {error} after {MAX_TRIES} tries")
+        sleep(backoff(attempt, pause))
+    raise AssertionError("unreachable")
+
+
+def listing(portal: Portal, path: str, session=None, sleep=time.sleep) -> tuple[str, list[str]]:
+    """Entries of a portal directory, and whether the page can be trusted.
 
     Returns:
-        The tasks, tier then oldest run first, and the runs gone from the portal, by
-        collection and run key, with the number of leads lost. A run is gone when the
-        portal lists none of its files, once two days have passed since its run; a run
-        listed in part is copied as far as it goes, its lost leads recorded when copied.
+        ``("ok", names)`` for a page that listed entries; ``("unknown", [])`` for a 404, an
+        empty page or an error: none of those shows that anything is absent.
     """
-    listed = set(day_dirs(portal, STREAM))
+    url = f"{portal.root}/{path.strip('/')}/"
+    if url.startswith("file://"):
+        local = pathlib.Path(url.removeprefix("file://"))
+        if not local.is_dir():
+            return "unknown", []
+        names = sorted(e.name + ("/" if e.is_dir() else "") for e in local.iterdir())
+        return ("ok", names) if names else ("unknown", [])
+    import requests
+
+    session = session or requests.Session()
+    session.headers["User-Agent"] = USER_AGENT
+    try:
+        response = _http_get(session, url, sleep)
+    except OSError:
+        return "unknown", []
+    if response.status_code != 200:
+        return "unknown", []
+    names = []
+    for href in _HREF.findall(response.text):
+        href = html.unescape(href)
+        if href.startswith(("/", "..", "mailto:")) or "://" in href:
+            continue
+        names.append(href)
+    return ("ok", names) if names else ("unknown", [])
+
+
+def observe(portal: Portal, since: dt.date, today: dt.date, **kwargs):
+    """What the portal shows for each day: runs to copy, and runs seen absent.
+
+    Returns:
+        The tasks, and ``absent``: collection -> run key -> leads lost, for runs that a
+        trusted page shows are not there (the day missing from its month's page, or the
+        collection missing from the day's page), once :data:`SETTLE_DAYS` have passed.
+    """
     tasks: list[Task] = []
-    gone: dict[str, dict[str, dict]] = {}
+    absent: dict[str, dict[str, int]] = {}
+    months: dict[tuple[int, int], tuple[str, list[str]]] = {}
     day = since
     while day <= today:
-        files = day_files(portal, STREAM, day) if day in listed else []
-        for name, tier in TIERS.items():
-            collection = Collection(STREAM, name)
-            have = tuple(f for f in files if f.collection == name and in_bridge(collection, f))
-            expected = len(expected_steps(collection))
-            if have:
-                tasks.append(Task(tier, day, name, have, expected))
-            elif day <= today - dt.timedelta(days=2):
-                gone.setdefault(name, {})[f"{day:%Y%m%d}_{RUN_HOUR:02d}z"] = {
-                    "leads_lost": expected,
-                    "reason": "no files on the portal before the run was copied",
-                }
+        month = (day.year, day.month)
+        if month not in months:
+            months[month] = listing(portal, f"{STREAM.path}/Y{day:%Y}/M{day:%m}", **kwargs)
+        month_status, month_names = months[month]
+        settled = day <= today - dt.timedelta(days=SETTLE_DAYS)
+        files: list[SourceFile] | None = None
+        if month_status == "ok" and f"D{day:%d}/" not in month_names:
+            files = []
+        elif f"D{day:%d}/" in month_names:
+            path = f"{STREAM.path}/Y{day:%Y}/M{day:%m}/D{day:%d}"
+            day_status, day_names = listing(portal, path, **kwargs)
+            if day_status == "ok":
+                directory = portal.directory(path)
+                parsed = (parse_name(n, directory) for n in day_names)
+                files = latest_revisions(f for f in parsed if f is not None)
+        if files is not None:
+            for name, tier in TIERS.items():
+                steps = {int(s) for s in step_minutes(Collection(STREAM, name))}
+                have = [f for f in files if f.collection == name and in_bridge(f)]
+                lost = tuple(sorted(steps - {lead_minutes(f) for f in have}))
+                if have:
+                    tasks.append(Task(tier, day, name, tuple(have), lost))
+                elif settled:
+                    absent.setdefault(name, {})[run_key(day)] = len(steps)
         day += dt.timedelta(days=1)
     tasks.sort(key=lambda t: (t.tier, t.day, t.collection))
-    return tasks, gone
+    return tasks, absent
+
+
+# ----------------------------------------------------------------------------- machine
 
 
 def memory_free_percent() -> int | None:
-    """Free memory on macOS (``memory_pressure``), or None where it cannot be read."""
-    if sys.platform != "darwin":
+    """Free memory as a percentage (macOS ``memory_pressure``, else psutil), or None."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(
+                ["memory_pressure"], capture_output=True, text=True, timeout=30, check=True
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        for line in out.splitlines():
+            if "free percentage" in line:
+                return int(line.rsplit(":", 1)[1].strip().rstrip("%"))
         return None
     try:
-        out = subprocess.run(
-            ["memory_pressure"], capture_output=True, text=True, timeout=30, check=True
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+        import psutil
+    except ImportError:
         return None
-    for line in out.splitlines():
-        if "free percentage" in line:
-            return int(line.rsplit(":", 1)[1].strip().rstrip("%"))
-    return None
+    memory = psutil.virtual_memory()
+    return int(100 * memory.available / memory.total)
 
 
 def wait_for_memory(floor: int = MEMORY_FLOOR, patience: float = 600.0, pause: float = 30.0):
@@ -197,268 +355,501 @@ def wait_for_memory(floor: int = MEMORY_FLOOR, patience: float = 600.0, pause: f
         time.sleep(pause)
 
 
-def fetch(url: str, to: pathlib.Path) -> int:
-    """Download ``url`` (or copy a ``file://`` one) to ``to``; returns its size in bytes."""
+def fetch(url: str, to: pathlib.Path, session=None, sleep=time.sleep) -> int:
+    """Download ``url`` (or copy a ``file://`` one) to ``to``; returns its size in bytes.
+
+    Retries 429, 5xx, no status and timeouts with jittered, capped exponential backoff that
+    honours ``Retry-After``, at most :data:`MAX_TRIES` times. A body shorter than its
+    ``Content-Length`` or than the size a HEAD reports is a truncation and is retried.
+
+    Raises:
+        FileNotFoundError: on 404.
+        OSError: when every try failed.
+    """
     to.parent.mkdir(parents=True, exist_ok=True)
     if url.startswith("file://"):
         shutil.copyfile(url.removeprefix("file://"), to)
         return to.stat().st_size
     import requests
 
-    for attempt in range(DOWNLOAD_RETRIES):
+    session = session or requests.Session()
+    session.headers["User-Agent"] = USER_AGENT
+    for attempt in range(MAX_TRIES):
         try:
-            with requests.get(
-                url, stream=True, timeout=(30, 300), headers={"User-Agent": USER_AGENT}
-            ) as response:
-                if response.status_code == 404:
-                    raise FileNotFoundError(url)
-                response.raise_for_status()
-                with open(to, "wb") as out:
-                    for block in response.iter_content(1 << 20):
-                        out.write(block)
-            return to.stat().st_size
+            head = session.head(url, timeout=(30, 120), allow_redirects=True)
+            if head.status_code == 404:
+                raise FileNotFoundError(url)
+            expected = int(head.headers.get("Content-Length", -1)) if head.ok else -1
+            response = _http_get(session, url, sleep, stream=True)
+            if response.status_code == 404:
+                raise FileNotFoundError(url)
+            if response.status_code != 200:
+                raise OSError(f"{url}: HTTP {response.status_code}")
+            declared = int(response.headers.get("Content-Length", expected))
+            with response, open(to, "wb") as out:
+                for block in response.iter_content(1 << 20):
+                    out.write(block)
+            size = to.stat().st_size
+            if size != declared or (expected >= 0 and size != expected):
+                raise OSError(f"{url}: truncated ({size} of {max(declared, expected)} bytes)")
+            return size
         except FileNotFoundError:
             raise
-        except requests.RequestException as exc:
-            if attempt == DOWNLOAD_RETRIES - 1:
-                raise
-            logger.debug(f"{url}: {exc}; retrying")
-            time.sleep(2**attempt * 10)
+        except (requests.RequestException, OSError) as exc:
+            if attempt == MAX_TRIES - 1:
+                raise OSError(f"{url}: {exc} after {MAX_TRIES} tries") from exc
+            sleep(backoff(attempt))
     raise AssertionError("unreachable")
 
 
-def shape_file(path: pathlib.Path, collection: Collection, f: SourceFile, names=None):
-    """One downloaded file in the store's layout, loaded: renamed, level squeezed, one step."""
-    import xarray as xr
-
-    with xr.open_dataset(path, engine="h5netcdf", decode_times=False) as raw:
-        ds = raw.load()
-    if "time" in ds.dims:
-        ds = ds.isel(time=0)
-    ds = ds.drop_vars([v for v in ("time",) if v in ds.variables])
-    if "lev" in ds.dims and collection.single_level:
-        ds = ds.isel(lev=0)
-    renames = {"lat": "latitude", "lon": "longitude"}
-    if "lev" in ds.variables:
-        renames["lev"] = collection.level_dim or "model_level"
-    ds = ds.rename({k: v for k, v in renames.items() if k in ds.variables or k in ds.dims})
-    names = names or variable_names({c: ds[c].attrs for c in ds.data_vars})
-    for code in names:
-        if code in ds.data_vars:
-            ds[code].attrs["source_name"] = code
-    ds = ds.rename_vars({c: n for c, n in names.items() if c in ds.data_vars})
-    step = pd.Timedelta(f.valid - f.init)
-    return ds.expand_dims(step=[step.to_timedelta64()])
+# ----------------------------------------------------------------------------- the store
 
 
-def build_run(task: Task, scratch: pathlib.Path, workers: int):
-    """Download and combine a task's files into one ``(init_time, step, ...)`` dataset.
-
-    Returns:
-        The dataset on the full bridge's steps (a lead the portal lacks is NaN), the bytes
-        downloaded, and the leads missing.
-    """
-    import xarray as xr
-
-    collection = Collection(STREAM, task.collection)
-    steps = expected_steps(collection)
-    work = scratch / task.collection / task.key
-    shutil.rmtree(work, ignore_errors=True)
-
-    def one(f: SourceFile):
-        path = work / urllib.parse.unquote(f.url.rsplit("/", 1)[1])
-        try:
-            size = fetch(f.url, path)
-        except FileNotFoundError:
-            return None, 0
-        try:
-            return shape_file(path, collection, f), size
-        finally:
-            path.unlink(missing_ok=True)
-
-    try:
-        with ThreadPoolExecutor(workers) as pool:
-            results = list(pool.map(one, task.files))
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    parts = [r for r, _ in results if r is not None]
-    if not parts:
-        raise FileNotFoundError(f"{task.collection} {task.key}: every file is gone")
-    total = sum(size for _, size in results)
-    ds = xr.concat(
-        parts,
-        dim="step",
-        data_vars="minimal",
-        coords="minimal",
-        compat="override",
-        join="override",
-        combine_attrs="drop_conflicts",
-    ).sortby("step")
-    missing = [str(s) for s in steps.difference(pd.TimedeltaIndex(ds["step"].values))]
-    ds = ds.reindex(step=steps.values)
-    init = pd.Timestamp(task.files[0].init)
-    ds = ds.expand_dims(init_time=[init.to_datetime64()])
-    valid = init.to_datetime64() + ds["step"].values[None]
-    ds = ds.assign_coords(valid_time=(("init_time", "step"), valid))
-    return ds, total, missing
-
-
-def encoding(ds) -> dict:
-    """Chunks (one lead, a few levels, the whole grid) and zstd for every data variable."""
-    from zarr.codecs import ZstdCodec
-
-    out = {}
-    for name, var in ds.data_vars.items():
-        chunks = []
-        for dim, size in zip(var.dims, var.shape):
-            if dim in ("init_time", "step"):
-                chunks.append(1)
-            elif dim in ("model_level", "pressure_level"):
-                chunks.append(min(size, LEVEL_CHUNK))
-            else:
-                chunks.append(size)
-        out[name] = {"chunks": tuple(chunks), "compressors": (ZstdCodec(level=3),)}
-    return out
-
-
-def open_repo(prefix: str = STORE_PREFIX):
+def open_repo(prefix: str = STORE_PREFIX, first_day: dt.date = DEFAULT_SINCE):
     """The copy store, created with its root attributes (the era marker) on first use."""
     import icechunk
     import zarr
 
     repo = get_config().icechunk_repo(prefix)
-    session = repo.readonly_session("main")
     try:
-        zarr.open_group(session.store, mode="r")
+        zarr.open_group(repo.readonly_session("main").store, mode="r")
     except Exception:  # noqa: BLE001 - no root group yet
-        write = repo.writable_session("main")
-        zarr.open_group(write.store, mode="a").attrs.update(
+        session = repo.writable_session("main")
+        zarr.open_group(session.store, mode="a").attrs.update(
             {
                 "model": "NASA GMAO GEOS-CF",
                 "era": ERA,
+                "first_day": first_day.isoformat(),
                 "source": f"{PORTAL}/v2/fcst/",
                 "bridge_hours": BRIDGE / pd.Timedelta(hours=1),
                 "run_hour": RUN_HOUR,
+                "license": LICENSE,
+                "license_note": LICENSE_NOTE,
+                "citation": CITATION,
                 "description": (
                     "Copied bytes of the first 24 h of leads of each 09Z v2 forecast run, "
-                    "which bridge to the next analysis. aqc and the analyses stay references "
-                    "in the geos_cf_v2_fcst and geos_cf_v2_ana stores."
+                    "which bridge to the next analysis, on a dense daily init_time axis. aqc "
+                    "and the analyses stay references in the geos_cf_v2_fcst and "
+                    "geos_cf_v2_ana stores."
                 ),
             }
         )
-        write.commit(f"{prefix}: create copy store", rebase_with=icechunk.ConflictDetector())
+        session.commit(f"{prefix}: create copy store", rebase_with=icechunk.ConflictDetector())
     return repo
+
+
+def first_day_of(root) -> dt.date:
+    """The store's first init day."""
+    return dt.date.fromisoformat(root.attrs["first_day"])
+
+
+def init_times(first_day: dt.date, length: int) -> np.ndarray:
+    """The dense daily ``init_time`` axis as epoch seconds."""
+    start = pd.Timestamp(first_day) + pd.Timedelta(hours=RUN_HOUR)
+    index = pd.date_range(start, periods=length, freq="D")
+    return index.values.astype("datetime64[s]").astype("int64")
+
+
+def _coordinates(group, first_day: dt.date, steps: np.ndarray, start: int, length: int):
+    """Write ``init_time`` and ``valid_time`` for rows ``start:length``."""
+    init = init_times(first_day, length)[start:length]
+    group["init_time"][start:length] = init
+    group["valid_time"][start:length] = init[:, None] + steps[None] * 60
+
+
+def grow_group(group, first_day: dt.date, steps: np.ndarray, length: int) -> None:
+    """Extend a group's ``init_time`` axis to ``length`` days; the new rows read as fill."""
+    old = group["init_time"].shape[0]
+    if old >= length:
+        return
+    for _, arr in group.arrays():
+        names = arr.metadata.dimension_names or ()
+        if names and names[0] == "init_time":
+            arr.resize((length,) + arr.shape[1:])
+    _coordinates(group, first_day, steps, old, length)
+
+
+def _json(value):
+    """A source attribute as something JSON can store."""
+    if isinstance(value, np.generic):
+        return _json(value.item())
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, float) and value != value:
+        return None
+    return value
+
+
+def ensure_group(session, collection: Collection, sample: pathlib.Path, length: int):
+    """The collection's group of the session, created from ``sample`` or grown to ``length``.
+
+    Everything is read from the writable session, so the check and the write see one state.
+    """
+    import xarray as xr
+    import zarr
+    from zarr.codecs import ZstdCodec
+
+    first_day = first_day_of(zarr.open_group(session.store, mode="r"))
+    steps = step_minutes(collection)
+    group = zarr.open_group(session.store, path=collection.short, mode="a")
+    if "init_time" in group:
+        grow_group(group, first_day, steps, length)
+        return group
+    with xr.open_dataset(
+        sample, engine="h5netcdf", decode_times=False, mask_and_scale=False
+    ) as raw:
+        names = variable_names({c: raw[c].attrs for c in raw.data_vars})
+        level = collection.level_dim
+        group.create_array(
+            "init_time",
+            shape=(length,),
+            dtype="int64",
+            fill_value=_INT_NAT,
+            dimension_names=("init_time",),
+            attributes=_TIME_UNITS,
+        )
+        group.create_array(
+            "step", data=steps, dimension_names=("step",), attributes={"units": "minutes"}
+        )
+        group.create_array(
+            "valid_time",
+            shape=(length, len(steps)),
+            dtype="int64",
+            fill_value=_INT_NAT,
+            dimension_names=("init_time", "step"),
+            attributes=_TIME_UNITS,
+        )
+        for source, name in (("lat", "latitude"), ("lon", "longitude")):
+            group.create_array(
+                name,
+                data=raw[source].values,
+                dimension_names=(name,),
+                attributes={k: _json(v) for k, v in raw[source].attrs.items() if k != "_FillValue"},
+            )
+        if level:
+            group.create_array(
+                level,
+                data=raw["lev"].values,
+                dimension_names=(level,),
+                attributes={k: _json(v) for k, v in raw["lev"].attrs.items() if k != "_FillValue"},
+            )
+        for code, var in raw.data_vars.items():
+            attrs = {k: _json(v) for k, v in var.attrs.items() if k != "_FillValue"}
+            fill = var.attrs.get("_FillValue", var.encoding.get("_FillValue"))
+            if fill is None:
+                fill = np.nan if var.dtype.kind == "f" else np.iinfo(var.dtype).min
+                attrs["fill_value_added"] = "none in the source; marks a lead never copied"
+            attrs["source_name"] = code
+            three = "lev" in var.dims and not collection.single_level
+            dims = ("init_time", "step") + ((level,) if three else ()) + ("latitude", "longitude")
+            tail = (raw.sizes["lat"], raw.sizes["lon"])
+            nlev = raw.sizes["lev"] if three else None
+            chunks = (1, 1) + ((min(nlev, LEVEL_CHUNK),) if three else ()) + tail
+            shape = (length, len(steps)) + ((nlev,) if three else ()) + tail
+            group.create_array(
+                names[code],
+                shape=shape,
+                chunks=chunks,
+                dtype=var.dtype,
+                fill_value=var.dtype.type(fill),
+                dimension_names=dims,
+                compressors=(ZstdCodec(level=3),),
+                attributes=attrs,
+            )
+    _coordinates(group, first_day, steps, 0, length)
+    group.attrs.update(
+        {
+            "collection": collection.name,
+            "source": f"{PORTAL}/v2/fcst/",
+            "source_url_pattern": (
+                f"{PORTAL}/v2/fcst/Y%Y/M%m/D%d/GEOS.cf.fcst.{collection.name}."
+                f"%Y%m%d_{RUN_HOUR:02d}z+<valid %Y%m%d_%H%M>z.R<revision>.nc4"
+            ),
+            "license": LICENSE,
+            "license_note": LICENSE_NOTE,
+            "citation": CITATION,
+            "copy_date_first": dt.datetime.now(dt.timezone.utc).date().isoformat(),
+            COPIED_ATTR: {},
+        }
+    )
+    return group
+
+
+def extend_groups(repo, today: dt.date) -> None:
+    """Grow every existing group's axis to run through ``today``, in one commit."""
+    import icechunk
+    import zarr
+
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r")
+    first_day = first_day_of(root)
+    length = (today - first_day).days + 1
+    grown = False
+    for name, group in root.groups():
+        if "init_time" in group and group["init_time"].shape[0] < length:
+            grow_group(group, first_day, group["step"][:], length)
+            grown = True
+    if grown:
+        session.commit(
+            f"geos_cf_v2_fcst_copy: axis through {today}", rebase_with=icechunk.ConflictDetector()
+        )
 
 
 def copied(repo, group: str) -> dict:
     """The runs a group has copied, from its ledger."""
     import zarr
-    from zarr.errors import GroupNotFoundError
 
     try:
         node = zarr.open_group(repo.readonly_session("main").store, path=group, mode="r")
-    except (GroupNotFoundError, FileNotFoundError):
+    except (FileNotFoundError, zarr.errors.GroupNotFoundError):
         return {}
-    return dict(node.attrs.get(COPIED_ATTR, {}))
+    return json.loads(json.dumps(dict(node.attrs.get(COPIED_ATTR, {}))))
 
 
-def write_run(repo, collection: Collection, task: Task, ds, size: int, missing: list[str]):
-    """Append one run to its collection's group, with its ledger entry, in one commit."""
+def write_field(array, index: tuple, values: np.ndarray) -> None:
+    """Write one field (a file's variable, a few levels of it) into the array's region."""
+    array[index] = values
+
+
+def _fields(raw, code: str, three: bool):
+    """Yield a variable of an open file as ``(level slice or None, values)``.
+
+    At most :data:`LEVEL_CHUNK` levels are in memory at a time.
+    """
+    var = raw[code]
+    if not three:
+        flat = var.isel(time=0)
+        yield None, (flat.isel(lev=0) if "lev" in flat.dims else flat).values
+        return
+    for lo in range(0, var.sizes["lev"], LEVEL_CHUNK):
+        window = slice(lo, lo + LEVEL_CHUNK)
+        yield window, var.isel(time=0, lev=window).values
+
+
+def _is_three(raw, code: str, collection: Collection) -> bool:
+    return "lev" in raw[code].dims and not collection.single_level
+
+
+def _write_file(group, collection, path: pathlib.Path, row: int, step: int, names) -> None:
+    """Write one downloaded file into row ``row``, step ``step`` of the group."""
+    import xarray as xr
+
+    with xr.open_dataset(path, engine="h5netcdf", decode_times=False, mask_and_scale=False) as raw:
+        for code, name in names.items():
+            three = _is_three(raw, code, collection)
+            for window, values in _fields(raw, code, three):
+                write_field(group[name], (row, step) + ((window,) if three else ()), values)
+
+
+def _verify_file(group, collection, path: pathlib.Path, row: int, step: int, names) -> bool:
+    """Whether the stored row equals the file, values and dtype."""
+    import xarray as xr
+
+    with xr.open_dataset(path, engine="h5netcdf", decode_times=False, mask_and_scale=False) as raw:
+        for code, name in names.items():
+            three = _is_three(raw, code, collection)
+            array = group[name]
+            if array.dtype != raw[code].dtype:
+                return False
+            for window, values in _fields(raw, code, three):
+                stored = array[(row, step) + ((window,) if three else ())]
+                if not np.array_equal(stored, values, equal_nan=values.dtype.kind == "f"):
+                    return False
+    return True
+
+
+def _names_of(group) -> dict[str, str]:
+    """Code -> stored name of a group's data variables."""
+    return {a.attrs["source_name"]: n for n, a in group.arrays() if "source_name" in a.attrs}
+
+
+def copy_run(repo, task: Task, scratch: pathlib.Path, length: int, workers: int = 2) -> dict:
+    """Copy one run, a batch of files at a time. Returns ``{"bytes", "verified", "failed"}``.
+
+    Each batch is downloaded, written into the run's row of the dense axis, committed with
+    its ledger entry, read back from the store against the downloads and only then deleted;
+    the ledger is then marked verified in a second commit.
+    """
     import icechunk
     import zarr
 
-    group = collection.short
-    session = repo.writable_session("main")
-    first = not copied(repo, group)
-    if first:
-        ds.to_zarr(
-            session.store,
-            group=group,
-            mode="w-",
-            zarr_format=3,
-            consolidated=False,
-            encoding=encoding(ds),
+    collection = Collection(STREAM, task.collection)
+    steps = [int(s) for s in step_minutes(collection)]
+    done = set(copied(repo, collection.short).get(task.key, {}).get("leads", {}))
+    todo = [f for f in task.files if str(lead_minutes(f)) not in done]
+    stats = {"bytes": 0, "verified": 0, "failed": 0}
+    work = scratch / task.collection / task.key
+    for lo in range(0, max(len(todo), 1), BATCH_FILES):
+        batch = todo[lo : lo + BATCH_FILES]
+        if not wait_for_memory():
+            raise MemoryError("free memory stayed under the floor")
+        shutil.rmtree(work, ignore_errors=True)
+        paths = {f: work / urllib.parse.unquote(f.url.rsplit("/", 1)[1]) for f in batch}
+
+        def get(f):
+            try:
+                return fetch(f.url, paths[f])
+            except FileNotFoundError:
+                return None
+
+        with ThreadPoolExecutor(workers) as pool:
+            sizes = dict(zip(batch, pool.map(get, batch)))
+        got = [f for f in batch if sizes[f] is not None]
+        gone = [lead_minutes(f) for f in batch if sizes[f] is None]
+        session = repo.writable_session("main")
+        # Everything below reads the writable session, so a row is never judged on stale data.
+        first_day = first_day_of(zarr.open_group(session.store, mode="r"))
+        row = (task.day - first_day).days
+        if got:
+            group = ensure_group(session, collection, paths[got[0]], length)
+        else:
+            group = zarr.open_group(session.store, path=collection.short, mode="a")
+        names = _names_of(group)
+        for f in got:
+            _write_file(group, collection, paths[f], row, steps.index(lead_minutes(f)), names)
+        ledger = json.loads(json.dumps(dict(group.attrs.get(COPIED_ATTR, {}))))
+        entry = ledger.setdefault(task.key, {"leads": {}, "lost_leads": [], "complete": False})
+        for f in got:
+            entry["leads"][str(lead_minutes(f))] = {"bytes": sizes[f], "verified": False}
+        entry["lost_leads"] = sorted(set(entry["lost_leads"]) | set(task.lost) | set(gone))
+        accounted = set(entry["leads"]) | {str(m) for m in entry["lost_leads"]}
+        entry["complete"] = {str(s) for s in steps} <= accounted
+        entry["copied_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        group.attrs[COPIED_ATTR] = ledger
+        session.commit(
+            f"geos_cf_v2_fcst_copy/{collection.short}: {task.key} +{len(got)} file(s)",
+            rebase_with=icechunk.ConflictDetector(),
         )
-    else:
-        ds.to_zarr(
-            session.store, group=group, append_dim="init_time", zarr_format=3, consolidated=False
+        check = zarr.open_group(
+            repo.readonly_session("main").store, path=collection.short, mode="r"
         )
-    node = zarr.open_group(session.store, path=group, mode="a")
-    ledger = dict(node.attrs.get(COPIED_ATTR, {}))
-    ledger[task.key] = {
-        "files": int(ds.sizes["step"]) - len(missing),
-        "bytes": size,
-        "missing_leads": missing,
-        "copied_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-    }
-    node.attrs.update(
-        {COPIED_ATTR: ledger, "collection": collection.name, "source": f"{PORTAL}/v2/fcst/"}
-    )
-    session.commit(
-        f"geos_cf_v2_fcst_copy/{group}: {task.key} ({ledger[task.key]['files']} files)",
-        rebase_with=icechunk.ConflictDetector(),
-    )
+        ok = {
+            f: _verify_file(check, collection, paths[f], row, steps.index(lead_minutes(f)), names)
+            for f in got
+        }
+        session = repo.writable_session("main")
+        group = zarr.open_group(session.store, path=collection.short, mode="a")
+        ledger = json.loads(json.dumps(dict(group.attrs[COPIED_ATTR])))
+        for f, good in ok.items():
+            lead = ledger[task.key]["leads"][str(lead_minutes(f))]
+            lead["verified"] = bool(good)
+            lead["readback"] = "ok" if good else "mismatch"
+        group.attrs[COPIED_ATTR] = ledger
+        session.commit(
+            f"geos_cf_v2_fcst_copy/{collection.short}: {task.key} readback",
+            rebase_with=icechunk.ConflictDetector(),
+        )
+        stats["bytes"] += sum(sizes[f] for f in got)
+        stats["verified"] += sum(ok.values())
+        stats["failed"] += len(ok) - sum(ok.values())
+        shutil.rmtree(work, ignore_errors=True)
+    return stats
 
 
-def record_unavailable(repo, gone: dict[str, dict[str, dict]]) -> int:
-    """Add the runs that expired uncopied to the root ledger; returns how many are new."""
+# ----------------------------------------------------------------------------- expiry
+
+
+def update_expiry(repo, tasks: Sequence[Task], absent: dict, now: dt.datetime) -> dict:
+    """Move runs seen absent on two separate passes to the unavailable ledger.
+
+    A run is sighted when this pass found it absent on a trusted page. A sighting is stored
+    only if it is at least :data:`MIN_GAP` after the last; with two, at least that far
+    apart, the run is unavailable. A run seen present clears its sightings, and is taken out
+    of the unavailable ledger, with a revisions entry, if it was there.
+
+    Returns:
+        Counts of ``sighted``, ``unavailable`` and ``retracted``.
+    """
     import icechunk
     import zarr
 
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="a")
-    ledger = {k: dict(v) for k, v in root.attrs.get(UNAVAILABLE_ATTR, {}).items()}
-    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    new = 0
-    for name, runs in gone.items():
+    sightings = json.loads(json.dumps(dict(root.attrs.get(SIGHTINGS_ATTR, {}))))
+    ledger = json.loads(json.dumps(dict(root.attrs.get(UNAVAILABLE_ATTR, {}))))
+    stamp = now.isoformat(timespec="seconds")
+    counts = {"sighted": 0, "unavailable": 0, "retracted": 0}
+    changed = False
+    for task in tasks:
+        if sightings.get(task.collection, {}).pop(task.key, None) is not None:
+            changed = True
+        if ledger.get(task.collection, {}).pop(task.key, None) is not None:
+            counts["retracted"] += 1
+            changed = True
+            add_revision(
+                root,
+                f"retracted {task.collection} {task.key} from {UNAVAILABLE_ATTR}: the portal "
+                "lists it again",
+                session.snapshot_id,
+            )
+    for name, runs in absent.items():
         have = copied(repo, Collection(STREAM, name).short)
-        for key, entry in runs.items():
-            if key in have or key in ledger.get(name, {}):
+        for key, lost in runs.items():
+            if key in ledger.get(name, {}) or have.get(key, {}).get("complete"):
                 continue
-            ledger.setdefault(name, {})[key] = {**entry, "recorded": now}
-            new += 1
-    if new:
-        root.attrs[UNAVAILABLE_ATTR] = ledger
+            seen = sightings.setdefault(name, {}).setdefault(key, [])
+            if not seen or now - dt.datetime.fromisoformat(seen[-1]) >= MIN_GAP:
+                seen.append(stamp)
+                counts["sighted"] += 1
+                changed = True
+            if len(seen) >= 2 and now - dt.datetime.fromisoformat(seen[0]) >= MIN_GAP:
+                ledger.setdefault(name, {})[key] = {
+                    "leads_lost": lost,
+                    "reason": "absent from trusted listings on separate passes",
+                    "sightings": list(seen),
+                    "recorded": stamp,
+                }
+                counts["unavailable"] += 1
+    if changed:
+        root.attrs.update({SIGHTINGS_ATTR: sightings, UNAVAILABLE_ATTR: ledger})
         session.commit(
-            f"geos_cf_v2_fcst_copy: {new} run(s) expired uncopied",
-            rebase_with=icechunk.ConflictDetector(),
+            f"geos_cf_v2_fcst_copy: expiry {counts}", rebase_with=icechunk.ConflictDetector()
         )
-    return new
+    return counts
 
 
 def run(
     portal: Portal,
     repo,
     scratch: pathlib.Path,
-    since: dt.date = DEFAULT_SINCE,
+    since: dt.date | None = None,
     today: dt.date | None = None,
     budget: float | None = None,
     workers: int = 2,
     dry_run: bool = False,
+    now: dt.datetime | None = None,
 ) -> dict:
-    """One pass: copy what is due, then record what expired.
+    """One pass: copy what is due, then update the expiry ledger.
 
     Args:
         portal: The NCCS portal (or a local mirror).
         repo: The copy store, from :func:`open_repo`.
-        scratch: Where downloads wait before they are written.
-        since: First run day to copy.
+        scratch: Where downloads wait before they are written and read back.
+        since: First run day to look at; the store's ``first_day`` by default.
         today: The day the pass runs (UTC today by default).
         budget: Seconds after which no tier above 0 task is started; None for no limit.
-        workers: Downloads at once within a run.
+        workers: Downloads at once within a batch.
         dry_run: Plan only.
+        now: The time of the pass (UTC now by default).
 
     Returns:
-        Counts: ``copied`` runs, ``skipped`` (budget or memory), ``unavailable`` newly
-        recorded, ``bytes``.
+        Counts: ``copied`` runs, ``skipped`` (budget), ``failed``, ``bytes``, ``expiry``.
     """
-    today = today or dt.datetime.now(dt.timezone.utc).date()
-    tasks, gone = plan(portal, since, today)
-    stats = {"copied": 0, "skipped": 0, "unavailable": 0, "bytes": 0, "failed": 0}
+    import zarr
+
+    now = now or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    today = today or now.date()
+    first_day = first_day_of(zarr.open_group(repo.readonly_session("main").store, mode="r"))
+    since = max(since or first_day, first_day)
+    tasks, absent = observe(portal, since, today)
+    length = (today - first_day).days + 1
+    stats = {"copied": 0, "skipped": 0, "failed": 0, "bytes": 0, "expiry": {}}
+    if not dry_run:
+        extend_groups(repo, today)
     started = time.monotonic()
-    done = {name: set(copied(repo, Collection(STREAM, name).short)) for name in TIERS}
     for task in tasks:
-        if task.key in done[task.collection]:
+        short = Collection(STREAM, task.collection).short
+        if copied(repo, short).get(task.key, {}).get("complete"):
             continue
         if dry_run:
             logger.info(f"would copy {task.collection} {task.key}: {len(task.files)} files")
@@ -466,30 +857,30 @@ def run(
         if task.tier > 0 and budget is not None and time.monotonic() - started > budget:
             stats["skipped"] += 1
             continue
-        if not wait_for_memory():
+        try:
+            result = copy_run(repo, task, scratch, length, workers)
+        except MemoryError:
             logger.warning("memory stayed under the floor; pass ends")
             stats["skipped"] += 1
             break
-        collection = Collection(STREAM, task.collection)
-        try:
-            ds, size, missing = build_run(task, scratch, workers)
-            write_run(repo, collection, task, ds, size, missing)
         except Exception as exc:  # noqa: BLE001 - retried next pass
             logger.warning(f"{task.collection} {task.key}: {exc}")
             stats["failed"] += 1
             continue
+        stats["failed"] += result["failed"]
         stats["copied"] += 1
-        stats["bytes"] += size
-        logger.info(f"{task.collection} {task.key}: {size / 1e6:.0f} MB, {len(missing)} missing")
+        stats["bytes"] += result["bytes"]
+        logger.info(f"{task.collection} {task.key}: {result['bytes'] / 1e6:.0f} MB, {result}")
     if not dry_run:
-        stats["unavailable"] = record_unavailable(repo, gone)
+        stats["expiry"] = update_expiry(repo, tasks, absent, now)
     return stats
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Command line: one pass."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--since", type=dt.date.fromisoformat, default=DEFAULT_SINCE)
+    parser.add_argument("--since", type=dt.date.fromisoformat, default=None)
+    parser.add_argument("--first-day", type=dt.date.fromisoformat, default=DEFAULT_SINCE)
     parser.add_argument("--budget-minutes", type=float, default=None)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--portal", default=PORTAL)
@@ -498,7 +889,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     scratch = args.scratch or pathlib.Path(get_config().scratch_dir) / "geos_cf_copy"
-    repo = open_repo(args.store_prefix)
+    repo = open_repo(args.store_prefix, args.first_day)
     budget = None if args.budget_minutes is None else args.budget_minutes * 60
     stats = run(
         Portal(args.portal),
