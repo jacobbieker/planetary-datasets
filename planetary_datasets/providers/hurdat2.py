@@ -98,7 +98,9 @@ BASINS: dict[str, dict] = {
 
 # Field order of a HURDAT2 track line, after the date and time.
 _RADII_NAMES = tuple(
-    f"wind_radii_{kt}kt_{quadrant}" for kt in (34, 50, 64) for quadrant in ("ne", "se", "sw", "nw")
+    f"wind_radii_{kt}kt_{quadrant}"
+    for kt in (34, 50, 64)
+    for quadrant in ("ne", "se", "sw", "nw")
 )
 
 #: Numeric per-record variables, in the order they appear on a track line.
@@ -448,11 +450,7 @@ def storms_to_dataset(
 
     time_attrs = {"units": "seconds since 1970-01-01", "calendar": "proleptic_gregorian"}
     data_vars: dict = {
-        "storm_id": (
-            ("time", "storm"),
-            storm_id[None, :],
-            {"long_name": "ATCF cyclone identifier"},
-        ),
+        "storm_id": (("time", "storm"), storm_id[None, :], {"long_name": "ATCF cyclone identifier"}),
         "storm_name": (("time", "storm"), storm_name[None, :], {"long_name": "storm name"}),
         "basin_code": (("time", "storm"), basin_code[None, :], {"long_name": "ATCF basin code"}),
         "storm_number": (
