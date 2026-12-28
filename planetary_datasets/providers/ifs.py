@@ -586,24 +586,37 @@ class IFSRegriddedAnalysisProvider(IFSAnalysisProvider):
             **kwargs,
         )
 
-    def preflight(self) -> list[str]:
+    def preflight(self, processed: xr.Dataset | None = None) -> list[str]:
         """What would stop an append to the store, without writing; empty when it fits.
 
-        Compares the variable set the provider would produce (from its code tables) with
-        the store's, and the store's dtypes. Meant to be run on the backfill host before
-        the first append, since a mismatch is refused at write time.
+        Every stored variable must be float32. Given ``processed``, a day's dataset as
+        :meth:`process` returns it, its variable names (after the store's naming tables) and
+        the dtype of each are compared with the store's. Without it only the number of
+        variables is compared, against the provider's code tables. Meant to be run on the
+        backfill host before the first append, since a mismatch is refused at write time.
         """
-        stored = xr.open_zarr(
-            self.get_icechunk_repo().readonly_session("main").store, consolidated=False
-        )
+        repo = self.get_icechunk_repo()
+        stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
         problems = [
             f"{name} is {var.dtype}, not float32"
             for name, var in stored.data_vars.items()
             if var.dtype != np.float32
         ]
-        expected = len(SURFACE_VAR_CODES) + len(ATMOSPHERE_VAR_CODES)
-        if len(stored.data_vars) != expected:
-            problems.append(
-                f"store has {len(stored.data_vars)} variables, provider writes {expected}"
-            )
+        if processed is None:
+            expected = len(SURFACE_VAR_CODES) + len(ATMOSPHERE_VAR_CODES)
+            if len(stored.data_vars) != expected:
+                problems.append(
+                    f"store has {len(stored.data_vars)} variables, provider writes {expected}"
+                )
+            return problems
+        named = self.prepare_names(processed, repo)
+        missing = sorted(set(stored.data_vars) - set(named.data_vars))
+        extra = sorted(set(named.data_vars) - set(stored.data_vars))
+        if missing:
+            problems.append(f"in the store but not in the data: {missing[:6]}")
+        if extra:
+            problems.append(f"in the data but not in the store: {extra[:6]}")
+        for name in sorted(set(stored.data_vars) & set(named.data_vars)):
+            if named[name].dtype != stored[name].dtype:
+                problems.append(f"{name}: data is {named[name].dtype}, store {stored[name].dtype}")
         return problems

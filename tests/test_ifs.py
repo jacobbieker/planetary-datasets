@@ -311,3 +311,60 @@ def test_provider_rejects_regridding_netcdf():
 def test_provider_rejects_an_unknown_suffix():
     with pytest.raises(ValueError, match="must be 'nc' or 'grb'"):
         IFSAnalysisProvider(suffix="zarr")
+
+
+class _Window:
+    def __init__(self, start):
+        self.start = start
+
+
+class _Context:
+    def __init__(self, start):
+        self.partition_time_window = _Window(pd.Timestamp(start))
+
+
+class _FakeProvider:
+    name = "fake"
+    store_path = "fake.icechunk"
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.ran = []
+
+    def get_icechunk_repo(self):
+        return self.repo
+
+    def missing_timesteps(self, partition):
+        return list(partition)
+
+    def run_partition(self, it):
+        self.ran.append(it)
+        return True
+
+
+def _store_with_tip(tmp_path, tip):
+    import icechunk
+
+    from planetary_datasets.common.store import write_to_icechunk
+
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path)))
+    ds = xr.Dataset({"v": (("time",), [1.0])}, coords={"time": [np.datetime64(tip)]})
+    write_to_icechunk(repo, ds)
+    return repo
+
+
+def test_a_partition_one_day_past_the_tip_runs(tmp_path):
+    from dags.assets.ifs import _materialize
+
+    provider = _FakeProvider(_store_with_tip(tmp_path, "2026-12-24T18:00"))
+    _materialize(_Context("2026-12-25"), provider)
+    assert provider.ran == [pd.Timestamp("2026-12-25")]
+
+
+def test_a_partition_far_past_the_tip_fails_loudly(tmp_path):
+    from dags.assets.ifs import _materialize
+
+    provider = _FakeProvider(_store_with_tip(tmp_path, "2016-05-29T18:00"))
+    with pytest.raises(RuntimeError, match="backfill the gap in order first"):
+        _materialize(_Context("2026-12-26"), provider)
+    assert provider.ran == []

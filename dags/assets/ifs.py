@@ -15,13 +15,12 @@ from planetary_datasets.providers.ifs import (
     IFSRegriddedAnalysisProvider,
 )
 
-# ds113.1 on GDEX starts in 2016. The archive is published a day or more behind real
-# time, so end_offset=-1 holds back the most recent day as well as the current one.
-
 #: Most days a scheduled partition may run ahead of the store's last step. Appending further
 #: ahead would leave a hole that an append-only store cannot fill.
 MAX_DAYS_AHEAD = 3
 
+# ds113.1 on GDEX starts in 2016. The archive is published a day or more behind real
+# time, so end_offset=-1 holds back the most recent day as well as the current one.
 ifs_partitions_def = dg.DailyPartitionsDefinition(start_date="2016-01-01", end_offset=-1)
 
 
