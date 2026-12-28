@@ -420,7 +420,9 @@ def fill_slots(repo: icechunk.Repository, ds: xr.Dataset, *, message: str | None
     if its time is in the ``missing_times`` of a ``revisions`` entry and not yet in a
     ``filled_times``: the list, not the stored values, decides, so a slot that holds data is
     never overwritten. Every variable's dtype must equal the store's, so float32 source data
-    is refused by a float16 store. The commit adds a ``revisions`` entry.
+    is refused by a float16 store: prepare the day through the provider's normal path first
+    (``process``, ``prepare_names``, ``prepare_for_write``), which does the float16 cast.
+    The commit adds a ``revisions`` entry.
 
     Returns:
         The number of time steps written.
@@ -448,7 +450,12 @@ def fill_slots(repo: icechunk.Repository, ds: xr.Dataset, *, message: str | None
             raise RepairError(f"{name} is not in the store")
         if ds[name].dtype != group[name].dtype:
             raise RepairError(
-                f"{name} is {ds[name].dtype} but the store holds {group[name].dtype}"
+                f"{name} is {ds[name].dtype} but the store holds {group[name].dtype}; prepare "
+                "the day through the provider (float16 cast included) first"
+            )
+        if tuple(ds[name].dims) != tuple(group[name].metadata.dimension_names):
+            raise RepairError(
+                f"{name} has dims {ds[name].dims}, the store {group[name].metadata.dimension_names}"
             )
     with_time = ds.drop_vars([v for v in ds.variables if "time" not in ds[v].dims])
     to_icechunk(with_time, session, region={"time": slice(start, stop)})

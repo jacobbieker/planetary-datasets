@@ -221,3 +221,20 @@ def test_fill_refuses_float32_into_a_float16_store_and_unrecorded_slots(tmp_path
     with pytest.raises(RepairError, match="not recorded as missing"):
         fill_slots(repo, _dataset(elsewhere))
     assert fill_slots(repo, _dataset(day)) == 4
+
+
+def test_a_day_prepared_the_providers_way_is_accepted(tmp_path):
+    from planetary_datasets.providers.ifs import to_float16_except
+
+    days = _days()
+    repo = _build(tmp_path, [days[1], days[0], days[2], days[4], days[5]])
+    sort_to_grid(repo, GRID)
+    day = [days[3] + pd.Timedelta(hours=6 * i) for i in range(4)]
+    source = _dataset(day).astype("float32")  # what the archive decodes to
+    with pytest.raises(RepairError, match="float16"):
+        fill_slots(repo, source)
+    prepared = to_float16_except(source, keep={"geopotential"})
+    assert fill_slots(repo, prepared) == 4
+    out = _read(repo)
+    for i in range(12, 16):
+        np.testing.assert_array_equal(out.temperature.values[i], _slab(GRID[i])[1])
