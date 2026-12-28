@@ -173,3 +173,87 @@ def test_a_final_day_that_ends_mid_day_loses_and_repeats_nothing():
     listing = _stac.confirmed_items(Service(items), "c", start, end)
     assert sorted(i.id for i in listing.items) == ["in", "seam"]
     assert listing.pass_counts == [2, 2]
+
+
+class Flaky(Service):
+    """Fails ``fail`` times with ``error`` while paging, only for intervals ``only`` accepts."""
+
+    def __init__(self, *args, fail=1, error=None, only=lambda interval: True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail, self.error, self.only = fail, error, only
+
+    def search(self, collections, datetime, limit):
+        found = super().search(collections, datetime, limit)
+        real = found.items
+
+        def broken():
+            if self.fail and self.only(datetime):
+                self.fail -= 1
+                yield from list(real())[:1]
+                raise self.error
+            yield from real()
+
+        found.items = broken
+        return found
+
+
+def _whole(interval):
+    return pd.Timestamp(interval.split("/")[1]) - pd.Timestamp(
+        interval.split("/")[0]
+    ) > pd.Timedelta(days=2)
+
+
+def test_a_dropped_listing_restarts_whole_in_either_pass_and_a_persistent_failure_raises(
+    monkeypatch,
+):
+    from pystac_client.exceptions import APIError
+
+    sleeps = []
+    monkeypatch.setattr(_stac.time, "sleep", sleeps.append)
+    items = [item("a", at(5)), item("b", at(6))]
+    drop = APIError("Connection broken: IncompleteRead")
+    for only in (_whole, lambda interval: not _whole(interval)):  # whole pass, then per-day pass
+        listing = _stac.confirmed_items(Flaky(items, error=drop, only=only), "c", *MONTH)
+        assert sorted(i.id for i in listing.items) == ["a", "b"]
+        assert listing.pass_counts == [2, 2]
+    sleeps.clear()
+    with pytest.raises(RuntimeError, match="failed 4 times") as caught:
+        _stac.confirmed_items(Flaky(items, fail=99, error=drop), "c", *MONTH)
+    assert isinstance(caught.value.__cause__, APIError)
+    assert len(sleeps) == 3 and sleeps[0] < sleeps[2]  # backoff grows, none after the last try
+
+
+def test_only_transient_errors_are_retried(monkeypatch):
+    from pystac_client.exceptions import APIError
+
+    monkeypatch.setattr(_stac.time, "sleep", lambda seconds: None)
+    items = [item("a", at(5))]
+
+    def status(code):
+        error = APIError("x")
+        error.status_code = code
+        return error
+
+    for code in (400, 401, 403, 404):
+        service = Flaky(items, fail=1, error=status(code))
+        with pytest.raises(APIError):
+            _stac.confirmed_items(service, "c", *MONTH)
+        assert len(service.calls) == 1
+    for code in (429, 500, 503):
+        assert _stac.confirmed_items(Flaky(items, error=status(code)), "c", *MONTH).items
+    assert _stac.confirmed_items(Flaky(items, error=TimeoutError()), "c", *MONTH).items
+    assert _stac.confirmed_items(Flaky(items, error=ConnectionError()), "c", *MONTH).items
+    with pytest.raises(PermissionError):  # an OSError that is not a connection problem
+        _stac.confirmed_items(Flaky(items, error=PermissionError()), "c", *MONTH)
+
+
+def test_a_bug_and_a_pass_mismatch_are_not_retried(monkeypatch):
+    monkeypatch.setattr(_stac.time, "sleep", lambda seconds: None)
+    bug = Flaky([item("a", at(5))], error=ValueError("a bug"))
+    with pytest.raises(ValueError):
+        _stac.confirmed_items(bug, "c", *MONTH)
+    assert len(bug.calls) == 1
+    mismatch = Service([item("a", at(5)), item("b", at(6))], drop_in_daily=["b"])
+    with pytest.raises(RuntimeError, match="per-day passes"):
+        _stac.confirmed_items(mismatch, "c", *MONTH)
+    assert len(mismatch.calls) == 1 + 31  # each pass ran exactly once
