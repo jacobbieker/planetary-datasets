@@ -2,7 +2,7 @@
 
 Each writes one group of ``bkr/obs/grid/esett.icechunk``. Monthly partitions, written three
 days after the month ends; the run of the newest month also rechecks the last
-``REVISION_MONTHS`` months and applies upstream revisions (the old values stay in history). See
+``revision_months`` months and applies upstream revisions (the old values stay in history). See
 :mod:`planetary_datasets.providers.esett`.
 """
 

@@ -79,7 +79,6 @@ FIRST = "2014-01"
 CHUNK_STEPS = 366
 STEP = "1D"
 _SLEEP_S = 8.0
-REVISION_MONTHS = 3
 OTHER_SLOTS = 16
 OTHER_GROUP = "other_technologies"
 #: Verified on the published values: ``total_generation + storage_balance +
@@ -237,6 +236,9 @@ class RedataProvider(RefreshRecentMixin, BaseProvider):
     Args:
         dataset: Key of :data:`DATASETS`.
     """
+
+    #: Months re-fetched on every scheduled run, since REE can revise recent daily values.
+    revision_months = 3
 
     name = "redata"
     append_dim = "time"
