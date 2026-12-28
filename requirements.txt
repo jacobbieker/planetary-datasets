@@ -35,3 +35,4 @@ python-dotenv
 pymetdecoder>=0.2.2
 xlrd
 openpyxl
+timezonefinder
