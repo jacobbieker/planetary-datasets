@@ -13,12 +13,11 @@ Licence: CC BY 4.0. Required attribution, exactly as the dataset README states i
 AlphaEarth Foundations Satellite Embedding dataset is produced by Google and Google DeepMind."
 The copy "is not officially supported by Google". Source: https://source.coop/tge-labs/aef
 
-Environment: ``rasterio``, ``pyarrow``, ``fsspec`` (HTTP) and ``pyproj``; no credentials.
+Environment: ``rasterio``, ``pyarrow`` and ``fsspec`` (HTTP); no credentials.
 """
 
 from __future__ import annotations
 
-import contextlib
 import os
 import pathlib
 from collections.abc import Sequence
@@ -27,10 +26,9 @@ import numpy as np
 import pandas as pd
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-import rasterio
 import xarray as xr
-from rasterio.merge import merge
-from rasterio.warp import transform_bounds
+
+from planetary_datasets.providers.imagery import _cog
 
 SOURCE_URL = "https://source.coop/tge-labs/aef"
 INDEX_URL = "https://data.source.coop/tge-labs/aef/v1/annual/aef_index.parquet"
@@ -44,11 +42,6 @@ S3_PREFIX = "VRT://vsis3/us-west-2.opendata.source.coop/"
 HTTPS_PREFIX = "https://data.source.coop/"
 MASKED = -128
 CHANNELS = [f"A{n:02d}" for n in range(64)]
-GDAL_ENV = {
-    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-    "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tiff,.vrt,.tif",
-    "GDAL_HTTP_MULTIRANGE": "YES",
-}
 COLUMNS = ["year", "utm_zone", "crs", "wgs84_west", "wgs84_south", "wgs84_east", "wgs84_north"]
 
 
@@ -76,16 +69,8 @@ def find_files(
     with no file over the box returns an empty frame.
     """
     west, south, east, north = bbox
-    if not (west < east and south < north):
-        raise ValueError(f"bbox must be (west, south, east, north), got {tuple(bbox)}")
-    if isinstance(index, str) and index.startswith("http"):
-        import fsspec
-
-        handle = fsspec.filesystem("https").open(index, block_size=16 << 20)
-    else:
-        handle = open(index, "rb")
-    with handle:
-        table = pq.read_table(handle, columns=[*COLUMNS, "location"])
+    _cog.check_bbox(bbox)
+    table = _cog.read_index(index, [*COLUMNS, "location"])
     years = sorted(set(table["year"].to_pylist()))
     if year not in years:
         raise ValueError(f"year {year} is not in the index; it has {years}")
@@ -122,18 +107,13 @@ def read(
     files = find_files(bbox, year, index)
     arrays = []
     for crs, group in files.groupby("crs"):
-        west, south, east, north = bbox
-        bounds = transform_bounds("EPSG:4326", crs, west, south, east, north, densify_pts=21)
-        with rasterio.Env(**GDAL_ENV), contextlib.ExitStack() as stack:
-            sources = [
-                stack.enter_context(rasterio.open(vrt_url(loc))) for loc in group["location"]
-            ]
-            data, transform = merge(
-                sources, bounds=bounds, nodata=MASKED, dtype="int8", res=sources[0].res
-            )
-        height, width = data.shape[1:]
-        x = transform.c + (np.arange(width) + 0.5) * transform.a
-        y = transform.f + (np.arange(height) + 0.5) * transform.e
+        data, transform = _cog.read_window(
+            [vrt_url(loc) for loc in group["location"]],
+            _cog.query_bounds(bbox, crs),
+            nodata=MASKED,
+            dtype="int8",
+        )
+        y, x = _cog.grid(transform, *data.shape[1:])
         array = xr.DataArray(
             dequantise(data),
             dims=("band", "y", "x"),
@@ -155,9 +135,5 @@ def read(
 
 def cache_index(path: str | os.PathLike, index: str = INDEX_URL) -> pathlib.Path:
     """Copy the (78 MB) index without its geometry column to ``path`` for repeated queries."""
-    import fsspec
-
-    with fsspec.filesystem("https").open(index, block_size=16 << 20) as handle:
-        table = pq.read_table(handle, columns=[*COLUMNS, "location"])
-    pq.write_table(table, path)
+    pq.write_table(_cog.read_index(index, [*COLUMNS, "location"]), path)
     return pathlib.Path(path)
