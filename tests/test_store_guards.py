@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import icechunk
 import numpy as np
 import pytest
@@ -79,7 +81,7 @@ def test_record_revision_appends_to_the_list_without_touching_data(tmp_path):
     record_revision(repo, "second")
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert root.attrs["license"] == "x"
-    assert [r["change"] for r in root.attrs["revisions"]] == ["first", "second"]
+    assert [r["change"] for r in json.loads(root.attrs["revisions"])] == ["first", "second"]
     assert xr.open_zarr(repo.readonly_session("main").store, consolidated=False).sizes["time"] == 1
 
 
@@ -105,3 +107,19 @@ def test_level_order_check_accepts_geopotential_falling_with_pressure():
 def test_level_order_check_refuses_a_reversed_slab():
     with pytest.raises(ValueError, match="reversed"):
         check_level_order(_profile([800.0, 5000.0, 470000.0], [1.0, 500.0, 1000.0]))
+
+
+def test_level_order_check_warns_when_it_cannot_judge():
+    from loguru import logger
+
+    messages = []
+    handle = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        check_level_order(xr.Dataset({"t": (("pressure_level",), [1.0, 2.0])}))
+        data = _profile([470000.0, 5000.0, 800.0], [1.0, 500.0, 1000.0])
+        data["geopotential"][:] = np.nan
+        check_level_order(data)
+    finally:
+        logger.remove(handle)
+    assert any("no geopotential" in m for m in messages)
+    assert any("all NaN" in m for m in messages)
