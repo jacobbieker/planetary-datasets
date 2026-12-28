@@ -221,7 +221,9 @@ def index_month(year: int, month: int, client=None, page: int = 1000) -> xr.Data
     items = list(found.items())
     matched = found.matched()
     # Compared before de-duplication: the service counts every item it returns, repeats too.
-    if matched is not None and len(items) != matched:
+    if matched is None:
+        raise RuntimeError(f"landsat c2l2: the service gave no count for {year}-{month:02d}")
+    if len(items) != matched:
         raise RuntimeError(
             f"landsat c2l2: {year}-{month:02d} returned {len(items)} scenes, "
             f"service counts {matched}"

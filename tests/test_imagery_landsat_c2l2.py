@@ -281,7 +281,7 @@ def test_read_refuses_a_nan_crs(tmp_path):
         ls.read(box(), row)
 
 
-def test_a_service_without_a_count_skips_the_check_but_never_confirms_an_empty_month(tmp_path):
+def test_a_service_without_a_count_is_refused_for_any_month(tmp_path):
     class NoCount(FakeClient):
         def search(self, **kwargs):
             found = super().search(**kwargs)
@@ -289,6 +289,7 @@ def test_a_service_without_a_count_skips_the_check_but_never_confirms_an_empty_m
             return found
 
     some = [make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, tzinfo=dt.UTC))]
-    assert ls.index_month(2026, 12, NoCount(some)).sizes["time"] == 1
-    with pytest.raises(RuntimeError, match="service counts None"):
+    with pytest.raises(RuntimeError, match="no count"):
+        ls.index_month(2026, 12, NoCount(some))
+    with pytest.raises(RuntimeError, match="no count"):
         ls.index_month(2026, 12, NoCount([]))
