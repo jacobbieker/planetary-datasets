@@ -1167,6 +1167,32 @@ def sort_append_axis(
     raise RuntimeError("unreachable")
 
 
+def add_revision(
+    root: zarr.Group, change: str, snapshot_id: str, attrs: Mapping[str, object] | None = None
+) -> None:
+    """Set root attributes and append ``change`` to ``revisions``, without committing.
+
+    Lets a caller put the revision in the same commit as the change it records;
+    :func:`record_revision` is this plus a commit of its own.
+
+    Args:
+        root: Writable root group of an open session.
+        change: What changed.
+        snapshot_id: Snapshot the session was opened from.
+        attrs: Further root attributes to set in the same update.
+    """
+    stored = root.attrs.get("revisions", "[]")
+    revisions = json.loads(stored) if isinstance(stored, str) else list(stored)
+    revisions.append(
+        {
+            "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
+            "change": change,
+            "from_snapshot": snapshot_id,
+        }
+    )
+    root.attrs.update({**(attrs or {}), "revisions": json.dumps(revisions)})
+
+
 def record_revision(
     repo: icechunk.Repository,
     change: str,
@@ -1186,16 +1212,7 @@ def record_revision(
     for attempt in range(attempts):
         session = repo.writable_session("main")
         root = zarr.open_group(session.store, mode="r+", zarr_format=3)
-        stored = root.attrs.get("revisions", "[]")
-        revisions = json.loads(stored) if isinstance(stored, str) else list(stored)
-        revisions.append(
-            {
-                "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
-                "change": change,
-                "from_snapshot": session.snapshot_id,
-            }
-        )
-        root.attrs.update({**(attrs or {}), "revisions": json.dumps(revisions)})
+        add_revision(root, change, session.snapshot_id, attrs)
         try:
             return session.commit(f"revision: {change}"[:200])
         except RACE_ERRORS:
