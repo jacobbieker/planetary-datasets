@@ -380,7 +380,7 @@ def test_series_links_and_the_reader_concatenates_on_time(local_config, tmp_path
         zarr.open_group(legacy.get_icechunk_repo().readonly_session("main").store, mode="r").attrs
     )
     assert attrs["series_continues_in"].endswith("_2015on.icechunk")
-    assert "linked to the other codec era" in json.loads(attrs[merra2.REVISIONS_ATTR])[0]
+    assert "linked to the other codec era" in json.loads(attrs["revisions"])[0]["change"]
     series = merra2.open_series("M2IMNXGAS", config=local_config)
     days = pd.to_datetime(series.time.values).normalize().unique()
     assert days.tolist() == [pd.Timestamp("2015-06-01"), pd.Timestamp("2015-07-01")]
@@ -410,4 +410,32 @@ def test_open_series_refuses_eras_that_differ_or_overlap(local_config, tmp_path,
     change(second, lambda g: g["lat"].__setitem__(slice(None), g["lat"][:] - 1))
     change(second, lambda g: g.attrs.update({"title": "other"}))
     with pytest.raises(ValueError, match="global attributes"):
+        merra2.open_series("M2IMNXGAS", config=local_config)
+
+
+def test_open_series_ignores_per_store_ledger_attributes(local_config, tmp_path, monkeypatch):
+    """Revisions and refused_granules differ per store without making the eras mismatch."""
+    first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    first.run_partition(pd.Timestamp(day))
+    second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    second.run_partition(pd.Timestamp(day2))
+    session = second.get_icechunk_repo().writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    root.attrs.update({"revisions": "[]", "refused_granules": "{}"})
+    session.commit("per-store ledger attributes")
+    assert merra2.open_series("M2IMNXGAS", config=local_config).sizes["time"] == 2
+
+
+def test_open_series_refuses_overlapping_time(local_config, tmp_path, monkeypatch):
+    """Eras whose time axes overlap or run backwards are refused, not concatenated."""
+    first, day, src = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    first.run_partition(pd.Timestamp(day))
+    # a first-era store that also holds 2015-07 (written directly, as a mistake would)
+    early = merra2.PROVIDERS["M2IMNXGAS"](config=local_config)
+    early_src = tmp_path / "early.nc4"
+    write_monthly(early_src, "2015-07-01", 0.0, compressed=True)
+    s3 = "s3://gesdisc-cumulus-prod-protected/MERRA2_MONTHLY/early.nc4"
+    vds = ev.to_s3_paths(early.open_granule(early_src, {}), early_src, s3)
+    early._commit(vds, "https://example.test/early.nc4")
+    with pytest.raises(ValueError, match="strictly increasing"):
         merra2.open_series("M2IMNXGAS", config=local_config)

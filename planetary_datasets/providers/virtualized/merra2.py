@@ -81,6 +81,7 @@ import zarr
 from loguru import logger
 
 from planetary_datasets.common.earthdata import EarthdataHttpStore, EarthdataS3, granules
+from planetary_datasets.common.store import add_revision
 from planetary_datasets.providers.virtualized.earthdata_virtual import (
     GESDISC_BUCKET,
     GESDISC_DATA,
@@ -116,7 +117,6 @@ COLLECTIONS = {
 #: The first era keeps the collection's own store; each later one is ``<store>_<era>``.
 ERAS = {"M2IMNXGAS": (("2015on", "2015-07-01"),)}
 FINGERPRINT_ATTR = "codec_fingerprint"
-REVISIONS_ATTR = "series_revisions"
 _FINGERPRINT_KEYS = ("data_type", "chunk_grid", "codecs", "fill_value")
 
 
@@ -359,7 +359,7 @@ class Merra2Provider(EarthdataVirtualProvider):
         fresh = {
             name: array_fingerprint(vds[name].data.metadata)
             for name in vds.data_vars
-            if hasattr(vds[name].data, "metadata")
+            if hasattr(vds[name].data, "metadata") and vds[name].dims[:1] == ("time",)
         }
         stored = self.stored_fingerprint()
         if stored is not None and stored != fresh:
@@ -460,9 +460,9 @@ def _holds_data(short_name: str, era: str, config) -> bool:
 def link_eras(short_name: str, config=None) -> int:
     """Record in every era's store that the series continues in the others, and why.
 
-    Writes the pointer attributes, the codec fingerprint of the store's arrays and an entry in
-    ``series_revisions``. Idempotent; each change is one commit. Existing stores need this once,
-    because they were written before the split was known. Until every era store holds data
+    Writes the pointer attributes, the codec fingerprint of the store's arrays and a ``revisions``
+    entry (the repository convention). Idempotent; each change is one commit. Existing stores
+    need this once, because they were written before the split was known. Until every era store holds data
     nothing is written and no store is created.
 
     Returns:
@@ -484,12 +484,13 @@ def link_eras(short_name: str, config=None) -> int:
         root = zarr.open_group(session.store, mode="r+")
         if all(root.attrs.get(k) == v for k, v in wanted.items()):
             continue
-        notes = json.loads(root.attrs.get(REVISIONS_ATTR, "[]"))
-        notes.append(
-            f"{pd.Timestamp.now('UTC'):%Y-%m-%d}: linked to the other codec era store(s) of "
-            f"{short_name}: {', '.join(store_prefix(short_name, e) for e in names if e != era)}"
+        add_revision(
+            root,
+            f"linked to the other codec era store(s) of {short_name}: "
+            f"{', '.join(store_prefix(short_name, e) for e in names if e != era)}",
+            session.snapshot_id,
+            attrs=wanted,
         )
-        root.attrs.update({**wanted, REVISIONS_ATTR: json.dumps(notes)})
         session.commit(f"{provider.name}: record that the series continues in another store")
         changed += 1
     return changed
@@ -519,7 +520,8 @@ def open_series(short_name: str, config=None) -> xr.Dataset:
             )
         )
     first = parts[0]
-    pointer = {FINGERPRINT_ATTR, REVISIONS_ATTR, *era_attrs(short_name, names[-1])}
+    pointer = {FINGERPRINT_ATTR, "revisions", "refused_granules"}
+    pointer |= set(era_attrs(short_name, names[-1]))
     pointer |= {k for part in parts for k in part.attrs if k.startswith("series_")}
     for era, part in zip(names[1:], parts[1:]):
         label = f"era {era}"
