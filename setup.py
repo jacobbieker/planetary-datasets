@@ -23,5 +23,11 @@ setup(
     packages=find_packages(include=["planetary_datasets", "planetary_datasets.*"]),
     # The backfills' skip list; without it an installed copy would skip nothing.
     package_data={"planetary_datasets": ["known_bad.json"]},
+    # zarr loads the MRMS GRIB2 virtual-chunk codec from here when a reader opens the store.
+    entry_points={
+        "zarr.codecs": [
+            "mrms_grib2 = planetary_datasets.providers.virtualized.mrms_grib2_codec:MrmsGrib2Codec"
+        ]
+    },
     python_requires=">=3.12",
 )
