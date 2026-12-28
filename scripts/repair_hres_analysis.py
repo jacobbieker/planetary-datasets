@@ -47,6 +47,7 @@ def main() -> None:
     parser.add_argument("--start", type=int, default=15700, help="first write position to scan")
     parser.add_argument("--day", default="2017-06-27", help="day to fill (fill step)")
     parser.add_argument("--stride", type=int, default=50, help="sample every Nth slab")
+    parser.add_argument("--offset", type=int, default=0, help="first sampled slab below the tail")
     args = parser.parse_args()
 
     writing = args.apply and args.step != "plan"
@@ -55,14 +56,17 @@ def main() -> None:
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
 
     if args.step == "plan":
-        boundary, flipped = repair.find_flipped(group, args.start, args.stride)
-        logger.info(f"flipped tail from {boundary}; {len(flipped)} flipped slab(s) found")
+        boundary, flipped = repair.find_flipped(group, args.start, args.stride, args.offset)
+        logger.info(
+            f"flipped tail from {boundary}; {len(flipped)} flipped slab(s) found; sampled every "
+            f"{args.stride}th from {args.offset}, every slab from the tail on"
+        )
         old = repair._axis_values(group, "time")
         plan = repair.plan_time_axis(old, pd.date_range(GRID_START, old.max(), freq="6h"))
         logger.info(f"duplicates {plan['dropped']}, missing {list(plan['missing'])}")
         logger.info(f"duplicates differ in {repair.duplicates_identical(group, plan['dropped'])}")
     elif args.step == "flips":
-        boundary, positions = repair.find_flipped(group, args.start, args.stride)
+        boundary, positions = repair.find_flipped(group, args.start, args.stride, args.offset)
         if not positions:
             raise SystemExit("no flipped slab found: nothing to do")
         logger.info(f"{len(positions)} flipped slab(s); the tail starts at {boundary}")
@@ -72,9 +76,10 @@ def main() -> None:
         logger.info(f"{len(done)} slab(s) {'corrected' if args.apply else 'would be corrected'}")
     elif args.step == "sort":
         _, summary = repair.sort_to_grid(
-            repo, grid_start=GRID_START, flip_stride=args.stride, commit=args.apply
+            repo, grid_start=GRID_START, flip_stride=args.stride,
+            flip_offset=args.offset, commit=args.apply
         )
-        logger.info(f"{summary}")
+        logger.info(f"{summary}  (flip scan: {summary['flip_scan']})")
         if args.apply:
             logger.info(f"axis problems after: {axis_problems(repo)}")
     else:

@@ -133,7 +133,7 @@ def scan_flipped(
 
 
 def find_flipped(
-    group: zarr.Group, start: int = 0, stride_below: int = 50
+    group: zarr.Group, start: int = 0, stride_below: int = 50, offset: int = 0
 ) -> tuple[int | None, list[int]]:
     """Every flipped slab to repair, and the position the contiguous flipped tail begins at.
 
@@ -141,15 +141,17 @@ def find_flipped(
     no tail, and the whole axis is sampled every ``stride_below`` slabs. Otherwise the tail
     start is bisected from ``start``, every slab from it on is checked, and the axis below it
     is sampled the same way so a stray flipped slab there is reported rather than missed.
+    ``offset`` shifts where the sampling starts, so a second pass at another offset covers
+    different slabs.
 
     Returns:
         The tail start (None when there is no flipped tail) and all flipped positions found.
     """
     total = group[HEIGHT_VARIABLE].shape[0]
     if not is_flipped(group, total - 1):
-        return None, scan_flipped(group, 0, total, stride_below)
+        return None, scan_flipped(group, offset, total, stride_below)
     boundary = find_flip_boundary(group, start, total - 1)
-    below = scan_flipped(group, 0, boundary, stride_below)
+    below = scan_flipped(group, offset, boundary, stride_below)
     return boundary, sorted(set(below) | set(scan_flipped(group, boundary)))
 
 
@@ -285,6 +287,7 @@ def sort_to_grid(
     *,
     grid_start: str = "2016-01-01",
     flip_stride: int = 50,
+    flip_offset: int = 0,
     commit: bool = True,
     message: str | None = None,
 ) -> tuple[icechunk.Session, dict[str, Any]]:
@@ -304,6 +307,8 @@ def sort_to_grid(
         grid_start: First time of the default grid.
         flip_stride: Every ``flip_stride``-th slab of the whole axis is checked for reversed
             levels first; one found stops the sort (see :func:`find_flipped`).
+        flip_offset: First slab of that sampling; the scan and its range are recorded in the
+            ``revisions`` entry and the returned summary.
         commit: Commit the result; False returns the uncommitted session for a dry run.
         message: Commit message.
 
@@ -322,7 +327,15 @@ def sort_to_grid(
     old = _axis_values(group, "time")
     if grid is None:
         grid = pd.date_range(grid_start, old.max(), freq="6h")
-    flipped = find_flipped(group, stride_below=flip_stride)[1]
+    tail, flipped = find_flipped(group, stride_below=flip_stride, offset=flip_offset)
+    total_rows = group[HEIGHT_VARIABLE].shape[0]
+    flip_scan = {
+        "stride": flip_stride,
+        "offset": flip_offset,
+        "sampled_range": [flip_offset, tail if tail is not None else total_rows],
+        "fully_checked_from": tail if tail is not None else total_rows,
+        "slabs": total_rows,
+    }
     if flipped:
         raise RepairError(
             f"{len(flipped)} slab(s) still have reversed levels, e.g. {flipped[:5]}; run the "
@@ -383,6 +396,7 @@ def sort_to_grid(
         "dropped": [(str(old[later]), later, first) for later, first in plan["dropped"]],
         "missing": [str(t) for t in plan["missing"]],
         "moved": moved,
+        "flip_scan": flip_scan,
     }
     _append_revision(
         group,
@@ -392,6 +406,7 @@ def sort_to_grid(
             f"dropped {len(plan['dropped'])} identical duplicate row(s) "
             f"{[s[0] for s in summary['dropped']]}; empty slots {summary['missing']}",
             "missing_times": summary["missing"],
+            "flip_scan": flip_scan,
         },
     )
     if commit:

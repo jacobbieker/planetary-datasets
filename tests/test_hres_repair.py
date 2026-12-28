@@ -238,3 +238,12 @@ def test_a_day_prepared_the_providers_way_is_accepted(tmp_path):
     out = _read(repo)
     for i in range(12, 16):
         np.testing.assert_array_equal(out.temperature.values[i], _slab(GRID[i])[1])
+
+
+def test_the_sort_records_what_it_scanned(tmp_path):
+    days = _days()
+    repo = _build(tmp_path, days)
+    _, summary = sort_to_grid(repo, GRID, flip_stride=5, flip_offset=2)
+    assert summary["flip_scan"]["stride"] == 5 and summary["flip_scan"]["offset"] == 2
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert json.loads(root.attrs["revisions"])[-1]["flip_scan"]["slabs"] == 24
