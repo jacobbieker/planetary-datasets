@@ -19,6 +19,7 @@ Module                        Provider                    Partition   Credential
 :mod:`~.rahm`                 ``RAHMProvider``            month       CDS
 :mod:`~.solrad`               ``SolradProvider``          day         none
 :mod:`~.surfrad`              ``SurfradProvider``         day         none
+:mod:`~.uk_pv`                (lazy reader, gated)        n/a         HF login
 ============================  ==========================  ==========  ==============
 
 The shared pieces are re-exported here; the providers themselves are not, so importing

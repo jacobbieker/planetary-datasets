@@ -10,7 +10,7 @@ install_requires = (this_directory / "requirements.txt").read_text().splitlines(
 
 setup(
     name="planetary_datasets",
-    version="0.0.98",
+    version="0.0.205",
     description="Datasets for ML models for planetary use-cases (e.g. solar mapping, land use, forecasting)",
     author="Jacob Bieker",
     author_email="jacob@bieker.tech",
@@ -22,6 +22,8 @@ setup(
     # top-level "dags" module into every environment that installs this.
     packages=find_packages(include=["planetary_datasets", "planetary_datasets.*"]),
     # The backfills' skip list; without it an installed copy would skip nothing.
-    package_data={"planetary_datasets": ["known_bad.json"]},
+    package_data={
+        "planetary_datasets": ["known_bad.json", "providers/grid/ODbL-1.0.txt"],
+    },
     python_requires=">=3.12",
 )
