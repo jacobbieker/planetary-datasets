@@ -251,7 +251,8 @@ class SPCReportsProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/spc_reports.icechunk"
     partition_freq = "YS"
-    time_chunk = TIME_CHUNK
+    chunk_rows = TIME_CHUNK
+    align_chunks = True
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The window of a year's reports, shifted six hours later.
@@ -347,7 +348,8 @@ class IEMLocalStormReportProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/nws_lsr_iem.icechunk"
     partition_freq = "MS"
-    time_chunk = TIME_CHUNK
+    chunk_rows = TIME_CHUNK
+    align_chunks = True
 
     def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download the month; ``[]`` when the archive holds nothing for it."""

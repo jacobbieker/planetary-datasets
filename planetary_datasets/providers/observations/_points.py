@@ -20,6 +20,7 @@ per-timestamp deduplication.
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import List, Sequence
 
@@ -278,23 +279,44 @@ def fit_station_strings(
     logger.info(f"{label}: restored station strings cut short: {sorted({v for *_, v in repairs})}")
 
 
+def _attribute_only_root(session) -> dict | None:
+    """Root attributes of a store holding only attributes, else None.
+
+    A ledger committed before any rows leaves a root group with attributes and no arrays,
+    which the create-only write mode refuses. A store with any array or group keeps that mode, so
+    existing arrays are never overwritten.
+    """
+    try:
+        root = zarr.open_group(session.store, mode="r")
+    except zarr.errors.GroupNotFoundError:
+        return None
+    if next(iter(root.members()), None) is not None:
+        return None
+    return dict(root.attrs)
+
+
 def append_point_observations(
     repo: icechunk.Repository,
     ds: xr.Dataset,
     append_dim: str = "time",
     message: str | None = None,
-    chunk: int | None = None,
+    align_chunks: bool = False,
+    clevel: int = 9,
+    chunk_rows: int | None = None,
 ) -> bool:
     """Create or append to a point store. Returns True when something was committed.
 
-    ``chunk`` fixes the rows per zarr chunk along ``append_dim`` at the first write, where
-    otherwise the first partition's size becomes the chunk size for good, and aligns each
-    append to the stored chunk grid so no zarr chunk is written by two dask chunks.
+    ``clevel`` is the zstd level the arrays are created with (kept by later appends).
+    ``chunk_rows`` fixes the chunk length along the append dimension when the arrays are
+    created; without it a small first write sets a tiny chunk size for the whole store.
 
     Unlike the gridded writer this does *not* drop incoming rows whose timestamp is
     already stored; duplicate timestamps are expected and meaningful here. Callers are
     responsible for not re-running a window that is already in the store, which
     :class:`PointObservationProvider` does via the window check.
+
+    ``align_chunks`` lets an append start part-way through a stored chunk, as it does when
+    partitions are not a whole number of chunks long (see :class:`GHCNDailyProvider`).
     """
     if append_dim not in ds.coords:
         raise ValueError(f"dataset has no {append_dim!r} coordinate to append along")
@@ -304,9 +326,13 @@ def append_point_observations(
 
     session = repo.writable_session("main")
     try:
-        existing = xr.open_zarr(session.store, consolidated=False, decode_timedelta=True)
-        first_write = append_dim not in existing.coords
-    except STORE_READ_ERRORS as exc:
+        # The append coordinate is dropped: opening it builds an in-memory index of every
+        # stored row (several GB for a mature archive) and only its presence is needed.
+        first_write = append_dim not in zarr.open_group(session.store, mode="r")
+        existing = xr.open_zarr(
+            session.store, consolidated=False, decode_timedelta=True, drop_variables=[append_dim]
+        )
+    except (*STORE_READ_ERRORS, zarr.errors.GroupNotFoundError) as exc:
         # A read failure against a store that already holds data must not fall through
         # to the create-fresh path: that would replace the whole archive with one window.
         if has_committed_data(repo):
@@ -322,14 +348,19 @@ def append_point_observations(
     count = ds.sizes[append_dim]
 
     if first_write:
-        encoding = build_encoding(ds, append_dim=append_dim)
-        if chunk:
-            for name in [*ds.data_vars, append_dim]:
-                if ds[name].dims == (append_dim,):
-                    encoding.setdefault(name, {})["chunks"] = (chunk,)
-            ds = ds.chunk({append_dim: chunk})
+        encoding = build_encoding(ds, append_dim=append_dim, clevel=clevel)
+        if chunk_rows:
+            for name, variable in ds.variables.items():
+                if variable.dims == (append_dim,):
+                    encoding.setdefault(name, {})["chunks"] = (chunk_rows,)
+        kept_attrs = _attribute_only_root(session)
+        mode = "w-" if kept_attrs is None else "a"
         with quiet_timedelta_decoding():
-            to_icechunk(ds, session, encoding=encoding)
+            to_icechunk(ds, session, encoding=encoding, mode=mode)
+        if kept_attrs:
+            root = zarr.open_group(session.store, mode="r+")
+            root.attrs.update({**kept_attrs, **dict(root.attrs)})
+        write_time_markers(session, ds, append_dim)
         session.commit(message or f"Initial write of {count} observations from {first}")
         logger.info(f"created point store with {count} observation(s)")
         return True
@@ -343,21 +374,71 @@ def append_point_observations(
         )
         return False
 
-    if chunk:
-        stored = existing.sizes[append_dim] % chunk
-        head = min(count, chunk - stored) if stored else min(count, chunk)
-        sizes = [head, *([chunk] * ((count - head) // chunk))]
-        if sum(sizes) < count:
-            sizes.append(count - sum(sizes))
-        ds = ds.chunk({append_dim: tuple(sizes)})
     with quiet_timedelta_decoding():
-        to_icechunk(ds, session, append_dim=append_dim)
+        to_icechunk(ds, session, append_dim=append_dim, align_chunks=align_chunks)
+    write_time_markers(session, ds, append_dim)
     session.commit(
         message or f"Append {count} observations from {first}",
         rebase_with=icechunk.ConflictDetector(),
     )
     logger.info(f"appended {count} observation(s) starting {first}")
     return True
+
+
+#: Attribute of the append coordinate holding the stored time range (see :func:`write_time_markers`).
+MARKER_KEY = "time_range"
+
+
+def write_time_markers(session, ds: xr.Dataset, append_dim: str) -> None:
+    """Record the stored first and last time on the coordinate, in the commit being made.
+
+    ``stored_windows`` uses it to answer windows outside the stored range without reading
+    the coordinate, so restarting a long ascending backfill does not rescan the archive.
+    ``rows`` is the coordinate's length the marker describes; a store later appended to by
+    code that does not write markers has a different length and the marker is ignored.
+    A store written before markers existed gets none (its range is unknown without a scan).
+
+    Args:
+        session: The writable session about to be committed.
+        ds: The rows just written.
+        append_dim: The append coordinate.
+    """
+    values = np.atleast_1d(ds[append_dim].values).astype("datetime64[ns]")
+    valid = values[~np.isnat(values)]
+    group = zarr.open_group(session.store, mode="r+")
+    array = group[append_dim]
+    if valid.size == 0:
+        return
+    before = array.shape[0] - values.shape[0]
+    previous = _read_marker(array)
+    if before > 0 and (not previous or int(previous.get("rows", -1)) != before):
+        return
+    low, high = valid.min(), valid.max()
+    if before > 0:
+        low = min(low, np.datetime64(previous["first"], "ns"))
+        high = max(high, np.datetime64(previous["last"], "ns"))
+    array.attrs[MARKER_KEY] = json.dumps(
+        {"first": str(low), "last": str(high), "rows": int(array.shape[0])}
+    )
+
+
+def _read_marker(array) -> dict | None:
+    """The coordinate's marker (stored as JSON text, which every store format can hold)."""
+    raw = array.attrs.get(MARKER_KEY)
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _marker_range(array, total: int) -> tuple[np.datetime64, np.datetime64] | None:
+    """The stored ``(first, last)`` time if the coordinate carries an up-to-date marker."""
+    marker = _read_marker(array)
+    if not marker or int(marker.get("rows", -1)) != total:
+        return None
+    return np.datetime64(marker["first"], "ns"), np.datetime64(marker["last"], "ns")
 
 
 #: Values read per block when scanning a stored coordinate. 4M int64s is 32 MB.
@@ -420,6 +501,24 @@ def stored_windows(
     bounds = [
         (np.datetime64(naive_utc(s), "ns"), np.datetime64(naive_utc(e), "ns")) for s, e in windows
     ]
+    stored = _marker_range(array, total)
+    if stored is not None:
+        # Windows wholly outside the stored range are empty: no need to read the coordinate.
+        inside = [i for i, (lo, hi) in enumerate(bounds) if hi > stored[0] and lo <= stored[1]]
+        if not inside:
+            return answers
+        bounds = [bounds[i] for i in inside]
+        scanned = _scan(array, attrs, bounds, total, block)
+        for i, found in zip(inside, scanned):
+            answers[i] = found
+        return answers
+    answers = _scan(array, attrs, bounds, total, block)
+    return answers
+
+
+def _scan(array, attrs: dict, bounds: list, total: int, block: int) -> List[bool]:
+    """Whether each ``[lo, hi)`` bound holds a stored time, scanning the coordinate in blocks."""
+    answers = [False] * len(bounds)
     for offset in range(0, total, block):
         stamps = _decode_block(np.asarray(array[offset : offset + block]), attrs)
         for index, (lo, hi) in enumerate(bounds):
@@ -440,9 +539,13 @@ class PointObservationProvider(BaseProvider):
 
     #: Pandas offset alias for the span of a single partition.
     partition_freq: str = "h"
-    #: Rows per zarr chunk along the append dimension, fixed at the first write. ``None``
-    #: keeps the first partition's size, which is a poor chunk when that partition is small.
-    time_chunk: int | None = None
+    #: Realign an appended partition to the stored chunk boundaries; needed when partitions
+    #: are not a whole number of chunks long.
+    align_chunks: bool = False
+    #: zstd level the store's arrays are created with; lower is much cheaper for dense floats.
+    clevel: int = 9
+    #: Chunk length along the append dimension, fixed when the store is created.
+    chunk_rows: int | None = None
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The half-open ``[start, end)`` window covered by partition ``it``."""
@@ -456,7 +559,9 @@ class PointObservationProvider(BaseProvider):
         """
         desired = list(desired)
         windows = [self.partition_bounds(it) for it in desired]
-        covered = stored_windows(self.get_icechunk_repo(), windows, append_dim=self.append_dim)
+        covered = stored_windows(
+            self.get_icechunk_repo(), windows, append_dim=self.append_dim
+        )
         return [it for it, done in zip(desired, covered) if not done]
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
@@ -468,7 +573,9 @@ class PointObservationProvider(BaseProvider):
             processed,
             append_dim=self.append_dim,
             message=f"{self.name}: {count} observations from {first}",
-            chunk=self.time_chunk,
+            align_chunks=self.align_chunks,
+            clevel=self.clevel,
+            chunk_rows=self.chunk_rows,
         )
 
     def local_dir(self, *parts: str) -> pathlib.Path:

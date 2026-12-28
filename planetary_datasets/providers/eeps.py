@@ -128,7 +128,7 @@ class EEPSProvider(BaseProvider):
 
     name = "eeps"
     append_dim = "time"
-    store_prefix = "bkr/eeps/eeps.icechunk"
+    store_prefix = "bkr/err/eeps.icechunk"
 
     def __init__(
         self,

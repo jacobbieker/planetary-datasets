@@ -202,7 +202,7 @@ def test_time_chunk_is_fixed_and_appends_are_aligned(local_config, tmp_path, mon
     """The first small partition does not set the chunk size, and a large append is aligned."""
     import zarr
 
-    monkeypatch.setattr(sr.IEMLocalStormReportProvider, "time_chunk", 4)
+    monkeypatch.setattr(sr.IEMLocalStormReportProvider, "chunk_rows", 4)
     provider = sr.IEMLocalStormReportProvider()
     head = "VALID,VALID2,LAT,LON,MAG,WFO,TYPECODE,TYPETEXT,CITY,COUNTY,STATE,SOURCE,REMARK,UGC,UGCNAME,QUALIFIER\n"
 
