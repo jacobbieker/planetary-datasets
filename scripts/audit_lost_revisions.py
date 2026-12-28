@@ -101,7 +101,8 @@ def main() -> None:
     print(f"LOST in {len(lost)} store(s):")
     for result in lost:
         print(
-            f"  {result['prefix']}: {result['lost_notes']} note(s), last seen {result['commits_back']} commits back"
+            f"  {result['prefix']}: {result['lost_notes']} note(s), "
+            f"last seen {result['commits_back']} commits back"
         )
 
 
