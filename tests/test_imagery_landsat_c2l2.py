@@ -17,6 +17,8 @@ from planetary_datasets.providers.imagery import landsat_c2l2 as ls
 ZONE = "EPSG:32630"
 WEST, NORTH = 500000.0, 5700000.0
 
+SETTLED = pd.Timestamp("2027-02-01")
+
 
 def write(path, dn):
     data = np.full((1, 40, 40), dn, dtype="uint16")
@@ -56,11 +58,14 @@ def make_item(tmp_path, name, when, cloud=10.0, st_dn=40000):
 
 class FakeClient:
     def __init__(self, items):
-        self.items, self.calls = items, []
+        self.items, self.calls, self.matched = items, [], None
 
     def search(self, **kwargs):
         self.calls.append(kwargs)
-        return type("R", (), {"items": lambda s: iter(self.items)})()
+        found = type("R", (), {})()
+        found.items = lambda: iter(self.items)
+        found.matched = lambda: len(self.items) if self.matched is None else self.matched
+        return found
 
 
 def box():
@@ -103,8 +108,8 @@ def test_month_index_appends_once_and_is_ascending(tmp_path, local_config):
         make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC), 80.0),
     ]
     repo = local_config.icechunk_repo("test/landsat_index.icechunk")
-    assert ls.append_month(repo, 2026, 12, FakeClient(items)) == 2
-    assert ls.append_month(repo, 2026, 12, FakeClient(items)) == 0
+    assert ls.append_month(repo, 2026, 12, FakeClient(items), now=SETTLED) == 2
+    assert ls.append_month(repo, 2026, 12, FakeClient(items), now=SETTLED) == 0
     import xarray as xr
 
     got = xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
@@ -114,20 +119,177 @@ def test_month_index_appends_once_and_is_ascending(tmp_path, local_config):
     assert pd.Timestamp(got.time.values[1]).second == 47
 
 
-def test_partial_month_is_completed_and_naive_times_are_accepted(tmp_path, local_config):
+def test_an_unsettled_month_is_left_alone_and_a_settled_one_is_complete(tmp_path, local_config):
     from planetary_datasets.common.period_index import read_ledger
 
-    first = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
-    second = make_item(tmp_path, "LC09_B", dt.datetime(2026, 12, 11, 10, 0, 0, tzinfo=dt.UTC))
+    item = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
     repo = local_config.icechunk_repo("test/landsat_partial.icechunk")
-    in_month = pd.Timestamp("2026-12-15")
-    assert ls.append_month(repo, 2026, 12, FakeClient([first]), now=in_month) == 1
-    assert read_ledger(repo)["2026-12"]["complete"] is False
-    assert ls.append_month(repo, 2026, 12, FakeClient([first, second]), now=in_month) == 1
-    done = pd.Timestamp("2027-01-10")
-    assert ls.append_month(repo, 2026, 12, FakeClient([first, second]), now=done) == 0
+    assert ls.append_month(repo, 2026, 12, FakeClient([item]), now=pd.Timestamp("2027-01-10")) == 0
+    assert ls.append_month(repo, 2026, 12, FakeClient([item]), now=SETTLED) == 1
     entry = read_ledger(repo)["2026-12"]
-    assert entry["rows"] == 2 and entry["complete"] is True and entry["skipped"] == 0
+    assert entry["rows"] == 1 and entry["complete"] is True and entry["incomplete"] == 0
     naive = make_item(tmp_path, "LC09_C", dt.datetime(2026, 12, 20, 10, 0, 0))
     ds = ls.index_month(2026, 12, FakeClient([naive]))
     assert pd.Timestamp(ds.time.values[0]) == pd.Timestamp("2026-12-20 10:00:00")
+
+
+def test_incomplete_scenes_are_kept_duplicates_dropped_and_counts_checked(tmp_path):
+    good = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
+    bare = make_item(tmp_path, "LC09_B", dt.datetime(2026, 12, 4, 10, 0, 0, tzinfo=dt.UTC))
+    bare.properties.pop("proj:code")
+    bare.geometry = None
+    client = FakeClient([good, bare, good])
+    ds = ls.index_month(2026, 12, client)
+    assert ds.scene_id.values.tolist() == ["LC09_A", "LC09_B"] and ds.attrs["incomplete"] == 1
+    assert np.isnan(ds.corner_lon.values[1]).all()
+    client.matched = 5
+    with pytest.raises(RuntimeError, match="service counts 5"):
+        ls.index_month(2026, 12, client)
+
+
+def test_over_width_values_abort_and_an_empty_month_is_skipped(tmp_path, local_config):
+    repo = local_config.icechunk_repo("test/landsat_wide.icechunk")
+    wide = make_item(tmp_path, "L" * 50, dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
+    with pytest.raises(ValueError, match="longer than the 40 column"):
+        ls.append_month(repo, 2026, 12, FakeClient([wide]), now=SETTLED)
+    assert ls.append_month(repo, 2026, 12, FakeClient([]), now=SETTLED) == 0
+
+
+def test_late_scenes_go_to_the_late_store_and_reconciles_in_one_second_agree(
+    tmp_path, local_config
+):
+    from planetary_datasets.common.period_index import late_rows, read_ledger
+
+    repo = local_config.icechunk_repo("test/landsat_main.icechunk")
+    late = local_config.icechunk_repo("test/landsat_late.icechunk")
+    a = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
+    b = make_item(tmp_path, "LC09_B", dt.datetime(2026, 12, 11, 10, 0, 0, tzinfo=dt.UTC))
+    c = make_item(tmp_path, "LC09_C", dt.datetime(2026, 12, 2, 10, 0, 0, tzinfo=dt.UTC))
+    with pytest.raises(ValueError, match="not indexed"):
+        ls.reconcile_month(repo, late, 2026, 12, FakeClient([a]), now=SETTLED)
+    assert ls.append_month(repo, 2026, 12, FakeClient([a]), now=SETTLED) == 1
+    assert ls.reconcile_month(repo, late, 2026, 12, FakeClient([a, b]), now=SETTLED) == 1
+    assert ls.reconcile_month(repo, late, 2026, 12, FakeClient([a, b, c]), now=SETTLED) == 1
+    assert ls.reconcile_month(repo, late, 2026, 12, FakeClient([a, b, c]), now=SETTLED) == 0
+    entry = read_ledger(repo)["2026-12"]
+    assert entry["rows"] == 1 and entry["revisions_total"] == 2
+    assert entry["revisions"] == [{"at": "2027-02-01T00:00:00", "added": 2}]
+    assert late_rows(late, "2026-12", "scene_id")[0] == ["LC09_B", "LC09_C"]
+
+
+def test_a_reconcile_refuses_when_the_late_store_moves_under_it(
+    tmp_path, local_config, monkeypatch
+):
+    from planetary_datasets.common import period_index as pi
+
+    repo = local_config.icechunk_repo("test/landsat_main2.icechunk")
+    late = local_config.icechunk_repo("test/landsat_late2.icechunk")
+    a = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
+    b = make_item(tmp_path, "LC09_B", dt.datetime(2026, 12, 11, 10, 0, 0, tzinfo=dt.UTC))
+    ls.append_month(repo, 2026, 12, FakeClient([a]), now=SETTLED)
+    tips = iter([(0, None), (5, None)])
+    monkeypatch.setattr(pi, "_late_tip", lambda repo: next(tips))
+    with pytest.raises(RuntimeError, match="changed during the call"):
+        ls.reconcile_month(repo, late, 2026, 12, FakeClient([a, b]), now=SETTLED)
+
+
+def test_an_empty_reconcile_still_catches_up_the_revision_note(tmp_path, local_config):
+    from planetary_datasets.common.period_index import read_ledger, update_ledger
+
+    repo = local_config.icechunk_repo("test/landsat_main3.icechunk")
+    late = local_config.icechunk_repo("test/landsat_late3.icechunk")
+    a = make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, 0, 0, tzinfo=dt.UTC))
+    b = make_item(tmp_path, "LC09_B", dt.datetime(2026, 12, 11, 10, 0, 0, tzinfo=dt.UTC))
+    ls.append_month(repo, 2026, 12, FakeClient([a]), now=SETTLED)
+    ls.reconcile_month(repo, late, 2026, 12, FakeClient([a, b]), now=SETTLED)
+    update_ledger(repo, "2026-12", {"revisions_total": 0, "revisions": []}, "lose the note")
+    assert ls.reconcile_month(repo, late, 2026, 12, FakeClient([]), now=SETTLED) == 0
+    assert read_ledger(repo)["2026-12"]["revisions_total"] == 1
+
+
+def test_a_month_left_by_an_earlier_writer_is_adopted_and_its_gaps_go_to_the_late_store(
+    tmp_path, local_config
+):
+    from planetary_datasets.common import period_index as pi
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    repo = local_config.icechunk_repo("test/landsat_legacy.icechunk")
+    late = local_config.icechunk_repo("test/landsat_legacy_late.icechunk")
+    a = make_item(tmp_path, "LC09_A", dt.datetime(2026, 11, 3, 10, 0, 0, tzinfo=dt.UTC))
+    b = make_item(tmp_path, "LC09_B", dt.datetime(2026, 11, 9, 10, 0, 0, tzinfo=dt.UTC))
+    dec = make_item(tmp_path, "LC09_D", dt.datetime(2026, 12, 9, 10, 0, 0, tzinfo=dt.UTC))
+    # the old writer indexed November with only scene A and kept no (current) ledger entry
+    old = ls.index_month(2026, 11, FakeClient([a]))
+    old.attrs.pop("incomplete")
+    append_point_observations(repo, old, message="old writer")
+    # and a December month newer than all of it is appended afresh, in order
+    assert ls.append_month(repo, 2026, 11, FakeClient([a, b]), now=SETTLED, late_repo=late) == 1
+    entry = pi.read_ledger(repo)["2026-11"]
+    assert entry["adopted"] is True and entry["rows"] == 1 and entry["complete"] is True
+    assert pi.late_rows(late, "2026-11", "scene_id")[0] == ["LC09_B"]
+    assert ls.append_month(repo, 2026, 12, FakeClient([dec]), now=SETTLED, late_repo=late) == 1
+    other = local_config.icechunk_repo("test/landsat_legacy2.icechunk")
+    append_point_observations(other, old, message="old writer")
+    with pytest.raises(ValueError, match="pass late_repo"):
+        ls.append_month(other, 2026, 11, FakeClient([a, b]), now=SETTLED)
+    # an old entry without the settle marker, marked incomplete, is adopted too
+    third = local_config.icechunk_repo("test/landsat_legacy3.icechunk")
+    third_late = local_config.icechunk_repo("test/landsat_legacy3_late.icechunk")
+    end = pd.Timestamp("2026-12-01")
+    pi.append_period(third, old, "2026-11", end, "scene_id", "old", now=pd.Timestamp("2026-11-20"))
+    assert pi.read_ledger(third)["2026-11"]["complete"] is False  # as the old code left it
+    assert ls.reconcile_month(third, third_late, 2026, 11, FakeClient([a, b]), now=SETTLED) == 1
+    assert pi.read_ledger(third)["2026-11"]["complete"] is True
+
+
+def test_an_empty_month_is_recorded_after_a_second_count_and_not_asked_again(local_config):
+    from planetary_datasets.common.period_index import read_ledger
+
+    repo = local_config.icechunk_repo("test/landsat_empty.icechunk")
+    quiet = FakeClient([])
+    assert ls.append_month(repo, 2026, 12, quiet, now=SETTLED) == 0
+    assert read_ledger(repo)["2026-12"]["complete"] is True
+    before = len(quiet.calls)
+    ls.append_month(repo, 2026, 12, quiet, now=SETTLED)
+    assert len(quiet.calls) == before
+    liar = FakeClient([])
+
+    def search(**kwargs):
+        liar.calls.append(kwargs)
+        found = type("R", (), {})()
+        found.items = lambda: iter([])
+        found.matched = lambda: 0 if len(liar.calls) == 1 else 9
+        return found
+
+    liar.search = search
+    with pytest.raises(RuntimeError, match="service counts 9"):
+        ls.append_month(repo, 2026, 11, liar, now=SETTLED)
+
+
+def test_read_refuses_an_incomplete_row(tmp_path):
+    row = pd.Series({"id": "X", "crs": "", "href_lwir11": ""})
+    with pytest.raises(ValueError, match="no projection"):
+        ls.read(box(), row)
+    row = pd.Series({"id": "X", "crs": "EPSG:32630", "href_lwir11": ""})
+    with pytest.raises(ValueError, match="no bands"):
+        ls.read(box(), row)
+
+
+def test_read_refuses_a_nan_crs(tmp_path):
+    row = pd.Series({"id": "X", "crs": float("nan"), "href_lwir11": "x.tif"})
+    with pytest.raises(ValueError, match="no projection"):
+        ls.read(box(), row)
+
+
+def test_a_service_without_a_count_is_refused_for_any_month(tmp_path):
+    class NoCount(FakeClient):
+        def search(self, **kwargs):
+            found = super().search(**kwargs)
+            found.matched = lambda: None
+            return found
+
+    some = [make_item(tmp_path, "LC09_A", dt.datetime(2026, 12, 3, 10, tzinfo=dt.UTC))]
+    with pytest.raises(RuntimeError, match="no count"):
+        ls.index_month(2026, 12, NoCount(some))
+    with pytest.raises(RuntimeError, match="no count"):
+        ls.index_month(2026, 12, NoCount([]))
