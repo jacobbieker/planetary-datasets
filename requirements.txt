@@ -33,5 +33,6 @@ loguru
 requests
 python-dotenv
 pymetdecoder>=0.2.2
+duckdb
 openpyxl
 timezonefinder
