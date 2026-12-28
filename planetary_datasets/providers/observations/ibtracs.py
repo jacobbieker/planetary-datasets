@@ -95,6 +95,10 @@ CITATION = (
 )
 
 
+#: CSV rows parsed at a time, so the all-text table is never held whole.
+CHUNK_ROWS = 50_000
+
+
 def read_ibtracs_csv(path: str | pathlib.Path) -> tuple[pd.DataFrame, dict[str, str]]:
     """Read the IBTrACS CSV into typed columns.
 
@@ -107,13 +111,25 @@ def read_ibtracs_csv(path: str | pathlib.Path) -> tuple[pd.DataFrame, dict[str, 
         the rest float32),
         and a mapping of lower-cased column name to the units the file states.
     """
-    raw = pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False, low_memory=False)
-    units = {
-        name.lower(): str(value).strip()
-        for name, value in raw.iloc[0].items()
-        if str(value).strip()
-    }
-    raw = raw.iloc[1:].reset_index(drop=True)
+    units: dict[str, str] = {}
+    pieces = []
+    reader = pd.read_csv(
+        path, dtype=str, keep_default_na=False, na_filter=False, chunksize=CHUNK_ROWS
+    )
+    for number, raw in enumerate(reader):
+        if number == 0:
+            units = {
+                name.lower(): str(value).strip()
+                for name, value in raw.iloc[0].items()
+                if str(value).strip()
+            }
+            raw = raw.iloc[1:]
+        pieces.append(_typed(raw.reset_index(drop=True)))
+    return pd.concat(pieces, ignore_index=True), units
+
+
+def _typed(raw: pd.DataFrame) -> pd.DataFrame:
+    """One chunk of CSV rows (all text) as typed columns."""
     out = {"time": pd.to_datetime(raw["ISO_TIME"].str.strip(), format="%Y-%m-%d %H:%M:%S")}
     for column in raw.columns:
         key = column.lower()
@@ -131,7 +147,7 @@ def read_ibtracs_csv(path: str | pathlib.Path) -> tuple[pd.DataFrame, dict[str, 
                 logger.warning(f"ibtracs: {bad} non-numeric cells in {column} read as missing")
             wide = key in ("lat", "lon") or key.endswith(("_lat", "_lon"))
             out[key] = numeric.astype("float64" if wide else "float32")
-    return pd.DataFrame(out), units
+    return pd.DataFrame(out)
 
 
 def ibtracs_to_dataset(

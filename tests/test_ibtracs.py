@@ -78,3 +78,11 @@ def test_provider_year_partitions(csv_path, local_config):
     assert storm.sizes["time"] == 2
     np.testing.assert_allclose(storm["lon"].values, [100.0, 99.4], rtol=1e-6)
     assert set(store["track_type"].values) == {"main", "spur-split"}
+
+
+def test_chunked_read_matches_whole_read(csv_path, monkeypatch):
+    whole, whole_units = ibtracs.read_ibtracs_csv(csv_path)
+    monkeypatch.setattr(ibtracs, "CHUNK_ROWS", 1)
+    chunked, chunked_units = ibtracs.read_ibtracs_csv(csv_path)
+    assert chunked_units == whole_units
+    assert chunked.equals(whole)
