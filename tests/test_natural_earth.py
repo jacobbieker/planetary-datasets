@@ -42,3 +42,26 @@ def test_wrong_crs_rejected(tmp_path):
     """A projected archive is refused, since the asset is longitude/latitude."""
     with pytest.raises(ValueError):
         ne.land_to_geoparquet(_archive(tmp_path, "EPSG:3857"), tmp_path / "x.parquet")
+
+
+def test_invalid_geometry_repaired_and_licence_in_metadata(tmp_path):
+    """A self-intersecting polygon is repaired and the licence travels in the file."""
+    import pyarrow.parquet as pq
+    from shapely.geometry import Polygon
+
+    bowtie = Polygon([(0, 0), (1, 1), (1, 0), (0, 1)])
+    shp = tmp_path / "shp"
+    shp.mkdir()
+    gpd.GeoDataFrame({"featurecla": ["Land"]}, geometry=[bowtie], crs="EPSG:4326").to_file(
+        shp / "ne_10m_land.shp"
+    )
+    archive = tmp_path / "ne_10m_land.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        for path in shp.iterdir():
+            handle.write(path, path.name)
+    land = ne.land_to_geoparquet(archive, tmp_path / "out.parquet")
+    assert land.geometry.is_valid.all()
+    metadata = pq.read_schema(tmp_path / "out.parquet").metadata
+    assert b"public domain" in metadata[b"license"].lower()
+    assert b"geo" in metadata
+    assert gpd.read_parquet(tmp_path / "out.parquet").geometry.is_valid.all()

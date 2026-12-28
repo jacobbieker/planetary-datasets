@@ -27,6 +27,7 @@ import os
 import pathlib
 
 import geopandas as gpd
+import pyarrow.parquet as pq
 from loguru import logger
 
 from planetary_datasets.common.download import download_one
@@ -52,14 +53,28 @@ def land_to_geoparquet(archive: str | os.PathLike, dest: str | os.PathLike) -> g
 
     Raises:
         ValueError: If the archive holds no features or is not in EPSG:4326.
+
+    Invalid geometries are repaired with ``make_valid``. The licence and source URL are
+    written into the file's schema metadata.
     """
     land = gpd.read_file(f"zip://{pathlib.Path(archive).resolve()}")
     if land.empty:
         raise ValueError(f"{archive} holds no features")
     if land.crs is None or land.crs.to_epsg() != 4326:
         raise ValueError(f"expected EPSG:4326, got {land.crs}")
+    invalid = ~land.geometry.is_valid
+    if invalid.any():
+        logger.warning(f"repairing {int(invalid.sum())} invalid geometries with make_valid")
+        land.loc[invalid, land.geometry.name] = land.geometry[invalid].make_valid()
     pathlib.Path(dest).parent.mkdir(parents=True, exist_ok=True)
     land.to_parquet(dest, compression="zstd")
+    table = pq.read_table(dest)
+    metadata = {
+        **(table.schema.metadata or {}),
+        b"license": LICENSE.encode(),
+        b"source": LAND_URL.encode(),
+    }
+    pq.write_table(table.replace_schema_metadata(metadata), dest, compression="zstd")
     return land
 
 
