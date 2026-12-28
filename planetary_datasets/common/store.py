@@ -1145,7 +1145,9 @@ def record_revision(
     for attempt in range(attempts):
         session = repo.writable_session("main")
         root = zarr.open_group(session.store, mode="r+", zarr_format=3)
-        revisions = list(root.attrs.get("revisions", []))
+        existing = root.attrs.get("revisions", [])
+        as_text = isinstance(existing, str)  # densify keeps the list as JSON text
+        revisions = json.loads(existing) if as_text else list(existing)
         revisions.append(
             {
                 "date": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%MZ"),
@@ -1153,7 +1155,9 @@ def record_revision(
                 "from_snapshot": session.snapshot_id,
             }
         )
-        root.attrs.update({**(attrs or {}), "revisions": revisions})
+        root.attrs.update(
+            {**(attrs or {}), "revisions": json.dumps(revisions) if as_text else revisions}
+        )
         try:
             return session.commit(f"revision: {change}"[:200])
         except RACE_ERRORS:
