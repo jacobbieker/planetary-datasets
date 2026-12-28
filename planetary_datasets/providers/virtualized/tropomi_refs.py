@@ -22,8 +22,9 @@ node attribute ``file_attrs``; the node's own attributes are the granule's ledge
 ``processor``, ``created``, ``size_bytes``). The only attributes not copied are the HDF5 object-
 reference attributes ``DIMENSION_LIST`` and ``REFERENCE_LIST``, which Zarr carries as
 ``dimension_names``.
-A file holding anything that can be neither referenced nor inlined (a compound or reference
-dataset, a root-level dataset) is refused with :class:`Unreferenceable`, never partly written.
+Datasets at the file root are written at the granule node root, with their attributes. A file
+holding anything that can be neither referenced nor inlined (a compound or reference dataset,
+an array over the inline cap) is refused with :class:`Unreferenceable`, never partly written.
 
 When two files of one collection share an orbit (a reprocessing), the later-created one is
 written as ``<orbit>_<created>``. The group path is a function of the file name, so the href
@@ -68,9 +69,9 @@ MAX_WORKERS = 8
 USER_AGENT = "planetary-datasets/tropomi-refs"
 #: HDF5 object-reference attributes: Zarr carries them as ``dimension_names``.
 STRUCTURAL = ("DIMENSION_LIST", "REFERENCE_LIST")
-#: NAME attribute of a netCDF4 dimension that has no variable (a placeholder, holds no data).
 #: Largest array copied into the store instead of referenced (strings and compact datasets).
 MAX_INLINE_BYTES = 8_000_000
+#: NAME attribute of a netCDF4 dimension that has no variable (a placeholder, holds no data).
 MARKER = "This is a netCDF dimension but not a netCDF variable"
 Fetch = Callable[[str], bytes]
 
