@@ -46,6 +46,11 @@ ATTRS = {
     "title": "NASA-SSH along-track sea surface height anomaly, reference missions v1.1",
     "source": "PO.DAAC NASA_SSH_REF_ALONGTRACK_V11, copied; no correction applied or removed",
     "mean_sea_surface": "DTU21",
+    "source_url": "https://podaac.jpl.nasa.gov/dataset/NASA_SSH_REF_ALONGTRACK_V11",
+    "license": "NASA Earth Science data, open and free of restrictions (NASA Earth Science "
+    "Data and Information Policy); acknowledge the data provider",
+    "attribution": "NASA Sea Level Change Team / NASA JPL PO.DAAC, dataset "
+    "NASA_SSH_REF_ALONGTRACK_V11 (NASA-SSH along-track reference missions, version 1.1)",
 }
 
 

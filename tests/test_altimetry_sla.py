@@ -29,3 +29,7 @@ def test_read_day_sorts_and_keeps_every_variable(tmp_path):
     assert ds["ssha"].values.tolist() == [1.0, 2.0, 0.0, 4.0, 3.0]
     assert ds["source_flag"].shape == (5, 15)
     assert set(alt.FLOAT_VARS) <= set(ds.data_vars)
+
+
+def test_store_attrs_carry_licence_and_attribution():
+    assert {"license", "attribution", "source_url"} <= set(alt.ATTRS)
