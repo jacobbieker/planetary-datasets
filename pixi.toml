@@ -50,6 +50,7 @@ dask = ">=2025.11.0,<2026"
 geojson = ">=3.2.0,<4"
 shapely = ">=2.1.2,<3"
 geopandas = ">=1.1.1,<2"
+pyogrio = ">=0.13,<1"
 pyproj = ">=3.7.2,<4"
 rasterio = ">=1.4.3,<2"
 xarray = ">=2026.9.0,<2027"
@@ -83,6 +84,9 @@ satpy = ">=0.59.0,<0.60"
 ruff = ">=0.14.5,<0.15"
 harp = ">=1.28.1,<2"
 eccodes = ">=2.44.0,<3"
+# jasper 4.3.0 changed its soname (libjasper.so.8). The eccodes build still links libjasper.so.7.
+# Lift this pin once conda-forge has an eccodes build against jasper 4.3.
+jasper = ">=4.2,<4.3"
 
 metview-python = ">=1.16.2,<2"
 metview = ">=5.26.2,<6"
@@ -107,6 +111,7 @@ wetterdienst = ">=0.114.3, <0.115"
 isd = ">=0.1.0, <0.2"
 ocf-blosc2 = ">=0.0.14, <0.0.15"
 nest-asyncio = ">=1.6.0, <2"
+timezonefinder = ">=8,<10"
 igra = ">=23.5, <24"
 # Pinned to a release rather than tracking the git default branch, so a solve is
 # reproducible. all-parsers brings the HDF parser the virtual-reference ingests read
