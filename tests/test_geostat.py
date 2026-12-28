@@ -9,7 +9,13 @@ def _csv(tmp_path):
     cols = ["GRD_ID", *geostat.INT_VARS, "LAND_SURFACE", "POPULATED", "CNTR_ID"]
     rows = [
         ["CRS3035RES1000mN2683000E4285000", *[0] * 13, 0.947, 0, "AT"],
-        ["CRS3035RES1000mN2684000E4287000", 25, 14, 12, 6, 18, 3, 2, 22, 0, 1, 23, 0, 0, 0.9, 1, "AT"],
+        [
+            "CRS3035RES1000mN2684000E4287000",
+            *[25, 14, 12, 6, 18, 3, 2, 22, 0, 1, 23, 0, 0],
+            0.9,
+            1,
+            "AT",
+        ],
         ["AT_unallocated", *[5] * 13, 0.0, 1, "AT"],
     ]  # fmt: skip
     path = tmp_path / geostat.CSV_NAME

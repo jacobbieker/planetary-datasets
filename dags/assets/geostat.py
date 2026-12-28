@@ -1,4 +1,6 @@
-"""Dagster asset for the Eurostat GEOSTAT 2021 1 km census grid (``bkr/obs/demographics/geostat_2021_1km.icechunk``).
+"""Dagster asset for the Eurostat GEOSTAT 2021 1 km census grid.
+
+The store is ``bkr/obs/demographics/geostat_2021_1km.icechunk``.
 
 One partition (2021-01-01). Manual.
 """

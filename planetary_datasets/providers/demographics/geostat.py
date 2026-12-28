@@ -108,7 +108,10 @@ def read_grid(path: str) -> xr.Dataset:
     ds.attrs = {
         "title": "Eurostat GEOSTAT 2021 census 1 km population grid, version 3",
         "source": "Eurostat / GISCO, Census 2021 grid",
-        "source_url": "https://ec.europa.eu/eurostat/web/gisco/geodata/population-distribution/population-grids",
+        "source_url": (
+            "https://ec.europa.eu/eurostat/web/gisco/geodata/"
+            "population-distribution/population-grids"
+        ),
         "license": LICENSE,
         "attribution": "Source: Eurostat, Census 2021 grid (V3, data received 22/01/2025)",
         "citation": "Eurostat, GISCO, Census 2021 population grid, Eurostat_Census-GRID_2021_V3",
