@@ -25,8 +25,9 @@ generic User-Agent; a login, a captcha or a reply that is not JSON stops the run
 
 Licence: NASA ASDC public data, free to use with citation. Cite the MISR Plume Height Project
 (Val Martin, M., Kahn, R. A. and Tosca, M. G., 2018, Remote Sensing 10(10), 1609,
-doi:10.3390/rs10101609) and MINX (Nelson, D. L. et al., 2013, Atmos. Meas. Tech. 6, 2105,
-doi:10.5194/amt-6-2105-2013).
+doi:10.3390/rs10101609; Kahn, R. A. et al., 2008, Geophys. Res. Lett. 35, L04809,
+doi:10.1029/2007GL032165) and MINX (Nelson, D. L., Garay, M. J., Kahn, R. A. and Dunst, B. A.,
+2013, Remote Sensing 5(9), 4593, doi:10.3390/rs5094593).
 
     python -m planetary_datasets.providers.polar.misr_minx --start 2008-01 --end 2018-08
 """
@@ -58,10 +59,15 @@ TRIES = 5
 NAME_WIDTH = 40
 URL_WIDTH = 200
 RAW_WIDTH = 4096
-LICENSE = (
-    "NASA ASDC public data (MISR Plume Height Project 2), free to use with citation: "
-    "Val Martin et al. 2018 (doi:10.3390/rs10101609), Nelson et al. 2013 "
-    "(doi:10.5194/amt-6-2105-2013)"
+LICENSE = "NASA ASDC public data (MISR Plume Height Project 2), free to use with citation"
+CITATION = (
+    "Val Martin, M., Kahn, R. A. and Tosca, M. G. (2018), A global analysis of wildfire smoke "
+    "injection heights derived from space-based multi-angle imaging, Remote Sensing 10(10), 1609, "
+    "doi:10.3390/rs10101609; Kahn, R. A. et al. (2008), Wildfire smoke injection heights: two "
+    "perspectives from space, Geophys. Res. Lett. 35, L04809, doi:10.1029/2007GL032165; "
+    "Nelson, D. L., Garay, M. J., Kahn, R. A. and Dunst, B. A. (2013), Stereoscopic height and "
+    "wind retrievals for aerosol plumes with the MISR INteractive eXplorer (MINX), Remote "
+    "Sensing 5(9), 4593, doi:10.3390/rs5094593"
 )
 #: Query ranges that include every plume (the service filters on all of them).
 _WIDE = "100000,-100000,100000000000,-100000000,100,-100,100,-100"
@@ -124,33 +130,49 @@ class LoginRequired(Exception):
     """The service asked for a login or a captcha, or answered something that is not JSON."""
 
 
-def get(path: str, session=None, sleep=time.sleep) -> bytes:
-    """One GET of the service, retried with growing pauses on 429, 5xx and network errors.
+_BOM = b"\xef\xbb\xbf \t\r\n"
+
+
+def get(
+    path: str, session=None, sleep=time.sleep, url: str | None = None, kind: str = "json"
+) -> bytes:
+    """One GET of the service (or of ``url``), retried with growing pauses on 429, 5xx and errors.
+
+    Args:
+        path: Path under :data:`API`.
+        session: A ``requests``-like object (default: ``requests``).
+        sleep: The pause function.
+        url: A full URL instead of ``path`` (a plume file).
+        kind: ``"json"`` (the reply must start with ``[`` or ``{``) or ``"text"`` (it must not
+            be an HTML page).
 
     Raises:
-        LoginRequired: 401, 403, or a reply that is not JSON.
+        LoginRequired: 401, 403, or a reply of the wrong kind (a login or captcha page).
     """
     import requests
 
     session = session or requests
+    target = url or API + path
     for attempt in range(1, TRIES + 1):
         try:
-            reply = session.get(API + path, headers={"User-Agent": USER_AGENT}, timeout=120)
+            reply = session.get(target, headers={"User-Agent": USER_AGENT}, timeout=120)
         except requests.RequestException:
             if attempt == TRIES:
                 raise
             sleep(10 * attempt)
             continue
         if reply.status_code in (401, 403):
-            raise LoginRequired(f"{path}: HTTP {reply.status_code}")
+            raise LoginRequired(f"{target}: HTTP {reply.status_code}")
         if reply.status_code == 429 or reply.status_code >= 500:
             if attempt == TRIES:
                 reply.raise_for_status()
             sleep(float(reply.headers.get("Retry-After", 10 * attempt)))
             continue
         reply.raise_for_status()
-        if reply.content[:1] not in (b"[", b"{"):
-            raise LoginRequired(f"{path}: the reply is not JSON ({reply.content[:60]!r})")
+        head = reply.content.lstrip(_BOM)[:1]
+        wrong = head not in (b"[", b"{") if kind == "json" else head in (b"<", b"")
+        if wrong:
+            raise LoginRequired(f"{target}: the reply is not {kind} ({reply.content[:60]!r})")
         return reply.content
     raise AssertionError("unreachable")
 
@@ -158,7 +180,7 @@ def get(path: str, session=None, sleep=time.sleep) -> bytes:
 def query(first: pd.Timestamp, last: pd.Timestamp, session=None, sleep=time.sleep) -> list[dict]:
     """The plume records acquired from ``first`` to ``last`` (days, both inclusive)."""
     q = f"eb,er,{_WIDE},{first:%Y-%m-%d},{last:%Y-%m-%d}"
-    return json.loads(get(f"query/?q={q}", session, sleep))
+    return json.loads(get(f"query/?q={q}", session, sleep).lstrip(_BOM))
 
 
 def _number(value: Any) -> float:
@@ -171,6 +193,18 @@ def _text(label: str, value: str, width: int) -> str:
     return value
 
 
+def _check_record(record: dict) -> None:
+    """Raise a clear error, naming the plume, for a record the index cannot hold."""
+    label = f"plume id {record.get('id')!r}"
+    for key in ("id", "p_name", "p_url", "p_date"):
+        if record.get(key) in (None, ""):
+            raise ValueError(f"{label}: missing {key}")
+    for field in RANGES:
+        limits = record.get(f"p_{field}")
+        if not isinstance(limits, (list, tuple)) or len(limits) != 2 or None in limits:
+            raise ValueError(f"{label}: p_{field} is missing or has a null limit: {limits!r}")
+
+
 def index_records(records: list[dict], fetched: str) -> xr.Dataset:
     """Plume records as an index dataset sorted by (acquisition time, id).
 
@@ -179,6 +213,8 @@ def index_records(records: list[dict], fetched: str) -> xr.Dataset:
     """
     if not records:
         raise ValueError("no plume records")
+    for record in records:
+        _check_record(record)
     rows = sorted(records, key=lambda r: (r["p_date"], r["id"]))
     ids = [int(r["id"]) for r in rows]
     if len(set(ids)) != len(ids):
@@ -218,6 +254,8 @@ def index_records(records: list[dict], fetched: str) -> xr.Dataset:
         "api_url_pattern": f"{API}query/?q=eb,er,{_WIDE},<first day>,<last day>",
         "fetched": fetched,
         "license": LICENSE,
+        "citation": CITATION,
+        "dataset_doi": "none listed on the MISR (JPL) or ASDC pages",
         "note": "An index only: no plume file is copied. One row per plume at its acquisition "
         "time; raw holds the service's record unparsed; read the plume file with "
         "planetary_datasets.providers.polar.misr_minx.read_plume. Band order of avg_*: "
@@ -256,7 +294,7 @@ def verify(repo, hist: dict | None = None) -> dict:
         ``{"rows": n, "expected": n, "differences": {day: (stored, expected)}}``.
     """
     if hist is None:
-        hist = json.loads(get("hist/"))
+        hist = json.loads(get("hist/").lstrip(_BOM))
     expected: dict[str, int] = {}
     for day, count in zip(hist["dates"], hist["counts"]):
         expected[day] = expected.get(day, 0) + int(count)
@@ -274,19 +312,16 @@ def verify(repo, hist: dict | None = None) -> dict:
     }
 
 
-def read_plume(url: str, session=None) -> dict:
+def read_plume(url: str, session=None, sleep=time.sleep) -> dict:
     """One plume text file, as published: ``{"header": {...}, "tables": {name: Dataset}}``.
 
     ``header`` maps each ``label : value`` line of the file to its text. ``tables`` holds the
     ``POLYGON``, ``DIRECTION`` and ``RESULTS`` tables with the file's own numbers (fills such as
     ``-9999`` kept).
     """
-    import requests
-
-    session = session or requests
-    reply = session.get(url, headers={"User-Agent": USER_AGENT}, timeout=120)
-    reply.raise_for_status()
-    return parse_plume(reply.text)
+    text = get("", session, sleep, url=url, kind="text").decode("utf-8", "replace")
+    sleep(PAUSE)
+    return parse_plume(text)
 
 
 def parse_plume(text: str) -> dict:

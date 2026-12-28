@@ -192,7 +192,71 @@ def test_a_plume_file_parses_to_header_and_tables_as_published():
 def test_read_plume_fetches_the_url_and_parses_it():
     """read_plume asks for the plume's own URL with the generic agent."""
     session = Session(Reply(200, SAMPLE.read_bytes()))
-    plume = m.read_plume("https://example.test/p.txt", session)
+    pauses = []
+    plume = m.read_plume("https://example.test/p.txt", session, pauses.append)
+    assert pauses == [m.PAUSE]
     assert plume["tables"]["RESULTS"].sizes["point"] == 64
     assert session.seen[0][0] == "https://example.test/p.txt"
     assert session.seen[0][1]["User-Agent"] == m.USER_AGENT
+
+
+def test_read_plume_backs_off_and_refuses_a_login_page():
+    """The plume reader shares the client: 429 backs off, an HTML page or a 403 stops."""
+    pauses = []
+    session = Session(Reply(429, headers={"Retry-After": "3"}), Reply(200, SAMPLE.read_bytes()))
+    assert m.read_plume("https://example.test/p.txt", session, pauses.append)["header"]
+    assert pauses == [3.0, m.PAUSE]
+    for reply in (Reply(200, b"  <!DOCTYPE html><title>Login</title>"), Reply(403)):
+        with pytest.raises(m.LoginRequired):
+            m.read_plume("https://example.test/p.txt", Session(reply), lambda s: None)
+
+
+def test_the_json_sniff_ignores_a_bom_and_leading_whitespace():
+    """A BOM or blank lines before the JSON are not mistaken for a login page."""
+    body = b"\xef\xbb\xbf \n" + json.dumps([{"id": 1}]).encode()
+    assert m.query(
+        pd.Timestamp("2017-08-01"), pd.Timestamp("2017-08-31"), Session(Reply(200, body))
+    )
+    assert json.loads(m.get("hist/", Session(Reply(200, body))).lstrip(m._BOM)) == [{"id": 1}]
+
+
+def test_a_month_queries_its_first_and_last_day_and_main_defaults_to_the_service_range(
+    local_config, monkeypatch
+):
+    """The query spans day 1 to the last day inclusive; main runs 2008-01 to 2018-08."""
+    session = Session(Reply(200, b"[]"))
+    m.append_month(
+        local_config.icechunk_repo("test/misr_q.icechunk"),
+        pd.Timestamp("2016-02-10"),
+        now=NOW,
+        session=session,
+        sleep=lambda s: None,
+    )
+    url = session.seen[0][0]
+    assert url.endswith(",2016-02-01,2016-02-29") and url.startswith(m.API + "query/?q=eb,er,")
+    months = []
+    monkeypatch.setattr(m, "append_month", lambda repo, month, **kw: months.append(month) or 0)
+    m.main([])
+    assert months[0] == pd.Timestamp("2008-01-01") and months[-1] == pd.Timestamp("2018-08-01")
+    assert len(months) == 128
+
+
+def test_attrs_carry_a_separate_citation_and_the_dataset_doi_note():
+    """Kahn et al., Val Martin et al. and Nelson et al. are cited; no dataset DOI is listed."""
+    attrs = m.index_records(MONTH, "2026-12-28").attrs
+    for part in ("Val Martin", "Kahn", "Nelson", "10.3390/rs10101609", "10.1029/2007GL032165"):
+        assert part in attrs["citation"]
+    assert "none" in attrs["dataset_doi"]
+
+
+def test_a_record_missing_a_field_or_a_limit_names_the_plume():
+    """Missing name, url, date or a null range limit raises a ValueError with the plume id."""
+    for over, text in (
+        ({"p_name": None}, "p_name"),
+        ({"p_url": ""}, "p_url"),
+        ({"p_date": None}, "p_date"),
+        ({"p_lat_rng": ["1", None]}, "p_lat_rng"),
+        ({"p_long_rng": None}, "p_long_rng"),
+    ):
+        with pytest.raises(ValueError, match=rf"plume id 42.*{text}"):
+            m.index_records([record(42, "2017-08-02T00:00:00Z", **over)], "x")
