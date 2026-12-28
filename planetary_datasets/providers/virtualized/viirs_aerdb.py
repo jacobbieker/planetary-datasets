@@ -48,7 +48,9 @@ import xarray as xr
 from planetary_datasets.providers.virtualized.earthdata_virtual import EarthdataVirtualProvider
 
 PLATFORMS = {
-    "snpp": ("AERDB_L2_VIIRS_SNPP", "2012-03-01"),
+    # CMR holds version 2.1 for SNPP only from 2026-06-12; version 2 (2012-03-04 on) is indexed
+    # separately by planetary_datasets.providers.polar.modis_aerosol_index.
+    "snpp": ("AERDB_L2_VIIRS_SNPP", "2026-06-12"),
     "noaa20": ("AERDB_L2_VIIRS_NOAA20", "2018-01-05"),
     "noaa21": ("AERDB_L2_VIIRS_NOAA21", "2023-02-10"),
 }
