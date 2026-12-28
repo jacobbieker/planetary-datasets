@@ -340,3 +340,39 @@ def test_elevation_jitter_stays_in_one_group(site_repo):
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert "VCP-212/sweep_01_v2" not in group
     np.testing.assert_allclose(group["VCP-212/sweep_01"]["fixed_angle"][:], [0.44, 0.56])
+
+
+def test_forward_indexes_settled_volumes_and_counts_late_ones(site_repo):
+    repo, root = site_repo
+    raw, _ = build_volume(CUTS[:1])
+    keys = [
+        "2025/06/15/KTLX/KTLX20250615_000000_V06",
+        "2025/06/15/KTLX/KTLX20250615_010000_V06",
+        "2025/06/15/KTLX/KTLX20250615_020000_V06",
+    ]
+    objects = {k: raw for k in keys}
+    _write_objects(root, objects)
+    listed = dict(objects)
+
+    def lister(site, days, store):
+        frame = pd.DataFrame(
+            [
+                {"key": k, "time": pd.Timestamp(k[-19:-4].replace("_", "T")), "suffix": "_V06"}
+                for k in listed
+            ]
+        )
+        frame["size"] = len(raw)
+        frame["last_modified"] = _rows(listed)[0].last_modified
+        assert days[-1] == dt.date(2025, 6, 15)
+        return frame.sort_values("time").reset_index(drop=True)
+
+    now = dt.datetime(2025, 6, 15, 3, 30, tzinfo=dt.timezone.utc)
+    fetcher = Fetcher(objects)
+    out = sweeps.forward("KTLX", repo=repo, now=now, lister=lister, fetcher=fetcher)
+    assert (out["volumes"], out["late"]) == (2, 0)
+    late_key = "2025/06/15/KTLX/KTLX20250615_003000_V06"
+    listed[late_key] = objects[late_key] = raw
+    later = now + dt.timedelta(hours=2)
+    out = sweeps.forward("KTLX", repo=repo, now=later, lister=lister, fetcher=fetcher)
+    assert (out["volumes"], out["late"]) == (1, 1)
+    assert sweeps.last_volume(repo)[1] == keys[2]

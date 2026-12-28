@@ -27,8 +27,11 @@ per moment, the gate count, first gate, gate spacing, word size, scale and offse
 measured elevation jitters by a tenth of a degree from volume to volume, so it is a value
 along ``time`` (``fixed_angle``), not part of the layout. A cut whose layout differs from
 every existing group of its name gets a new ``_v<k>`` group, so no axis mixes layouts or
-codings. Moment arrays carry ``scale_factor``/``add_offset`` and fill value 0, so xarray decodes them to
-physical values (reserved codes are masked by the codec).
+codings. Moment arrays carry ``scale_factor``/``add_offset`` and fill value 0, so xarray
+decodes them to physical values (reserved codes are masked by the codec).
+
+New volumes come in by :func:`forward`, which lists a radar's day prefixes directly; the
+ledger feeds the backfill (:func:`ingest`).
 
 A volume that cannot be referenced (whole-file gzip, ``_MDM`` metadata, a record that mixes
 cuts, a moment whose layout changes within a cut, a read error after retries) is recorded in
@@ -455,6 +458,25 @@ def ingest(
     ledger_repo = ledger_repo or cfg.icechunk_repo(ledger.PREFIX)
     repo = repo or open_site_repo(site)
     rows = ledger.select(ledger_repo, start, end, sites=[site], late_repo=late_repo)
+    return ingest_rows(site, rows, repo, batch_volumes, workers, store, fetcher)
+
+
+def ingest_rows(
+    site: str,
+    rows: pd.DataFrame,
+    repo,
+    batch_volumes: int = 288,
+    workers: int = 8,
+    store=None,
+    fetcher: Callable = fetch,
+) -> dict:
+    """Index and reference volume rows of ``site``, skipping those up to the store's newest.
+
+    ``rows`` has ``key``, ``time``, ``suffix``, ``size`` and ``last_modified``, time ascending.
+
+    Returns:
+        ``{"volumes", "referenced", "sweeps", "refs", "bytes"}`` summed over the batches.
+    """
     last = last_volume(repo)
     if last is not None:
         keep = [
@@ -479,6 +501,117 @@ def ingest(
                 totals[k] += out[k]
             logger.info(f"{site} {chunk[-1].time}: {out}")
     return totals
+
+
+#: A volume is indexed forward only once it is this old, so late uploads of earlier volumes
+#: of the same site have arrived; the store refuses a volume older than its newest.
+FORWARD_SETTLE = dt.timedelta(hours=2)
+#: Days listed back from today when a store has no volumes yet.
+FORWARD_START_DAYS = 2
+
+
+def _stored_keys_since(repo, seconds: int) -> set[str]:
+    """Keys of the store's volumes with a time at or after ``seconds``."""
+    import zarr
+
+    volumes = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
+    times = volumes["time"][:]
+    first = int(np.searchsorted(times, seconds, side="left"))
+    return {str(k) for k in volumes["key"][first:]}
+
+
+def list_site_days(site: str, days: Sequence[dt.date], store=None) -> pd.DataFrame:
+    """The volumes of ``site`` listed under the prefixes of ``days``, sorted by time and key.
+
+    Irregular keys are left out (the ledger keeps them); only the bucket listing is read.
+
+    Returns:
+        A frame with ``key``, ``time``, ``suffix``, ``size`` and ``last_modified``.
+    """
+    import obstore
+
+    store = store if store is not None else ledger.source_store()
+    rows = []
+    for day in days:
+        prefix = f"{day:%Y/%m/%d}/{site}/"
+
+        def once(prefix=prefix):
+            return [o for batch in obstore.list(store, prefix=prefix) for o in batch]
+
+        for obj in ledger.with_retries(once):
+            found = ledger.classify(day, obj["path"])
+            if isinstance(found, str) or found[0] != site:
+                continue
+            rows.append(
+                {
+                    "key": obj["path"],
+                    "time": pd.to_datetime(found[1], unit="s"),
+                    "suffix": found[2],
+                    "size": int(obj["size"]),
+                    "last_modified": pd.Timestamp(obj["last_modified"])
+                    .tz_convert("UTC")
+                    .tz_localize(None),
+                }
+            )
+    frame = pd.DataFrame(rows, columns=["key", "time", "suffix", "size", "last_modified"])
+    return frame.sort_values(["time", "key"], kind="stable").reset_index(drop=True)
+
+
+def listed_sites(day: dt.date, store=None) -> list[str]:
+    """The sites with a prefix under ``day``."""
+    import obstore
+
+    store = store if store is not None else ledger.source_store()
+    found = ledger.with_retries(
+        lambda: obstore.list_with_delimiter(store, prefix=f"{day:%Y/%m/%d}/")
+    )
+    sites = {p.rstrip("/").rsplit("/", 1)[-1] for p in found["common_prefixes"]}
+    return sorted(s for s in sites if len(s) == 4 and s.isalnum() and s.isupper())
+
+
+def forward(
+    site: str,
+    repo=None,
+    now: dt.datetime | None = None,
+    store=None,
+    lister: Callable = list_site_days,
+    **kwargs,
+) -> dict:
+    """Reference the volumes of ``site`` newer than its store's newest, up to settled ones.
+
+    Lists the site's day prefixes from the day of the store's newest volume (or the last
+    :data:`FORWARD_START_DAYS` days for a new store) to today, without the ledger, and
+    indexes the volumes at least :data:`FORWARD_SETTLE` old. A volume that arrives later
+    than the newest indexed one is counted in ``late`` and left out.
+
+    Returns:
+        :func:`ingest_rows` totals plus ``late``.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    today = now.date()
+    repo = repo or open_site_repo(site)
+    last = last_volume(repo)
+    if last is None:
+        first = today - dt.timedelta(days=FORWARD_START_DAYS)
+    else:
+        first = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+    days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
+    rows = lister(site, days, store)
+    cutoff = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
+    rows = rows[rows["time"] <= cutoff]
+    late = 0
+    if last is not None and len(rows):
+        seconds = (rows["time"].astype("int64") // 10**9).to_numpy()
+        newer = np.array(
+            [(int(t), k) > last for t, k in zip(seconds, rows["key"], strict=True)], dtype=bool
+        )
+        if (~newer).any():
+            known = _stored_keys_since(repo, int(seconds[~newer].min()))
+            late = int(sum(1 for k in rows["key"][~newer] if k not in known))
+        rows = rows[newer]
+    out = ingest_rows(site, rows, repo=repo, store=store, **kwargs)
+    out["late"] = late
+    return out
 
 
 def _volume_sweeps(root, volume_time: int) -> list[tuple[int, str, int]]:

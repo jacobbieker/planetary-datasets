@@ -354,8 +354,8 @@ def test_irregular_reads_only_the_asked_days(repos, lenient):
     assert all(d == dt.date(2015, 6, 1) for d in one["prefix_day"])
 
 
-def test_the_dagster_definitions_load_the_ledger_asset():
+def test_the_dagster_definitions_load_the_nexrad_assets():
     from dags.loader import build_definitions
 
     keys = {k.to_user_string() for a in build_definitions().assets for k in a.keys}
-    assert "precipradar/nexrad_level2_ledger" in keys
+    assert {"precipradar/nexrad_level2_ledger", "precipradar/nexrad_level2_sweeps"} <= keys
