@@ -14108,7 +14108,7 @@
  "bkr/precipradar/uk_radar.icechunk": {
   "rainfall_rate": "radar_rainfall_rate_composite"
  },
- "bkr/silam-aerosol/silam_global_surface_aerosol.icechunk": {
+ "bkr/silam-dust/silam_global_surface_aerosol.icechunk": {
   "CO": "carbon_monoxide",
   "NO": "volume_mixing_ratio_no_gas",
   "NO2": "nitrogen_dioxide",
