@@ -436,7 +436,7 @@ class GloFASHistoricalProvider(GloFASProvider):
     name = "glofas-historical"
     dataset = "cems-glofas-historical"
     append_dim = "time"
-    store_prefix = "bkr/obs/hydrology/glofas_historical.icechunk"
+    store_prefix = "bkr/obs/hydrology/glofas_reanalysis.icechunk"
     partition_freq = "MS"
 
     start_date = pd.Timestamp("1979-01-01")
