@@ -356,7 +356,7 @@ def test_scrub_catches_signed_queries_whole_and_case_insensitively():
 
 def test_a_fresh_sink_sees_only_scrubbed_messages_and_exception_text():
     lines = []
-    sink = sdr.logger.add(lines.append, format="{message}", level="DEBUG")
+    sink = sdr.logger.add(lines.append, format="{message}\n{exception}", level="DEBUG")
     try:
         sdr.logger.info(f"fetching {LINK}")
         try:
@@ -367,10 +367,19 @@ def test_a_fresh_sink_sees_only_scrubbed_messages_and_exception_text():
         sdr.logger.remove(sink)
     text = "".join(lines)
     assert "<redacted>" in text and "SIGSECRET" not in text and KEY not in text
+    assert "RuntimeError" in text and "Traceback" in text
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"repeats_rows": 3},
+        {"source_partial": True},
+        {"source_table": "ssen_august2026_other"},
+    ],
+)
 def test_add_repeats_refuses_when_the_month_changed_during_the_fetch(
-    tmp_path, local_config, monkeypatch
+    tmp_path, local_config, monkeypatch, change
 ):
     zipped = make_zip(tmp_path / "r.zip", rows(REPEATING))
     provider = sdr.SdrSmartMeterProvider(dno="ssen")
@@ -387,7 +396,7 @@ def test_add_repeats_refuses_when_the_month_changed_during_the_fetch(
     def process_then_race(*args, **kwargs):
         done = process(*args, **kwargs)
         other = repo.writable_session("main")
-        zarr.open_group(other.store, path="202608", mode="r+").attrs["repeats_rows"] = 3
+        zarr.open_group(other.store, path="202608", mode="r+").attrs.update(change)
         other.commit("another writer got there first")
         return done
 

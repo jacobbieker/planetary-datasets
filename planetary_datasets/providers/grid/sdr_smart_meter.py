@@ -46,6 +46,7 @@ import pathlib
 import re
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 import zipfile
@@ -136,13 +137,17 @@ def scrub(text: str, *secrets: str) -> str:
 
 
 def scrub_record(record) -> None:
-    """Loguru patcher: remove the key and presigned-link queries from every log message."""
+    """Loguru patcher: remove the key and download links from every log record.
+
+    The message is scrubbed. An attached exception is rendered to text with its type and
+    frames, scrubbed, and appended to the message; the exception object itself is dropped
+    so a sink's ``diagnose`` option cannot print the frames' local variables.
+    """
     record["message"] = scrub(record["message"])
-    if record["exception"] is not None:
-        error = record["exception"]
-        record["message"] += scrub(
-            f" ({getattr(error.type, '__name__', error.type)}: {error.value})"
-        )
+    error = record["exception"]
+    if error is not None:
+        rendered = "".join(traceback.format_exception(error.type, error.value, error.traceback))
+        record["message"] += "\n" + scrub(rendered).rstrip()
         record["exception"] = None
 
 
