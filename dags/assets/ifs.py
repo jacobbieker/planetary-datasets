@@ -16,6 +16,9 @@ from planetary_datasets.providers.ifs import (
 
 # ds113.1 on GDEX starts in 2016. The archive is published a day or more behind real
 # time, so end_offset=-1 holds back the most recent day as well as the current one.
+#: Daily, after the archive has published the previous day.
+DAILY_CRON = "0 8 * * *"
+
 ifs_partitions_def = dg.DailyPartitionsDefinition(start_date="2016-01-01", end_offset=-1)
 
 
@@ -64,6 +67,7 @@ def ifs_hres_analysis_asset(context: AssetExecutionContext) -> dg.MaterializeRes
 
 @dg.asset(
     name="ifs-hres-analysis-regrid-1deg",
+    automation_condition=dg.AutomationCondition.on_cron(DAILY_CRON),
     description="ECMWF IFS HRES analysis regridded to 1 degree, appended to Icechunk.",
     partitions_def=ifs_partitions_def,
     tags={
@@ -78,13 +82,14 @@ def ifs_hres_analysis_regrid_1deg_asset(
     """Append one day of IFS HRES analysis regridded to 1 degree."""
     provider = IFSRegriddedAnalysisProvider(
         grid=(1.0, 1.0),
-        store_prefix="ifs_ana/hres_analysis_1deg.icechunk",
+        store_prefix="bkr/ifs/hres_analysis_1deg.icechunk",
     )
     return _materialize(context, provider)
 
 
 @dg.asset(
     name="ifs-hres-analysis-regrid-025deg",
+    automation_condition=dg.AutomationCondition.on_cron(DAILY_CRON),
     description="ECMWF IFS HRES analysis regridded to 0.25 degrees, appended to Icechunk.",
     partitions_def=ifs_partitions_def,
     tags={
@@ -99,6 +104,6 @@ def ifs_hres_analysis_regrid_025deg_asset(
     """Append one day of IFS HRES analysis regridded to 0.25 degrees."""
     provider = IFSRegriddedAnalysisProvider(
         grid=(0.25, 0.25),
-        store_prefix="ifs_ana/hres_analysis_025deg.icechunk",
+        store_prefix="bkr/ifs/hres_analysis_025deg.icechunk",
     )
     return _materialize(context, provider)

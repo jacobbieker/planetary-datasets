@@ -526,13 +526,12 @@ class IFSAnalysisProvider(BaseProvider):
 class IFSRegriddedAnalysisProvider(IFSAnalysisProvider):
     """IFS HRES analysis interpolated to a regular lat/lon grid.
 
-    The regridded archive lives in its own bucket rather than on source.coop. That bucket
-    is read from ``IFS_REGRID_BUCKET``/``IFS_REGRID_REGION`` and falls back to the
-    configured default bucket when unset, so nothing about it is hardcoded here.
+    The regridded stores sit beside the native one on source.coop (``bkr/ifs/``), in the
+    configured bucket; ``bucket``/``region`` redirect a run elsewhere.
     """
 
     name = "ifs_analysis_regrid"
-    store_prefix = "ifs_ana/hres_analysis.icechunk"
+    store_prefix = "bkr/ifs/hres_analysis_1deg.icechunk"
 
     def __init__(
         self,
@@ -543,12 +542,18 @@ class IFSRegriddedAnalysisProvider(IFSAnalysisProvider):
         region: str | None = None,
         **kwargs,
     ):
-        """Default to GRIB input and to the bucket named by the regrid environment."""
+        """Default to GRIB input, writing to the configured bucket.
+
+        The regridded stores on Source Coop hold float32, so ``float16`` defaults to False
+        here: an append cannot change an array's dtype. ``bucket``/``region`` still send
+        the output elsewhere when given.
+        """
+        kwargs.setdefault("float16", False)
         super().__init__(
             config,
             suffix=kwargs.pop("suffix", "grb"),
             grid=grid,
-            bucket=bucket if bucket is not None else os.environ.get("IFS_REGRID_BUCKET"),
-            region=region if region is not None else os.environ.get("IFS_REGRID_REGION"),
+            bucket=bucket,
+            region=region,
             **kwargs,
         )

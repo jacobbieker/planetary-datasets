@@ -259,15 +259,17 @@ def test_appends_follow_the_axis_order_of_the_old_scripts_store(merged, local_co
     xr.testing.assert_equal(stored.temperature.sel(time=later.time.values).load(), expected.load())
 
 
-def test_regrid_provider_bucket_comes_from_the_environment(monkeypatch, local_config):
-    monkeypatch.setenv("IFS_REGRID_BUCKET", "some-other-bucket")
-    monkeypatch.setenv("IFS_REGRID_REGION", "eu-west-1")
-    provider = IFSRegriddedAnalysisProvider(config=local_config)
+def test_regrid_provider_bucket_can_be_overridden(local_config):
+    provider = IFSRegriddedAnalysisProvider(
+        config=local_config, bucket="some-other-bucket", region="eu-west-1"
+    )
     assert provider.config.bucket == "some-other-bucket"
     assert provider.config.region == "eu-west-1"
     assert provider.suffix == "grb"
     assert provider.grid == [1.0, 1.0]
     assert provider.surface_suffix == "_sfc"
+    assert provider.float16 is False
+    assert provider.store_prefix.startswith("bkr/ifs/")
 
 
 def test_regrid_provider_falls_back_to_the_configured_bucket(local_config):
