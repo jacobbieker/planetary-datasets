@@ -94,3 +94,13 @@ def test_provider_round_trip(local_config, monkeypatch):
     store = read_store(provider).load()
     assert store.sizes["time"] == 4  # the fake serves one blob for both years
     assert store["time"].values[-1] == np.datetime64("2024-01-02T12:00")
+
+
+def test_legacy_short_line_name():
+    """A short old line with the name in field 25 yields ``storm_name``."""
+    line = (
+        "EP, 06, 1966090600,   , BEST,   0, 157N, 1077W,  25,     , TD, , , , , , , , , , , , , ,"
+        "  FRANCESCA"
+    )
+    row = dk.parse_lines([line], "ep061966").iloc[0]
+    assert row["storm_name"] == "FRANCESCA" and row["initials"] == ""

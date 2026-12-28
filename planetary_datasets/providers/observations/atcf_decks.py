@@ -29,7 +29,10 @@ a month already in a store is never rewritten, so:
 The first 8 ATCF fields and fields 9-35 are decoded under their ATCF names (see the
 ``NHC ATCF data format`` description of the a-deck/b-deck record); everything from field 36
 on (user-defined fields, e.g. ``genesis-num``) is kept verbatim, comma joined, in
-``extra``. Exact duplicate lines within a file are dropped. Lines are not otherwise
+``extra``. Exact duplicate lines within a file are dropped. Some pre-1970 best-track lines are short
+and carry the storm name in field 25; where field 28 is empty and field 25 is longer than
+four characters it is moved to ``storm_name`` (b-deck lines written before this rule, 1948-1965,
+keep such names in ``initials``). Lines are not otherwise
 altered; an ``OFCL`` radius line and its position line are separate rows distinguished by
 ``rad``.
 
@@ -214,6 +217,10 @@ def parse_lines(lines: List[str], atcf_id: str = "") -> pd.DataFrame:
         joined = extra + "," + frame[index].str.strip()
         extra = joined if index > len(FIELDS) else frame[index].str.strip()
     out["extra"] = extra.str.rstrip(",")
+    legacy = (out["storm_name"] == "") & (out["initials"].str.len() > 4)
+    out.loc[legacy, ["storm_name", "initials"]] = out.loc[
+        legacy, ["initials", "storm_name"]
+    ].to_numpy()
     return out.reset_index(drop=True)
 
 
