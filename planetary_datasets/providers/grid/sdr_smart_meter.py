@@ -22,7 +22,12 @@ fixed and strictly increasing, whatever the source holds) and the variables
 ``device_count_active`` and ``total_active_import`` exactly as published (float64, NaN where the
 source has no row), the ``ingested`` flag per step (True where any feeder has a value), and
 per-feeder coordinates (``feeder_id`` from the source ``dataset_id``, substation and feeder ids,
-latitude, longitude, output area code and name, region). Nothing is masked or rounded. A month
+latitude, longitude, output area code and name, region). Nothing is masked or rounded and the
+source's unit (Wh per half hour, UTC stamps) is kept. The source repeats some feeder-times; the
+value is stored once, the number of repeats is the ``repeated_rows`` attribute (months written
+before it existed lack it) and differing repeats are counted in ``conflicting_repeats`` with the
+last one kept. Rows whose stamp is off the half-hour grid are written as published to the
+group ``YYYYMM/off_grid``. A month
 whose full table is not yet published is read from its ``_partial`` table and marked
 ``source_partial``; when the full table appears it replaces the group in a new commit, which
 keeps the earlier version in the repository history.
