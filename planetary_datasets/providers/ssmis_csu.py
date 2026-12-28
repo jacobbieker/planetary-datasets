@@ -1,4 +1,4 @@
-"""CSU SSMIS intercalibrated brightness temperatures (NOAA Climate Data Record), daily 0.25 deg grids.
+"""CSU SSMIS intercalibrated brightness temperatures (NOAA CDR), daily 0.25 deg grids.
 
 Colorado State University's Special Sensor Microwave Imager/Sounder (SSMIS) Fundamental
 Climate Data Record, served by NOAA NCEI as one gridded NetCDF file per satellite and day:
