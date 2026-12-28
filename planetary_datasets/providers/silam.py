@@ -269,7 +269,7 @@ class SILAMAerosolProvider(_SILAMForecastProvider):
     """
 
     name = "silam_aerosol"
-    store_prefix = "bkr/silam-aerosol/silam_global_surface_aerosol.icechunk"
+    store_prefix = "bkr/silam-dust/silam_global_surface_aerosol.icechunk"
 
     def __init__(
         self,

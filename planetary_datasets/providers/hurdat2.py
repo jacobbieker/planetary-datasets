@@ -535,7 +535,7 @@ class HURDAT2Provider(NaiveUTCPartitions, BaseProvider):
         self.spec = _basin_spec(basin)
         self.basin = basin
         self.name = f"hurdat2_{basin}"
-        self.store_prefix = f"bkr/noaa/hurdat2_{basin}.icechunk"
+        self.store_prefix = f"bkr/obs/tc/hurdat2_{basin}.icechunk"
         self.max_storms = max_storms
         self.max_records = max_records
         self._url = url
