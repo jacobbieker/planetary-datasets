@@ -1,4 +1,4 @@
-"""Sentinel-5P TROPOMI Level-2 granules: a time index and an in-place reader.
+r"""Sentinel-5P TROPOMI Level-2 granules: a time index and an in-place reader.
 
 The Copernicus Sentinel-5P Level-2 products (NO2, CO, CH4, HCHO, O3, SO2, aerosol index and
 height, cloud) sit as NetCDF, about 5 minutes of orbit and 65 MB each, in the anonymous
@@ -20,7 +20,7 @@ Sentinel-5P archive of MEEO, anonymous).
 
 Environment: ``s3fs`` and ``h5netcdf``; no credentials.
 
-    python -m planetary_datasets.providers.polar.tropomi --stream NRTI --product NO2___ \\
+    python -m planetary_datasets.providers.polar.tropomi --stream NRTI --product NO2___ \
         --start 2026-12-01 --end 2026-12-27
 """
 
@@ -81,7 +81,7 @@ def list_day(stream: str, product: str, day: pd.Timestamp, fs=None) -> list[dict
 
 
 def index_day(stream: str, product: str, day: pd.Timestamp, entries=None, fs=None) -> xr.Dataset:
-    """The day's granules sorted by start; a reprocessed granule of the same start keeps the newest."""
+    """The day's granules sorted by start; a reprocessed one of the same start keeps the newest."""
     day = pd.Timestamp(day).normalize()
     entries = list_day(stream, product, day, fs) if entries is None else entries
     newest: dict[str, dict] = {}

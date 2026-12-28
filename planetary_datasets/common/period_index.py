@@ -103,9 +103,11 @@ def append_period(
         period: Ledger key of the period, such as ``2026-12``.
         period_end: First instant after the period.
         id_variable: Per-row unique id (a scene id, a granule name).
-        period_start: First instant of the period. Given, a period with rows in the store but
-            no ledger entry (written before the ledger) is adopted as partial or complete
-            instead of being appended a second time.
+        period_start: First instant of the period; pass it. The store is read from here to
+            ``period_end`` for the ids already present, so ``rows`` counts exactly the period
+            and a period written before the ledger is adopted instead of appended twice.
+            Without it the window starts a year before the first new row and ``rows`` may
+            count rows of earlier periods.
         message: Commit message of the append.
         settle: How long after ``period_end`` the source is taken to be complete.
         now: The current time (for tests).
