@@ -7,7 +7,7 @@ With it, each store gets one new commit (see
 :mod:`planetary_datasets.common.pad_incomplete`) and a readback: no axis problem is left, the
 ``complete`` flag matches the plan, and rows sampled from the corrected snapshot read back
 identical at the steps the history places them. ``--dir`` runs against a local copy of the
-store metadata (``ROOT/PREFIX``) instead of the bucket.
+store metadata without chunks (``ROOT/PREFIX``), which cannot read values back.
 """
 
 from __future__ import annotations
@@ -32,7 +32,9 @@ from planetary_datasets.config import get_config
 SAMPLE_ROWS = 3
 
 
-def readback(repo: icechunk.Repository, summary: dict, append_dim: str = "time") -> list[str]:
+def readback(
+    repo: icechunk.Repository, summary: dict, append_dim: str = "time", values: bool = True
+) -> list[str]:
     """Everything that does not match the plan after the commit, empty if the store is sound."""
     problems = axis_problems(repo, append_dim)
     tip = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
@@ -45,7 +47,7 @@ def readback(repo: icechunk.Repository, summary: dict, append_dim: str = "time")
         problems.append(f"complete flags {flagged} step(s), plan {summary['incomplete']}")
     history = _History(repo, "main", append_dim)
     arrays = {p: ax for p, _, ax in _axis_arrays(tip, append_dim)}
-    for path in summary["short"]:
+    for path in summary["short"] if values else []:
         rows = locate_rows(history, path, arrays[path])
         for src in sorted({0, len(rows) // 2, len(rows) - 1})[:SAMPLE_ROWS]:
             index = [slice(None)] * tip[path].ndim
@@ -76,7 +78,7 @@ def main() -> int:
         _, summary = pad_incomplete_axis(repo, args.append_dim, commit=args.apply)
         print(f"{prefix}: {'applied' if args.apply else 'dry run'} {summary}", flush=True)
         if args.apply and summary["padded"]:
-            problems = readback(repo, summary, args.append_dim)
+            problems = readback(repo, summary, args.append_dim, values=not args.dir)
             tip = repo.lookup_branch("main")
             print(f"{prefix}: readback {'OK' if not problems else problems} tip {tip}", flush=True)
             failed += bool(problems)
