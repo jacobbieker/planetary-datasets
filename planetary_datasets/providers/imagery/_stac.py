@@ -9,11 +9,13 @@ union of one fully paged query per UTC day. The two must agree exactly.
 
 from __future__ import annotations
 
+import random
 import time
 import warnings
 from dataclasses import dataclass
 
 import pandas as pd
+from loguru import logger
 
 
 @dataclass(frozen=True)
@@ -60,14 +62,30 @@ def collection_ids(collection: str) -> list[str]:
 
 
 RETRY_ATTEMPTS = 4
+RETRY_BASE_SECONDS = 5.0
+
+
+def _retryable(exc: Exception) -> bool:
+    """Whether a listing failure is transient: no status (a dropped connection), 429 or 5xx.
+
+    A 400, 401, 403 or 404 is the caller's problem and is not retried.
+    """
+    from pystac_client.exceptions import APIError
+    from requests import RequestException
+
+    if isinstance(exc, APIError):
+        status = getattr(exc, "status_code", None)
+        return status is None or status == 429 or status >= 500
+    return isinstance(exc, (RequestException, ConnectionError, TimeoutError))
 
 
 def _page(client, collection: str, start, end, page: int):
     """The items of ``[start, end)`` (fully paged) and the service's count if it gives one.
 
-    A dropped connection or API error while paging restarts the whole listing (a partial one is
-    never used), up to ``RETRY_ATTEMPTS`` times; only API and network errors are retried and the
-    last one is raised from. Anything else (a bug, an item with no time) raises at once.
+    A transient failure (see :func:`_retryable`) while paging restarts the whole listing (a
+    partial one is never used), up to ``RETRY_ATTEMPTS`` times with exponential backoff and
+    jitter and no sleep after the last attempt; the last error is raised from. Anything else
+    (a 4xx, a bug, an item with no time) raises at once.
     """
     from pystac_client.exceptions import APIError
     from requests import RequestException
@@ -85,9 +103,16 @@ def _page(client, collection: str, start, end, page: int):
                 warnings.simplefilter("ignore")
                 matched = found.matched()
             return items, matched
-        except (APIError, RequestException, OSError) as exc:
+        except (APIError, RequestException, ConnectionError, TimeoutError) as exc:
+            if not _retryable(exc):
+                raise
             last = exc
-            time.sleep(5.0 * (attempt + 1))
+            logger.warning(
+                f"stac listing: attempt {attempt + 1}/{RETRY_ATTEMPTS} failed "
+                f"({type(exc).__name__})"
+            )
+            if attempt + 1 < RETRY_ATTEMPTS:
+                time.sleep(RETRY_BASE_SECONDS * 2**attempt * (0.5 + random.random()))
     raise RuntimeError(
         f"{collection} {start:%Y-%m-%d}..{end:%Y-%m-%d}: listing failed {RETRY_ATTEMPTS} times"
     ) from last
