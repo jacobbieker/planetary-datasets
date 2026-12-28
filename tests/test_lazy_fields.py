@@ -264,6 +264,14 @@ class BlockTracker:
     The first ``rendezvous`` blocks wait for each other before reading, so the test
     proves that many really were in flight together instead of relying on timing; if
     they cannot all be running at once, the barrier times out and the write fails.
+
+    Two peaks are kept. ``peak_running`` counts reader calls executing at once; with one
+    fetch worker each is a dask task, so it is what ``bounded_compute`` bounds, and it is
+    exact. ``peak`` counts buffers alive, which also includes a finished block whose
+    buffer is still referenced while the scheduler and the store hand it on: dask frees
+    it from its scheduler thread only after the store task is reported done, and the
+    next block can start reading before that happens. That lag is one block per worker
+    at most, so ``peak`` is bounded by twice the workers, not by the workers.
     """
 
     def __init__(self, rendezvous: int) -> None:
@@ -274,6 +282,8 @@ class BlockTracker:
         self.buffers: weakref.WeakValueDictionary[int, np.ndarray] = weakref.WeakValueDictionary()
         self.alive = 0
         self.peak = 0
+        self.running = 0
+        self.peak_running = 0
         self.blocks = 0
 
     def _released(self) -> None:
@@ -293,15 +303,22 @@ class BlockTracker:
                 self.blocks += 1
                 self.peak = max(self.peak, self.alive)
             meet = first_read and self.blocks <= self.rendezvous
-        if meet:
-            self.barrier.wait()
-        _fill(uri, row)
+        with self.lock:
+            self.running += 1
+            self.peak_running = max(self.peak_running, self.running)
+        try:
+            if meet:
+                self.barrier.wait()
+            _fill(uri, row)
+        finally:
+            with self.lock:
+                self.running -= 1
         return True
 
 
 @pytest.mark.parametrize("num_workers", [1, 2, 3])
 def test_bounded_compute_limits_blocks_in_flight(local_config, num_workers):
-    """Exactly ``num_workers`` block buffers are alive at the peak of a write."""
+    """Exactly ``num_workers`` blocks are read at once; buffers do not pile up behind them."""
     tracker = BlockTracker(rendezvous=num_workers)
     variables = _variables(INIT, step_chunk=1)
     ds = lazy_field_dataset(variables, _coords(INIT), tracker, fetch_workers=1)
@@ -312,7 +329,9 @@ def test_bounded_compute_limits_blocks_in_flight(local_config, num_workers):
 
     assert tracker.blocks == N_STEPS * N_LEVELS + N_STEPS + 1
     # At least num_workers by the rendezvous, and never more.
-    assert tracker.peak == num_workers
+    assert tracker.peak_running == num_workers
+    # Finished blocks are released as the store tasks complete; see BlockTracker.
+    assert tracker.peak <= 2 * num_workers
 
 
 def test_bounded_compute_cannot_overlap():

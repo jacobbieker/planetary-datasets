@@ -318,8 +318,12 @@ def _absent_geo() -> Any:
     return ManifestArray(chunkmanifest=ChunkManifest({}, shape=(1, 1, 1)), metadata=meta)
 
 
-def _references(dataset: Any, url: str) -> Any:
-    """``dataset`` (an h5py dataset of gzip chunks) as one granule of chunk references."""
+def _references(dataset: Any, url: str, fill_value: Any = None) -> Any:
+    """``dataset`` (an h5py dataset of gzip chunks) as one granule of chunk references.
+
+    ``fill_value`` overrides the HDF5 storage fill, for files whose ``_FillValue`` attribute
+    (the one NetCDF readers mask) differs from it.
+    """
     from virtualizarr.manifests import ChunkManifest, ManifestArray
 
     if dataset.compression != "gzip" or dataset.chunks is None:
@@ -333,7 +337,11 @@ def _references(dataset: Any, url: str) -> Any:
         index = ".".join(str(o // c) for o, c in zip(info.chunk_offset, chunks))
         entries[f"0.{index}"] = {"path": url, "offset": info.byte_offset, "length": info.size}
     meta = _metadata(
-        dataset.shape, chunks, dataset.dtype, dataset.fillvalue.item(), bool(dataset.shuffle)
+        dataset.shape,
+        chunks,
+        dataset.dtype,
+        dataset.fillvalue.item() if fill_value is None else fill_value,
+        bool(dataset.shuffle),
     )
     grid = (1, *(-(-n // c) for n, c in zip(dataset.shape, chunks)))
     return ManifestArray(chunkmanifest=ChunkManifest(entries, shape=grid), metadata=meta)

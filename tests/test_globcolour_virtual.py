@@ -170,6 +170,24 @@ def test_other_errors_are_not_mistaken_for_stale(repo, monkeypatch):
     assert len(calls) == 3
 
 
+def test_a_missing_source_is_raised_after_one_attempt(repo, monkeypatch):
+    """FileNotFoundError is permanent: not retried, and raised rather than returned as None."""
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    calls = []
+
+    def missing(self, **kwargs):
+        calls.append(1)
+        raise FileNotFoundError("gone")
+
+    monkeypatch.setattr(xr.DataArray, "load", missing)
+    ds = gc.open_globcolour(repo=repo)
+    with pytest.raises(FileNotFoundError):
+        gc.read_box(
+            ds, "CHL", "2026-01-30", "2026-01-31", west=9, south=-1, east=12, north=1, retries=3
+        )
+    assert len(calls) == 1
+
+
 def test_constants_and_stale_message():
     """The licence wording is exact and the stale test matches Icechunk's message."""
     assert gc.ATTRIBUTION_DERIVED == (

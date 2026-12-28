@@ -41,7 +41,7 @@ BUCKET = "hytest"
 SOURCE_ZARR = f"s3://{BUCKET}/conus404/conus404_hourly.zarr"
 #: Prefix the references point at (plain HTTPS range reads, no credentials).
 HTTP_BUCKET = f"{OSN_ENDPOINT}/{BUCKET}/"
-STORE_PREFIX = "bkr/nwp/virtualized/conus404.icechunk"
+STORE_PREFIX = "bkr/ifs/virtualized/conus404.icechunk"
 START = pd.Timestamp("1979-10-01")
 END = pd.Timestamp("2024-09-30")
 COMMIT_ATTEMPTS = 5
