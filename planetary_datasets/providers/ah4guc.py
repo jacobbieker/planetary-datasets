@@ -63,7 +63,11 @@ def create(store, height: int, width: int, lat, lon, chunk: int = CHUNK) -> None
                 np.array(PERIODS, dtype="int16"),
                 {"long_name": "decade (2010s, 2050s)"},
             ),
-            "month": ("month", np.arange(13, dtype="int8"), {"long_name": "month, 0 = annual mean"}),
+            "month": (
+                "month",
+                np.arange(13, dtype="int8"),
+                {"long_name": "month, 0 = annual mean"},
+            ),
             "lat": ("lat", lat, {"units": "degrees_north"}),
             "lon": ("lon", lon, {"units": "degrees_east"}),
         },
@@ -123,7 +127,7 @@ def grid(path):
 
 
 def write_store(repo, directory, chunk: int = CHUNK) -> int:
-    """Create the store from the GeoTIFFs in ``directory``, one commit per file; returns the count."""
+    """Create the store from the GeoTIFFs in ``directory``, one commit each; returns the count."""
     from planetary_datasets.common.store import has_committed_data
 
     if has_committed_data(repo):
