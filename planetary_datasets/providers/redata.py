@@ -237,6 +237,7 @@ class RedataProvider(RefreshRecentMixin, BaseProvider):
         dataset: Key of :data:`DATASETS`.
     """
 
+    #: Months re-fetched on every scheduled run, since REE can revise recent daily values.
     revision_months = 3
 
     name = "redata"

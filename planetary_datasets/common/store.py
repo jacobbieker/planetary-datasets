@@ -435,7 +435,8 @@ class RefreshRecentMixin:
         Returns:
             The number of months in which something was written.
         """
-        recent = self.partitions(end=now)[-(months or self.revision_months) :]
+        count = months if months is not None else self.revision_months
+        recent = self.partitions(end=now)[-count:]
         return sum(bool(self.run_partition(month, refresh=True)) for month in recent)
 
 

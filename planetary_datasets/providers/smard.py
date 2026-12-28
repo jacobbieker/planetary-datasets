@@ -204,11 +204,7 @@ class SmardProvider(RefreshRecentMixin, BaseProvider):
         start = pd.Timestamp(start or REGIONS[self.region] + "-01")
         end = pd.Timestamp(end) if end is not None else pd.Timestamp.now("UTC").tz_localize(None)
         return pd.DatetimeIndex(
-            [
-                s
-                for s in pd.date_range(start, end, freq="MS")
-                if month_window(s)[1] + LAG <= end
-            ]
+            [s for s in pd.date_range(start, end, freq="MS") if month_window(s)[1] + LAG <= end]
         )
 
     def missing_timesteps(self, desired):
