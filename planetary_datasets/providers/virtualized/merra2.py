@@ -118,6 +118,23 @@ COLLECTIONS = {
 #: The first era keeps the collection's own store; each later one is ``<store>_<era>``.
 ERAS = {"M2IMNXGAS": (("2015on", "2015-07-01"),)}
 FINGERPRINT_ATTR = "codec_fingerprint"
+#: Global attributes that describe one file (the store keeps those of the newest granule), so
+#: they differ between the eras without the series differing.
+GRANULE_ATTRS = frozenset(
+    {
+        "Comment",
+        "Filename",
+        "GranuleID",
+        "History",
+        "ProductionDateTime",
+        "RangeBeginningDate",
+        "RangeBeginningTime",
+        "RangeEndingDate",
+        "RangeEndingTime",
+        "Source",
+        "TemporalRange",
+    }
+)
 _FINGERPRINT_KEYS = ("data_type", "chunk_grid", "codecs", "fill_value")
 
 
@@ -530,7 +547,7 @@ def open_series(short_name: str, config=None) -> xr.Dataset:
             )
         )
     first = parts[0]
-    pointer = {FINGERPRINT_ATTR, "revisions", "refused_granules"}
+    pointer = {FINGERPRINT_ATTR, "revisions", "refused_granules"} | GRANULE_ATTRS
     pointer |= set(era_attrs(short_name, names[-1]))
     pointer |= {k for part in parts for k in part.attrs if k.startswith("series_")}
     for era, part in zip(names[1:], parts[1:]):

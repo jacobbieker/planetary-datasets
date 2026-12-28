@@ -426,6 +426,20 @@ def test_open_series_ignores_per_store_ledger_attributes(local_config, tmp_path,
     assert merra2.open_series("M2IMNXGAS", config=local_config).sizes["time"] == 2
 
 
+def test_open_series_ignores_per_granule_attributes(local_config, tmp_path, monkeypatch):
+    """File names, production dates, range dates and the source tag differ between eras."""
+    first, day, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-06")
+    first.run_partition(pd.Timestamp(day))
+    second, day2, _ = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
+    second.run_partition(pd.Timestamp(day2))
+    for provider, tag in ((first, "a"), (second, "b")):
+        session = provider.get_icechunk_repo().writable_session("main")
+        root = zarr.open_group(session.store, mode="r+")
+        root.attrs.update({key: f"{key}-{tag}" for key in merra2.GRANULE_ATTRS})
+        session.commit("per-granule attributes")
+    assert merra2.open_series("M2IMNXGAS", config=local_config).sizes["time"] == 2
+
+
 def test_open_series_refuses_overlapping_time(local_config, tmp_path, monkeypatch):
     """Eras whose time axes overlap or run backwards are refused, not concatenated."""
     first, day, src = monthly_provider(local_config, tmp_path, monkeypatch, "2015-07")
