@@ -38,6 +38,11 @@ def lst_file(root: pathlib.Path, start: str, created: str = "20261221000000", se
             f.create_dataset(
                 name, data=data, chunks=(4, 8), compression="gzip", shuffle=True, fillvalue=0
             )
+        f["LST"].attrs["scale_factor"] = np.float32(0.01)
+        f["LST"].attrs["add_offset"] = np.float32(150.0)
+        f["LST"].attrs["valid_range"] = np.array([-500, 500], dtype="int16")
+        f["LST"].attrs["units"] = "K"
+        f["LST"].attrs["_FillValue"] = np.int16(0)
         f.create_dataset("Rows", data=np.arange(SHAPE[0], dtype="float32"))
         f.create_dataset("Mean_LST", data=np.float32(1.0))
         f.create_dataset("Cube", data=np.zeros((2, *SHAPE), "float32"), chunks=(2, 4, 8))
@@ -77,7 +82,10 @@ def archive(tmp_path, local_config, monkeypatch):
 def read(local_config):
     repo = v.open_store(local_config, "n21")
     return repo, xr.open_zarr(
-        repo.readonly_session("main").store, group="n21/lst", consolidated=False
+        repo.readonly_session("main").store,
+        group="n21/lst",
+        consolidated=False,
+        mask_and_scale=False,
     )
 
 
@@ -117,3 +125,47 @@ def test_an_older_day_cannot_be_appended_behind_the_store(archive, local_config)
     v.write_day("n21", "lst", dt.date(2026, 12, 21), local_config)
     with pytest.raises(RuntimeError, match="not after"):
         v.write_day("n21", "lst", DAY, local_config)
+
+
+def test_packing_attributes_are_carried_so_values_decode(archive, local_config):
+    _, first = lst_file(archive, "202612200000014", seed=1)
+    v.write_day("n21", "lst", DAY, local_config)
+    _, ds = read(local_config)
+    assert ds["LST"].attrs["scale_factor"] == pytest.approx(0.01)
+    assert ds["LST"].attrs["add_offset"] == pytest.approx(150.0)
+    assert list(ds["LST"].attrs["valid_range"]) == [-500, 500]
+    decoded = xr.decode_cf(ds)["LST"].values[0]
+    expected = np.where(first["LST"] == 0, np.nan, first["LST"] * 0.01 + 150.0)
+    np.testing.assert_allclose(decoded, expected, rtol=1e-6)
+
+
+def test_a_transient_error_does_not_rewrite_the_group(archive, local_config, monkeypatch):
+    lst_file(archive, "202612200000014")
+    lst_file(archive, "202612210000014")
+    v.write_day("n21", "lst", DAY, local_config)
+    real = v._group_attrs
+
+    def flaky(repo, group):
+        raise ConnectionError("store unreachable")
+
+    monkeypatch.setattr(v, "_group_attrs", flaky)
+    with pytest.raises(ConnectionError):
+        v.write_day("n21", "lst", dt.date(2026, 12, 21), local_config)
+    monkeypatch.setattr(v, "_group_attrs", real)
+    repo, ds = read(local_config)
+    assert ds.sizes["granule"] == 1
+    assert v.written_days(repo, "n21/lst") == ["2026-12-20"]
+    assert real(repo, "n20/lst") == {}
+
+
+def test_granules_starting_outside_the_day_are_left_out_and_recorded(archive, local_config):
+    lst_file(archive, "202612200000014")
+    lst_file(archive, "202612210000014")[0].rename(
+        archive
+        / "JPSSRR_LST/2026/12/20/LST_v2r2_n21_s202612210000014_e202612210000114_c20261221000000.nc"
+    )
+    v.write_day("n21", "lst", DAY, local_config)
+    repo, ds = read(local_config)
+    assert ds.sizes["granule"] == 1
+    left = v._group_attrs(repo, "n21/lst")[v.LEFT_OUT_ATTR]
+    assert list(left) == ["2026-12-20"] and "outside" in left["2026-12-20"][0]

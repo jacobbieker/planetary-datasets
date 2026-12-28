@@ -73,6 +73,8 @@ PRODUCTS = {
 }
 FIRST_DAY = dt.date(2023, 1, 1)
 LEDGER_ATTR = "days_written"
+#: Group attribute mapping a day to the granules left out of it (unreadable or off the day).
+LEFT_OUT_ATTR = "left_out_granules"
 WORKERS = 12
 #: Bytes per request while reading a granule's HDF5 metadata, and read rounds allowed.
 BLOCK = 1 << 18
@@ -148,6 +150,25 @@ def available_days(store, product: str) -> list[dt.date]:
     return sorted(days)
 
 
+#: Attributes copied onto every array: the packing (``scale_factor``, ``add_offset``), the
+#: valid range and the CF descriptors a reader needs to decode the integers. The fill value
+#: travels in the array metadata itself.
+CARRIED_ATTRS = (
+    "long_name",
+    "standard_name",
+    "units",
+    "flag_meanings",
+    "flag_values",
+    "flag_masks",
+    "scale_factor",
+    "add_offset",
+    "valid_range",
+    "valid_min",
+    "valid_max",
+    "comment",
+)
+
+
 def day_granules(store, product: str, day: dt.date) -> list[tuple[str, str]]:
     """``(start, key)`` of each granule of ``day`` by start; a reprocessed one keeps the newest."""
     folder = f"{PRODUCTS[product][0]}/{day:%Y/%m/%d}/"
@@ -163,6 +184,15 @@ def day_granules(store, product: str, day: dt.date) -> list[tuple[str, str]]:
     return [(start, key) for start, (_, key) in sorted(newest.items())]
 
 
+def _attr(value: Any) -> Any:
+    """An HDF5 attribute as a JSON-friendly value (numpy scalars and arrays as lists)."""
+    value = _text(value)
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+        return value[0] if len(value) == 1 else value
+    return value.item() if isinstance(value, np.generic) else value
+
+
 def _swath_references(f, shape: tuple[int, int], url: str) -> tuple[dict, dict]:
     """Chunk references and attributes of every gzip swath array of an open granule."""
     arrays, attrs = {}, {}
@@ -171,12 +201,14 @@ def _swath_references(f, shape: tuple[int, int], url: str) -> tuple[dict, dict]:
             continue
         if tuple(dataset.shape[:2]) != shape:
             continue
-        arrays[name] = (_references(dataset, url), dataset.shape[2:])
-        attrs[name] = {
-            k: _text(v)
-            for k, v in dataset.attrs.items()
-            if k in ("long_name", "units", "flag_meanings")
-        }
+        fill = dataset.attrs.get("_FillValue")
+        arrays[name] = (
+            _references(dataset, url, None if fill is None else np.ravel(fill)[0].item()),
+            dataset.shape[2:],
+        )
+        attrs[name] = {k: _attr(v) for k, v in dataset.attrs.items() if k in CARRIED_ATTRS}
+        if fill is not None:
+            attrs[name]["missing_value"] = _attr(fill)
     return arrays, attrs
 
 
@@ -243,19 +275,26 @@ def open_granule(url_base: str, store, product: str, key: str) -> tuple[xr.Datas
         )
         ds["granule_name"] = ("granule", np.array([name], dtype=str))
         ds["product_version"] = ("granule", np.array([match["version"]], dtype=str))
+        ds["granule_created"] = ("granule", np.array([match["created"]], dtype=str))
     except Exception as exc:  # noqa: BLE001 - one unreadable granule must not stop the day
         return None, f"{name}: {type(exc).__name__}: {exc}"
     return ds, ""
 
 
 def _group_attrs(repo, group: str) -> dict:
+    """Attributes of ``group``; ``{}`` only when the group does not exist yet.
+
+    Any other error (a transient store failure) is raised, so a day is never written as if
+    the group were empty.
+    """
     import zarr
+    from zarr.errors import GroupNotFoundError
 
     try:
         return dict(
             zarr.open_group(repo.readonly_session("main").store, path=group, mode="r").attrs
         )
-    except Exception:  # noqa: BLE001 - an empty group has no attributes yet
+    except GroupNotFoundError:
         return {}
 
 
@@ -278,13 +317,17 @@ def write_day(
     url_base, store = source(satellite)
     group = group_path(satellite, product)
     granules = day_granules(store, product, day)
+    outside = [k for s_, k in granules if _timestamp(s_).date() != day]
+    granules = [(s_, k) for s_, k in granules if _timestamp(s_).date() == day]
     if not granules:
         logger.warning(f"{group} {day}: no granules")
         return 0
     with ThreadPoolExecutor(workers) as pool:
         opened = list(pool.map(lambda g: open_granule(url_base, store, product, g[1]), granules))
     parts = [ds for ds, _ in opened if ds is not None]
-    left_out = [why for ds, why in opened if ds is None]
+    left_out = [why for ds, why in opened if ds is None] + [
+        f"{k.rsplit('/', 1)[-1]}: starts outside {day}" for k in outside
+    ]
     for why in left_out:
         logger.warning(f"{group} {day}: left out {why}")
     if not parts:
@@ -298,7 +341,8 @@ def write_day(
         combine_attrs="override",
     )
     repo = open_store(config, satellite)
-    done = written_days(repo, group)
+    attrs_now = _group_attrs(repo, group)
+    done = sorted(attrs_now.get(LEDGER_ATTR, []))
     if done and day.isoformat() <= done[-1]:
         raise RuntimeError(f"{group}: {day} is not after the last written day {done[-1]}")
     session = repo.writable_session("main")
@@ -307,6 +351,10 @@ def write_day(
     root.attrs.update(
         {
             LEDGER_ATTR: [*done, day.isoformat()],
+            LEFT_OUT_ATTR: {
+                **attrs_now.get(LEFT_OUT_ATTR, {}),
+                **({day.isoformat(): left_out} if left_out else {}),
+            },
             "title": f"VIIRS {product} swaths, {SATELLITES[satellite]}, references into NODD",
             "platform": SATELLITES[satellite],
             "source": f"gs://{bucket(satellite)}/{PRODUCTS[product][0]}/ (mirror of "
