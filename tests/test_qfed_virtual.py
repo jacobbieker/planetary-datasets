@@ -153,24 +153,69 @@ def test_a_partial_rolling_day_waits(local_config, source):
     assert p.run_days([pd.Timestamp(day)]) == 0 and source["calls"] == []
 
 
-def test_rolling_captures_weeks_then_archive_fills_in_and_gap_is_recorded(provider):
-    """The rolling days go in first; archive days follow out of order; the gap is recorded."""
-    assert provider.run_rolling(today=dt.date(2026, 12, 8)) == 2
-    assert provider.run_rolling(today=dt.date(2026, 12, 8)) == 0  # idempotent
+def serve_locally(monkeypatch, source_dir: pathlib.Path):
+    """Make ``requests.get`` serve the local files by name."""
+    import requests
+
+    class Reply:
+        def __init__(self, path):
+            self.data = path.read_bytes()
+            self.headers = {"Content-Length": str(len(self.data))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, size):
+            yield self.data
+
+    monkeypatch.setattr(
+        requests, "get", lambda url, **kw: Reply(source_dir / url.rsplit("/", 1)[1])
+    )
+
+
+def test_rolling_days_are_bytes_with_raw_copies_after_the_archive(provider, tmp_path, monkeypatch):
+    """The archive goes in first; rolling days are copied raw, hashed, and stored as chunks."""
+    import hashlib
+
+    serve_locally(monkeypatch, tmp_path)
+    raw = tmp_path / "raw"
+    with pytest.raises(RuntimeError, match="archive.*must be in the store"):
+        provider.run_rolling(raw, today=dt.date(2026, 12, 8))
     assert provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")]) == 2
-    assert provider.run_rolling(today=dt.date(2026, 12, 8)) == 0
+    assert provider.run_rolling(raw, today=dt.date(2026, 12, 8)) == 2
+    assert provider.run_rolling(raw, today=dt.date(2026, 12, 8)) == 0  # idempotent
+    rows = [json.loads(line) for line in (raw / "manifest.jsonl").read_text().splitlines()]
+    assert len(rows) == 2 * len(qfed.SPECIES)
+    for row in rows:
+        assert hashlib.sha256((raw / row["name"]).read_bytes()).hexdigest() == row["sha256"]
+        assert (raw / row["name"]).read_bytes() == (tmp_path / row["name"]).read_bytes()
     ds = stored(provider)
     assert ds.sizes["time"] == 4
-    from planetary_datasets.common.store import sort_append_axis
-
-    assert sort_append_axis(provider.get_icechunk_repo())
-    ds = stored(provider)
     assert bool((np.diff(ds.time.values) > np.timedelta64(0, "ns")).all())
-    # the later rolling run after the archive's last day records the gap, once
-    assert provider.run_rolling(today=dt.date(2026, 12, 8)) == 0
-    attrs = json.loads(stored(provider).attrs[qfed.UNPUBLISHED_ATTR])
+    assert str(ds.time.values[-1]).startswith("2026-12-07T12:00")
+    # bytes equal the source values, unmasked, and sit beside references with the same dtype
+    assert float(ds["bc_biomass"].isel(time=-1).values.mean()) == float(qfed.SPECIES.index("bc"))
+    assert ds["bc_biomass"].dtype == np.float32
+    attrs = json.loads(ds.attrs[qfed.UNPUBLISHED_ATTR])
     assert list(attrs) == ["2026-01-01..2026-12-05"]
     assert next(iter(attrs.values())).startswith("not published")
+
+
+def test_a_rolling_day_older_than_the_store_is_refused(provider, source, tmp_path, monkeypatch):
+    """Bytes are never written out of time order."""
+    serve_locally(monkeypatch, tmp_path)
+    provider.run_days([pd.Timestamp("2025-12-30"), pd.Timestamp("2025-12-31")])
+    provider.run_rolling(tmp_path / "raw", today=dt.date(2026, 12, 8))
+    source["make"](dt.date(2026, 12, 5))
+    paths = provider.fetch_raw(dt.date(2026, 12, 5), tmp_path / "raw")
+    with pytest.raises(ev.GranuleRefused):
+        provider.commit_local(provider.local_dataset(paths), dt.date(2026, 12, 5))
 
 
 def test_open_remote_backs_off_and_then_raises(local_config, monkeypatch):
