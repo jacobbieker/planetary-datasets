@@ -16,13 +16,15 @@ def test_period_start():
 def _files(tmp_path, nuts=False):
     if nuts:
         text = (
-            "DATAFLOW,LAST UPDATE,freq,sex,unit,age,geo,TIME_PERIOD,OBS_VALUE,OBS_FLAG,CONF_STATUS\n"
+            "DATAFLOW,LAST UPDATE,freq,sex,unit,age,geo,TIME_PERIOD,OBS_VALUE,"
+            "OBS_FLAG,CONF_STATUS\n"
             "X,d,A,F,NR,TOTAL,AL011,2014,1396172,,\n"
         )
         path = tmp_path / "demo_r_pjangrp3.csv"
     else:
         text = (
-            "DATAFLOW,LAST UPDATE,freq,unit,indic_nrg,geo,TIME_PERIOD,OBS_VALUE,OBS_FLAG,CONF_STATUS\n"
+            "DATAFLOW,LAST UPDATE,freq,unit,indic_nrg,geo,TIME_PERIOD,OBS_VALUE,"
+            "OBS_FLAG,CONF_STATUS\n"
             "X,d,M,NR,HDD,AT,1980-01,512.5,,\nX,d,M,NR,CDD,AT,1980-01,0.0,p,\n"
         )
         path = tmp_path / "nrg_chdd_m.csv"
