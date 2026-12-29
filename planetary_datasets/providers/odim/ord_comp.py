@@ -2,22 +2,38 @@
 
 Source: the OPERA Radar Data hub (ORD) archive, ``openradar-archive`` on CloudFerro
 (``https://s3.waw3-1.cloudferro.com``, anonymous), CC BY 4.0. Composites are ODIM_H5
-``COMP`` objects under ``YYYY/MM/DD/OPERA/COMP/OPERA@YYYYMMDDTHHMM@0@<PRODUCT>.h5``:
-``DBZH`` (maximum reflectivity, every 5 minutes), ``RATE`` and ``ACRR`` (every 15 minutes),
-on a 3800 x 4400 1 km Lambert azimuthal equal-area grid, float64 in deflated chunks. The
-GeoTIFF copies next to them are not referenced.
+``COMP`` objects under ``YYYY/MM/DD/OPERA/COMP/OPERA@YYYYMMDDTHHMM@0@<PRODUCT>.h5`` on a
+Lambert azimuthal equal-area grid, float64 in deflated chunks, in two layouts:
 
-Store: ``bkr/precipradar/ord/opera_comp.icechunk``, one group per product:
+- ``H5rad 2.0`` (2013 to 2024): ``DBZH_QIND``, ``QIND_RATE`` and ``ACRR_QIND`` every 15
+  minutes on a 2 km grid, the field in ``dataset1`` (quantity in ``dataset1/what``) and its
+  quality index ``QIND`` in ``dataset2``.
+- ``H5rad 2.4`` (from 2024-07): ``DBZH`` every 5 minutes on a 1 km grid, ``RATE`` and
+  ``ACRR`` every 15 minutes on a 2 km grid, quality in ``dataset1/data1/quality1``.
 
-    /<PRODUCT>[_vN]/
+The GeoTIFF copies next to them are not referenced.
+
+Store: ``bkr/precipradar/ord/opera_comp.icechunk``, one group per quantity and layout:
+
+    /<QUANTITY>[_vN]/
         data, quality         (time, y, x) float64, the source's chunks and deflate
         data_scale,           (time, 4) gain, offset, nodata, undetect (NaN if absent)
         quality_scale
-        time                  (time,) int64 seconds, nominal time from the key
-        start_time, end_time  (time,) int64 seconds, ``dataset1/what``
+        time                  (time,) int64 seconds, nominal time (key and ``what/``)
+        start_time, end_time  (time,) int64 seconds, the field's ``what/``
         nodes                 (time,) str, the radars in the composite (``how/nodes``)
         x, y                  coordinates in metres in ``projdef`` (cell centres)
     /volumes/, /late/         every file considered, and files that arrived late
+    /skipped/                 every file left out, and why
+
+A group's ``layout`` holds the ODIM version, grid, ``projdef``, the projected upper-left
+corner and the codecs, so a change in any of them starts a ``_vN`` group: one time axis
+never mixes product versions or grids. A file whose key time or quantity differs from its
+``what/`` is recorded as a problem and not referenced.
+
+References carry the object's last-modified time; a source object modified after it was
+indexed refuses to read (checked live against CloudFerro on 2026-12-29: Icechunk's HTTP
+reader raised "the checksum of the object owning the virtual chunk has changed").
 
 The existing materialised ``opera_*`` stores are kept; this store only references.
 Forward stores start at :data:`FORWARD_START`. Measured on 2025-06-15: about 450 references
@@ -57,8 +73,15 @@ READ_COST = (
 FORWARD_START = pd.Timestamp("2027-01-01T00:00:00")
 FORWARD_SETTLE = dt.timedelta(hours=1)
 FORWARD_START_DAYS = 2
-KEY = re.compile(r"^(\d{4})/(\d{2})/(\d{2})/OPERA/COMP/OPERA@(\d{8}T\d{4})@0@([A-Z]+)\.h5$")
-LAYERS = {"data": "dataset1/data1", "quality": "dataset1/data1/quality1"}
+KEY = re.compile(
+    r"^(\d{4})/(\d{2})/(\d{2})/OPERA/COMP/OPERA@(\d{8}T\d{4})@0@([A-Z]+(?:_[A-Z]+)*)\.h5$"
+)
+QUALITY = "QIND"
+#: How the store's checksum refusal was verified, recorded in the store attributes.
+CHECKSUM = (
+    "each reference carries the object's last-modified time + 1 s; Icechunk's HTTP reader "
+    "refuses a newer object (verified live against CloudFerro on 2026-12-29)"
+)
 
 
 @dataclass
@@ -67,11 +90,13 @@ class CompositeIndex:
 
     product: str
     version: str
+    nominal: int
     start: int
     end: int
     nodes: str
     grid: dict
     layers: dict[str, pvol.QuantityIndex]
+    paths: dict[str, str]
 
     @property
     def layout(self) -> dict:
@@ -80,15 +105,61 @@ class CompositeIndex:
 
 
 def parse_key(key: str) -> tuple[pd.Timestamp, str] | None:
-    """The nominal time and product of a composite key, or None if it is not one."""
+    """The nominal time and product (as named in the key) of a composite, or None."""
     match = KEY.fullmatch(key)
     if not match or match[4][:8] != "".join(match.group(1, 2, 3)):
         return None
     return pd.Timestamp(dt.datetime.strptime(match[4], "%Y%m%dT%H%M")), match[5]
 
 
+def key_quantity(product: str) -> str | None:
+    """The field a key's product names, without its quality index: ``QIND_RATE`` is RATE."""
+    fields = [name for name in product.split("_") if name != QUALITY]
+    return fields[0] if len(fields) == 1 else None
+
+
+def _upper_left(projdef: str, where) -> tuple[float, float]:
+    """The projected outer corner of the upper-left cell, from ``where/UL_lon, UL_lat``."""
+    import pyproj
+
+    if "UL_lon" not in where or "UL_lat" not in where:
+        raise pvol.VolumeError("where/ has no UL_lon, UL_lat")
+    try:
+        crs = pyproj.CRS.from_proj4(projdef)
+    except pyproj.exceptions.CRSError as exc:
+        raise pvol.VolumeError(f"projdef {projdef!r}: {exc}") from exc
+    to_grid = pyproj.Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    x, y = to_grid.transform(float(where["UL_lon"]), float(where["UL_lat"]))
+    if not (np.isfinite(x) and np.isfinite(y)):
+        raise pvol.VolumeError("UL_lon, UL_lat do not project")
+    return float(x), float(y)
+
+
+def _snap(value: float, scale: float) -> float:
+    """``value`` to a tenth of a cell, so float noise in the corners never splits a group."""
+    step = scale / 10
+    return float(round(value / step) * step) + 0.0
+
+
+def _field_quantity(h5, name: str) -> str:
+    """A dataset's quantity: ``data1/what`` (ODIM 2.4) over ``what`` (ODIM 2.0)."""
+    for path in (f"{name}/data1/what", f"{name}/what"):
+        if path in h5 and "quantity" in h5[path].attrs:
+            return pvol._text(h5[path].attrs["quantity"])
+    raise pvol.VolumeError(f"{name} has no quantity")
+
+
+def _attrs(h5, *paths) -> dict:
+    """ODIM attributes, a lower level overriding a higher one."""
+    out = {}
+    for path in paths:
+        if path in h5:
+            out.update(h5[path].attrs)
+    return out
+
+
 def index_composite(raw: bytes) -> CompositeIndex:
-    """Index an ODIM_H5 composite held in memory.
+    """Index an ODIM_H5 composite held in memory, in either ORD layout.
 
     Raises:
         pvol.VolumeError: Not a composite, or storage this module cannot reference.
@@ -99,40 +170,71 @@ def index_composite(raw: bytes) -> CompositeIndex:
         what, where = h5["what"].attrs, h5["where"].attrs
         if pvol._text(what.get("object", b"")) != "COMP":
             raise pvol.VolumeError(f"object {pvol._text(what.get('object', b''))!r} is not COMP")
-        names = [k for k in h5 if re.fullmatch(r"dataset\d+", k)]
-        if names != ["dataset1"]:
-            raise pvol.VolumeError(f"datasets {names}, expected only dataset1")
-        dwhat = h5["dataset1/what"].attrs
+        names = sorted(k for k in h5 if re.fullmatch(r"dataset\d+", k))
+        quantities = {name: _field_quantity(h5, name) for name in names}
+        fields = [name for name, q in quantities.items() if q != QUALITY]
+        indices = [name for name, q in quantities.items() if q == QUALITY]
+        if len(fields) != 1 or len(indices) > 1:
+            raise pvol.VolumeError(f"datasets {quantities}, expected one field and its QIND")
+        field = fields[0]
+        paths = {"data": f"{field}/data1"}
+        if f"{field}/data1/quality1/data" in h5:
+            if indices:
+                raise pvol.VolumeError("both a quality1 and a QIND dataset")
+            paths["quality"] = f"{field}/data1/quality1"
+        elif indices:
+            paths["quality"] = f"{indices[0]}/data1"
         layers = {}
-        for name, path in LAYERS.items():
-            if path not in h5:
-                continue
-            attrs = h5[f"{path}/what"].attrs
+        for name, path in paths.items():
+            if f"{path}/data" not in h5:
+                raise pvol.VolumeError(f"no {path}/data")
+            owner = path.split("/")[0]
+            attrs = _attrs(h5, f"{owner}/what", f"{path}/what")
             scale = tuple(float(attrs.get(f, np.nan)) for f in pvol.SCALE_FIELDS)
             layers[name] = pvol._quantity(h5[f"{path}/data"], scale, len(raw))
-        if "data" not in layers:
-            raise pvol.VolumeError("no dataset1/data1/data")
-        product = pvol._text(h5["dataset1/data1/what"].attrs["quantity"])
+        dwhat = h5[f"{field}/what"].attrs
+        projdef = pvol._text(where["projdef"])
+        xscale, yscale = float(where["xscale"]), float(where["yscale"])
+        ul_x, ul_y = _upper_left(projdef, where)
         grid = {
+            "odim_version": pvol._text(what.get("version", b"")),
             "xsize": int(where["xsize"]),
             "ysize": int(where["ysize"]),
-            "xscale": float(where["xscale"]),
-            "yscale": float(where["yscale"]),
-            "projdef": pvol._text(where["projdef"]),
+            "xscale": xscale,
+            "yscale": yscale,
+            "projdef": projdef,
+            "ul_x": _snap(ul_x, xscale),
+            "ul_y": _snap(ul_y, yscale),
             "product": pvol._text(dwhat.get("product", b"")),
+            "paths": paths,
         }
-        if h5["dataset1/data1/data"].shape != (grid["ysize"], grid["xsize"]):
+        if h5[f"{paths['data']}/data"].shape != (grid["ysize"], grid["xsize"]):
             raise pvol.VolumeError("data shape differs from xsize/ysize")
         how = h5["how"].attrs if "how" in h5 else {}
         return CompositeIndex(
-            product=product,
-            version=pvol._text(what.get("version", b"")),
+            product=quantities[field],
+            version=grid["odim_version"],
+            nominal=pvol._odim_seconds(what["date"], what["time"]),
             start=pvol._odim_seconds(dwhat["startdate"], dwhat["starttime"]),
             end=pvol._odim_seconds(dwhat["enddate"], dwhat["endtime"]),
             nodes=pvol._text(how.get("nodes", b"")),
             grid=grid,
             layers=layers,
+            paths=paths,
         )
+
+
+def key_problem(row, index: CompositeIndex) -> str:
+    """Why a file's ``what/`` disagrees with its key, or "" if it agrees."""
+    parsed = parse_key(row.key)
+    if parsed is None:
+        return "key is not an ORD composite key"
+    if index.nominal != pvol._seconds(parsed[0]):
+        stamp = dt.datetime.fromtimestamp(index.nominal, dt.timezone.utc)
+        return f"what/date, time {stamp:%Y-%m-%dT%H:%M:%S} differs from the key"
+    if key_quantity(parsed[1]) != index.product:
+        return f"quantity {index.product} differs from the key's {parsed[1]}"
+    return ""
 
 
 def index_row(row, store, fetcher: Callable) -> pvol.Indexed:
@@ -160,9 +262,9 @@ def _create_group(root, name: str, layout: dict):
         "nodes", shape=(0,), chunks=(pvol.TIME_CHUNK,), dtype=str, dimension_names=("time",)
     )
     x = group.create_array("x", shape=(xsize,), dtype="float64", dimension_names=("x",))
-    x[:] = (np.arange(xsize) + 0.5) * layout["xscale"]
+    x[:] = layout["ul_x"] + (np.arange(xsize) + 0.5) * layout["xscale"]
     y = group.create_array("y", shape=(ysize,), dtype="float64", dimension_names=("y",))
-    y[:] = -(np.arange(ysize) + 0.5) * layout["yscale"]
+    y[:] = layout["ul_y"] - (np.arange(ysize) + 0.5) * layout["yscale"]
     for coordinate in (x, y):
         coordinate.attrs["units"] = "metres"
     for layer, spec in layout["layers"].items():
@@ -233,7 +335,9 @@ def write_batch(
             index = item.index
             name = _group_for(root, index.product, index.layout, planned)
             newest = _newest(root, name, planned) if name else None
-            if name is None:
+            if key_problem(row, index):
+                problem = key_problem(row, index)
+            elif name is None:
                 problem = f"more than {pvol.MAX_VARIANTS} layouts of {index.product}"
             elif here[0] <= newest:
                 problem = f"{name}: not after the group's newest composite"
@@ -402,6 +506,7 @@ def _set_attribution(repo) -> None:
         "attribution": ATTRIBUTION,
         "source": SOURCE,
         "read_cost": READ_COST,
+        "checksum": CHECKSUM,
     }
     if all(root.attrs.get(k) == v for k, v in wanted.items()):
         return
@@ -488,9 +593,7 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable = fetch) -> dict
             continue
         name, i = found[0]
         with h5py.File(io.BytesIO(raw), "r") as h5:
-            for layer, path in LAYERS.items():
-                if layer not in index.layers:
-                    continue
+            for layer, path in index.paths.items():
                 expected = h5[f"{path}/data"][:]
                 got = root[name][layer][i]
                 checked += 1

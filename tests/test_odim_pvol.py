@@ -344,7 +344,10 @@ def test_forward_commits_each_settled_day_once(site_repo, monkeypatch):
 
 
 def test_a_short_or_failed_read_raises_and_commits_nothing(site_repo):
-    """A read that fails or is short is retried by a rerun, never recorded as a problem."""
+    """A read that fails or is short is retried by a rerun, never recorded as a problem.
+
+    Only its tries are logged (``read_try``); no volume or reference is written.
+    """
     repo, root = site_repo
     rows = _write(root, {_key(0): build_volume(0)[0]})
     rows.loc[0, "size"] += 1
@@ -358,7 +361,9 @@ def test_a_short_or_failed_read_raises_and_commits_nothing(site_repo):
     rows.loc[0, "size"] -= 1
     with pytest.raises(pvol.ReadError, match="connection reset"):
         pvol.ingest_rows(rows, repo, f"file://{root}/", None, failing)
-    assert repo.lookup_branch("main") == before
+    assert repo.lookup_branch("main") != before
+    assert pvol.skip_counts(repo) == {"read_try": 1}
+    assert "volumes" not in zarr.open_group(repo.readonly_session("main").store, mode="r")
     out = pvol.ingest_rows(rows, repo, f"file://{root}/", None, Fetcher(root))
     assert out["referenced"] == 1
 

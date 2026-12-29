@@ -42,19 +42,52 @@ class Fetcher:
         return (self.root / key).read_bytes()
 
 
-def build_composite(minute: int, product: str = "DBZH", seed: int = 0, xsize: int = 50):
-    """An ODIM_H5 composite and its written data and quality fields."""
+PROJDEF = (
+    "+proj=laea +lat_0=55.0 +lon_0=10.0 +x_0=1950000.0 +y_0=-2100000.0 +units=m +ellps=WGS84"
+)
+UL = (-39.5357864125034, 67.0228327624372)
+
+
+def build_composite(
+    minute: int,
+    product: str = "DBZH",
+    seed: int = 0,
+    xsize: int = 50,
+    version: bytes = b"H5rad 2.4",
+    projdef: str = PROJDEF,
+    file_minute: int | None = None,
+    legacy: bool = False,
+):
+    """An ODIM_H5 composite and its written data and quality fields.
+
+    ``legacy`` writes the ODIM 2.0 layout of ORD before 2024: the quantity and scaling in
+    ``dataset1/what`` and the quality index as a ``QIND`` field in ``dataset2``.
+    """
     rng = np.random.default_rng(seed)
     ysize = 40
     when = BASE + dt.timedelta(minutes=minute)
+    stamp = BASE + dt.timedelta(minutes=minute if file_minute is None else file_minute)
     begin = when - dt.timedelta(minutes=10)
     buffer = io.BytesIO()
     data = rng.normal(size=(ysize, xsize))
     data[0, :5] = -8888000.0
     quality = rng.random(size=(ysize, xsize))
+    times = {
+        "startdate": begin.strftime("%Y%m%d").encode(),
+        "starttime": begin.strftime("%H%M%S").encode(),
+        "enddate": when.strftime("%Y%m%d").encode(),
+        "endtime": when.strftime("%H%M%S").encode(),
+    }
+    scaling = {"gain": 1.0, "offset": 0.0, "nodata": -9999000.0, "undetect": -8888000.0}
     with h5py.File(buffer, "w") as h5:
         h5.create_group("what").attrs.update(
-            {"object": b"COMP", "version": b"H5rad 2.4", "source": b"ORG:247"}
+            {
+                "object": b"COMP",
+                "version": version,
+                "source": b"ORG:247",
+                "date": stamp.strftime("%Y%m%d").encode(),
+                "time": stamp.strftime("%H%M%S").encode(),
+            }
         )
         h5.create_group("where").attrs.update(
             {
@@ -62,34 +95,37 @@ def build_composite(minute: int, product: str = "DBZH", seed: int = 0, xsize: in
                 "ysize": np.uint64(ysize),
                 "xscale": 1000.0,
                 "yscale": 1000.0,
-                "projdef": b"+proj=laea +lat_0=55.0 +lon_0=10.0",
+                "projdef": projdef.encode(),
+                "UL_lon": UL[0],
+                "UL_lat": UL[1],
             }
         )
         h5.create_group("how").attrs["nodes"] = b"deboo, fianj"
         group = h5.create_group("dataset1")
-        group.create_group("what").attrs.update(
-            {
-                "product": b"MAX",
-                "startdate": begin.strftime("%Y%m%d").encode(),
-                "starttime": begin.strftime("%H%M%S").encode(),
-                "enddate": when.strftime("%Y%m%d").encode(),
-                "endtime": when.strftime("%H%M%S").encode(),
-            }
-        )
-        layer = group.create_group("data1")
-        layer.create_group("what").attrs.update(
-            {
-                "quantity": product.encode(),
-                "gain": 1.0,
-                "offset": 0.0,
-                "nodata": -9999000.0,
-                "undetect": -8888000.0,
-            }
-        )
-        layer.create_dataset("data", data=data, chunks=(20, 25), compression="gzip")
-        q = layer.create_group("quality1")
-        q.create_group("what").attrs.update({"gain": 1.0, "offset": 0.0, "nodata": -9999000.0})
-        q.create_dataset("data", data=quality, chunks=(20, 25), compression="gzip")
+        if legacy:
+            group.create_group("what").attrs.update(
+                {"product": b"COMP", "quantity": product.encode(), **times, **scaling}
+            )
+            group.create_group("data1").create_dataset(
+                "data", data=data, chunks=(20, 25), compression="gzip"
+            )
+            qind = h5.create_group("dataset2")
+            qind.create_group("what").attrs.update(
+                {"product": b"COMP", "quantity": b"QIND", **times, **scaling}
+            )
+            qind.create_group("data1").create_dataset(
+                "data", data=quality, chunks=(20, 25), compression="gzip"
+            )
+        else:
+            group.create_group("what").attrs.update({"product": b"MAX", **times})
+            layer = group.create_group("data1")
+            layer.create_group("what").attrs.update({"quantity": product.encode(), **scaling})
+            layer.create_dataset("data", data=data, chunks=(20, 25), compression="gzip")
+            q = layer.create_group("quality1")
+            q.create_group("what").attrs.update(
+                {"gain": 1.0, "offset": 0.0, "nodata": -9999000.0}
+            )
+            q.create_dataset("data", data=quality, chunks=(20, 25), compression="gzip")
     return buffer.getvalue(), data, quality
 
 
@@ -176,6 +212,10 @@ def test_keys():
     assert ord_comp.parse_key(_key(5, "ACRR")) == (pd.Timestamp("2025-06-15 00:05"), "ACRR")
     assert ord_comp.parse_key(_key(5).replace(".h5", ".tiff")) is None
     assert ord_comp.parse_key("2025/06/14/OPERA/COMP/OPERA@20250615T0000@0@DBZH.h5") is None
+    assert ord_comp.parse_key(_key(5, "QIND_RATE"))[1] == "QIND_RATE"
+    assert ord_comp.key_quantity("QIND_RATE") == "RATE"
+    assert ord_comp.key_quantity("DBZH_QIND") == ord_comp.key_quantity("DBZH") == "DBZH"
+    assert ord_comp.key_quantity("QIND") is None
 
 
 def test_the_asset_is_defined():
@@ -222,17 +262,142 @@ def test_a_changed_source_file_fails_its_checksum(site_repo, monkeypatch):
 def test_x_y_match_the_real_corner_coordinates():
     """Cell centres put the grid corners where the ORD file's where/ corners say."""
     pyproj = pytest.importorskip("pyproj")
-    projdef = (
-        "+proj=laea +lat_0=55.0 +lon_0=10.0 +x_0=1950000.0 +y_0=-2100000.0 +units=m +ellps=WGS84"
-    )
     to_grid = pyproj.Transformer.from_crs(
-        "EPSG:4326", pyproj.CRS.from_proj4(projdef), always_xy=True
+        "EPSG:4326", pyproj.CRS.from_proj4(PROJDEF), always_xy=True
     )
+    ul_x, ul_y = ord_comp._upper_left(PROJDEF, {"UL_lon": UL[0], "UL_lat": UL[1]})
     group = zarr.open_group(zarr.storage.MemoryStore(), mode="w")
-    layout = {"xsize": 3800, "ysize": 4400, "xscale": 1000.0, "yscale": 1000.0, "layers": {}}
+    layout = {
+        "xsize": 3800,
+        "ysize": 4400,
+        "xscale": 1000.0,
+        "yscale": 1000.0,
+        "ul_x": ord_comp._snap(ul_x, 1000.0),
+        "ul_y": ord_comp._snap(ul_y, 1000.0),
+        "layers": {},
+    }
+    assert (layout["ul_x"], layout["ul_y"]) == (0.0, 0.0)
     made = ord_comp._create_group(group, "DBZH", layout)
     x, y = made["x"][:], made["y"][:]
-    ul = to_grid.transform(-39.5357864125034, 67.0228327624372)
     lr = to_grid.transform(29.421038635578, 31.987650276733)
-    np.testing.assert_allclose(ul, (x[0] - 500, y[0] + 500), atol=1)
+    np.testing.assert_allclose((0, 0), (x[0] - 500, y[0] + 500), atol=1)
     np.testing.assert_allclose(lr, (x[-1] + 500, y[-1] - 500), atol=1)
+
+
+def test_an_odim_version_change_gets_a_variant_group(site_repo, monkeypatch):
+    """A new ODIM version on the same grid starts ``_v2``; one axis never mixes versions."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    objects = {
+        _key(0): build_composite(0, version=b"H5rad 2.3")[0],
+        _key(5): build_composite(5)[0],
+    }
+    ord_comp.ingest(_write(root, objects), repo, None, Fetcher(root))
+    group = _open(repo)
+    assert group["DBZH"].attrs["layout"]["odim_version"] == "H5rad 2.3"
+    assert group["DBZH_v2"].attrs["layout"]["odim_version"] == "H5rad 2.4"
+    assert group["DBZH"]["time"].shape == group["DBZH_v2"]["time"].shape == (1,)
+
+
+def test_the_odim_2_0_layout_reads_back_bit_for_bit(site_repo, monkeypatch):
+    """A ``DBZH_QIND`` file takes its quality from the QIND dataset and its own group."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    built = {
+        _key(0, "DBZH_QIND"): build_composite(0, version=b"H5rad 2.0", legacy=True),
+        _key(0, "QIND_RATE"): build_composite(0, "RATE", version=b"H5rad 2.0", legacy=True),
+        _key(5): build_composite(5),
+    }
+    rows = _write(root, {k: v[0] for k, v in built.items()})
+    out = ord_comp.ingest(rows, repo, None, Fetcher(root))
+    assert out["referenced"] == 3
+    group = _open(repo)
+    assert group["DBZH"].attrs["layout"]["paths"] == {
+        "data": "dataset1/data1",
+        "quality": "dataset2/data1",
+    }
+    assert group["DBZH"]["data"][0].tobytes() == built[_key(0, "DBZH_QIND")][1].tobytes()
+    assert group["DBZH"]["quality"][0].tobytes() == built[_key(0, "DBZH_QIND")][2].tobytes()
+    assert group["RATE"]["quality"][0].tobytes() == built[_key(0, "QIND_RATE")][2].tobytes()
+    scale = group["DBZH"]["data_scale"][0]
+    np.testing.assert_array_equal(scale, [1.0, 0.0, -9999000.0, -8888000.0])
+    assert group["DBZH_v2"]["time"].shape == (1,)
+    assert ord_comp.readback(repo, rows, None, Fetcher(root))["mismatches"] == []
+
+
+def test_a_file_that_disagrees_with_its_key_is_a_problem(site_repo, monkeypatch):
+    """Another time or quantity in what/ than the key's is recorded, not referenced."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    objects = {
+        _key(0): build_composite(0, file_minute=5)[0],
+        _key(5, "RATE"): build_composite(5, "ACRR")[0],
+        _key(10): build_composite(10)[0],
+    }
+    out = ord_comp.ingest(_write(root, objects), repo, None, Fetcher(root))
+    assert out["referenced"] == 1
+    problems = dict(zip(pvol.skipped(repo)["key"], pvol.skipped(repo)["reason"]))
+    assert "differs from the key" in problems[_key(0)]
+    assert "quantity ACRR differs from the key's RATE" in problems[_key(5, "RATE")]
+    assert "ACRR" not in _open(repo)
+
+
+def test_another_projdef_origin_gets_a_variant_with_its_coordinates(site_repo, monkeypatch):
+    """A projdef that does not put UL at (0, 0) is placed where it says, in ``_v2``."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    shifted = PROJDEF.replace("+x_0=1950000.0", "+x_0=1940000.0")
+    objects = {_key(0): build_composite(0)[0], _key(5): build_composite(5, projdef=shifted)[0]}
+    ord_comp.ingest(_write(root, objects), repo, None, Fetcher(root))
+    group = _open(repo)
+    assert group["DBZH"]["x"][0] == 500.0 and group["DBZH"]["y"][0] == -500.0
+    assert group["DBZH_v2"].attrs["layout"]["ul_x"] == -10000.0
+    assert group["DBZH_v2"]["x"][0] == -9500.0
+
+
+def test_a_composite_without_corners_is_refused():
+    """Without where/UL_lon, UL_lat the grid cannot be placed, so it is not indexed."""
+    from planetary_datasets.providers.odim import pvol
+
+    raw = build_composite(0)[0]
+    buffer = io.BytesIO(raw)
+    with h5py.File(buffer, "a") as h5:
+        del h5["where"].attrs["UL_lon"]
+    with pytest.raises(pvol.VolumeError, match="UL_lon"):
+        ord_comp.index_composite(buffer.getvalue())
+
+
+def test_a_file_that_never_reads_whole_is_skipped_after_its_tries(site_repo, monkeypatch):
+    """A permanently short object stops its day for ``read_tries`` runs, then is skipped."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    objects = {_key(0): build_composite(0)[0], _key(5): build_composite(5)[0]}
+    rows = _write(root, objects)
+    rows.loc[rows["key"] == _key(0), "size"] += 7
+
+    def ingest(rows):
+        return pvol.ingest_rows(
+            rows,
+            repo,
+            ord_comp.SOURCE,
+            None,
+            Fetcher(root),
+            batch_volumes=None,
+            indexer=ord_comp.index_row,
+            writer=ord_comp.write_batch,
+            read_tries=3,
+        )
+
+    for _ in range(2):
+        with pytest.raises(pvol.ReadError, match="listing says"):
+            ingest(rows)
+    out = ingest(rows)
+    assert (out["read_failed"], out["referenced"]) == (1, 1)
+    assert pvol.skip_counts(repo) == {"read_failed": 1, "read_try": 1}
+    again = ingest(rows)
+    assert again["volumes"] == 0
+    assert len(pvol.skipped(repo)) == 4
