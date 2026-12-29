@@ -23,7 +23,7 @@ import pandas as pd
 import zarr
 from loguru import logger
 
-from planetary_datasets.providers.odim import ord_pvol, pvol
+from planetary_datasets.providers.odim import ord_pvol, ord_pvol_files, pvol
 
 LOGS = pathlib.Path(".")
 WORKERS = 4
@@ -98,6 +98,17 @@ def one_pass() -> dict:
         name = "/".join(site)
         try:
             out = ord_pvol.forward(*site, store=store, workers=WORKERS)
+        except Exception as exc:  # noqa: BLE001 - one radar must not stop the others
+            failed[name] = f"{type(exc).__name__}: {exc}"[:300]
+            logger.error(f"{name}: {failed[name]}\n{traceback.format_exc()[-2000:]}")
+            continue
+        logger.info(f"{name}: {out}")
+        for key in totals:
+            totals[key] += out.get(key, 0)
+    for site in sorted(ord_pvol_files.FILE_SITES):
+        name = "/".join(site) + " (files)"
+        try:
+            out = ord_pvol_files.forward(*site, store=store, workers=WORKERS)
         except Exception as exc:  # noqa: BLE001 - one radar must not stop the others
             failed[name] = f"{type(exc).__name__}: {exc}"[:300]
             logger.error(f"{name}: {failed[name]}\n{traceback.format_exc()[-2000:]}")
