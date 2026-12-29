@@ -664,3 +664,25 @@ def test_a_read_failed_file_newer_than_the_axis_joins_it_on_retry(site_repo, mon
 def test_peak_memory_is_in_megabytes():
     """The backfill line's peak RSS is in MB on both macOS and Linux."""
     assert 10 < ord_comp._max_rss_mb() < 100_000
+
+
+def test_forward_checks_the_writer_before_listing_days(site_repo, monkeypatch):
+    """While the backfill holds the store, forward raises without listing any day."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    pvol.claim_writer(repo, "backfill")
+
+    def lister(days, store):
+        raise AssertionError("listed days while another writer holds the store")
+
+    with pytest.raises(pvol.WriterError):
+        ord_comp.forward(
+            repo=repo,
+            now=dt.datetime(2025, 6, 17, 12, tzinfo=dt.timezone.utc),
+            store=object(),
+            lister=lister,
+            fetcher=Fetcher(root),
+            start=pd.Timestamp("2025-06-01"),
+        )
