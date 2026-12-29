@@ -183,8 +183,13 @@ SKIPPED_DAYS: dict[str, frozenset[str]] = {}
 #: times smaller compressed) batched 7.5 GB of data and the lane peaked at 27 GB
 #: (2026-11-27), while the products compressing two-fold batched about 1.4 GB. 40
 #: ACM_CAP frames at 4.5 GiB a batch peaked at 15 GB and wrote 7% faster than before;
-#: at 1.5 GiB they peaked at 5 GB but took 23% longer.
-BATCH_BYTES = 9 * 2**29
+#: at 1.5 GiB they peaked at 5 GB but took 23% longer. Most of that 23% was each batch
+#: parsing the shared store's metadata some 30 times (40-60 s a batch, 3046 arrays); with
+#: one listing a batch, a batch's fixed cost is its commit and the partial last chunks it
+#: rewrites (~13 s for ATL_NOM_1B locally). At 2 GiB a lane holds about half the frames it
+#: did (ATL_NOM_1B frames are ~0.55 GiB: 4 rather than 9), and RSS grows ~1.6 GB per GiB
+#: batched, so a lane peaks ~4 GB lower.
+BATCH_BYTES = 2**31
 #: Names the track dimension goes by across the products.
 ALONG_TRACK_NAMES = ("along_track", "nray")
 #: Header groups copied into the per-frame variables.
