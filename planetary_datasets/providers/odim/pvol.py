@@ -771,7 +771,21 @@ def _record_before_start(repo, rows: pd.DataFrame, start, now=None) -> int:
     return len(new)
 
 
+def _late_keys(repo) -> set[str]:
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return set()
+    if "late" not in root or not root["late"]["key"].shape[0]:
+        return set()
+    return {str(k) for k in root["late"]["key"][:]}
+
+
 def _problem_keys(repo) -> set[str]:
+    """Keys recorded with a problem that no retry has resolved (none in ``/late``)."""
     import zarr
     from zarr.errors import GroupNotFoundError
 
@@ -782,15 +796,19 @@ def _problem_keys(repo) -> set[str]:
     if "volumes" not in root or not root["volumes"]["key"].shape[0]:
         return set()
     keys, problems = root["volumes"]["key"][:], root["volumes"]["problem"][:]
-    return {str(k) for k, p in zip(keys, problems, strict=True) if p}
+    table = skipped(repo)
+    resolved = set(table[table["kind"] == "retried"]["key"]) | _late_keys(repo)
+    return {str(k) for k, p in zip(keys, problems, strict=True) if p} - resolved
 
 
 def retry_problem_rows(repo, rows: pd.DataFrame, store, fetcher: Callable, indexer=None, now=None):
-    """Read the listed volumes recorded with a problem again; log each outcome in one commit.
+    """Read the listed volumes recorded with an unresolved problem again, in one commit.
 
-    A volume that still fails gets a new ``/skipped`` row (kind ``retried``). One that now
-    indexes cannot join the time axis behind newer volumes, so it is written to ``/late``
-    with that reason and logged as retried. Nothing is referenced.
+    A volume that now indexes cannot join the time axis behind newer volumes: it is written
+    to ``/late`` (unless held there already) and logged once in ``/skipped`` as
+    ``retried``, which resolves it, so later runs skip it. One that still fails stays a
+    problem and gets a ``retry_failed`` row only if that key has not failed for the same
+    reason before. Rerunning changes nothing new.
 
     Returns:
         ``{"retried", "still_failing", "now_index"}``.
@@ -803,21 +821,34 @@ def retry_problem_rows(repo, rows: pd.DataFrame, store, fetcher: Callable, index
         return {"retried": 0, "still_failing": 0, "now_index": 0}
     results = [(indexer or index_row)(r, store, fetcher) for r in again.itertuples(index=False)]
     failing = [r for r in results if r.problem]
-    fixed = [r for r in results if not r.problem]
+    late_held = _late_keys(repo)
+    fixed = [r for r in results if not r.problem and r.row.key not in late_held]
+    table = skipped(repo)
+    logged = set(
+        zip(
+            table[table["kind"] == "retry_failed"]["key"],
+            table[table["kind"] == "retry_failed"]["reason"],
+            strict=True,
+        )
+    )
+    new_failing = [r for r in failing if (r.row.key, r.problem) not in logged]
+    if not fixed and not new_failing:
+        return {"retried": len(results), "still_failing": len(failing), "now_index": 0}
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="a")
     seen = _now_seconds(now)
+    logged_rows = [
+        (r, "retried", "indexes on retry; behind the time axis, recorded in /late") for r in fixed
+    ]
+    logged_rows += [(r, "retry_failed", r.problem) for r in new_failing]
     _append(
         _table(root, "skipped", SKIPPED_ARRAYS),
         {
-            "time": [_seconds(r.row.time) for r in results],
-            "key": [r.row.key for r in results],
-            "kind": ["retried"] * len(results),
-            "reason": [
-                r.problem or "indexes on retry; behind the time axis, recorded in /late"
-                for r in results
-            ],
-            "seen": [seen] * len(results),
+            "time": [_seconds(r.row.time) for r, _, _ in logged_rows],
+            "key": [r.row.key for r, _, _ in logged_rows],
+            "kind": [kind for _, kind, _ in logged_rows],
+            "reason": [reason for _, _, reason in logged_rows],
+            "seen": [seen] * len(logged_rows),
         },
     )
     if fixed:
