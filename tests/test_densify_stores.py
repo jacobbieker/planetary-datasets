@@ -11,6 +11,7 @@ import icechunk
 import numpy as np
 import pandas as pd
 import zarr
+from zarr.core.sync import sync
 
 HERE = pathlib.Path(__file__).parent
 
@@ -117,8 +118,8 @@ def test_duplicates_and_two_unsorted_dims_are_detected(tmp_path):
     assert script.unsorted_dims(root_of(two)) == ["time", "valid_time"]
 
 
-def test_virtual_references_are_repointed_not_copied(tmp_path):
-    """Chunks that are byte ranges of other files stay byte ranges of the same files."""
+def _virtual_repo(tmp_path):
+    """A store whose chunks are byte ranges of local files, with an unsorted time axis."""
     source = tmp_path / "src"
     source.mkdir()
     prefix = f"{source.as_uri()}/"
@@ -162,13 +163,43 @@ def test_virtual_references_are_repointed_not_copied(tmp_path):
         )
     session.commit("virtual")
     repo = repo.reopen(authorize_virtual_chunk_access=creds)
+    return repo, creds
+
+
+def test_virtual_references_are_repointed_not_copied(tmp_path):
+    """Chunks that are byte ranges of other files stay byte ranges of the same files."""
+    repo, _ = _virtual_repo(tmp_path)
     locations = set(repo.readonly_session("main").all_virtual_chunk_locations())
     result = script.densify_checked(repo, "time", apply=True)
     assert result["status"] == "committed" and result["problems"] == []
+    assert result["refs_compared"] == 4
     after = repo.readonly_session("main")
     assert set(after.all_virtual_chunk_locations()) == locations  # same files, none copied
     new = zarr.open_group(after.store, mode="r", zarr_format=3)
     assert new["v"][:, 0].tolist() == [1.0, 3.0, 0.0, 2.0]  # rows follow their times
+
+
+def test_duplicated_virtual_reference_is_caught(tmp_path):
+    """Pointing one row at another row's file after a correct densify is reported."""
+    repo, _ = _virtual_repo(tmp_path)
+    old_store, old, session = _densified_session(repo)
+    prefix = f"{(tmp_path / 'src').as_uri()}/"
+    session.store.set_virtual_ref(
+        "v/c/0/0",
+        f"{prefix}f0.bin",
+        offset=0,
+        length=8,
+        checksum=datetime.datetime.fromtimestamp(1_700_000_000, tz=datetime.timezone.utc),
+    )
+    session.store.set_virtual_ref(
+        "v/c/1/0",
+        f"{prefix}f0.bin",
+        offset=0,
+        length=8,
+        checksum=datetime.datetime.fromtimestamp(1_700_000_000, tz=datetime.timezone.utc),
+    )
+    problems, _ = script.ref_check(old_store, session.store, old, "time")
+    assert any("differ" in p for p in problems)
 
 
 def _small(path, days):
@@ -260,14 +291,131 @@ def test_large_rows_are_compared_on_first_and_last_chunk(tmp_path, monkeypatch):
     assert result["status"] == "committed" and result["problems"] == []
 
 
-def test_every_chunk_reference_is_checked_and_a_wrong_one_is_caught(tmp_path):
-    """Native references land where the new axis puts them; an unmoved store does not pass."""
-    repo = fixture.build(tmp_path / "s")
+def _densified_session(repo, alignment="end"):
+    """The old snapshot's store, its group, and an uncommitted correct densify of it."""
     before = repo.lookup_branch("main")
     old_store = repo.readonly_session(snapshot_id=before).store
     old = zarr.open_group(old_store, mode="r", zarr_format=3)
-    session, _ = script.densify_append_axis(repo, "time", commit=False)
-    assert script.ref_check(old_store, session.store, old, "time") == []
-    # the old layout, read as if it were the new one, has its references in the wrong places
-    problems = script.ref_check(old_store, old_store, old, "time")
-    assert any("differ" in p for p in problems)
+    session, _ = script.densify_append_axis(repo, "time", commit=False, alignment=alignment)
+    return old_store, old, session
+
+
+def _time_axis(root, values):
+    t = root.create_array(
+        "time", shape=(len(values),), chunks=(1,), dtype="int64", dimension_names=("time",)
+    )
+    t.attrs.update({"units": "days since 1970-01-01", "calendar": "proleptic_gregorian"})
+    t[:] = values
+
+
+def test_correct_densify_compares_references(tmp_path):
+    """A correct densify passes and the count of compared references is positive."""
+    repo = fixture.build(tmp_path / "s")
+    old_store, old, session = _densified_session(repo)
+    problems, compared = script.ref_check(old_store, session.store, old, "time")
+    assert problems == [] and compared["full"] == 6 and compared["late"] == 3
+
+
+def test_dropped_reference_is_caught(tmp_path):
+    """A reference deleted from the new layout is reported."""
+    repo = fixture.build(tmp_path / "s")
+    old_store, old, session = _densified_session(repo)
+    sync(session.store.delete("full/c/2/0"))
+    problems, _ = script.ref_check(old_store, session.store, old, "time")
+    assert any("full" in p and "references" in p for p in problems)
+
+
+def test_swapped_references_are_caught(tmp_path):
+    """Two rows whose references are exchanged after a correct densify are reported."""
+    repo = fixture.build(tmp_path / "s")
+    old_store, old, session = _densified_session(repo)
+
+    def swap(coord):
+        coord = list(coord)
+        coord[0] = {0: 1, 1: 0}.get(coord[0], coord[0])
+        return coord
+
+    session.reindex_array("/full", swap, swap)
+    problems, _ = script.ref_check(old_store, session.store, old, "time")
+    assert any("full" in p and "differ" in p for p in problems)
+
+
+def test_start_alignment_does_not_match_an_end_aligned_densify(tmp_path):
+    """The short array is placed at the end; checking it as start-aligned fails."""
+    repo = fixture.build(tmp_path / "s")
+    old_store, old, session = _densified_session(repo, "end")
+    assert script.ref_check(old_store, session.store, old, "time", "end")[0] == []
+    problems, _ = script.ref_check(old_store, session.store, old, "time", "start")
+    assert any("late" in p for p in problems)
+
+
+def test_time_dimension_need_not_be_axis_zero(tmp_path):
+    """A time dimension in the second position is remapped and checked."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    _time_axis(root, [0, 2, 1, 3])
+    v = root.create_array(
+        "v",
+        shape=(2, 4),
+        chunks=(2, 1),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("x", "time"),
+    )
+    v[:] = np.arange(8, dtype="float32").reshape(2, 4)
+    session.commit("initial")
+    result = script.densify_checked(repo, "time", apply=True)
+    assert result["status"] == "committed" and result["problems"] == []
+    assert result["refs_compared"] == 4
+    assert root_of(repo)["v"][0].tolist() == [0.0, 2.0, 1.0, 3.0]
+
+
+def test_duplicated_new_axis_is_a_failure_not_an_exception(tmp_path):
+    """A duplicated axis in the new layout is returned as a problem."""
+    repo = _small(tmp_path / "s", [0, 2, 1, 1])
+    store = repo.readonly_session("main").store
+    group = zarr.open_group(store, mode="r", zarr_format=3)
+    problems, compared = script.ref_check(store, store, group, "time")
+    assert any("duplicated" in p for p in problems) and compared == {}
+    assert any("duplicated" in p for p in script.spot_check(group, group, "time"))
+
+
+def test_comparing_nothing_is_a_failure(tmp_path):
+    """An array with chunks in its grid but none stored, and a store with no refs, fail."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    _time_axis(root, [0, 2, 1])
+    root.create_array(
+        "v",
+        shape=(3, 2),
+        chunks=(1, 2),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("time", "x"),
+    )
+    session.commit("initial")
+    result = script.densify_checked(repo, "time", apply=False)
+    assert result["status"] == "failed"
+    assert any("nothing compared" in p for p in result["problems"])
+    assert any("whole store" in p for p in result["problems"])
+
+
+def test_committed_result_carries_the_reference_count(tmp_path, monkeypatch):
+    """The post-commit check runs and its problems come back with status committed."""
+    repo = fixture.build(tmp_path / "s")
+    good = script.densify_checked(repo, "time", apply=True)
+    assert good["status"] == "committed" and good["refs_compared"] == 9
+    bad = fixture.build(tmp_path / "t")
+    real = script.ref_check
+    calls = []
+
+    def second_fails(*args, **kwargs):
+        calls.append(1)
+        problems, compared = real(*args, **kwargs)
+        return (problems + ["post-commit mismatch"] if len(calls) == 2 else problems), compared
+
+    monkeypatch.setattr(script, "ref_check", second_fails)
+    result = script.densify_checked(bad, "time", apply=True)
+    assert result["status"] == "committed" and "post-commit mismatch" in result["problems"]
