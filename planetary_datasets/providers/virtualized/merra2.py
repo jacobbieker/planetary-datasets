@@ -18,11 +18,13 @@ Collections (``bkr/geos/merra2_<short name>.icechunk``):
 * ``M2IMNXGAS``: monthly mean instantaneous 2-D aerosol optical depth analysis.
 * ``M2TMNXAER``: monthly means of ``M2T1NXAER``.
 
-Codec eras: ``M2IMNXGAS`` files change their layout from 2015-07: up to 2015-06 each array is
-chunked ``(1, 91, 144)`` with shuffle and zlib; from 2015-07 it is one uncompressed
+Codec eras: ``M2IMNXGAS`` and ``M2TMNXAER`` files change their layout from 2015-07: up to
+2015-06 each array is chunked ``(1, 91, 144)`` with shuffle and zlib; from 2015-07 it is one
+uncompressed
 ``(1, 361, 576)`` chunk. One array cannot hold both, so the series is two stores,
 ``merra2_instM_2d_gas_nx.icechunk`` (1980-01 to 2015-06) and
-``merra2_instM_2d_gas_nx_2015on.icechunk`` (2015-07 on), with the same variable names. Before
+``merra2_instM_2d_gas_nx_2015on.icechunk`` (2015-07 on), with the same variable names (the
+same for ``merra2_tavgM_2d_aer_nx`` and ``merra2_tavgM_2d_aer_nx_2015on``). Before
 every append the granule's chunks, codecs and dtype are compared with the store's arrays
 (and a fingerprint is kept in the store attributes); a change raises :class:`CodecEraChange`
 naming the month, so a new era is added to ``ERAS`` deliberately. Each store's attributes say
@@ -116,7 +118,7 @@ COLLECTIONS = {
 }
 #: Collections whose files change codec part-way: ``short name -> ((era, first month), ...)``.
 #: The first era keeps the collection's own store; each later one is ``<store>_<era>``.
-ERAS = {"M2IMNXGAS": (("2015on", "2015-07-01"),)}
+ERAS = {"M2IMNXGAS": (("2015on", "2015-07-01"),), "M2TMNXAER": (("2015on", "2015-07-01"),)}
 FINGERPRINT_ATTR = "codec_fingerprint"
 #: Global attributes that describe one file (the store keeps those of the newest granule), so
 #: they differ between the eras without the series differing. ``Filename`` is among them, so
