@@ -87,6 +87,12 @@ ERA = "copy"
 COPIED_ATTR = "geos_cf_copied"
 UNAVAILABLE_ATTR = "geos_cf_unavailable"
 SIGHTINGS_ATTR = "geos_cf_absent_sightings"
+#: Root attribute: the collections this store takes (a host's share of the copying).
+COLLECTIONS_ATTR = "geos_cf_collections"
+#: Root attribute: the stores of all hosts' shares, this one included.
+SIBLINGS_ATTR = "geos_cf_sibling_stores"
+#: Root attribute: groups a legacy store held outside its share; never written again.
+FROZEN_ATTR = "geos_cf_frozen_groups"
 #: First day with every collection on the portal, the start of what the copier can save.
 DEFAULT_SINCE = dt.date(2026, 12, 12)
 #: Hours of leads copied from each run.
@@ -437,21 +443,90 @@ def fetch(url: str, to: pathlib.Path, session=None, sleep=time.sleep) -> int:
 # ----------------------------------------------------------------------------- the store
 
 
-def open_repo(prefix: str = STORE_PREFIX, first_day: dt.date = DEFAULT_SINCE):
-    """The copy store, created with its root attributes (the era marker) on first use."""
+def store_exists(prefix: str) -> bool:
+    """Whether a copy store exists at ``prefix``, without creating one."""
+    import icechunk
+
+    return icechunk.Repository.exists(get_config().icechunk_storage(prefix))
+
+
+def _short_names(collections: Sequence[str]) -> set[str]:
+    """The group names of collections."""
+    return {Collection(STREAM, name).short for name in collections}
+
+
+def clean_collections(collections: Sequence[str] | None) -> list[str] | None:
+    """Collection names stripped, de-duplicated and sorted; None stays None.
+
+    Raises:
+        ValueError: for an empty list or a name that is not a copied collection.
+    """
+    if collections is None:
+        return None
+    chosen = sorted({name.strip() for name in collections if name.strip()})
+    if not chosen:
+        raise ValueError("no collections given")
+    unknown = [name for name in chosen if not wanted(name)]
+    if unknown:
+        raise ValueError(f"not copied collections: {unknown}")
+    return chosen
+
+
+def open_repo(
+    prefix: str = STORE_PREFIX,
+    first_day: dt.date = DEFAULT_SINCE,
+    collections: Sequence[str] | None = None,
+    *,
+    siblings: Sequence[str] = (),
+    allow_foreign_groups: bool = False,
+    read_only: bool = False,
+):
+    """The copy store, created with its root attributes (the era marker) on first use.
+
+    The store takes a fixed share of the collections, so that two hosts, each with its own
+    store, cannot copy the same collection. The share is the root attribute
+    :data:`COLLECTIONS_ATTR`; :data:`SIBLINGS_ATTR` names this store and the other hosts'
+    stores, which are read to skip runs they already hold.
+
+    * A new store takes ``collections``, or all nine when none are given.
+    * A store with a share needs ``collections`` and they must equal it.
+    * A legacy store (a root and no share) is only stamped when ``collections`` is given.
+      Root groups outside the share are listed, refused unless ``allow_foreign_groups``, and
+      recorded in :data:`FROZEN_ATTR`: their runs stay where they are and are never written to.
+    * ``read_only`` checks all of this and writes nothing (not even creating the store).
+
+    Returns:
+        The repository, or None when ``read_only`` and the store does not exist yet.
+
+    Raises:
+        ValueError: on any refusal above.
+    """
     import icechunk
     import zarr
 
+    chosen = clean_collections(collections)
+    exists = store_exists(prefix)
+    if read_only and not exists:
+        return None
     repo = get_config().icechunk_repo(prefix)
+    store = repo.readonly_session("main").store
     try:
-        zarr.open_group(repo.readonly_session("main").store, mode="r")
-    except Exception:  # noqa: BLE001 - no root group yet
+        root = zarr.open_group(store, mode="r")
+    except zarr.errors.GroupNotFoundError:
+        root = None
+    stores = sorted({prefix, *siblings})
+    if root is None:
+        share = chosen or sorted(TIERS)
+        if read_only:
+            return repo
         session = repo.writable_session("main")
         zarr.open_group(session.store, mode="a").attrs.update(
             {
                 "model": "NASA GMAO GEOS-CF",
                 "era": ERA,
                 "first_day": first_day.isoformat(),
+                COLLECTIONS_ATTR: share,
+                SIBLINGS_ATTR: stores,
                 "source": f"{PORTAL}/v2/fcst/",
                 "bridge_hours": BRIDGE / pd.Timedelta(hours=1),
                 "run_hour": RUN_HOUR,
@@ -469,7 +544,64 @@ def open_repo(prefix: str = STORE_PREFIX, first_day: dt.date = DEFAULT_SINCE):
             }
         )
         session.commit(f"{prefix}: create copy store", rebase_with=icechunk.ConflictDetector())
+        return repo
+    stored = root.attrs.get(COLLECTIONS_ATTR)
+    if stored is not None:
+        if chosen is None:
+            raise ValueError(f"{prefix} takes {sorted(stored)}; pass --collections to confirm")
+        if sorted(stored) != chosen:
+            raise ValueError(f"{prefix} takes {sorted(stored)}, not {chosen}")
+        return repo
+    if chosen is None:
+        raise ValueError(
+            f"{prefix} is a legacy store with no fixed share; pass --collections to give it one"
+        )
+    keep = _short_names(chosen)
+    foreign = sorted(name for name, _ in root.groups() if name not in keep)
+    if foreign and not allow_foreign_groups:
+        raise ValueError(
+            f"{prefix} already holds groups outside {chosen}: {foreign}; "
+            "pass --allow-foreign-groups to freeze them where they are"
+        )
+    if read_only:
+        return repo
+    session = repo.writable_session("main")
+    attrs = zarr.open_group(session.store, mode="a").attrs
+    attrs.update({COLLECTIONS_ATTR: chosen, SIBLINGS_ATTR: stores, FROZEN_ATTR: foreign})
+    session.commit(f"{prefix}: fix the collections it takes; froze {foreign}")
+    logger.warning(f"{prefix}: fixed to {chosen}; frozen groups (no further writes): {foreign}")
     return repo
+
+
+def held_elsewhere(repo, prefix: str) -> dict[str, set[str]]:
+    """Runs of this store's collections that a sibling store already holds.
+
+    Reads each sibling store (and this store's own frozen groups) without creating
+    anything; a run listed there is not copied again.
+
+    Returns:
+        Collection name -> run keys.
+    """
+    import zarr
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    mine = [name for name in root.attrs.get(COLLECTIONS_ATTR, sorted(TIERS))]
+    held: dict[str, set[str]] = {name: set() for name in mine}
+    sources = [(s, None) for s in root.attrs.get(SIBLINGS_ATTR, []) if s != prefix]
+    sources.append((prefix, set(root.attrs.get(FROZEN_ATTR, []))))
+    for source, frozen_only in sources:
+        if not store_exists(source):
+            continue
+        other = zarr.open_group(
+            get_config().icechunk_repo(source).readonly_session("main").store, mode="r"
+        )
+        for name in mine:
+            short = Collection(STREAM, name).short
+            if frozen_only is not None and short not in frozen_only:
+                continue
+            if short in other:
+                held[name] |= set(other[short].attrs.get(COPIED_ATTR, {}))
+    return held
 
 
 def first_day_of(root) -> dt.date:
@@ -931,6 +1063,7 @@ def run(
     workers: int = 2,
     dry_run: bool = False,
     now: dt.datetime | None = None,
+    prefix: str | None = None,
 ) -> dict:
     """One pass: copy what is due, then update the expiry ledger.
 
@@ -944,6 +1077,7 @@ def run(
         workers: Downloads at once within a batch.
         dry_run: Plan only.
         now: The time of the pass (UTC now by default).
+        prefix: The store's prefix, to find runs a sibling store holds and skip them.
 
     Returns:
         Counts: ``copied`` runs, ``skipped`` (budget), ``failed``, ``bytes``, ``expiry``.
@@ -954,7 +1088,19 @@ def run(
     today = today or now.date()
     first_day = first_day_of(zarr.open_group(repo.readonly_session("main").store, mode="r"))
     since = max(since or first_day, first_day)
+    mine = set(
+        zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get(
+            COLLECTIONS_ATTR, TIERS
+        )
+    )
     tasks, absent = observe(portal, since, today)
+    held = held_elsewhere(repo, prefix) if prefix else {}
+    tasks = [t for t in tasks if t.collection in mine and t.key not in held.get(t.collection, ())]
+    absent = {
+        name: {k: v for k, v in runs.items() if k not in held.get(name, ())}
+        for name, runs in absent.items()
+        if name in mine
+    }
     length = (today - first_day).days + 1
     stats = {"copied": 0, "skipped": 0, "failed": 0, "bytes": 0, "expiry": {}}
     if not dry_run:
@@ -1002,11 +1148,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--portal", default=PORTAL)
     parser.add_argument("--store-prefix", default=STORE_PREFIX)
+    parser.add_argument(
+        "--sibling-store",
+        action="append",
+        default=[],
+        help="another host's store; runs it holds are not copied again (repeatable)",
+    )
+    parser.add_argument(
+        "--allow-foreign-groups",
+        action="store_true",
+        help="freeze groups a legacy store holds outside its collections instead of refusing",
+    )
+    parser.add_argument(
+        "--collections",
+        default=None,
+        help="comma-separated full collection names this store takes (default: all nine)",
+    )
     parser.add_argument("--scratch", type=pathlib.Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     scratch = args.scratch or pathlib.Path(get_config().scratch_dir) / "geos_cf_copy"
-    repo = open_repo(args.store_prefix, args.first_day)
+    chosen = args.collections.split(",") if args.collections else None
+    repo = open_repo(
+        args.store_prefix,
+        args.first_day,
+        chosen,
+        siblings=args.sibling_store,
+        allow_foreign_groups=args.allow_foreign_groups,
+        read_only=args.dry_run,
+    )
+    if repo is None:  # a dry run against a store that does not exist yet: plan only
+        share = set(clean_collections(chosen) or TIERS)
+        today = dt.datetime.now(dt.timezone.utc).date()
+        tasks, _ = observe(Portal(args.portal), args.since or args.first_day, today)
+        for task in (t for t in tasks if t.collection in share):
+            logger.info(f"would copy {task.collection} {task.key}: {len(task.files)} files")
+        return 0
     budget = None if args.budget_minutes is None else args.budget_minutes * 60
     stats = run(
         Portal(args.portal),
@@ -1016,6 +1193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         budget=budget,
         workers=args.workers,
         dry_run=args.dry_run,
+        prefix=args.store_prefix,
     )
     logger.info(f"pass done: {stats}")
     return 1 if stats["failed"] else 0
