@@ -171,3 +171,9 @@ def test_a_wrong_prefix_is_skipped_not_a_crash(local_config, capsys):
     """A prefix with no store prints a skip and exits 1."""
     assert mark.main(["bkr/geos/not-there.icechunk"]) == 1
     assert "skipped" in capsys.readouterr().out
+
+
+def test_a_file_referenced_by_many_chunks_counts_once():
+    """Repeated chunk references to one file are one file."""
+    runs = mark.group_by_run([url(22, "a")] * 5 + [url(22, "b")] * 3)
+    assert runs == {"v2/fcst/Y2026/M10/D22": [name(22, "a"), name(22, "b")]}
