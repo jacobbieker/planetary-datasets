@@ -79,6 +79,7 @@ from loguru import logger
 
 from planetary_datasets.providers.nexrad import ledger
 from planetary_datasets.providers.nexrad import level2 as l2
+from planetary_datasets.providers.odim.pvol import WriterError, claim_writer, release_writer
 
 l2.register_codec()
 
@@ -858,6 +859,35 @@ FORWARD_START_DAYS = 2
 #: The first volume time of the forward stores (naive UTC); earlier volumes are the
 #: deferred backfill and are never indexed forward.
 FORWARD_START = pd.Timestamp("2027-01-01T00:00:00")
+#: The store's writer while :func:`forward` indexes it (root attribute ``writer``); a
+#: backfill claims it under its own unique name (``nexrad_backfill@host:pid:token``), and
+#: whichever comes second waits (:class:`WriterError`), so a store has one writer at a time.
+WRITER = "nexrad_forward"
+
+
+def store_start(repo):
+    """The start a store records (naive UTC), or None for a new store or one without a start."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return None
+    recorded = root.attrs.get("start")
+    return pd.Timestamp(recorded).tz_localize(None) if recorded else None
+
+
+def held_writer(repo) -> str:
+    """The store's recorded writer, or an empty string."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return ""
+    return str(root.attrs.get("writer") or "")
 
 
 def list_site_days(site: str, days: Sequence[dt.date], store=None) -> pd.DataFrame:
@@ -915,7 +945,7 @@ def forward(
     now: dt.datetime | None = None,
     store=None,
     lister: Callable = list_site_days,
-    start=FORWARD_START,
+    start=None,
     daily: bool = True,
     **kwargs,
 ) -> dict:
@@ -933,9 +963,17 @@ def forward(
     without the ledger, and indexes the volumes at least :data:`FORWARD_SETTLE` old. A
     volume that arrives behind the newest indexed one is written to ``/late`` with its reason.
 
+    ``start`` defaults to the store's recorded start (a backfilled store starts before
+    :data:`FORWARD_START`), or :data:`FORWARD_START` for a new store, so forward continues a
+    backfill from its newest volume. While another writer (a backfill) holds the store,
+    forward raises :class:`WriterError` before listing or writing anything and the next pass
+    catches up from the store's newest volume; no volume is skipped. Otherwise it claims the
+    store as :data:`WRITER` for the run and releases it at the end.
+
     Raises:
         ValueError: The store cannot take a run from ``start`` (see :func:`ingest_rows`), or
             ``batch_volumes`` is given with ``daily``.
+        WriterError: Another writer holds the store.
 
     Returns:
         :func:`ingest_rows` totals.
@@ -943,7 +981,13 @@ def forward(
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
     repo = repo or open_site_repo(site)
+    if start is None:
+        start = store_start(repo) or FORWARD_START
     _check_start(repo, start)
+    held = held_writer(repo)
+    if held and held != WRITER:
+        logger.info(f"{site}: waiting for writer claim: the store's writer is {held!r}")
+        raise WriterError(f"the store's writer is {held!r}, not {WRITER!r}")
     last = last_volume(repo)
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
@@ -963,7 +1007,13 @@ def forward(
         kwargs = {**kwargs, "batch_volumes": None}
     else:
         rows = rows[rows["time"] <= cutoff]
-    return ingest_rows(site, rows, repo=repo, store=store, start=start, **kwargs)
+    if not len(rows):
+        return ingest_rows(site, rows, repo=repo, store=store, start=start, **kwargs)
+    claim_writer(repo, WRITER)
+    try:
+        return ingest_rows(site, rows, repo=repo, store=store, start=start, **kwargs)
+    finally:
+        release_writer(repo, WRITER)
 
 
 def _volume_sweeps(root, volume_time: int) -> list[tuple[int, str, int]]:
