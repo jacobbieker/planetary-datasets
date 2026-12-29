@@ -359,12 +359,15 @@ def test_verify_counts_agree_and_a_changed_source_is_detected(archive, local_con
     c.write_day("n21", DAY, local_config)
     report = c.verify("n21", local_config, samples=2)
     assert report["mismatches"] == [] and report["granules"] == 2 and report["arrays"] > 40
-    import h5py
-
     path = archive / "CrIS-FS-SDR/2026/12/20" / names["SCRIF"]
-    with h5py.File(path, "r+") as f:
-        f[f"{c.SDR_GROUP}/ES_RealLW"][...] = np.full(f[f"{c.SDR_GROUP}/ES_RealLW"].shape, 7.0)
-    assert c.verify("n21", local_config, samples=2)["mismatches"]
+    # Shift every byte offset by a valid 512-byte userblock: the file still opens with h5py
+    # and holds the same values, but the stored references now point at the wrong bytes. An
+    # in-place overwrite of a chunk is not a reliable tamper: HDF5 may keep the chunk where
+    # it was, the old reference then reads the new data, and both sides agree.
+    path.write_bytes(bytes(512) + path.read_bytes())
+    report = c.verify("n21", local_config, samples=2)
+    assert report["mismatches"]
+    assert any("ES_RealLW" in m for m in report["mismatches"])
 
 
 def test_transient_source_errors_are_retried_and_missing_objects_are_not(monkeypatch):
