@@ -12,6 +12,7 @@ from test_ord_pvol import _file, _rows
 from planetary_datasets.providers.odim import ord_eumetsat, ord_pvol, pvol
 
 TARGET = ord_eumetsat.Target("pvol", "BE", "behel")
+TARGET_MONTH = ("BE/behel:pvol", "202506")
 DAYS = [BASE.date(), BASE.date() + dt.timedelta(days=1)]
 
 
@@ -67,7 +68,7 @@ def test_the_manifest_records_resolves_and_accepts(tmp_path):
     manifest.record(TARGET, "202506", {"complete": False, "files": 3})
     assert manifest.pending() == [("BE/behel:pvol", "202506")]
     manifest.accept(TARGET, "202506")
-    assert manifest.accepted(TARGET, "202506") and manifest.pending() == []
+    assert manifest.accepted(TARGET, "202506") and manifest.pending() == [TARGET_MONTH]
     manifest.resolve(TARGET, "202506")
     assert manifest.load() == {}
 
@@ -163,9 +164,9 @@ def test_forward_waits_while_another_writer_holds_the_store(lake):
 def test_forward_indexes_settled_days_then_adds_nothing(lake, tmp_path):
     repo, root, files = lake
     manifest = ord_eumetsat.Manifest(tmp_path / "m.json")
-    manifest.accept(TARGET, "202506")
+    manifest.accept(TARGET, "202505")
     ord_eumetsat.backfill_month(
-        TARGET, "202506", repo, manifest, store=object(), lister=_lister(files[:2]),
+        TARGET, "202505", repo, manifest, store=object(), lister=_lister(files[:2]),
         fetcher=Fetcher(root), readback=False, probe=lambda key: b"ok",
     )
     now = dt.datetime(2025, 6, 17, 12, tzinfo=dt.timezone.utc)
@@ -205,3 +206,76 @@ def test_a_month_whose_sampled_files_cannot_be_read_is_not_written(lake, tmp_pat
     assert manifest.pending() == [("BE/behel:pvol", "202506")]
     with pytest.raises(Exception):
         zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
+
+
+def test_forward_leaves_a_store_the_backfill_has_not_reached(lake):
+    repo, root, files = lake
+    pvol.claim_writer(repo, "x")
+    pvol.release_writer(repo, "x")
+    out = ord_eumetsat.forward(
+        TARGET, repo=repo, lister=_lister(files), store_for=lambda m: object()
+    )
+    assert out == {"state": "not backfilled"}
+
+
+def test_forward_never_writes_a_month_the_backfill_held_back(lake, tmp_path):
+    repo, root, files = lake
+    manifest = ord_eumetsat.Manifest(tmp_path / "m.json")
+    out = ord_eumetsat.backfill_month(
+        TARGET, "202506", repo, manifest, store=object(), lister=_lister(files[:3]),
+        fetcher=Fetcher(root), probe=lambda key: b"ok",
+    )
+    assert out["state"] == "incomplete"
+    now = dt.datetime(2025, 6, 20, tzinfo=dt.timezone.utc)
+    assert ord_eumetsat.forward(
+        TARGET, repo=repo, now=now, lister=_lister(files), store_for=lambda m: object(),
+        fetcher=Fetcher(root),
+    )["volumes"] == 0
+
+
+def test_an_accepted_month_is_written_by_the_next_recheck(lake, tmp_path, monkeypatch):
+    repo, root, files = lake
+    manifest = ord_eumetsat.Manifest(tmp_path / "m.json")
+    ord_eumetsat.backfill_month(
+        TARGET, "202506", repo, manifest, store=object(), lister=_lister(files[:3]),
+        probe=lambda key: b"ok",
+    )
+    manifest.accept(TARGET, "202506")
+    manifest.record(TARGET, "202506", {"complete": False})
+    assert manifest.accepted(TARGET, "202506")
+    monkeypatch.setattr(ord_eumetsat, "open_repo", lambda target, **kw: repo)
+    out = ord_eumetsat.recheck(
+        manifest, {TARGET.label: TARGET}, lister=_lister(files[:3]), fetcher=Fetcher(root),
+        store=object(), probe=lambda key: b"ok",
+    )
+    assert out[0]["state"] == "written" and out[0]["referenced"] == 3
+    assert manifest.load() == {}
+
+
+def test_a_forward_listing_that_fails_for_one_month_is_skipped(lake, tmp_path):
+    repo, root, files = lake
+    manifest = ord_eumetsat.Manifest(tmp_path / "m.json")
+    ord_eumetsat.backfill_month(
+        TARGET, "202505", repo, manifest, store=object(), lister=_lister(files[:2]),
+        fetcher=Fetcher(root), readback=False, probe=lambda key: b"ok",
+    )
+
+    def lister(target, days, store):
+        raise FileNotFoundError("no such bucket yet")
+
+    now = dt.datetime(2025, 6, 20, tzinfo=dt.timezone.utc)
+    out = ord_eumetsat.forward(
+        TARGET, repo=repo, now=now, lister=lister, store_for=lambda m: object()
+    )
+    assert out["volumes"] == 0
+
+
+def test_release_clears_only_the_exact_claim(lake):
+    repo, root, files = lake
+    name = pvol.unique_writer("dead")
+    pvol.claim_writer(repo, name)
+    ord_eumetsat.release(TARGET, "someone-else", repo=repo)
+    root_group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root_group.attrs["writer"] == name
+    ord_eumetsat.release(TARGET, name, repo=repo)
+    assert zarr.open_group(repo.readonly_session("main").store, mode="r").attrs["writer"] == ""

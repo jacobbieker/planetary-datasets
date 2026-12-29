@@ -226,7 +226,12 @@ def unreadable(rows: pd.DataFrame, store, per_day: int = READ_SAMPLE, probe=None
 
 
 class Manifest:
-    """The radar-months not yet complete, in a JSON file, with when each was last checked."""
+    """The radar-months not yet written, in a JSON file, with when each was last checked.
+
+    Updates take an exclusive lock on ``<path>.lock``, so a backfill, a recheck and
+    ``--accept`` on one file never overwrite each other. An accepted entry stays until its
+    month is written.
+    """
 
     def __init__(self, path):
         self.path = pathlib.Path(path)
@@ -234,42 +239,47 @@ class Manifest:
     def load(self) -> dict:
         return json.loads(self.path.read_text()) if self.path.exists() else {}
 
-    def _save(self, data: dict) -> None:
+    def _update(self, change: Callable[[dict], None]) -> None:
+        import fcntl
+        import os
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(json.dumps(data, indent=1, sort_keys=True))
-        temp.replace(self.path)
+        with open(self.path.with_suffix(".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self.load()
+            change(data)
+            temp = self.path.with_suffix(f".{os.getpid()}.tmp")
+            temp.write_text(json.dumps(data, indent=1, sort_keys=True))
+            temp.replace(self.path)
 
     @staticmethod
     def key(target: Target, month: str) -> str:
         return f"{target.label}|{month}"
 
     def record(self, target: Target, month: str, check: dict, now=None) -> None:
-        data = self.load()
         now = now or dt.datetime.now(dt.timezone.utc)
-        data[self.key(target, month)] = {**check, "checked": now.isoformat(timespec="seconds")}
-        self._save(data)
+        key = self.key(target, month)
+
+        def change(data):
+            kept = {"accepted": True} if data.get(key, {}).get("accepted") else {}
+            data[key] = {**check, **kept, "checked": now.isoformat(timespec="seconds")}
+
+        self._update(change)
 
     def resolve(self, target: Target, month: str) -> None:
-        data = self.load()
-        if data.pop(self.key(target, month), None) is not None:
-            self._save(data)
+        self._update(lambda data: data.pop(self.key(target, month), None))
 
     def accept(self, target: Target, month: str) -> None:
-        """Mark an incomplete month final (a real outage): it is ingested as it is."""
-        data = self.load()
-        entry = data.get(self.key(target, month), {})
-        data[self.key(target, month)] = {**entry, "accepted": True}
-        self._save(data)
+        """Mark a month final (a real outage): the next run or recheck writes it as it is."""
+        key = self.key(target, month)
+        self._update(lambda data: data.__setitem__(key, {**data.get(key, {}), "accepted": True}))
 
     def accepted(self, target: Target, month: str) -> bool:
         return bool(self.load().get(self.key(target, month), {}).get("accepted"))
 
     def pending(self) -> list[tuple[str, str]]:
-        """``(target label, month)`` of the entries to check again, in order."""
-        return [
-            tuple(k.split("|")) for k, v in sorted(self.load().items()) if not v.get("accepted")
-        ]
+        """``(target label, month)`` of every entry to check again, in order."""
+        return [tuple(k.split("|")) for k in sorted(self.load())]
 
 
 def _ingest_month(target, rows, repo, store, month, start, workers, fetcher, now):
@@ -282,6 +292,19 @@ def _ingest_month(target, rows, repo, store, month, start, workers, fetcher, now
     if target.kind == "files":
         return ord_pvol_files.ingest(rows, repo, store, **kwargs)
     return ord_pvol.ingest(rows, repo, store, **kwargs)
+
+
+def set_through(repo, month: str) -> None:
+    """Record that the backfill has dealt with every month up to ``month`` (never backwards)."""
+    import zarr
+
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    held = root.attrs.get("backfilled_through", "")
+    if held and held >= month:
+        return
+    root.attrs["backfilled_through"] = month
+    session.commit(f"backfill through {month}")
 
 
 def store_start(repo):
@@ -340,22 +363,26 @@ def backfill_month(
     store = store if store is not None else month_store(month)
     rows = lister(target, month_days(month), store)
     if rows.empty:
+        set_through(repo, month)
         return {"state": "empty", "month": month, "files": 0}
     group = rows["key"].str.rsplit("@", n=1).str[-1] if target.kind == "comp" else None
     check = month_complete(rows, month, group)
     if not check["complete"] and not manifest.accepted(target, month):
         manifest.record(target, month, check, now=now)
         logger.warning(f"{target.label} {month}: incomplete, {check}")
+        set_through(repo, month)
         return {"state": "incomplete", "month": month, **check}
     denied = unreadable(rows, store, probe=probe)
     if denied:
         check = {**check, "complete": False, "unreadable": denied[:10], "unreadable_count": len(denied)}
         manifest.record(target, month, check, now=now)
         logger.warning(f"{target.label} {month}: {len(denied)} sampled files unreadable")
+        set_through(repo, month)
         return {"state": "unreadable", "month": month, **check}
     start = store_start(repo) or target.first
     out = _ingest_month(target, rows, repo, store, month, start, workers, fetcher, now)
     manifest.resolve(target, month)
+    set_through(repo, month)
     result = {"state": "written", "month": month, "files": len(rows), **out}
     if readback and out.get("referenced"):
         result["readback"] = sample_readback(target, repo, rows, store, fetcher)
@@ -423,9 +450,11 @@ def forward(
     """Reference the settled days after the store's newest file, a commit a day.
 
     Lists from :data:`FORWARD_RELIST_DAYS` before the newest volume's day, month by month,
-    and indexes the UTC days that ended at least :data:`SETTLE` ago. A store that does not
-    exist yet is not created here (a backfill makes it first), so forward never leaves a
-    gap behind a store's start. Returns the totals, or ``{"state": "no store"}``.
+    and indexes the UTC days that ended at least :data:`SETTLE` ago, never before the month
+    after the store's ``backfilled_through`` (the backfill's gates cover the months up to
+    it; forward does not write a month it held back). A store that does not exist, or has
+    no ``backfilled_through``, is left alone: ``{"state": "no store"}`` or
+    ``{"state": "not backfilled"}``.
 
     Raises:
         pvol.WriterError: Another writer holds the store; the next pass catches up.
@@ -448,8 +477,14 @@ def forward(
         logger.info(f"{target.label}: waiting for writer claim: the store's writer is {held!r}")
         raise pvol.WriterError(f"the store's writer is {held!r}")
     start = store_start(repo) or target.first
+    through = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get(
+        "backfilled_through"
+    )
+    if not through:
+        logger.info(f"{target.label}: not backfilled yet, forward leaves it")
+        return {"state": "not backfilled"}
     last = pvol.last_volume(repo)
-    first = start.date()
+    first = max(start.date(), (pd.Period(through, freq="M") + 1).start_time.date())
     if last is not None:
         newest = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
         first = max(first, newest - dt.timedelta(days=FORWARD_RELIST_DAYS))
@@ -464,7 +499,11 @@ def forward(
     batches = []
     for month in sorted({month_of(d) for d in days}):
         store = store_for(month)
-        rows = lister(target, [d for d in days if month_of(d) == month], store)
+        try:
+            rows = lister(target, [d for d in days if month_of(d) == month], store)
+        except Exception as exc:  # noqa: BLE001 - a month bucket not there yet; the next pass lists it
+            logger.warning(f"{target.label} {month}: listing failed ({type(exc).__name__}), skipped")
+            continue
         rows = rows[rows["time"] < settled]
         if (~rows["key"].isin(done)).any():
             batches.append((month, store, rows))
@@ -476,3 +515,12 @@ def forward(
             for key in totals:
                 totals[key] += out.get(key, 0)
     return totals
+
+
+def release(target: Target, name: str, repo=None) -> None:
+    """Clear the claim ``name`` of a holder the caller has checked is dead (exact match).
+
+    A killed run keeps its unique claim; nothing here detects that, so this is the one
+    manual way to free the store. A different name is refused.
+    """
+    pvol.release_writer(repo or open_repo(target, create=False), name)

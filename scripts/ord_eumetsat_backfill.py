@@ -1,11 +1,14 @@
 """Backfill ORD radar data from EUMETSAT's monthly buckets into the EUMETSAT stores.
 
 Usage: ``python scripts/ord_eumetsat_backfill.py <kind> <shard> <shards> <logs dir> <first
-month> <last month> [--recheck | --accept <label> <month>]`` with kind ``pvol``, ``files`` or ``comp`` and months as
+month> <last month> [--recheck | --accept <label> <month> |
+--release <label> <writer name>]`` with kind ``pvol``, ``files`` or ``comp`` and months as
 ``YYYYMM``. Each radar's months run oldest to newest under one writer claim; only complete
 radar-months are written, the rest go to ``<logs>/manifest-<kind>-<shard>.json`` and are
 written by a later ``--recheck`` run once the archive has restored them (as late data);
-``--accept`` marks a month final (a real outage, a feed that ran only part of it) so it is written as it is. A
+``--accept`` marks a month final (a real outage, a feed that ran only part of it); the next
+``--recheck`` writes it as it is. ``--release`` clears the claim of a killed run, given its
+exact name, after the caller has checked that process is dead. A
 month whose readback has mismatches or compares nothing stops that radar: its receipt is
 ``<logs>/receipts/<radar>.error`` and nothing is rerun automatically.
 """
@@ -56,6 +59,11 @@ def main() -> None:
     (logs / "receipts").mkdir(parents=True, exist_ok=True)
     logger.add(logs / f"eumetsat-{kind}-{shard}.log", rotation="100 MB", retention=20)
     manifest = ord_eumetsat.Manifest(logs / f"manifest-{kind}-{shard}.json")
+    if "--release" in sys.argv:
+        label, name = sys.argv[sys.argv.index("--release") + 1 : sys.argv.index("--release") + 3]
+        country, site = (label.split(":")[0].split("/") + [""])[:2]
+        ord_eumetsat.release(ord_eumetsat.Target(kind, country, site), name)
+        return
     if "--accept" in sys.argv:
         label, month = sys.argv[sys.argv.index("--accept") + 1 : sys.argv.index("--accept") + 3]
         country, site = (label.split(":")[0].split("/") + [""])[:2]
@@ -71,7 +79,7 @@ def main() -> None:
         return
     for target in mine:
         path = logs / "receipts" / f"{receipt_name(target)}.json"
-        if path.exists():
+        if path.exists() and json.loads(path.read_text())[-1:][0].get("month", "") >= last:
             continue
         try:
             months = ord_eumetsat.backfill(target, first, last, manifest, workers=WORKERS)
