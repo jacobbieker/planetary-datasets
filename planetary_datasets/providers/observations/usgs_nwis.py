@@ -32,6 +32,9 @@ hour the clocks go forward in March. A refused instantaneous window is asked for
 halves, and a piece of :data:`SMALLEST_WINDOW` or less that is still refused is read from
 the JSON output. A partition with a state that did not answer is not written.
 
+Only a 404 means "no data". A request turned down any other way (USGS answers 403 to an
+address that asks too much) is no answer.
+
 The answers of a partition are kept under ``<data_dir>/<provider name>/<partition>`` until
 it is committed, so a retry asks only for what is missing.
 
@@ -61,6 +64,7 @@ import icechunk
 import numpy as np
 import pandas as pd
 from pandas.api.types import union_categoricals
+import requests
 import xarray as xr
 import zarr
 from loguru import logger
@@ -150,6 +154,12 @@ LICENSE = (
 ATTRIBUTION = (
     "U.S. Geological Survey, National Water Information System, https://waterdata.usgs.gov"
 )
+
+
+def _status(url: str) -> int:
+    """The HTTP status ``url`` is answered with, without reading the body."""
+    with requests.get(url, stream=True, timeout=120.0) as response:
+        return response.status_code
 
 
 def qualifier_bits(codes: pd.Series) -> np.ndarray:
@@ -554,6 +564,11 @@ class _NWISProvider(BaseProvider):
 
     # -- fetching ---------------------------------------------------------------------
     def _get(self, url: str, retries: int = 5) -> bytes | None:
+        """``url``'s answer, kept for a retry of the partition; None for a 404 only.
+
+        Raises:
+            RuntimeError: The request was turned down with anything but a 404.
+        """
         kept = None
         if self._kept is not None:
             kept = self._kept / f"{hashlib.sha1(url.encode()).hexdigest()}.gz"
@@ -561,6 +576,12 @@ class _NWISProvider(BaseProvider):
                 return gzip.decompress(kept.read_bytes())
         time.sleep(self.request_interval)
         raw = read_bytes(url, retries=retries, backoff=10.0, timeout=900.0)
+        if raw is None:
+            # read_bytes gives None for 401, 403 and 410 as well: ask which it was.
+            time.sleep(self.request_interval)
+            status = _status(url)
+            if status != 404:
+                raise RuntimeError(f"{self.name}: no answer, HTTP {status} for {url}")
         # Only what looks like RDB or JSON: an error page must be asked for again.
         if kept is not None and raw and raw[:1] in (b"#", b"{"):
             kept.parent.mkdir(parents=True, exist_ok=True)

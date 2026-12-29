@@ -120,6 +120,12 @@ def test_iv_window_is_padded():
     assert "startDT=2024-05-31T21:00Z" in url and "endDT=2024-07-01T02:59Z" in url
 
 
+@pytest.fixture(autouse=True)
+def not_found(monkeypatch):
+    """What the fakes do not answer is a 404."""
+    monkeypatch.setattr(nwis, "_status", lambda url: 404)
+
+
 @pytest.fixture
 def api(monkeypatch):
     def fake(url, **kwargs):
@@ -378,3 +384,22 @@ def test_a_state_without_an_answer_stops_the_month_and_keeps_the_others(local_co
     assert provider.run_partition(month) is True
     assert not any("stateCd=md" in url for url in asked)
     assert not kept.exists()
+
+
+@pytest.mark.parametrize("refused", ["/iv/", "/site/"])
+def test_a_forbidden_request_is_not_stored_as_no_data(local_config, monkeypatch, refused):
+    def fake(url, **kwargs):
+        if refused in url and "stateCd=az" in url:
+            return None  # what read_bytes gives for a 403
+        if "/site/" in url:
+            return SITES.encode()
+        return IV.encode()
+
+    monkeypatch.setattr(nwis, "read_bytes", fake)
+    monkeypatch.setattr(nwis, "_status", lambda url: 403)
+    monkeypatch.setattr(nwis._NWISProvider, "request_interval", 0.0)
+    provider = USGSInstantaneousProvider(config=local_config, states=["md", "az"])
+    with pytest.raises(RuntimeError, match="no answer from az"):
+        provider.run_partition(pd.Timestamp("2024-02-01"))
+    assert multidim.ledger(provider.get_icechunk_repo()) == set()
+    assert list((local_config.data_dir / "usgs_nwis_iv" / "2024-02").glob("*.gz"))
