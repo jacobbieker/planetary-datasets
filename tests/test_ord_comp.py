@@ -2,6 +2,7 @@
 
 import datetime as dt
 import io
+import json
 
 import h5py
 import numpy as np
@@ -447,3 +448,101 @@ def test_listing_leaves_other_products_unread():
     rows = ord_comp.list_days([BASE.date()], store)
     products = sorted(ord_comp.parse_key(k)[1] for k in rows["key"])
     assert products == ["DBZH", "DBZH_QIND", "QIND_RATE"]
+
+
+class _Lister:
+    """Serves listed rows by day and records the days asked for."""
+
+    def __init__(self, rows):
+        self.rows, self.days = rows, []
+
+    def __call__(self, days, store):
+        self.days.extend(days)
+        return self.rows[self.rows["time"].dt.date.isin(list(days))]
+
+
+def _clock(when):
+    return lambda: when.replace(tzinfo=dt.timezone.utc)
+
+
+def _no_sleep(seconds):
+    raise AssertionError("slept")
+
+
+def test_backfill_resumes_on_the_newest_day_and_logs_a_readback_line(
+    site_repo, monkeypatch, tmp_path
+):
+    """A rerun lists from the newest composite's day, adds only newer files, logs a line."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    minutes = (0, 5, 10, 24 * 60)
+    rows = _write(root, {_key(m): build_composite(m, seed=m)[0] for m in minutes})
+    ord_comp.ingest(rows.iloc[:2], repo, None, Fetcher(root), start="2025-06-01")
+    lister, log = _Lister(rows), tmp_path / "backfill.jsonl"
+    lines = ord_comp.backfill(
+        repo,
+        object(),
+        log,
+        lister=lister,
+        fetcher=Fetcher(root),
+        start="2025-06-01",
+        end="2025-06-17",
+        clock=_clock(dt.datetime(2025, 6, 20)),
+        sleep=_no_sleep,
+    )
+    assert min(lister.days) == dt.date(2025, 6, 15)
+    assert _open(repo)["DBZH"]["time"].shape == (4,)
+    assert pvol.late_volumes(repo).empty
+    assert sum(line.get("referenced", 0) for line in lines) == 2
+    logged = [json.loads(text) for text in log.read_text().splitlines()]
+    assert logged == lines and logged[0]["readback_files"] > 0
+    assert all(line["mismatches"] == [] for line in logged)
+
+
+def test_backfill_stops_at_the_cutoff(site_repo, monkeypatch):
+    """Files from the forward start on are left to forward; the backfill returns there."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(m): build_composite(m)[0] for m in (0, 24 * 60, 48 * 60)})
+    lister = _Lister(rows)
+    ord_comp.backfill(
+        repo,
+        object(),
+        lister=lister,
+        fetcher=Fetcher(root),
+        start="2025-06-01",
+        end="2025-06-16",
+        clock=_clock(dt.datetime(2025, 7, 1)),
+        sleep=_no_sleep,
+    )
+    assert _open(repo)["DBZH"]["time"].shape == (1,)
+    assert max(lister.days) == dt.date(2025, 6, 15)
+    assert _open(repo).attrs["start"] == "2025-06-01T00:00:00Z"
+
+
+def test_backfill_waits_for_a_settled_day_before_the_cutoff(site_repo, monkeypatch):
+    """Caught up before the cutoff, it waits rather than index an unfinished day."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(m): build_composite(m)[0] for m in (0, 24 * 60)})
+
+    class Woken(Exception):
+        pass
+
+    def sleep(seconds):
+        raise Woken
+
+    with pytest.raises(Woken):
+        ord_comp.backfill(
+            repo,
+            object(),
+            lister=_Lister(rows),
+            fetcher=Fetcher(root),
+            start="2025-06-01",
+            end="2025-06-30",
+            clock=_clock(dt.datetime(2025, 6, 16, 1, 30)),
+            sleep=sleep,
+        )
+    assert _open(repo)["DBZH"]["time"].shape == (1,)
