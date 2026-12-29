@@ -236,6 +236,7 @@ def test_per_granule_histogram_attributes_do_not_split_the_class(local_config, s
             hist = handle["PRODUCT"].create_dataset("hist", data=np.arange(4, dtype="int32"))
             hist.attrs["number_of_overflow_values"] = np.int32(count)
             hist.attrs["units"] = "1"
+            hist.attrs["comment"] = "source comment"
             hist.attrs["geolocation_sampling_total"] = np.int32(100 + count)
             delta = handle["PRODUCT"].create_dataset("delta_time", data=np.arange(4, dtype="int32"))
             delta.attrs["units"] = f"milliseconds since 2024-03-1{n} 00:00:00"
@@ -255,7 +256,8 @@ def test_per_granule_histogram_attributes_do_not_split_the_class(local_config, s
     ]
     assert "units" not in klass["PRODUCT/delta_time"].attrs
     assert klass["PRODUCT/delta_time"].attrs["per_granule_attrs"] == ["units"]
-    assert "granule_array_attrs" in klass["PRODUCT/delta_time"].attrs["comment"]
+    assert "granule_array_attrs" in klass["PRODUCT/delta_time"].attrs["per_granule_attrs_note"]
+    assert klass["PRODUCT/hist"].attrs["comment"] == "source comment"
     assert klass["PRODUCT/hist"].attrs["per_granule_attrs"] == [
         "geolocation_sampling_total",
         "number_of_overflow_values",
@@ -569,3 +571,17 @@ def test_manifests_are_split_along_granule_for_a_new_and_a_reopened_store(local_
         repo = refs.open_repo("OFFL", "AER_LH", "03", create=True)
         ((dim, size),) = split_sizes(repo)
         assert "granule" in dim and size == 64
+
+
+def test_a_source_attribute_named_like_the_marker_is_refused(local_config, source):
+    """The marker attributes never overwrite a source attribute; a clash is refused."""
+    base, _ = source
+    key = extra_file(base, "0100", "33400")
+    (name,) = key
+    with h5py.File(base / name, "r+") as handle:
+        hist = handle["PRODUCT"].create_dataset("hist", data=np.arange(4, dtype="int32"))
+        hist.attrs["number_of_overflow_values"] = np.int32(1)
+        hist.attrs["per_granule_attrs_note"] = "mine"
+    repo = open_repo(local_config, base)
+    with pytest.raises(refs.Unreferenceable, match="per_granule_attrs_note"):
+        run(repo, base, {name: (base / name).read_bytes()})

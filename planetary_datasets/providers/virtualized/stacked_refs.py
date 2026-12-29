@@ -70,6 +70,9 @@ KEY_ARRAY = "granule_source_key"
 #: The source ``_FillValue`` attribute is kept under this name: xarray reads a Zarr v3
 #: ``_FillValue`` attribute in its own encoding and fails on the HDF5 value.
 FILL_ATTR = "source_FillValue"
+#: Attributes the writer adds to an array whose per-granule attributes moved out of it.
+MOVED_ATTR = "per_granule_attrs"
+NOTE_ATTR = "per_granule_attrs_note"
 #: Array attributes that hold a per-file statistic (histogram overflow counts), not a property
 #: of the array: they differ between granules of one layout. They are not on the stacked array
 #: and not part of the class; each granule's values are in ``granule_array_attrs`` (JSON).
@@ -181,7 +184,8 @@ def stored_attrs(attrs: dict[str, Any], split: bool = False, name: str = "") -> 
 
     The source ``_FillValue`` goes under :data:`FILL_ATTR`. With ``split`` (the global scope)
     the per-granule attributes (:data:`PER_GRANULE_ATTRS`) are left out, to live in
-    ``granule_array_attrs``, and the array says so in ``per_granule_attrs`` and ``comment``.
+    ``granule_array_attrs``, and the array says so in ``per_granule_attrs`` and
+    ``per_granule_attrs_note``. A source attribute of either name is refused.
     """
     out = {
         (FILL_ATTR if k == "_FillValue" else k): v
@@ -190,8 +194,11 @@ def stored_attrs(attrs: dict[str, Any], split: bool = False, name: str = "") -> 
     }
     moved = sorted(k for k in attrs if split and per_granule(name, k))
     if moved:
-        out["per_granule_attrs"] = moved
-        out["comment"] = (
+        clash = {NOTE_ATTR, MOVED_ATTR} & set(attrs)
+        if clash:
+            raise Unreferenceable(f"{name}: the source already has the attribute {sorted(clash)}")
+        out[MOVED_ATTR] = moved
+        out[NOTE_ATTR] = (
             "these attributes differ between granules and are in the class's "
             "granule_array_attrs (JSON, by granule), not here"
         )
