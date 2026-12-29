@@ -9,7 +9,9 @@ grid of 2.65 M (v1), 2.93 M (v2) or 3.05 M (v3) nodes with 49 vertical layers. C
 Icechunk virtual references, by byte range, to the native netCDF files.
 
 Stores. One per product version (:data:`VERSIONS`), under ``bkr/marine/``; a version is a mesh
-and a forecast length, so no store mixes either:
+and a forecast length, so no store mixes either. The three meshes match the bucket's
+``staticfiles/v1.1``, ``v2.1`` and ``v3.1`` (``hgrid.gr3`` headers: 5,137,229 elements and
+2,654,153 nodes; 5,654,157 and 2,926,236; 5,872,610 and 3,052,121):
 
 * ``stofs_3d_atlantic_v1``: 2023-01-12 to 2024-05-13, 2,654,153 nodes, 48 h forecasts,
   uncompressed HDF5 (``fields.<var>_{nowcast,forecast_day1,forecast_day2}.nc``).
@@ -255,7 +257,7 @@ VERSIONS: tuple[Version, ...] = (
         nodes=2654153,
         layers=49,
         kinds=_kinds(V1_PIECES, v2=False),
-        model="STOFS-3D-Atlantic v1: SCHISM v10, 2,654,153 nodes, 24 h nowcast + 48 h forecast",
+        model="STOFS-3D-Atlantic v1.1: SCHISM v10, 2,654,153 nodes, 24 h nowcast + 48 h forecast",
     ),
     Version(
         name="stofs_3d_atlantic_v2",
@@ -264,7 +266,7 @@ VERSIONS: tuple[Version, ...] = (
         nodes=2926236,
         layers=49,
         kinds=_kinds(V2_PIECES, v2=True),
-        model="STOFS-3D-Atlantic v2: SCHISM v10, 2,926,236 nodes, 24 h nowcast + 96 h forecast",
+        model="STOFS-3D-Atlantic v2.1: SCHISM v10, 2,926,236 nodes, 24 h nowcast + 96 h forecast",
     ),
     Version(
         name="stofs_3d_atlantic_v3",
@@ -273,7 +275,7 @@ VERSIONS: tuple[Version, ...] = (
         nodes=3052121,
         layers=49,
         kinds=_kinds(V2_PIECES, v2=True, v3=True),
-        model="STOFS-3D-Atlantic v3: SCHISM v10, 3,052,121 nodes, 24 h nowcast + 96 h forecast",
+        model="STOFS-3D-Atlantic v3.1: SCHISM v10, 3,052,121 nodes, 24 h nowcast + 96 h forecast",
     ),
 )
 
