@@ -587,6 +587,9 @@ def test_list_run_names_the_reason_for_every_key_it_does_not_reference():
         f"{base}/c00/Days:1-10/notes.txt",
         f"{base}/p11/Days:1-10/tmp_2m_2019010200_p11.grib2",
         f"{base}/c00/Days:2-3/tmp_2m_2019010200_c00.grib2",
+        f"{base}/c00/Days:1-10/tmp_2m_201901200_c00.grib2",
+        f"{base}/c00/Days:1-10/tmp_2m_2019012300_p10.grib2",
+        f"{base}/c00/Days:1-10/tmp_2m_2019010200_p01.grib2",
     ]
 
     class Fs:
@@ -600,6 +603,9 @@ def test_list_run_names_the_reason_for_every_key_it_does_not_reference():
         keys[3]: "not_grib2",
         keys[4]: "unknown_member",
         keys[5]: "unknown_range",
+        keys[6]: "name_not_this_run",
+        keys[7]: "name_not_this_run",
+        keys[8]: "name_not_this_run",
     }
     assert listing.digest == gefs.list_run(pd.Timestamp("2019-01-02"), Fs()).digest
 
