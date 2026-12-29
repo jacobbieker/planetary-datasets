@@ -258,3 +258,13 @@ def test_large_rows_are_compared_on_first_and_last_chunk(tmp_path, monkeypatch):
     assert len(blocks) == 2 and blocks[0][1] == slice(0, 2)
     result = script.densify_checked(repo, "time", apply=True)
     assert result["status"] == "committed" and result["problems"] == []
+
+
+def test_moved_row_sample_shrinks_to_the_read_budget(tmp_path, monkeypatch):
+    """A tight byte budget keeps one moved row per array; a loose one the full sample."""
+    repo = _small(tmp_path / "s", [0, 2, 1, 3])
+    group = root_of(repo)
+    arrays = [(p, a, pos) for p, a, pos in script._axis_arrays(group, "time") if p != "time"]
+    assert script._moved_sample(arrays) == script.MOVED_SAMPLE
+    monkeypatch.setattr(script, "READ_BUDGET_BYTES", 1)
+    assert script._moved_sample(arrays) == 1

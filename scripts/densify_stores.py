@@ -40,6 +40,9 @@ from planetary_datasets.config import StoreMissing, get_config
 CANDIDATE_DIMS = ("init_time", "time", "valid_time")
 #: Most moved rows compared per array, besides the first and the last (chosen at random).
 MOVED_SAMPLE = 200
+#: Most bytes the readback reads for one store (both snapshots); the number of moved rows
+#: compared per array shrinks to fit, never below one besides the first and the last row.
+READ_BUDGET_BYTES = 24 * 10**9
 #: Rows larger than this (bytes) are compared on their first and last chunk only.
 ROW_BYTES_LIMIT = 256 * 2**20
 
@@ -96,15 +99,15 @@ def spot_check(old: zarr.Group, new: zarr.Group, dim: str) -> list[str]:
     total = len(new_axis)
     rng = np.random.default_rng(0)
     problems = []
-    for path, array, position in _axis_arrays(old, dim):
-        if path == dim:
-            continue
+    arrays = [(p, a, pos) for p, a, pos in _axis_arrays(old, dim) if p != dim]
+    moved_sample = _moved_sample(arrays)
+    for path, array, position in arrays:
         length = array.shape[position]
         first = total - length
         destination = forward[first : first + length]
         moved = np.flatnonzero(destination != np.arange(length))
-        if len(moved) > MOVED_SAMPLE:
-            moved = rng.choice(moved, MOVED_SAMPLE, replace=False)
+        if len(moved) > moved_sample:
+            moved = rng.choice(moved, moved_sample, replace=False)
         for src in sorted({0, length - 1, *moved.tolist()}):
             dst = int(destination[src])
             for block in _blocks(array, position):
@@ -119,6 +122,24 @@ def spot_check(old: zarr.Group, new: zarr.Group, dim: str) -> list[str]:
                     problems.append(f"{path}: old row {src} differs from new row {dst}")
                     break
     return problems
+
+
+def _row_check_bytes(array: zarr.Array, position: int) -> int:
+    """Bytes read to compare one row of ``array`` in both snapshots."""
+    total = 0
+    for block in _blocks(array, position):
+        shape = [
+            len(range(*piece.indices(size))) for piece, size in zip(block, array.shape, strict=True)
+        ]
+        shape[position] = 1
+        total += int(np.prod(shape)) * array.dtype.itemsize
+    return 2 * total
+
+
+def _moved_sample(arrays: list[tuple[str, zarr.Array, int]]) -> int:
+    """Moved rows to compare per array: :data:`MOVED_SAMPLE`, less if the byte budget needs it."""
+    per_row = sum(_row_check_bytes(a, pos) for _, a, pos in arrays) or 1
+    return int(max(1, min(MOVED_SAMPLE, READ_BUDGET_BYTES // per_row - 2)))
 
 
 def _blocks(array: zarr.Array, position: int) -> list[tuple[Any, ...]]:
