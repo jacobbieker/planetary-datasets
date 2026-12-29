@@ -150,3 +150,37 @@ def test_sites_are_the_union_over_days_and_receipts_do_not_depend_on_shards(
     assert names == ["KAMX.json", "KICT.json", "KTLX.json"] and sorted(seen) == [
         "KAMX", "KICT", "KTLX",
     ]
+
+
+def test_do_site_refuses_a_store_that_starts_after_the_backfill_start(site_repo, monkeypatch):
+    script = _backfill_script()
+    repo, root = site_repo
+    objects = _objects(days=(15,))
+    _write_objects(root, objects)
+    rows = pd.DataFrame([vars(r) for r in _rows(objects)])
+    sweeps.ingest_rows("KTLX", rows, repo, fetcher=Fetcher(objects), start="2025-06-15")
+    monkeypatch.setattr(sweeps, "open_site_repo", lambda site, config=None, create=True: repo)
+    with pytest.raises(ValueError, match="starts at"):
+        script.do_site(
+            "KTLX", pd.Timestamp("2025-06-01"), pd.Timestamp("2025-06-16"), None,
+            lister=_lister(rows), fetcher=Fetcher(objects),
+        )
+    assert _open(repo).attrs["writer"] == ""
+
+
+def test_do_site_stops_and_fails_on_a_bad_first_readback(site_repo, monkeypatch):
+    script = _backfill_script()
+    repo, root = site_repo
+    objects = _objects()
+    _write_objects(root, objects)
+    rows = pd.DataFrame([vars(r) for r in _rows(objects)])
+    monkeypatch.setattr(sweeps, "open_site_repo", lambda site, config=None, create=True: repo)
+    monkeypatch.setattr(
+        script, "first_readback", lambda *a: {"volumes": 1, "sweeps": 1, "moments": 0, "mismatches": []}
+    )
+    receipt = script.do_site(
+        "KTLX", pd.Timestamp("2025-06-15"), pd.Timestamp("2025-06-18"), None,
+        lister=_lister(rows), fetcher=Fetcher(objects),
+    )
+    assert "failed" in receipt and receipt["volumes"] == 2
+    assert _open(repo).attrs["writer"] == ""

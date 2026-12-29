@@ -1013,7 +1013,10 @@ def forward(
     try:
         return ingest_rows(site, rows, repo=repo, store=store, start=start, **kwargs)
     finally:
-        release_writer(repo, WRITER)
+        try:
+            release_writer(repo, WRITER)
+        except Exception as exc:  # noqa: BLE001 - never hides the run's own error
+            logger.error(f"{site}: releasing {WRITER}: {type(exc).__name__}: {exc}")
 
 
 def _volume_sweeps(root, volume_time: int) -> list[tuple[int, str, int]]:

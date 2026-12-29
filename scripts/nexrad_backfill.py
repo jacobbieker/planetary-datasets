@@ -73,11 +73,6 @@ def do_site(site: str, start, end, store, lister=sweeps.list_site_days, fetcher=
     """Backfill one radar oldest to newest; its receipt."""
     t = time.time()
     repo = sweeps.open_site_repo(site)
-    start_at = pd.Timestamp(sweeps.store_start(repo) or start)
-    last = sweeps.last_volume(repo)
-    first = pd.Timestamp(start).floor("D")
-    if last is not None:
-        first = max(first, pd.Timestamp(last[0], unit="s").floor("D"))
     name = writer_name()
     totals = {"volumes": 0, "referenced": 0, "refs": 0, "late": 0, "bytes": 0, "before_start": 0}
     readback = None
@@ -89,6 +84,17 @@ def do_site(site: str, start, end, store, lister=sweeps.list_site_days, fetcher=
             logger.info(f"{site}: waiting for the writer claim: {exc}")
             time.sleep(WAIT)
     try:
+        recorded = sweeps.store_start(repo)
+        if recorded is not None and pd.Timestamp(recorded) > pd.Timestamp(start):
+            raise ValueError(
+                f"the store starts at {recorded}, after the backfill start {start}: "
+                "its older history cannot be added to an existing time axis"
+            )
+        start_at = pd.Timestamp(recorded or start)
+        last = sweeps.last_volume(repo)
+        first = pd.Timestamp(start).floor("D")
+        if last is not None:
+            first = max(first, pd.Timestamp(last[0], unit="s").floor("D"))
         for day in pd.date_range(first, end - pd.Timedelta("1ns"), freq="D").date:
             rows = lister(site, [day], store)
             rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
@@ -109,11 +115,21 @@ def do_site(site: str, start, end, store, lister=sweeps.list_site_days, fetcher=
             if readback is None and out["referenced"]:
                 readback = first_readback(repo, rows, store, fetcher)
                 logger.info(f"{site} first readback {day}: {readback}")
+                if readback["mismatches"] or not readback["moments"]:
+                    logger.error(f"{site}: first readback failed, stopping")
+                    break
     finally:
         try:
             pvol.release_writer(repo, name)
         except Exception as exc:  # noqa: BLE001 - never hides the run's own error
             logger.error(f"{site}: releasing {name}: {type(exc).__name__}: {exc}")
+    if readback and (readback["mismatches"] or not readback["moments"]):
+        return {
+            "site": site,
+            "failed": "first readback has mismatches or is vacuous",
+            "first_readback": readback,
+            **totals,
+        }
     return {
         "site": site,
         **totals,
@@ -154,6 +170,10 @@ def main() -> None:
             error = f"{type(exc).__name__}: {exc}"[:400]
             logger.error(f"{site}: {error}\n{traceback.format_exc()[-1500:]}")
             (logs / "receipts" / f"{site}.error").write_text(error)
+            continue
+        if receipt.get("failed"):
+            logger.error(f"{site}: {receipt['failed']}")
+            (logs / "receipts" / f"{site}.error").write_text(json.dumps(receipt))
             continue
         path.write_text(json.dumps(receipt))
         logger.info(f"{receipt}")
