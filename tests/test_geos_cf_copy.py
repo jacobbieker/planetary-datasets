@@ -572,33 +572,153 @@ def test_a_store_takes_only_its_collections_and_refuses_a_different_split(
     bridge(root, MET, FIRST, 60, offset=30)
     bridge(root, GHG, FIRST, 180)
     repo = c.open_repo("bkr/geos/share.icechunk", FIRST, [MET])
-    stats = c.run(p, repo, tmp_path / "s", today=FIRST + dt.timedelta(days=3), now=NOW)
+    stats = c.run(
+        p,
+        repo,
+        tmp_path / "s",
+        today=FIRST + dt.timedelta(days=3),
+        now=NOW,
+        prefix="bkr/geos/share.icechunk",
+    )
     assert stats["copied"] == 1
-    store = repo.readonly_session("main").store
-    assert sorted(zarr.open_group(store, mode="r").attrs[c.COLLECTIONS_ATTR]) == [MET]
+    attrs = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs
+    assert list(attrs[c.COLLECTIONS_ATTR]) == [MET]
     assert c.copied(repo, "ghg_inst_3hr_v72") == {}
-    unavailable = zarr.open_group(store, mode="r").attrs.get(c.UNAVAILABLE_ATTR, {})
-    assert GHG not in unavailable and SAT not in unavailable
     with pytest.raises(ValueError, match="takes"):
         c.open_repo("bkr/geos/share.icechunk", FIRST, [GHG])
+    with pytest.raises(ValueError, match="pass --collections"):
+        c.open_repo("bkr/geos/share.icechunk", FIRST)
     with pytest.raises(ValueError, match="not copied"):
         c.open_repo("bkr/geos/other.icechunk", FIRST, [AQC])
-    assert c.open_repo("bkr/geos/share.icechunk", FIRST, [MET]) is not None
+    assert c.open_repo("bkr/geos/share.icechunk", FIRST, [f" {MET} ", MET]) is not None
 
 
-def test_an_older_store_without_a_share_is_given_one(local_config):
-    """A store made before shares existed is fixed to the collections it is opened with."""
+def test_only_a_new_store_defaults_to_all_nine_collections(local_config):
+    """A new store takes every collection; a legacy store is never given the default."""
+    repo = c.open_repo("bkr/geos/new.icechunk", FIRST, siblings=["bkr/geos/b.icechunk"])
+    attrs = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs
+    assert sorted(attrs[c.COLLECTIONS_ATTR]) == sorted(c.TIERS)
+    assert attrs[c.SIBLINGS_ATTR] == ["bkr/geos/b.icechunk", "bkr/geos/new.icechunk"]
+    legacy(local_config)
+    with pytest.raises(ValueError, match="legacy store"):
+        c.open_repo("bkr/geos/old.icechunk", FIRST)
+
+
+def legacy(local_config, group="ghg_inst_3hr_v72"):
+    """A store made before shares existed, holding one collection's group with a run."""
     import icechunk
 
     repo = local_config.icechunk_repo("bkr/geos/old.icechunk")
     session = repo.writable_session("main")
-    zarr.open_group(session.store, mode="a").attrs.update(
-        {"era": "copy", "first_day": "2026-12-12"}
-    )
+    root = zarr.open_group(session.store, mode="a")
+    root.attrs.update({"era": "copy", "first_day": FIRST.isoformat()})
+    root.create_group(group).attrs[c.COPIED_ATTR] = {"20261220_09z": {"leads": {}}}
     session.commit("old", rebase_with=icechunk.ConflictDetector())
-    c.open_repo("bkr/geos/old.icechunk", FIRST, [MET, GHG])
+    return repo
+
+
+def test_a_legacy_store_is_stamped_only_with_explicit_collections_and_opt_in(local_config):
+    """Groups outside the share are listed, refused, and frozen only on opt-in."""
+    legacy(local_config)
+    with pytest.raises(ValueError, match="ghg_inst_3hr_v72"):
+        c.open_repo("bkr/geos/old.icechunk", FIRST, [MET])
     attrs = zarr.open_group(
         local_config.icechunk_repo("bkr/geos/old.icechunk").readonly_session("main").store,
         mode="r",
     ).attrs
-    assert sorted(attrs[c.COLLECTIONS_ATTR]) == sorted([MET, GHG])
+    assert c.COLLECTIONS_ATTR not in attrs  # the refusal stamped nothing
+    c.open_repo("bkr/geos/old.icechunk", FIRST, [MET], allow_foreign_groups=True)
+    attrs = zarr.open_group(
+        local_config.icechunk_repo("bkr/geos/old.icechunk").readonly_session("main").store,
+        mode="r",
+    ).attrs
+    assert list(attrs[c.COLLECTIONS_ATTR]) == [MET]
+    assert list(attrs[c.FROZEN_ATTR]) == ["ghg_inst_3hr_v72"]
+
+
+def test_a_legacy_store_holding_only_its_share_is_stamped_without_opt_in(local_config):
+    """When every group is in the share nothing is frozen and no opt-in is needed."""
+    legacy(local_config)
+    c.open_repo("bkr/geos/old.icechunk", FIRST, [GHG])
+    attrs = zarr.open_group(
+        local_config.icechunk_repo("bkr/geos/old.icechunk").readonly_session("main").store,
+        mode="r",
+    ).attrs
+    assert list(attrs[c.FROZEN_ATTR]) == []
+
+
+def test_a_read_only_open_stamps_and_creates_nothing(local_config):
+    """A dry run neither creates a new store nor stamps a legacy one."""
+    assert c.open_repo("bkr/geos/never.icechunk", FIRST, read_only=True) is None
+    assert not c.store_exists("bkr/geos/never.icechunk")
+    legacy(local_config)
+    repo = c.open_repo("bkr/geos/old.icechunk", FIRST, [GHG], read_only=True)
+    attrs = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs
+    assert c.COLLECTIONS_ATTR not in attrs
+
+
+def test_a_dry_run_command_creates_no_store(portal, local_config, tmp_path):
+    """The command's dry run plans and writes nothing."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    code = c.main(
+        [
+            "--dry-run",
+            "--portal",
+            p.root,
+            "--store-prefix",
+            "bkr/geos/dry.icechunk",
+            "--first-day",
+            FIRST.isoformat(),
+            "--collections",
+            f"{MET}, {MET}",
+        ]
+    )
+    assert code == 0 and not c.store_exists("bkr/geos/dry.icechunk")
+
+
+def test_collection_names_are_stripped_and_deduplicated():
+    """Names are cleaned; an empty list or an unknown name is refused."""
+    assert c.clean_collections([f" {MET}", MET, GHG + " "]) == sorted([MET, GHG])
+    assert c.clean_collections(None) is None
+    for bad in ([], [" "], [AQC]):
+        with pytest.raises(ValueError):
+            c.clean_collections(bad)
+
+
+def test_out_of_share_collections_never_reach_the_expiry_ledger(portal, local_config, tmp_path):
+    """Two passes 7 h apart: an absent in-share collection is ledgered, an out-of-share is not."""
+    root, p = portal
+    write(root, AQC, FIRST, 30, 0.0)  # a trusted day page that has neither MET nor GHG
+    repo = c.open_repo("bkr/geos/share.icechunk", FIRST, [MET])
+    today = FIRST + dt.timedelta(days=3)
+    t0 = dt.datetime(2026, 12, 23, 6)
+    for hours in (0, 7):
+        c.run(
+            p,
+            repo,
+            tmp_path / "s",
+            today=today,
+            now=t0 + dt.timedelta(hours=hours),
+            prefix="bkr/geos/share.icechunk",
+        )
+    attrs = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs
+    assert "20261220_09z" in attrs[c.UNAVAILABLE_ATTR][MET]
+    assert GHG not in attrs[c.UNAVAILABLE_ATTR] and GHG not in attrs[c.SIGHTINGS_ATTR]
+
+
+def test_runs_a_sibling_store_holds_are_not_copied_again(portal, local_config, tmp_path):
+    """A run already in a sibling store is skipped, not duplicated or called unavailable."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    bridge(root, GHG, FIRST, 180)
+    a, b = "bkr/geos/a.icechunk", "bkr/geos/b.icechunk"
+    repo_a = c.open_repo(a, FIRST, [MET], siblings=[b])
+    today = FIRST + dt.timedelta(days=1)
+    c.run(p, repo_a, tmp_path / "s", today=today, now=NOW, prefix=a)
+    repo_b = c.open_repo(b, FIRST, [GHG, MET], siblings=[a])
+    stats = c.run(p, repo_b, tmp_path / "s2", today=today, now=NOW, prefix=b)
+    assert stats["copied"] == 1
+    assert c.copied(repo_b, "met_tavg_1hr_slv") == {}
+    assert "20261220_09z" in c.copied(repo_b, "ghg_inst_3hr_v72")
+    assert "20261220_09z" in c.copied(repo_a, "met_tavg_1hr_slv")
