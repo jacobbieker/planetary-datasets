@@ -27,11 +27,9 @@ from planetary_datasets.common.multidim import (
     _create_array,
     _encoding,
     _fill_rows,
-    _grow_dim,
     _growing_variables,
     _needs_rechunk,
     _open,
-    _stored_size,
     _string_rows,
     encode_times,
     fits_stored,
@@ -46,6 +44,27 @@ from planetary_datasets.common.store import (
     has_committed_data,
     quiet_timedelta_decoding,
 )
+
+
+def _stored_size(group: zarr.Group, dim: str) -> int | None:
+    """Frozen: looks every array up through the group, as before the one-listing change."""
+    sizes = [
+        group[name].shape[dims.index(dim)]
+        for name in group.array_keys()
+        if dim in (dims := _array_dims(group[name]))
+    ]
+    return max(sizes) if sizes else None
+
+
+def _grow_dim(group: zarr.Group, dim: str, size: int) -> None:
+    """Frozen: as :func:`_stored_size`."""
+    for name in group.array_keys():
+        array = group[name]
+        dims = _array_dims(array)
+        if dim in dims and array.shape[dims.index(dim)] < size:
+            shape = list(array.shape)
+            shape[dims.index(dim)] = size
+            array.resize(tuple(shape))
 
 
 def _round_trips(values: np.ndarray, dtype: np.dtype) -> bool:
