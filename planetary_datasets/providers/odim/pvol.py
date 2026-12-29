@@ -70,6 +70,14 @@ VOLUME_ARRAYS = {
     "problem": str,
     "odim_version": str,
 }
+#: The skip ledger: one row per key each time it is left out, with why.
+SKIPPED_ARRAYS = {
+    "time": "int64",
+    "key": str,
+    "kind": str,
+    "reason": str,
+    "seen": "int64",
+}
 LATE_ARRAYS = {
     "time": "int64",
     "key": str,
@@ -102,7 +110,7 @@ class QuantityIndex:
             "dtype": self.dtype,
             "chunks": list(self.chunks),
             "filters": [[fid, list(values)] for fid, values in self.filters],
-            "fill_value": _json_scalar(self.fill_value),
+            "fill_value": _fill_text(self.fill_value),
         }
 
 
@@ -152,6 +160,16 @@ class VolumeIndex:
     sweeps: list[SweepIndex]
 
 
+def _fill_text(value):
+    """A fill value that compares equal to itself in a layout: NaN becomes ``"NaN"``."""
+    value = _json_scalar(value)
+    return "NaN" if isinstance(value, float) and np.isnan(value) else value
+
+
+def _fill_value(spec_value):
+    return np.nan if spec_value == "NaN" else spec_value
+
+
 def _json_scalar(value):
     value = value.item() if hasattr(value, "item") else value
     return float(value) if isinstance(value, float) else int(value)
@@ -180,7 +198,14 @@ def _filters(dataset) -> tuple[tuple[int, tuple[int, ...]], ...]:
 def _quantity(data, scale: tuple[float, ...], file_size: int) -> QuantityIndex:
     if data.ndim != 2:
         raise VolumeError(f"{data.name}: {data.ndim}-d data")
+    import h5py
+
     dtype = data.dtype
+    layout = data.id.get_create_plist().get_layout()
+    if layout == h5py.h5d.COMPACT:
+        raise VolumeError(
+            f"{data.name}: compact storage (inside the object header) is not referenced"
+        )
     if data.chunks is None:
         offset = data.id.get_offset()
         if offset is None:
@@ -293,14 +318,28 @@ class Indexed:
     problem: str | None = None
 
 
+class ReadError(RuntimeError):
+    """A file could not be read whole (retries exhausted, or a short or changed object).
+
+    Raised, never recorded: the batch commits nothing and a rerun reads the file again.
+    """
+
+
 def index_row(row, store, fetcher: Callable) -> Indexed:
-    """Read and index one listed volume; a failure is the volume's ``problem``, not raised."""
+    """Read and index one listed volume.
+
+    A file that reads whole but does not index (not HDF5, an unsupported layout or filter)
+    is the volume's ``problem``, recorded in ``/volumes`` and ``/skipped``.
+
+    Raises:
+        ReadError: The read failed after its retries or returned other than the listed size.
+    """
     try:
         raw = fetcher(row.key, store)
-    except Exception as exc:  # noqa: BLE001 - recorded on the volume row
-        return Indexed(row, None, f"read failed: {type(exc).__name__}: {exc}"[:500])
+    except Exception as exc:
+        raise ReadError(f"{row.key}: read failed: {type(exc).__name__}: {exc}"[:500]) from exc
     if len(raw) != int(row.size):
-        return Indexed(row, None, f"read {len(raw)} bytes, listing says {row.size}")
+        raise ReadError(f"{row.key}: read {len(raw)} bytes, listing says {row.size}")
     try:
         return Indexed(row, index_volume(raw))
     except Exception as exc:  # noqa: BLE001 - recorded on the volume row
@@ -472,7 +511,7 @@ def _add_quantity(group, quantity: str, spec: dict, count: int) -> None:
         dtype=spec["dtype"],
         serializer=serializer,
         compressors=compressors,
-        fill_value=spec["fill_value"],
+        fill_value=_fill_value(spec["fill_value"]),
         dimension_names=("time", "azimuth", "range"),
     )
     codes.attrs["coordinates"] = "time azimuth range"
@@ -590,6 +629,7 @@ def write_batch(
         group = root[name] if name in root else _create_group(root, name, entry.layout)
         refs_total += _append_sweeps(icechunk, session, group, name, entry, source)
     _append(_table(root, "volumes", VOLUME_ARRAYS), rows)
+    _log_skipped(root, rows, now)
     session.commit(message)
     return {
         "volumes": len(batch),
@@ -663,6 +703,139 @@ def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source:
     return total
 
 
+def _now_seconds(now=None) -> int:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    return int(now.timestamp())
+
+
+def _log_skipped(root, rows: dict, now=None, kind: str = "problem") -> None:
+    """Append the rows of a ``/volumes`` batch that carry a problem to ``/skipped``."""
+    picked = [i for i, problem in enumerate(rows["problem"]) if problem]
+    if not picked:
+        return
+    _append(
+        _table(root, "skipped", SKIPPED_ARRAYS),
+        {
+            "time": [rows["time"][i] for i in picked],
+            "key": [rows["key"][i] for i in picked],
+            "kind": [kind] * len(picked),
+            "reason": [rows["problem"][i] for i in picked],
+            "seen": [_now_seconds(now)] * len(picked),
+        },
+    )
+
+
+def skipped(repo) -> pd.DataFrame:
+    """The skip ledger: every key left out, why, and when it was seen."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return pd.DataFrame(columns=list(SKIPPED_ARRAYS))
+    if "skipped" not in root:
+        return pd.DataFrame(columns=list(SKIPPED_ARRAYS))
+    return pd.DataFrame({c: root["skipped"][c][:] for c in SKIPPED_ARRAYS})
+
+
+def skip_counts(repo) -> dict[str, int]:
+    """How many distinct keys the skip ledger holds, by kind."""
+    table = skipped(repo)
+    return {str(k): int(n) for k, n in table.groupby("kind")["key"].nunique().items()}
+
+
+def _record_before_start(repo, rows: pd.DataFrame, start, now=None) -> int:
+    """Log the keys before ``start`` the skip ledger does not hold yet, in one commit."""
+    import zarr
+
+    if not len(rows):
+        return 0
+    held = set(skipped(repo)["key"])
+    new = rows[~rows["key"].isin(held)]
+    if not len(new):
+        return 0
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    _append(
+        _table(root, "skipped", SKIPPED_ARRAYS),
+        {
+            "time": [_seconds(t) for t in new["time"]],
+            "key": list(new["key"]),
+            "kind": ["before_start"] * len(new),
+            "reason": [f"before the store's start {start_text(start)}"] * len(new),
+            "seen": [_now_seconds(now)] * len(new),
+        },
+    )
+    session.commit(f"{len(new)} volumes before the start")
+    return len(new)
+
+
+def _problem_keys(repo) -> set[str]:
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return set()
+    if "volumes" not in root or not root["volumes"]["key"].shape[0]:
+        return set()
+    keys, problems = root["volumes"]["key"][:], root["volumes"]["problem"][:]
+    return {str(k) for k, p in zip(keys, problems, strict=True) if p}
+
+
+def retry_problem_rows(repo, rows: pd.DataFrame, store, fetcher: Callable, indexer=None, now=None):
+    """Read the listed volumes recorded with a problem again; log each outcome in one commit.
+
+    A volume that still fails gets a new ``/skipped`` row (kind ``retried``). One that now
+    indexes cannot join the time axis behind newer volumes, so it is written to ``/late``
+    with that reason and logged as retried. Nothing is referenced.
+
+    Returns:
+        ``{"retried", "still_failing", "now_index"}``.
+    """
+    import zarr
+
+    keys = _problem_keys(repo)
+    again = rows[rows["key"].isin(keys)]
+    if not len(again):
+        return {"retried": 0, "still_failing": 0, "now_index": 0}
+    results = [(indexer or index_row)(r, store, fetcher) for r in again.itertuples(index=False)]
+    failing = [r for r in results if r.problem]
+    fixed = [r for r in results if not r.problem]
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    seen = _now_seconds(now)
+    _append(
+        _table(root, "skipped", SKIPPED_ARRAYS),
+        {
+            "time": [_seconds(r.row.time) for r in results],
+            "key": [r.row.key for r in results],
+            "kind": ["retried"] * len(results),
+            "reason": [
+                r.problem or "indexes on retry; behind the time axis, recorded in /late"
+                for r in results
+            ],
+            "seen": [seen] * len(results),
+        },
+    )
+    if fixed:
+        _append(
+            _table(root, "late", LATE_ARRAYS),
+            {
+                "time": [_seconds(r.row.time) for r in fixed],
+                "key": [r.row.key for r in fixed],
+                "size": [int(r.row.size) for r in fixed],
+                "last_modified": [_seconds(r.row.last_modified) for r in fixed],
+                "reason": ["indexes on retry after a recorded problem"] * len(fixed),
+                "arrival": [seen] * len(fixed),
+            },
+        )
+    session.commit(f"retried {len(results)} problem volumes")
+    return {"retried": len(results), "still_failing": len(failing), "now_index": len(fixed)}
+
+
 def split_late(repo, rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Rows after the store's newest volume, and the late ones it does not hold yet."""
     last = last_volume(repo)
@@ -712,8 +885,13 @@ def ingest_rows(
     batch_volumes: int | None = 288,
     workers: int = 4,
     now=None,
+    retry_problems: bool = False,
 ) -> dict:
     """Index and reference listed volumes after the store's newest, one commit per batch.
+
+    With ``retry_problems`` the listed volumes recorded with a problem are read again
+    (:func:`retry_problem_rows`); without it they stay skipped. Every skip is in
+    ``/skipped``.
 
     ``rows`` has ``key``, ``time`` (naive UTC), ``size`` and ``last_modified``. Rows before
     ``start`` are left out (``before_start``), rows behind the newest go to ``/late``. A
@@ -722,6 +900,7 @@ def ingest_rows(
 
     Raises:
         ValueError: ``start`` does not match the store.
+        ReadError: A file could not be read whole; that batch commits nothing.
         icechunk.ConflictError: A commit lost a race; a rerun picks up after the newest.
     """
     from concurrent.futures import ThreadPoolExecutor
@@ -737,8 +916,12 @@ def ingest_rows(
         except GroupNotFoundError:
             pass
         keep = rows["time"] >= pd.Timestamp(start)
-        before, rows = int((~keep).sum()), rows[keep]
+        before = int((~keep).sum())
+        _record_before_start(repo, rows[~keep], start, now=now)
+        rows = rows[keep]
     rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
+    if retry_problems:
+        totals["retry"] = retry_problem_rows(repo, rows, store, fetcher, now=now)
     rows, late = split_late(repo, rows)
     totals["late"] = record_late(repo, late, now=now)
     with ThreadPoolExecutor(max_workers=workers) as pool:
