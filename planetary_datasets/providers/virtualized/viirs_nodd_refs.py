@@ -27,7 +27,10 @@ the same dimension: ``granule_stop``, ``corner_lat``/``corner_lon`` (the four sw
 first/last scanline by first/last field of view, in the order of the file attributes),
 ``granule_name`` and ``product_version``. Days are written oldest first and a day is skipped
 only once it is in the group attribute ``days_written``; a day that fails stops the run, so
-``granule`` stays ascending.
+``granule`` stays ascending. A day that is not after the group's last day (a late or
+out-of-order day) goes to a sibling group ``<product>_late<n>``, itself ascending, never
+reordered into the main group; readers combine the group and its late groups. One run at a
+time writes the store: it claims the root attribute ``writer`` and releases it at the end.
 
     python -m planetary_datasets.providers.virtualized.viirs_nodd_refs --satellite n21 \\
         --product lst --start 2026-12-01 --end 2026-12-27
@@ -40,7 +43,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
 import re
+import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +57,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.config import Config, get_config
+from planetary_datasets.providers.odim.pvol import claim_writer, release_writer
 from planetary_datasets.providers.virtualized.efire_viirs import (
     _RangedFile,
     _references,
@@ -307,13 +313,57 @@ def written_days(repo, group: str) -> list[str]:
     return sorted(_group_attrs(repo, group).get(LEDGER_ATTR, []))
 
 
+def late_groups(repo, group: str) -> list[str]:
+    """Paths of the ``<group>_late<n>`` groups of ``group``, in order of ``n``."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    satellite, product = group.rsplit("/", 1)
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, path=satellite, mode="r")
+    except GroupNotFoundError:
+        return []
+    names = [k for k in root.group_keys() if re.fullmatch(rf"{product}_late\d+", k)]
+    return [f"{satellite}/{k}" for k in sorted(names, key=lambda k: int(k.rsplit("late", 1)[1]))]
+
+
+def all_written_days(repo, group: str) -> set[str]:
+    """Days written to ``group`` or to any of its late groups."""
+    days = set(written_days(repo, group))
+    for late in late_groups(repo, group):
+        days |= set(written_days(repo, late))
+    return days
+
+
+def target_group(repo, group: str, day: dt.date) -> str:
+    """The group ``day`` belongs in: ``group`` if it is after its last day, else a late group.
+
+    A day that is not after the last day of ``group`` goes to the first ``<group>_late<n>``
+    whose last day is before it, or to a new one, so every group stays ascending in time and
+    nothing is reordered or refused.
+    """
+    done = written_days(repo, group)
+    if not done or day.isoformat() > done[-1]:
+        return group
+    lates = late_groups(repo, group)
+    for late in lates:
+        tail = written_days(repo, late)
+        if not tail or day.isoformat() > tail[-1]:
+            return late
+    number = max([int(late.rsplit("late", 1)[1]) for late in lates], default=0) + 1
+    return f"{group}_late{number}"
+
+
 def write_day(
     satellite: str, product: str, day: dt.date, config: Config, workers: int = WORKERS
 ) -> int:
     """Reference one day's granules in one commit. Returns granules written.
 
+    A day that is not after the group's last day is written to a ``<group>_late<n>`` group
+    (see :func:`target_group`).
+
     Raises:
-        RuntimeError: No granule opened, or ``day`` is not newer than the group's last day.
+        RuntimeError: No granule could be opened.
     """
     import icechunk
     import zarr
@@ -345,10 +395,13 @@ def write_day(
         combine_attrs="override",
     )
     repo = open_store(config, satellite)
+    main_group, group = group, target_group(repo, group, day)
+    if group != main_group:
+        logger.warning(f"{main_group}: {day} is not after its last day; writing it to {group}")
     attrs_now = _group_attrs(repo, group)
     done = sorted(attrs_now.get(LEDGER_ATTR, []))
-    if done and day.isoformat() <= done[-1]:
-        raise RuntimeError(f"{group}: {day} is not after the last written day {done[-1]}")
+    if day.isoformat() in all_written_days(repo, main_group):
+        raise RuntimeError(f"{main_group}: {day} is already written")
     session = repo.writable_session("main")
     ds.vz.to_icechunk(session.store, group=group, **({"append_dim": "granule"} if done else {}))
     root = zarr.open_group(session.store, path=group, mode="a")
@@ -383,22 +436,41 @@ def run(
     start: dt.date | None = None,
     end: dt.date | None = None,
     workers: int = WORKERS,
+    writer: str | None = None,
 ) -> int:
-    """Write every unwritten day of ``[start, end]`` oldest first; the first failure stops it."""
+    """Write every unwritten day of ``[start, end]`` oldest first; the first failure stops it.
+
+    The run claims the store as its one writer (root attribute ``writer``) for its duration and
+    releases it afterwards. A claim left by a run that died stays until released with
+    ``--release-writer NAME``.
+
+    Raises:
+        WriterError: Another writer holds the store.
+    """
     _, store = source(satellite)
     repo = open_store(config, satellite)
-    group = group_path(satellite, product)
-    done = set(written_days(repo, group))
-    days = [
-        d
-        for d in available_days(store, product)
-        if (start is None or d >= start) and (end is None or d <= end)
-    ]
-    total, began = 0, time.monotonic()
-    for i, day in enumerate([d for d in days if d.isoformat() not in done], 1):
-        total += write_day(satellite, product, day, config, workers)
-        logger.info(f"{group}: day {i}, {(time.monotonic() - began) / i:.0f} s/day")
-    return total
+    name = writer or default_writer()
+    claim_writer(repo, name)
+    try:
+        group = group_path(satellite, product)
+        done = all_written_days(repo, group)
+        days = [
+            d
+            for d in available_days(store, product)
+            if (start is None or d >= start) and (end is None or d <= end)
+        ]
+        total, began = 0, time.monotonic()
+        for i, day in enumerate([d for d in days if d.isoformat() not in done], 1):
+            total += write_day(satellite, product, day, config, workers)
+            logger.info(f"{group}: day {i}, {(time.monotonic() - began) / i:.0f} s/day")
+        return total
+    finally:
+        release_writer(repo, name)
+
+
+def default_writer() -> str:
+    """A writer name unique to this host and process."""
+    return f"viirs_nodd_refs@{socket.gethostname()}:{os.getpid()}"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -409,8 +481,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start", type=dt.date.fromisoformat, default=FIRST_DAY)
     parser.add_argument("--end", type=dt.date.fromisoformat)
     parser.add_argument("--workers", type=int, default=WORKERS)
+    parser.add_argument("--writer", help="writer name to claim (default: host and process)")
+    parser.add_argument(
+        "--release-writer", metavar="NAME", help="clear a stale claim by NAME and exit"
+    )
     args = parser.parse_args(argv)
-    total = run(args.satellite, args.product, get_config(), args.start, args.end, args.workers)
+    if args.release_writer:
+        release_writer(open_store(get_config(), args.satellite), args.release_writer)
+        return 0
+    total = run(
+        args.satellite, args.product, get_config(), args.start, args.end, args.workers, args.writer
+    )
     logger.info(f"{args.satellite}/{args.product}: {total:,} granule(s) referenced")
     return 0
 
