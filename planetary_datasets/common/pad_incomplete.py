@@ -38,9 +38,10 @@ from planetary_datasets.common.store import _axis_arrays
 #: the store.
 PROBE_CONCURRENCY = 32
 PROBE_BATCH = 16
-#: Threads and bytes per read when the rows that moved are compared.
+#: Threads, and bytes per array per read, when the rows that moved are compared. A worker
+#: holds one slab of each snapshot, so the peak is about ``2 * workers * slab`` (256 MB).
 PAD_READ_WORKERS = 4
-PAD_SLAB_BYTES = 64 << 20
+PAD_SLAB_BYTES = 32 << 20
 
 #: Name of the per-step flag array the repair adds.
 COMPLETE = "complete"
@@ -432,15 +433,24 @@ def compare_moved(
     """Compare every moved row of ``old`` with its new position, in slabs, in a thread pool.
 
     Every row is still compared in full: rows are only read together (contiguous runs that
-    moved by the same offset, at most :data:`PAD_SLAB_BYTES` at a time per worker) instead of
-    one request each.
+    moved by the same offset) instead of one request each. A worker holds one slab of each
+    array, at most :data:`PAD_SLAB_BYTES` apiece, so the peak is about
+    ``2 * workers * PAD_SLAB_BYTES``. A single row larger than that is read whole (with a
+    warning). The mismatch reported is the lowest source row, whatever order the slabs finish
+    in; ``moved`` is sorted here to say so.
 
     Returns:
         A sentence for the first mismatch (the lowest source row), or None.
     """
     if not moved:
         return None
+    moved = sorted(moved)
     row_bytes = max(old.dtype.itemsize * int(np.prod(old.shape)) // max(old.shape[axis], 1), 1)
+    if row_bytes > PAD_SLAB_BYTES:
+        logger.warning(
+            f"{path}: one row is {row_bytes >> 20} MB, over the {PAD_SLAB_BYTES >> 20} MB slab "
+            "cap; rows are read one at a time, whole"
+        )
     per_slab = max(1, PAD_SLAB_BYTES // row_bytes)
     slabs = list(_slabs(moved, rows, per_slab))
     done = itertools.count(1)
@@ -459,9 +469,8 @@ def compare_moved(
             return None
         for src in range(lo, hi):
             i = src - lo
-            if not np.array_equal(
-                np.take(want, i, axis=axis), np.take(got, i, axis=axis), equal_nan=True
-            ):
+            here = tuple(i if d == axis else slice(None) for d in range(old.ndim))
+            if not np.array_equal(want[here], got[here], equal_nan=True):
                 return src
         return lo
 

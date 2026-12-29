@@ -567,3 +567,107 @@ def test_compare_moved_reads_slabs_not_rows_and_finds_the_lowest_bad_row(monkeyp
     bad[30 + 2, 0, 0] += 1
     new[:] = bad
     assert "row 20 differs at step 22" in pad.compare_moved(old, new, 0, moved, rows, "x")
+
+
+def test_every_moved_row_is_checked_by_corrupting_each_in_turn(monkeypatch):
+    """Corrupting any one moved row, anywhere in a slab or at its edge, is reported."""
+    from planetary_datasets.common import pad_incomplete as pad
+
+    monkeypatch.setattr(pad, "PAD_SLAB_BYTES", 12 * 4 * 8)  # 8 rows per slab
+    for row in range(5, 40):
+        old, new, rows = _arrays()
+        bad = new[:]
+        bad[row + 2, 2, 3] += 1
+        new[:] = bad
+        message = pad.compare_moved(old, new, 0, list(range(5, 40)), rows, "x")
+        assert message == f"x: row {row} differs at step {row + 2}", row
+
+
+def test_nan_in_both_arrays_is_equal_and_the_last_row_of_a_slab_counts(monkeypatch):
+    """Fill (NaN) matches itself; a slab that ends exactly on the last moved row is complete."""
+    from planetary_datasets.common import pad_incomplete as pad
+
+    monkeypatch.setattr(pad, "PAD_SLAB_BYTES", 12 * 4 * 5)  # 5 rows per slab; 35 moved rows
+    old, new, rows = _arrays()
+    data = old[:]
+    data[10, 0, 0] = np.nan
+    old[:] = data
+    shifted = new[:]
+    shifted[12, 0, 0] = np.nan
+    new[:] = shifted
+    assert pad.compare_moved(old, new, 0, list(range(5, 40)), rows, "x") is None
+    shifted[39 + 2, 0, 0] += 1
+    new[:] = shifted
+    assert "row 39 differs" in pad.compare_moved(old, new, 0, list(range(5, 40)), rows, "x")
+
+
+def test_mixed_and_negative_offsets_are_compared_at_their_own_positions():
+    """Rows moving up as well as down, and in separate runs, land at the right rows."""
+    import zarr
+
+    from planetary_datasets.common import pad_incomplete as pad
+
+    data = np.arange(10 * 6, dtype="float32").reshape(10, 6)
+    old = zarr.create_array(
+        zarr.storage.MemoryStore(), shape=(10, 6), chunks=(1, 6), dtype="float32"
+    )
+    old[:] = data
+    new = zarr.create_array(
+        zarr.storage.MemoryStore(), shape=(10, 6), chunks=(1, 6), dtype="float32"
+    )
+    rows = [2, 3, 4, 0, 1, 5, 8, 9, 6, 7]  # offsets +2 +2 +2 -3 -3 0 +2 +2 -2 -2
+    target = np.full((10, 6), np.nan, "float32")
+    for src, dst in enumerate(rows):
+        target[dst] = data[src]
+    new[:] = target
+    moved = [src for src, dst in enumerate(rows) if src != dst]
+    assert pad.compare_moved(old, new, 0, moved, rows, "x") is None
+    target[7, 0] += 1  # step 7 holds source row 9
+    new[:] = target
+    assert pad.compare_moved(old, new, 0, moved, rows, "x") == "x: row 9 differs at step 7"
+
+
+def test_a_failing_read_propagates_and_an_oversized_row_is_read_whole(monkeypatch):
+    """A worker's exception reaches the caller; a row over the cap warns and still compares."""
+    from loguru import logger
+
+    from planetary_datasets.common import pad_incomplete as pad
+
+    old, new, rows = _arrays()
+    moved = list(range(5, 40))
+    real = type(new).__getitem__
+
+    def boom(self, key):
+        if self is new:
+            raise RuntimeError("read failed")
+        return real(self, key)
+
+    monkeypatch.setattr(type(new), "__getitem__", boom)
+    with pytest.raises(RuntimeError, match="read failed"):
+        pad.compare_moved(old, new, 0, moved, rows, "x")
+    monkeypatch.undo()
+    messages = []
+    handle = logger.add(messages.append, level="WARNING")
+    try:
+        monkeypatch.setattr(pad, "PAD_SLAB_BYTES", 10)
+        assert pad.compare_moved(old, new, 0, moved, rows, "x") is None
+    finally:
+        logger.remove(handle)
+    assert any("slab cap" in str(m) for m in messages)
+
+
+def test_check_padding_with_small_slabs_still_catches_a_tampered_row(tmp_path, monkeypatch):
+    """The integration path: check_padding with a tiny slab cap catches a changed moved row."""
+    from planetary_datasets.common import pad_incomplete as pad
+
+    monkeypatch.setattr(pad, "PAD_SLAB_BYTES", 8)
+    repo = build(tmp_path / "s")
+    _, summary = pad_incomplete_axis(repo)
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+", zarr_format=3)["late"][4] = 999.0
+    session.commit("tamper")
+    before = zarr.open_group(
+        repo.readonly_session(snapshot_id=summary["snapshot"]).store, mode="r", zarr_format=3
+    )
+    problems = pad.check_padding(repo.readonly_session("main").store, before, summary, "time")
+    assert any("late" in p and "differs" in p for p in problems)
