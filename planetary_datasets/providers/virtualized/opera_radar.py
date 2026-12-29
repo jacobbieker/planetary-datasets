@@ -479,15 +479,40 @@ def ensure_group(root: Any, path: str, radar: str, sweep: Sweep) -> Any:
     return group
 
 
-def _ensure_moment(group: Any, moment: Moment, rows: int, sweep: Sweep) -> Any:
-    if moment.quantity in group:
-        return group[moment.quantity]
+class _Handles:
+    """Open zarr handles of the groups one session writes.
+
+    Every zarr lookup through a session costs milliseconds, and a country-day touches each
+    group thousands of times, so groups, arrays and attributes are read once a session.
+    """
+
+    def __init__(self, root: Any):
+        self.root = root
+        self.groups: dict[str, tuple[Any, dict[str, Any], dict[str, Any]]] = {}
+
+    def get(
+        self, path: str, radar: str, sweep: Sweep
+    ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        """``(group, arrays by name, attributes)`` of a sweep group, created if need be."""
+        if path not in self.groups:
+            group = ensure_group(self.root, path, radar, sweep)
+            self.groups[path] = (group, dict(group.arrays()), dict(group.attrs))
+        return self.groups[path]
+
+
+def _ensure_moment(
+    group: Any, arrays: dict[str, Any], attrs: dict[str, Any], moment: Moment, sweep: Sweep
+) -> None:
+    """Add a moment's array to a group, sized to its rows so far, if it is not there."""
+    if moment.quantity in arrays:
+        return
+    rows = arrays["time"].shape[0]
     dtype = np.dtype(moment.dtype)
     fill = moment.nodata if np.isfinite(moment.nodata) else 0
     if dtype.kind in "ui":
         info = np.iinfo(dtype)
         fill = int(fill) if info.min <= fill <= info.max else 0
-    array = group.create_array(
+    arrays[moment.quantity] = group.create_array(
         moment.quantity,
         shape=(rows, sweep.nrays, sweep.nbins),
         chunks=(1, *moment.chunks),
@@ -501,15 +526,14 @@ def _ensure_moment(group: Any, moment: Moment, rows: int, sweep: Sweep) -> Any:
         },
         **_codecs(moment),
     )
-    moments = dict(group.attrs.get("moments", {}))
+    moments = dict(attrs.get("moments", {}))
     moments[moment.quantity] = _jsonable(moment.signature)
-    fields = list(group.attrs["fields"])
-    fields += [f"{moment.quantity}:{f}" for f in MOMENT_FIELDS]
+    fields = list(attrs["fields"]) + [f"{moment.quantity}:{f}" for f in MOMENT_FIELDS]
+    attrs.update({"moments": moments, "fields": fields})
     group.attrs.update({"moments": moments, "fields": fields})
-    meta = group["meta"]
+    meta = arrays["meta"]
     if meta.shape[1] < len(fields):
         meta.resize((meta.shape[0], len(fields)))
-    return array
 
 
 @dataclasses.dataclass
@@ -522,18 +546,17 @@ class Row:
     sweep: Sweep
 
 
-def append_rows(session: Any, root: Any, path: str, radar: str, rows: Sequence[Row]) -> int:
+def append_rows(session: Any, handles: _Handles, path: str, radar: str, rows: Sequence[Row]) -> int:
     """Append time-ordered rows to a sweep group."""
     import icechunk
 
-    group = ensure_group(root, path, radar, rows[0].sweep)
-    n = group["time"].shape[0]
+    group, arrays, attrs = handles.get(path, radar, rows[0].sweep)
+    n = arrays["time"].shape[0]
     k = len(rows)
     for row in rows:
         for moment, _ in row.moments.values():
-            _ensure_moment(group, moment, n, row.sweep)
-    for name in group.array_keys():
-        array = group[name]
+            _ensure_moment(group, arrays, attrs, moment, row.sweep)
+    for array in arrays.values():
         if array.ndim == 3:
             array.resize((n + k, *array.shape[1:]))
     specs: dict[str, list] = {}
@@ -551,18 +574,18 @@ def append_rows(session: Any, root: Any, path: str, radar: str, rows: Sequence[R
         )
         if failed:
             raise RuntimeError(f"{len(failed)} reference(s) outside every container: {failed[:3]}")
-    fields = list(group.attrs["fields"])
-    table = np.full((k, group["meta"].shape[1]), np.nan)
+    column = {name: i for i, name in enumerate(attrs["fields"])}
+    table = np.full((k, arrays["meta"].shape[1]), np.nan)
     for i, row in enumerate(rows):
         for name, value in row.fields.items():
-            table[i, fields.index(name)] = value
+            table[i, column[name]] = value
         for quantity, (moment, _) in row.moments.items():
             for f in MOMENT_FIELDS:
-                table[i, fields.index(f"{quantity}:{f}")] = getattr(moment, f)
-    group["time"].resize((n + k,))
-    group["time"][n:] = np.array([np.datetime64(r.time, "s").astype("int64") for r in rows])
-    group["meta"].resize((n + k, group["meta"].shape[1]))
-    group["meta"][n:] = table
+                table[i, column[f"{quantity}:{f}"]] = getattr(moment, f)
+    arrays["time"].resize((n + k,))
+    arrays["time"][n:] = np.array([np.datetime64(r.time, "s").astype("int64") for r in rows])
+    arrays["meta"].resize((n + k, arrays["meta"].shape[1]))
+    arrays["meta"][n:] = table
     return k
 
 
@@ -576,6 +599,25 @@ class DayResult:
     late: int = 0
     duplicates: int = 0
     skipped: int = 0
+
+
+def _by_stamp(files: Sequence[RadarFile]) -> list[list[RadarFile]]:
+    """Time-ordered files of one radar, grouped by stamp."""
+    out: list[list[RadarFile]] = []
+    for f in files:
+        if out and out[-1][0].time == f.time:
+            out[-1].append(f)
+        else:
+            out.append([f])
+    return out
+
+
+def _group_newest(root: Any, path: str) -> np.datetime64 | None:
+    """A group's newest row, or None when the group is absent or empty."""
+    if path not in root:
+        return None
+    times = root[path]["time"]
+    return np.datetime64(int(times[-1]), "s") if times.shape[0] else None
 
 
 def _radar_newest(root: Any, radar: str, newest: dict[str, np.datetime64]) -> np.datetime64 | None:
@@ -602,6 +644,8 @@ def reference_day(
     concurrency: int = 128,
     batch_files: int = 2000,
     newest: dict[str, np.datetime64] | None = None,
+    signatures: dict[str, dict[str, Any]] | None = None,
+    handles: _Handles | None = None,
 ) -> DayResult:
     """Reference one country's new files of ``day`` into an open writable session.
 
@@ -615,8 +659,12 @@ def reference_day(
         concurrency: Files downloaded at once.
         batch_files: Files held in memory at once.
         newest: Each group's newest stored row, kept up to date here.
+        signatures: Each group's signature (see :func:`generation_path`), kept here.
+        handles: The session's open groups; a new set when not given.
     """
     newest = {} if newest is None else newest
+    signatures = {} if signatures is None else signatures
+    handles = handles or _Handles(root)
     result = DayResult()
     files = list_day(source, day, country)
     if until is not None:
@@ -651,7 +699,6 @@ def reference_day(
                 f"{f.key}: {type(exc).__name__}: {exc}"
             )
         rows: dict[str, dict[np.datetime64, Row]] = {}
-        signatures: dict[str, dict[str, Any]] = {}
         for file, payload in zip(batch, payloads):
             if isinstance(payload, Exception):
                 continue
@@ -669,10 +716,9 @@ def reference_day(
                 path = generation_path(root, file.radar, sweep, signatures)
                 # Rows of the same stamp already queued for another generation do not matter;
                 # each generation keeps its own time axis.
-                last = newest.get(path)
-                if last is None and path in root and root[path]["time"].shape[0]:
-                    last = np.datetime64(int(root[path]["time"][-1]), "s")
-                    newest[path] = last
+                if path not in newest:
+                    newest[path] = _group_newest(root, path)
+                last = newest[path]
                 if last is not None and file.time <= last:
                     result.late += 1
                     continue
@@ -689,17 +735,19 @@ def reference_day(
         for path, by_time in rows.items():
             ordered = [by_time[t] for t in sorted(by_time)]
             radar = path.split("/")[0]
-            result.rows += append_rows(session, root, path, radar, ordered)
+            result.rows += append_rows(session, handles, path, radar, ordered)
             newest[path] = ordered[-1].time
             mark = f"@{radar}"
             prev = newest.get(mark)
             newest[mark] = ordered[-1].time if prev is None else max(prev, ordered[-1].time)
 
-    for radar, radar_files in by_radar.items():
-        if pending and len(pending) + len(radar_files) > batch_files:
-            flush(pending)
-            pending = []
-        pending += radar_files
+    # A batch never splits the files of one stamp of a radar, so its rows are complete.
+    for radar_files in by_radar.values():
+        for stamp_files in _by_stamp(radar_files):
+            if pending and len(pending) + len(stamp_files) > batch_files:
+                flush(pending)
+                pending = []
+            pending += stamp_files
     if pending:
         flush(pending)
     if refused != dict(root.attrs.get("refused", {})):
@@ -849,9 +897,11 @@ def run_pass(
     done = read_listed_through(_read_root(repo, branch))
     day = max(start, done) if done else start
     newest: dict[str, np.datetime64] = {}
+    signatures: dict[str, dict[str, Any]] = {}
     while day <= end:
         session = repo.writable_session(branch)
         root = zarr.open_group(session.store, mode="a")
+        handles = _Handles(root)
         first, files, rows, last_full = day, 0, 0, None
         for _ in range(batch_days):
             if day > end:
@@ -866,6 +916,8 @@ def run_pass(
                     until=until,
                     concurrency=concurrency,
                     newest=newest,
+                    signatures=signatures,
+                    handles=handles,
                 )
                 files += result.files
                 rows += result.rows
