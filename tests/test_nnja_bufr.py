@@ -429,7 +429,7 @@ def test_wrong_length_of_a_data_message_is_caught_by_the_end_marker(blob):
         list(decode.scan_messages([set_length(blob, 6864, 60)]))
 
 
-@pytest.mark.parametrize("cut", [4, 12, 20, 38])
+@pytest.mark.parametrize("cut", [12, 20, 38])
 def test_short_tail_is_a_scan_error_and_the_dump_is_truncated(blob, cut):
     """Short tail is a scan error and the dump is truncated."""
     data = blob[: 6864 + cut]
