@@ -26,6 +26,12 @@ class FakeGcs(LocalFileSystem):
     def info(self, path, **kwargs):
         return self._record(super().info(path, **kwargs))
 
+    def open(self, path, mode="rb", **kwargs):
+        handle = super().open(path, mode, **kwargs)
+        if "b" in mode:  # what a gcsfs file knows about the object it opened
+            handle.details = self._record(LocalFileSystem.info(self, path))
+        return handle
+
     def find(self, path, prefix="", detail=False, **kwargs):
         found = super().find(path, detail=True, **kwargs)
         found = {
@@ -447,3 +453,114 @@ def test_resume_after_a_footer_failure(source, repo):
         len(cat.table(dataset)) == 12
         and cat.table(dataset, latest=False).file_path.is_unique is False
     )
+
+
+def table_of(n=20, with_said=True, null_columns=(), seed=0):
+    """A small observation table; ``null_columns`` are written as all-null Arrow null type."""
+    rng = np.random.default_rng(seed)
+    stamps = pd.date_range("2025-03-06", periods=n, freq="min").to_numpy("datetime64[us]")
+    data = {
+        "OBS_TIMESTAMP": pa.array(stamps, pa.timestamp("us", "UTC")),
+        "LAT": rng.uniform(0, 10, n),
+        "LON": rng.uniform(0, 10, n),
+        "ID": np.arange(n) + seed * 100,
+    }
+    if with_said:
+        data["SAID"] = np.full(n, 224, dtype="int32")
+    table = pa.table(data)
+    for name in null_columns:
+        table = table.set_column(table.schema.get_field_index(name), name, pa.nulls(n))
+    return table
+
+
+def test_exact_read_leaves_out_files_without_a_filter_column(source, repo, caplog):
+    dataset = "x/y/union"
+    base = f"{source}/v1/{dataset}"
+    write_table(f"{base}/OBS_DATE=2025-03-06/a.parquet", [table_of(seed=1)])
+    write_table(f"{base}/OBS_DATE=2025-03-07/b.parquet", [table_of(with_said=False, seed=2)])
+    build(source, repo, datasets=[dataset])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    assert len(nc.dataset_schemas(cat.store, dataset)) == 1  # one union subgroup
+    got = cat.read(dataset, platforms=[224])
+    assert sorted(got["ID"].to_pylist()) == list(range(100, 120))  # never over-returned
+    assert [(e["rows"], e["missing"]) for e in cat.last_excluded] == [(20, ["platform"])]
+    assert cat.last_excluded[0]["path"].endswith("b.parquet")
+    assert len(cat.select(dataset, with_columns=["SAID"])) == 1
+    assert cat.read(dataset, platforms=[224], with_columns=["SAID"]).num_rows == 20
+    assert cat.last_excluded == []
+    assert cat.read(dataset).num_rows == 40  # no filter, nothing left out
+
+
+def test_all_null_filter_columns_match_nothing(source, repo):
+    dataset = "x/y/nulls"
+    base = f"{source}/v1/{dataset}"
+    write_table(f"{base}/OBS_DATE=2025-03-06/a.parquet", [table_of(seed=1)])
+    for day, name in zip(("07", "08", "09", "10"), ("OBS_TIMESTAMP", "LAT", "LON", "SAID")):
+        write_table(
+            f"{base}/OBS_DATE=2025-03-{day}/n.parquet", [table_of(null_columns=[name], seed=2)]
+        )
+    build(source, repo, datasets=[dataset])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    assert len(nc.dataset_schemas(cat.store, dataset)) == 1
+    window = ("2025-03-06", "2025-03-11")
+    # Each filter drops exactly the file whose column for it is all null, and nothing errors.
+    assert cat.read(dataset, *window).num_rows == 20 + 3 * 20
+    assert cat.read(dataset, bbox=(-1, -1, 11, 11)).num_rows == 20 + 2 * 20
+    assert cat.read(dataset, platforms=[224]).num_rows == 20 + 3 * 20
+    only = cat.read(dataset, *window, bbox=(-1, -1, 11, 11), platforms=[224])
+    assert only["ID"].to_pylist() == list(range(100, 120))
+
+
+def stale_fs(kind, path, frozen):
+    """A filesystem that hides a rewrite from ``info`` (``kind="open"``) or shows it late."""
+
+    class Hidden(FakeGcs):
+        calls = 0
+
+        def info(self, p, **kwargs):
+            record = super().info(p, **kwargs)
+            if p != path:
+                return record
+            if kind == "open":
+                return frozen
+            Hidden.calls += 1
+            if Hidden.calls >= 2:  # the recheck after the read
+                record = {**record, "generation": str(int(record["generation"]) + 1)}
+            return record
+
+    return Hidden()
+
+
+def test_rewrite_before_the_open_is_caught_on_the_handle(source, repo):
+    dataset = "cris/crisf4/NC021206"
+    build(source, repo, datasets=[dataset])
+    path = f"{source}/v1/{dataset}/OBS_DATE=2025-03-02/f.parquet"
+    frozen = FakeGcs().info(path)
+    write_day(source, "v1", dataset, "2025-03-02", [0, 6], seed=77)
+    fs = stale_fs("open", path, frozen)
+    cat = nc.Catalogue.open("v1", repo=repo, fs=fs)
+    with pytest.raises(nc.StaleObject, match="opened as generation"):
+        cat.read(dataset, "2025-03-02", "2025-03-03")
+
+
+def test_rewrite_between_the_check_and_the_recheck_is_caught(source, repo):
+    dataset = "cris/crisf4/NC021206"
+    build(source, repo, datasets=[dataset])
+    path = f"{source}/v1/{dataset}/OBS_DATE=2025-03-02/f.parquet"
+    cat = nc.Catalogue.open("v1", repo=repo, fs=stale_fs("recheck", path, None))
+    with pytest.raises(nc.StaleObject, match="catalogue has generation"):
+        cat.read(dataset, "2025-03-02", "2025-03-03")
+
+
+def test_a_subgroup_of_the_old_layout_is_refused(source, repo):
+    dataset = "cris/crisf4/NC021206"
+    build(source, repo, datasets=[dataset])
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, mode="a", path=dataset)
+    sub = next(iter(group.attrs["schemas"].values()))["group"]
+    del zarr.open_group(session.store, mode="a", path=sub)["column_set"]
+    session.commit("old layout")
+    with pytest.raises(nc.OldLayout, match="older layout"):
+        build(source, repo, datasets=[dataset])
+    with pytest.raises(nc.OldLayout):
+        nc.Catalogue.open("v1", repo=repo).table(dataset)

@@ -150,6 +150,10 @@ class StaleObject(RuntimeError):
     """A source object whose generation or size no longer matches the catalogue."""
 
 
+class OldLayout(RuntimeError):
+    """A catalogue subgroup written by an earlier layout: rebuild the store."""
+
+
 class MissingFilterColumn(ValueError):
     """A filter was requested on a column a file does not have."""
 
@@ -344,27 +348,40 @@ def _first(names: Iterable[str], candidates: Sequence[str]) -> str | None:
 _UNIT_NS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
 
+def column_to_ns(value, kind: pa.DataType) -> int | None:
+    """A time column's value (or statistic) as UTC epoch nanoseconds; None for other types.
+
+    The one conversion core of the statistics and of the exact filter: an integer column is
+    epoch seconds, a timestamp column is UTC (a naive one is taken as UTC), in its own unit.
+    """
+    if pa.types.is_integer(kind):
+        return int(value) * 10**9
+    if not pa.types.is_timestamp(kind):
+        return None
+    if isinstance(value, (int, np.integer)):
+        return int(value) * _UNIT_NS[kind.unit]
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    return stamp.value
+
+
+def ns_to_column(nanos: int, kind: pa.DataType, ceil: bool) -> int:
+    """Epoch nanoseconds as a whole number of the column's units, rounded up or down."""
+    per_unit = 10**9 if pa.types.is_integer(kind) else _UNIT_NS[kind.unit]
+    return -(-nanos // per_unit) if ceil else nanos // per_unit
+
+
 def stat_to_us(value, kind: pa.DataType, ceil: bool) -> np.datetime64:
     """A Parquet statistic of a time column as a UTC ``datetime64[us]``.
 
-    An integer column is epoch seconds; a timestamp column is UTC (a naive one is taken as
-    UTC). Sub-microsecond values round down for a minimum and up (``ceil``) for a maximum, so
-    a statistic never excludes a row it covers.
+    Sub-microsecond values round down for a minimum and up (``ceil``) for a maximum, so a
+    statistic never excludes a row it covers.
     """
-    if value is None:
+    if value is None or not (pa.types.is_integer(kind) or pa.types.is_timestamp(kind)):
         return np.datetime64("NaT", "us")
-    if pa.types.is_integer(kind):
-        return np.datetime64(int(value), "s").astype("datetime64[us]")
-    if not pa.types.is_timestamp(kind):
-        return np.datetime64("NaT", "us")
-    if isinstance(value, (int, np.integer)):
-        nanos = int(value) * _UNIT_NS[kind.unit]
-    else:
-        stamp = pd.Timestamp(value)
-        if stamp.tzinfo is not None:
-            stamp = stamp.tz_convert("UTC").tz_localize(None)
-        nanos = stamp.value
-    return np.datetime64(-(-nanos // 1000) if ceil else nanos // 1000, "us")
+    nanos = column_to_ns(value, kind)
+    return np.datetime64(ns_to_column(nanos, pa.timestamp("us"), ceil), "us")
 
 
 def _time_bounds(stats, kind: pa.DataType) -> tuple[np.datetime64, np.datetime64]:
@@ -473,6 +490,8 @@ def _open_arrays(root, path: str, create: bool):
     import zarr
 
     group = zarr.open_group(root, mode="a" if create else "r", path=path)
+    if "file_path" in group and "column_set" not in group:
+        raise OldLayout(f"{path}: catalogue subgroup from an older layout (no column_set)")
     arrays = {}
     for name, (dtype, fill) in ARRAYS.items():
         if name in group:
@@ -508,6 +527,8 @@ def read_group_table(root, path: str) -> pd.DataFrame:
     import zarr
 
     group = zarr.open_group(root, mode="r", path=path)
+    if "file_path" in group and "column_set" not in group:
+        raise OldLayout(f"{path}: catalogue subgroup from an older layout (no column_set)")
     return pd.DataFrame({name: np.asarray(group[name][:]) for name in ARRAYS if name in group})
 
 
@@ -955,27 +976,47 @@ class Catalogue:
         columns: Sequence[str] | None = None,
         exact: bool = True,
         verify: bool = True,
+        with_columns: Sequence[str] | None = None,
     ) -> pa.Table:
         """Read the matching row groups in place and return them as one Arrow table.
 
         See :meth:`select` for the selection. With ``exact`` the rows are also filtered to
-        the window, box and platforms.
+        the window, box and platforms. A file without a column a filter needs cannot hold a
+        match, so it is left out (a warning, and ``self.last_excluded``, name it and its row
+        count) rather than over-returned.
 
         Raises:
             StaleObject: A file's generation or size differs from the catalogue.
-            MissingFilterColumn: An exact filter needs a column a selected file lacks (pass
-                ``with_columns`` to :meth:`select` to avoid such files, or ``exact=False``).
+            MissingFilterColumn: No file of the dataset has a column an exact filter needs
+                (use ``exact=False`` to read without it).
         """
-        rows = self.select(dataset, start, end, bbox, platforms)
-        return read_row_groups(
+        import zarr
+
+        rows = self.select(dataset, start, end, bbox, platforms, with_columns)
+        window = (start, end) if exact else None
+        box, plat = (bbox, platforms) if exact else (None, None)
+        sets = zarr.open_group(self.store, mode="r", path=dataset).attrs.get("column_sets", {})
+        union = [name for v in sets.values() for name in v["columns"]]
+        absent = missing_filters(union, window, box, plat)
+        if absent:
+            raise MissingFilterColumn(f"{dataset}: no file has a {', '.join(absent)} column")
+        self.last_excluded: list[dict] = []
+        table = read_row_groups(
             self.fs,
             rows,
             columns=columns,
-            window=(start, end) if exact else None,
-            bbox=bbox if exact else None,
-            platforms=platforms if exact else None,
+            window=window,
+            bbox=box,
+            platforms=plat,
             verify=verify,
+            missing="skip",
+            excluded=self.last_excluded,
         )
+        for item in self.last_excluded:
+            logger.warning(
+                "{}: {} rows excluded, no {} column", item["path"], item["rows"], item["missing"]
+            )
+        return table
 
 
 def _utc(value) -> pd.Timestamp | None:
@@ -1046,57 +1087,80 @@ def _check_handle(handle, path: str, generation: int, size: int) -> None:
 def _time_scalar(stamp: pd.Timestamp, kind: pa.DataType) -> pa.Scalar:
     """``stamp`` (UTC) as a scalar comparable with a time column of type ``kind``.
 
-    Integer columns are epoch seconds (as in the footer statistics, :func:`stat_to_us`). A
-    column coarser than the stamp rounds it up, which is exact for both ``>= start`` and
-    ``< end`` on whole units.
+    A column coarser than the stamp rounds it up, which is exact for both ``>= start`` and
+    ``< end`` on whole units. Uses the same core as the statistics (:func:`column_to_ns`).
     """
-    if pa.types.is_timestamp(kind):
-        per_unit = _UNIT_NS[kind.unit]
-        return pa.scalar(-(-stamp.value // per_unit), type=kind)
-    if pa.types.is_integer(kind):
-        return pa.scalar(-(-stamp.value // 10**9), type=kind)
-    raise MissingFilterColumn(f"time column of type {kind} cannot be filtered")
+    if not (pa.types.is_integer(kind) or pa.types.is_timestamp(kind)):
+        raise MissingFilterColumn(f"time column of type {kind} cannot be filtered")
+    return pa.scalar(ns_to_column(stamp.value, kind, ceil=True), type=kind)
+
+
+def _filter_columns(window, bbox, platforms) -> dict[str, Sequence[str]]:
+    """The column candidates each requested filter needs, by what it filters on."""
+    needed: dict[str, Sequence[str]] = {}
+    if window is not None and any(w is not None for w in window):
+        needed["time"] = TIME_COLUMNS
+    if bbox is not None:
+        needed["latitude"], needed["longitude"] = LAT_COLUMNS, LON_COLUMNS
+    if platforms is not None:
+        needed["platform"] = SAID_COLUMNS
+    return needed
+
+
+def missing_filters(names: Iterable[str], window=None, bbox=None, platforms=None) -> list[str]:
+    """Which requested filters (time, latitude, longitude, platform) have no column in ``names``."""
+    names = list(names)
+    needed = _filter_columns(window, bbox, platforms)
+    return [what for what, candidates in needed.items() if _first(names, candidates) is None]
 
 
 def _row_mask(table: pa.Table, window, bbox, platforms) -> pa.Array | None:
     """Boolean mask of the rows of ``table`` inside the window, box and platforms.
 
+    A requested filter on an all-null column (Arrow ``null`` type, which a column with no value
+    in a file gets) matches no row.
+
     Raises:
         MissingFilterColumn: A requested filter has no column in the table.
     """
     names = table.schema.names
+    absent = missing_filters(names, window, bbox, platforms)
+    if absent:
+        raise MissingFilterColumn(f"no {', '.join(absent)} column to filter on")
     mask = None
 
     def both(left, right):
         return right if left is None else pc.and_(left, right)
 
-    def need(candidates, what):
-        column = _first(names, candidates)
-        if column is None:
-            raise MissingFilterColumn(f"no {what} column ({'/'.join(candidates)}) to filter on")
-        return column
+    def column_of(candidates):
+        column = table[_first(names, candidates)]
+        return column, pa.types.is_null(column.type)
 
-    if window is not None and any(w is not None for w in window):
-        time_column = need(TIME_COLUMNS, "time")
-        column, kind = table[time_column], table.schema.field(time_column).type
+    nothing = pa.array(np.zeros(table.num_rows, dtype=bool))
+    if "time" in _filter_columns(window, bbox, platforms):
+        column, empty = column_of(TIME_COLUMNS)
+        if empty:
+            return nothing
         start, end = _utc(window[0]), _utc(window[1])
         if start is not None:
-            mask = both(mask, pc.greater_equal(column, _time_scalar(start, kind)))
+            mask = both(mask, pc.greater_equal(column, _time_scalar(start, column.type)))
         if end is not None:
-            mask = both(mask, pc.less(column, _time_scalar(end, kind)))
+            mask = both(mask, pc.less(column, _time_scalar(end, column.type)))
     if bbox is not None:
-        lat, lon = need(LAT_COLUMNS, "latitude"), need(LON_COLUMNS, "longitude")
+        (lat, empty_lat), (lon, empty_lon) = column_of(LAT_COLUMNS), column_of(LON_COLUMNS)
+        if empty_lat or empty_lon:
+            return nothing
         west, south, east, north = bbox
-        mask = both(
-            mask, pc.and_(pc.greater_equal(table[lat], south), pc.less_equal(table[lat], north))
-        )
-        inside = pc.and_(pc.greater_equal(table[lon], west), pc.less_equal(table[lon], east))
+        mask = both(mask, pc.and_(pc.greater_equal(lat, south), pc.less_equal(lat, north)))
+        inside = pc.and_(pc.greater_equal(lon, west), pc.less_equal(lon, east))
         if west > east:
-            inside = pc.or_(pc.greater_equal(table[lon], west), pc.less_equal(table[lon], east))
+            inside = pc.or_(pc.greater_equal(lon, west), pc.less_equal(lon, east))
         mask = both(mask, inside)
     if platforms is not None:
-        said = need(SAID_COLUMNS, "platform")
-        mask = both(mask, pc.is_in(table[said], pa.array(sorted(set(platforms)), table[said].type)))
+        said, empty = column_of(SAID_COLUMNS)
+        if empty:
+            return nothing
+        mask = both(mask, pc.is_in(said, pa.array(sorted(set(platforms)), said.type)))
     return mask
 
 
@@ -1108,6 +1172,8 @@ def read_row_groups(
     bbox=None,
     platforms=None,
     verify: bool = True,
+    missing: str = "raise",
+    excluded: list | None = None,
 ) -> pa.Table:
     """Read the row groups listed in ``rows`` (a catalogue selection) in place.
 
@@ -1117,9 +1183,14 @@ def read_row_groups(
     Files are concatenated in catalogue order; schemas that differ across files are unified
     (missing columns become null).
 
+    A file lacking a column an exact filter needs cannot hold a match. With ``missing="raise"``
+    that raises :class:`MissingFilterColumn`; with ``"skip"`` the file is left out, never
+    over-returned, and ``{"path", "rows", "missing"}`` is appended to ``excluded``.
+
     Raises:
         StaleObject: A file changed since it was catalogued.
         SchemaMismatch: A row group's row count differs from the catalogue's.
+        MissingFilterColumn: ``missing="raise"`` and a file lacks a filter column.
     """
     rows = rows[rows["rg_index"] >= 0]
     wanted = list(columns) if columns is not None else None
@@ -1135,6 +1206,13 @@ def read_row_groups(
                 _check_handle(handle, path, int(first["generation"]), int(first["file_size"]))
             parquet = pq.ParquetFile(handle)
             available = set(parquet.schema_arrow.names)
+            absent = missing_filters(available, window, bbox, platforms)
+            if absent and missing == "skip":
+                if excluded is not None:
+                    excluded.append(
+                        {"path": path, "rows": int(group["num_rows"].sum()), "missing": absent}
+                    )
+                continue
             extra = {*TIME_COLUMNS, *LAT_COLUMNS, *LON_COLUMNS, *SAID_COLUMNS} & available
             read_columns = None
             if wanted is not None:
