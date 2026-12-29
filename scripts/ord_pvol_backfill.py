@@ -102,7 +102,12 @@ def do_radar(country: str, site: str, start, end, store, fetcher=ord_pvol.fetch)
                 if isinstance(value, int):
                     out[key] = out.get(key, 0) + value
             if first_day is None and got.get("referenced"):
-                first_day = {"day": str(day), **sample_readback(repo, of_day, store, fetcher)}
+                span = [str(of_day["time"].min()), str(of_day["time"].max())]
+                first_day = {
+                    "day": str(day),
+                    "range": span,
+                    **sample_readback(repo, of_day, store, fetcher),
+                }
                 logger.info(f"{country}/{site} first-day readback: {first_day}")
                 if first_day["mismatches"] or not first_day["quantities"]:
                     logger.error(f"{country}/{site}: first-day readback failed, stopping")

@@ -183,4 +183,29 @@ def test_do_site_stops_and_fails_on_a_bad_first_readback(site_repo, monkeypatch)
         lister=_lister(rows), fetcher=Fetcher(objects),
     )
     assert "failed" in receipt and receipt["volumes"] == 2
+    low, high = receipt["first_day"]
+    assert low < high and low.startswith("2025-06-15")
     assert _open(repo).attrs["writer"] == ""
+
+
+def test_do_site_reports_a_failed_claim_release_in_the_receipt(site_repo, monkeypatch):
+    script = _backfill_script()
+    repo, root = site_repo
+    objects = _objects(days=(15,))
+    _write_objects(root, objects)
+    rows = pd.DataFrame([vars(r) for r in _rows(objects)])
+    monkeypatch.setattr(sweeps, "open_site_repo", lambda site, config=None, create=True: repo)
+
+    def broken(repo, name):
+        raise OSError("store unreachable")
+
+    monkeypatch.setattr(pvol, "release_writer", broken)
+    monkeypatch.setattr(
+        script, "first_readback",
+        lambda *a: {"volumes": 1, "sweeps": 1, "moments": 3, "mismatches": []},
+    )
+    receipt = script.do_site(
+        "KTLX", pd.Timestamp("2025-06-15"), pd.Timestamp("2025-06-16"), None,
+        lister=_lister(rows), fetcher=Fetcher(objects),
+    )
+    assert "store unreachable" in receipt["release_failed"] and receipt["referenced"] == 2
