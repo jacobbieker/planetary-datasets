@@ -221,7 +221,8 @@ def test_spot_check_treats_nat_as_equal(tmp_path):
 def _run_main(monkeypatch, repo, capsys):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(script, "get_config", lambda: SimpleNamespace(icechunk_repo=lambda p: repo))
+    fake = SimpleNamespace(icechunk_repo=lambda p: repo, icechunk_repo_existing=lambda p: repo)
+    monkeypatch.setattr(script, "get_config", lambda: fake)
     monkeypatch.setattr("sys.argv", ["densify_stores.py", "--apply", "dmi/x"])
     code = script.main()
     return code, capsys.readouterr().out
