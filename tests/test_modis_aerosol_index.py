@@ -689,3 +689,37 @@ def test_viirs_shape_and_reader(tmp_path, collection, group):
     np.testing.assert_array_equal(
         ds[name].values, np.arange(24, dtype="float32").reshape(4, 6) * 0.5
     )
+
+
+def test_a_conflict_retry_recomputes_revisions(local_config, fake_shapes, monkeypatch):
+    """After a commit conflict the retry passes the revisions stored by the winning writer."""
+    import icechunk
+
+    repo = local_config.icechunk_repo("test/mod_rev.icechunk")
+    m.append_day(repo, "2024-06-01", "mod04", entries=[entry("2024-06-01T00:00")], now=NOW)
+    seen: list = []
+    real = m.append_period
+    state = {"calls": 0}
+
+    def fake(repo_, ds, *args, **kwargs):
+        seen.append(list(ds.attrs.get("revisions", [])))
+        state["calls"] += 1
+        if state["calls"] == 1:
+            monkeypatch.setattr(
+                m,
+                "_stored_group",
+                lambda r: type(
+                    "G",
+                    (),
+                    {
+                        "attrs": {"revisions": [{"note": "winner"}]},
+                        "__contains__": lambda s, n: False,
+                    },
+                )(),
+            )
+            raise icechunk.ConflictError("conflict")
+        return real(repo_, ds, *args, **kwargs)
+
+    monkeypatch.setattr(m, "append_period", fake)
+    m.append_day(repo, "2024-06-02", "mod04", entries=[entry("2024-06-02T00:00")], now=NOW)
+    assert seen[0] != seen[1] and seen[1] == [{"note": "winner"}]
