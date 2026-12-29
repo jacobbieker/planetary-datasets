@@ -236,6 +236,9 @@ def test_per_granule_histogram_attributes_do_not_split_the_class(local_config, s
             hist = handle["PRODUCT"].create_dataset("hist", data=np.arange(4, dtype="int32"))
             hist.attrs["number_of_overflow_values"] = np.int32(count)
             hist.attrs["units"] = "1"
+            hist.attrs["geolocation_sampling_total"] = np.int32(100 + count)
+            delta = handle["PRODUCT"].create_dataset("delta_time", data=np.arange(4, dtype="int32"))
+            delta.attrs["units"] = f"milliseconds since 2024-03-1{n} 00:00:00"
         odd[name] = path.read_bytes()
     repo = open_repo(local_config, base)
     assert run(repo, base, odd) == 2
@@ -245,6 +248,12 @@ def test_per_granule_histogram_attributes_do_not_split_the_class(local_config, s
     assert klass["PRODUCT/hist"].attrs["units"] == "1"
     per_granule = [json.loads(str(v)) for v in klass["granule_array_attrs"][...]]
     assert [p["PRODUCT/hist"]["number_of_overflow_values"] for p in per_granule] == [7, 9]
+    assert [p["PRODUCT/hist"]["geolocation_sampling_total"] for p in per_granule] == [107, 109]
+    assert [p["PRODUCT/delta_time"]["units"] for p in per_granule] == [
+        "milliseconds since 2024-03-10 00:00:00",
+        "milliseconds since 2024-03-11 00:00:00",
+    ]
+    assert "units" not in klass["PRODUCT/delta_time"].attrs
     assert refs.verify(repo, 50, fetch=odd.__getitem__)["mismatches"] == []
     changed = {}
     for name, data in odd.items():
