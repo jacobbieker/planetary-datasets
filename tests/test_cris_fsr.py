@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import pathlib
 
 import numpy as np
@@ -365,6 +366,21 @@ def test_verify_counts_agree_and_a_changed_source_is_detected(archive, local_con
     with h5py.File(path, "r+") as f:
         f[f"{c.SDR_GROUP}/ES_RealLW"][...] = np.full(f[f"{c.SDR_GROUP}/ES_RealLW"].shape, 7.0)
     assert c.verify("n21", local_config, samples=2)["mismatches"]
+
+
+def test_a_source_object_changed_after_the_write_fails_the_read(archive, local_config):
+    names = granule(archive, "202612200000000", seed=1)
+    c.write_day("n21", DAY, local_config)
+    _, ds = read(local_config)
+    assert float(ds["ES_RealLW"].isel(granule=0).values.max()) > 0
+    path = archive / "CrIS-FS-SDR/2026/12/20" / names["SCRIF"]
+    later = path.stat().st_mtime + 120
+    os.utime(path, (later, later))
+    _, ds = read(local_config)
+    with pytest.raises(Exception, match="checksum"):
+        ds["ES_RealLW"].isel(granule=0).values
+    # the geolocation file is untouched, so its arrays still read
+    assert ds["Latitude"].isel(granule=0).values.shape
 
 
 def test_transient_source_errors_are_retried_and_missing_objects_are_not(monkeypatch):
