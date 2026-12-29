@@ -252,10 +252,15 @@ def name_by_shape(sweeps: Sequence[SweepIndex]) -> None:
 
     For files whose elevations and sweep sets are not stable enough to form scans: every
     sweep keeps its measured elevation in the group's ``elangle`` array, in file order on
-    the group's own time axis.
+    the group's own time axis. The nth sweep of a file with the same shape goes to the
+    group ``_n<nth>``, so sweeps of one file never share a time axis position.
     """
+    seen: dict[str, int] = {}
     for sweep in sweeps:
-        sweep.name = f"sweep_shape_{sweep.nrays}x{sweep.nbins}_{sweep.rscale:g}m"
+        base = f"sweep_shape_{sweep.nrays}x{sweep.nbins}_{sweep.rscale:g}m"
+        nth = seen.get(base, 0)
+        seen[base] = nth + 1
+        sweep.name = f"{base}_n{nth}" if nth else base
 
 
 def index_per_file(raw: bytes) -> VolumeIndex:

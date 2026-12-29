@@ -41,11 +41,12 @@ def test_every_file_is_one_time_axis_entry_with_its_own_elevations(ingest):
     group = _open(repo)
     assert list(group["volumes/time"][:]) == sorted(group["volumes/time"][:])
     assert group["volumes/key"].shape == (3,)
-    shape = group["sweep_shape_40x40_500m"]
-    assert shape["time"].shape == (6,)
-    assert sorted(round(float(e), 2) for e in shape["elangle"][:]) == [
-        0.29, 0.3, 0.31, 0.7, 0.71, 1.5,
+    names = [k for k in group.group_keys() if k.startswith("sweep_shape_40x40_500m")]
+    assert sorted(names) == [
+        "sweep_shape_40x40_500m", "sweep_shape_40x40_500m_n1", "sweep_shape_40x40_500m_n2",
     ]
+    found = sorted(round(float(e), 2) for n in names for e in group[n]["elangle"][:])
+    assert found == [0.29, 0.3, 0.31, 0.7, 0.71, 1.5]
     assert not [k for k in group.group_keys() if k.startswith("sweep_00")]
 
 
@@ -96,3 +97,23 @@ def test_only_the_per_file_radars_are_accepted():
     with pytest.raises(ValueError):
         ord_pvol_files.check_site("BE", "behel")
     ord_pvol_files.check_site("HU", "hubud")
+
+
+def test_a_same_time_file_arriving_later_goes_to_late_not_to_a_failed_write(ingest):
+    repo, root, run = ingest
+    first = _file(root, 0, ("DBZH",), seed=1)
+    run(_rows(first))
+    later = _file(root, 0, ("TH",), seed=2)
+    out = run(_rows(first, later))
+    assert out["volumes"] == 0 and out["problems"] == 0
+    assert list(pvol.late_volumes(repo)["reason"]) == [ord_pvol_files.SAME_TIME]
+
+
+def test_two_sweeps_of_one_shape_in_a_file_go_to_numbered_groups(ingest):
+    repo, root, run = ingest
+    files = [_file(root, m, ("DBZH",), seed=m) for m in (0, 5)]
+    out = run(_rows(*files))
+    assert out["problems"] == 0 and out["referenced"] == 2
+    group = _open(repo)
+    assert group["sweep_shape_40x40_500m/time"].shape == (2,)
+    assert group["sweep_shape_40x40_500m_n1/time"].shape == (2,)

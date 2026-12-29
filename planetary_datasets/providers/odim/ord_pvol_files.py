@@ -90,7 +90,11 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
     """
     held = pvol._held_keys(repo) | pvol._late_keys(repo)
     rows = rows[~rows["key"].isin(held)].sort_values(["time", "key"])
+    last = pvol.last_volume(repo)
+    last_time = pd.Timestamp(last[0], unit="s") if last is not None else None
     same = rows["time"].duplicated()
+    if last_time is not None:
+        same |= rows["time"] == last_time
     pvol.record_late(repo, rows[same], reason=SAME_TIME)
     rows = rows[~same]
     out = pvol.ingest_rows(
@@ -106,6 +110,9 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         **kw,
     )
     _set_attribution(repo)
+    out["problems"] = out["volumes"] - out["referenced"]
+    if out["problems"]:
+        logger.warning(f"{out['problems']} files recorded with a problem (see /skipped)")
     return out
 
 
