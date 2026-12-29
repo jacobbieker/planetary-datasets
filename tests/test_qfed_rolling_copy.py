@@ -117,3 +117,105 @@ def test_the_listing_covers_two_months_and_refuses_an_empty_one():
     empty = iter([Page(404), Page(404)])
     with pytest.raises(SystemExit):
         copy.listed_names(dt.date(2026, 12, 29), lambda url, **kw: next(empty))
+
+
+def test_previous_month_is_right_on_month_edges():
+    """1 March, 1 December and 31 January list the correct two months."""
+    import datetime as dt
+
+    class Page:
+        status_code, text = 404, ""
+
+    for today, wanted in [
+        (dt.date(2026, 3, 1), ["Y2026/M03/", "Y2026/M02/"]),
+        (dt.date(2026, 12, 1), ["Y2026/M12/", "Y2026/M11/"]),
+        (dt.date(2026, 1, 31), ["Y2026/M01/", "Y2025/M12/"]),
+    ]:
+        urls = []
+
+        def fetch(url, **kw):
+            urls.append(url)
+            page = Page()
+            page.text, page.status_code = (NAMES[0], 200) if len(urls) == 1 else ("", 404)
+            page.raise_for_status = lambda: None
+            return page
+
+        copy.listed_names(today, fetch)
+        assert [u.split("0.1_deg/")[1] for u in urls] == wanted
+
+
+def test_missing_content_length_is_an_error_and_leaves_no_part_file(tmp_path):
+    """No Content-Length: OSError (retried), no .part left, no manifest row."""
+    reply = Reply(PAYLOAD)
+    del reply.headers["Content-Length"]
+    fetch = fetch_with({NAMES[0]: [reply]})
+    with pytest.raises(OSError):
+        copy.fetch_once(NAMES[0], tmp_path, {}, threading.Lock(), fetch)
+    assert list(tmp_path.glob("*.part")) == []
+    assert not (tmp_path / "manifest.jsonl").exists()
+
+
+def test_failed_fetch_writes_no_manifest_row_and_removes_part(tmp_path):
+    """A broken body leaves neither a .part file nor a manifest row."""
+    fetch = fetch_with({NAMES[0]: [Reply(PAYLOAD, break_after=100)]})
+    with pytest.raises(requests.RequestException):
+        copy.fetch_once(NAMES[0], tmp_path, {}, threading.Lock(), fetch)
+    assert list(tmp_path.glob("*.part")) == []
+    assert not (tmp_path / "manifest.jsonl").exists()
+
+
+def test_a_404_is_not_retried():
+    """4xx other than 429 fails at once."""
+    calls = []
+
+    def once(name):
+        calls.append(name)
+        error = requests.HTTPError("nope")
+        error.response = type("R", (), {"status_code": 404})()
+        raise error
+
+    assert copy.copy_all([NAMES[0]], once, 1, sleep=lambda s: None) == [NAMES[0]]
+    assert calls == [NAMES[0]]
+
+
+def _patch_main(monkeypatch, fetch_replies):
+    import datetime as dt
+
+    monkeypatch.setattr(copy, "listed_names", lambda today, fetch=None: set(NAMES[:1]))
+    monkeypatch.setattr(copy, "pause", lambda *a, **k: None)
+    monkeypatch.setattr(copy, "get", lambda url, **kw: fetch_replies.pop(0))
+    return dt
+
+
+def test_main_exits_1_when_a_file_fails_and_clears_stale_parts(tmp_path, monkeypatch):
+    """Exit status 1 on a failure; stale .part files and a torn manifest line are handled."""
+    _patch_main(monkeypatch, [Reply(PAYLOAD, break_after=5) for _ in range(copy.TRIES)])
+    (tmp_path / "old.1.2.part").write_bytes(b"junk")
+    (tmp_path / "manifest.jsonl").write_text('{"name": "gone", "bytes": 1}\n{"name": "to')
+    with pytest.raises(SystemExit) as stop:
+        copy.main([str(tmp_path)])
+    assert stop.value.code == 1
+    assert list(tmp_path.glob("*.part")) == []
+    assert copy.read_manifest(tmp_path / "manifest.jsonl").keys() == {"gone"}
+
+
+def test_main_succeeds_and_a_second_run_cannot_take_the_lock(tmp_path, monkeypatch, capsys):
+    """A good run copies; a run started while the lock is held exits cleanly doing nothing."""
+    import fcntl
+
+    _patch_main(monkeypatch, [Reply(PAYLOAD)])
+    copy.main([str(tmp_path)])
+    assert (tmp_path / NAMES[0]).read_bytes() == PAYLOAD
+    with open(tmp_path / ".lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        copy.main([str(tmp_path)])
+    assert "holds the lock" in capsys.readouterr().out
+
+
+def test_usage_and_connection_validation(tmp_path, monkeypatch):
+    """No argument and an out-of-range QFED_COPY_CONN are usage errors."""
+    with pytest.raises(SystemExit):
+        copy.main([])
+    monkeypatch.setenv("QFED_COPY_CONN", "40")
+    with pytest.raises(SystemExit):
+        copy.main([str(tmp_path)])
