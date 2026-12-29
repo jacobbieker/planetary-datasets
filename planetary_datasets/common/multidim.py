@@ -181,24 +181,35 @@ def _pad_variable(variable: xr.Variable, sizes: Mapping[str, int], stored_fill=N
     return xr.Variable(variable.dims, np.pad(values, widths, constant_values=fill), variable.attrs)
 
 
-def _stored_size(group: zarr.Group, dim: str) -> int | None:
+def _list_arrays(group: zarr.Group) -> dict[str, zarr.Array]:
+    """Every array of ``group`` by name, from one listing.
+
+    Each ``group.array_keys()`` and each ``group[name]`` reads and parses array metadata
+    (``array_keys`` all of it), so an append that looked arrays up per fixed dimension
+    parsed a store's whole metadata over and over: two thirds of an EarthCARE append's
+    time, in a store every product shares. The arrays returned stay current as they are
+    resized (zarr updates their metadata in place).
+    """
+    return dict(group.arrays())
+
+
+def _stored_size(arrays: Mapping[str, zarr.Array], dim: str) -> int | None:
     """The widest any stored array is on ``dim``; None if no array has it.
 
     Arrays can differ (EarthCARE ATL_FM__2A stored one 2 wide on ``nvals`` and the rest 4
     wide), so the first array found is not the store's size.
     """
     sizes = [
-        group[name].shape[dims.index(dim)]
-        for name in group.array_keys()
-        if dim in (dims := _array_dims(group[name]))
+        array.shape[dims.index(dim)]
+        for array in arrays.values()
+        if dim in (dims := _array_dims(array))
     ]
     return max(sizes) if sizes else None
 
 
-def _grow_dim(group: zarr.Group, dim: str, size: int) -> None:
+def _grow_dim(arrays: Mapping[str, zarr.Array], dim: str, size: int) -> None:
     """Widen every stored array on ``dim`` to ``size``; the new positions read as fill."""
-    for name in group.array_keys():
-        array = group[name]
+    for array in arrays.values():
         dims = _array_dims(array)
         if dim in dims and array.shape[dims.index(dim)] < size:
             shape = list(array.shape)
@@ -376,19 +387,20 @@ def _append(
     """
     casts = casts or {}
     group = _open(session.store, path, "a")
+    arrays = _list_arrays(group)
     targets = {}
     for dim in fixed:
-        stored = _stored_size(group, dim)
+        stored = _stored_size(arrays, dim)
         targets[dim] = max(ds.sizes[dim], stored or 0)
         if stored is not None:
             # Every array narrower than the target, not only when the store as a whole grows.
-            _grow_dim(group, dim, targets[dim])
+            _grow_dim(arrays, dim, targets[dim])
     # Floats pad with NaN, which reads as missing whatever the stored fill; integers need it.
     # The dtype is the one written: an integer column cast to a stored float pads with NaN.
     stored_fills = {
-        name: group[name].attrs.get("_FillValue")
+        name: arrays[name].attrs.get("_FillValue")
         for name in ds.variables
-        if name in group and np.dtype(casts.get(name, ds[name].dtype)).kind in "iub"
+        if name in arrays and np.dtype(casts.get(name, ds[name].dtype)).kind in "iub"
     }
 
     def prepared(name: str) -> xr.Variable:
@@ -405,18 +417,18 @@ def _append(
             # still refuses the partition, as when every variable was cast up front.
             cast_variable_exactly(name, ds[name].variable, casts[name])
     for dim in growing:
-        existing = [n for n in group.array_keys() if _array_dims(group[n])[:1] == (dim,)]
-        start = group[existing[0]].shape[0] if existing else 0
+        existing = [n for n, a in arrays.items() if _array_dims(a)[:1] == (dim,)]
+        start = arrays[existing[0]].shape[0] if existing else 0
         for name in existing:
-            if group[name].shape[0] != start:
+            if arrays[name].shape[0] != start:
                 raise ValueError(
-                    f"{name}: {group[name].shape[0]} rows along {dim}, expected {start}"
+                    f"{name}: {arrays[name].shape[0]} rows along {dim}, expected {start}"
                 )
         stop = start + ds.sizes[dim]
         names = _growing_variables(ds, dim)
         for name in existing:
             if name not in names:
-                array = group[name]
+                array = arrays[name]
                 array.resize((stop, *array.shape[1:]))
                 _fill_rows(array, start, stop)
         # The values are already in the store's encoding (read raw, cast exactly), so they
@@ -425,12 +437,13 @@ def _append(
         # value in place of any NaN.
         for name in names:
             variable = prepared(name)
-            if name not in group:
+            if name not in arrays:
                 if variable.dtype.kind == "f":
                     narrowed = narrowest_dtype(variable.values, variable.attrs.get("_FillValue"))
                     variable = cast_variable_exactly(name, variable, narrowed)
                 _create_array(group, name, variable, start)
-            array = group[name]
+                arrays[name] = group[name]
+            array = arrays[name]
             array.resize((stop, *array.shape[1:]))
             if variable.dtype.kind in "Mm":
                 array[start:stop] = encode_times(array, variable.values)
@@ -644,7 +657,8 @@ def _append_once(
     node_exists = False
     try:
         group = _open(session.store, path, "r")
-        exists = bool(list(group.array_keys()))
+        arrays = _list_arrays(group)
+        exists = bool(arrays)
         attrs = dict(group.attrs) if exists else {}
         # A group with no arrays of its own yet may hold other groups (a store whose
         # first write went to a child group): it is added to, never created over.
@@ -654,28 +668,24 @@ def _append_once(
         missing_group = path and isinstance(exc, zarr.errors.GroupNotFoundError)
         if not missing_group and has_committed_data(repo):
             raise StoreReadError(f"{label}: store holds data but could not be read: {exc}") from exc
-        exists, attrs = False, {}
+        exists, attrs, arrays = False, {}, {}
     # A store holding only ledger entries (empty partitions) has no arrays yet, but its
     # ledger is kept: the first real write adds to it.
     written = list(group.attrs.get(LEDGER_ATTR, [])) if node_exists else []
     if partition is not None and any(p in written for p in (partition, *also)):
         return False
     if exists:
-        small = [name for name in group.array_keys() if _needs_rechunk(group[name], fixed)]
-        unfinished = [
-            name.removesuffix(RECHUNKING)
-            for name in group.array_keys()
-            if name.endswith(RECHUNKING)
-        ]
+        small = [name for name, array in arrays.items() if _needs_rechunk(array, fixed)]
+        unfinished = [name.removesuffix(RECHUNKING) for name in arrays if name.endswith(RECHUNKING)]
         if small or unfinished:
             for name in dict.fromkeys(unfinished + small):
                 rechunk(repo, name, _string_rows(), label, path)
             return _append_once(repo, ds, partition, fixed, label, path, keep, also)
 
     with quiet_timedelta_decoding():
-        present = set(group.array_keys()) & set(ds.variables) if exists else set()
+        present = set(arrays) & set(ds.variables) if exists else set()
         if present:
-            dtypes = {name: group[name].dtype for name in present}
+            dtypes = {name: arrays[name].dtype for name in present}
             narrow = {}
             for name, dtype in dtypes.items():
                 incoming = ds[name].dtype
