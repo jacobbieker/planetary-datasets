@@ -16,6 +16,12 @@ another class. Datasets that cannot be referenced (strings, compact layout, load
 coordinates) are stacked as copied arrays; per-file group attributes and the file's root
 attributes are JSON strings in ``granule_group_attrs`` and ``granule_file_attrs``.
 
+Two scopes. ``"day"`` (VIIRS) keeps the classes under each day. ``"global"`` (TROPOMI, where a
+day holds many distinct scanline counts) puts each class at the store root with one time-sorted
+granule axis for all days, so nodes grow with the number of distinct classes, not with days;
+a store-wide ``granule_index/<year>/<month>`` table (key, class group, position, start, end,
+listing day) finds a granule across classes and drives resume.
+
 Granules of a class are in start-time order. A file already in the day is skipped by
 ``granule_source_key``, so a rerun appends only the new files along ``granule``. Existing
 granules are never reordered: when a new file starts earlier than the last stored granule of its
@@ -64,6 +70,10 @@ KEY_ARRAY = "granule_source_key"
 #: The source ``_FillValue`` attribute is kept under this name: xarray reads a Zarr v3
 #: ``_FillValue`` attribute in its own encoding and fails on the HDF5 value.
 FILL_ATTR = "source_FillValue"
+#: Array attributes that hold a per-file statistic (histogram overflow counts), not a property
+#: of the array: they differ between granules of one layout. They are not on the stacked array
+#: and not part of the class; each granule's values are in ``granule_array_attrs`` (JSON).
+PER_GRANULE_ATTRS = frozenset({"number_of_overflow_values", "number_of_underflow_values"})
 Fetch = Callable[[str], bytes]
 
 
@@ -116,10 +126,16 @@ def signature(granule: Granule, processor: str | int | None = None) -> dict[str,
                 repr(meta.codecs),
                 repr(meta.fill_value),
                 [str(d) for d in var.dims],
-                granule.array_attrs.get((group, name), {}),
+                stored_attrs(granule.array_attrs.get((group, name), {})),
             ]
     for (group, name), (values, dims, attrs) in granule.inline.items():
-        parts[f"{group}/{name}"] = ["copy", list(values.shape), str(values.dtype), dims, attrs]
+        parts[f"{group}/{name}"] = [
+            "copy",
+            list(values.shape),
+            str(values.dtype),
+            dims,
+            stored_attrs(attrs),
+        ]
     return parts
 
 
@@ -136,8 +152,26 @@ def _json_width(longest: int) -> int:
 
 
 def stored_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
-    """Array attributes as stored: the source ``_FillValue`` under :data:`FILL_ATTR`."""
-    return {(FILL_ATTR if k == "_FillValue" else k): v for k, v in attrs.items()}
+    """Array attributes as stored.
+
+    The source ``_FillValue`` goes under :data:`FILL_ATTR`; the per-granule statistics
+    (:data:`PER_GRANULE_ATTRS`) are left out.
+    """
+    return {
+        (FILL_ATTR if k == "_FillValue" else k): v
+        for k, v in attrs.items()
+        if k not in PER_GRANULE_ATTRS
+    }
+
+
+def granule_array_attrs(granule: Granule) -> dict[str, dict[str, Any]]:
+    """``{array path: per-granule attributes}`` of a file (only arrays that have any)."""
+    out: dict[str, dict[str, Any]] = {}
+    for (group, name), attrs in granule.array_attrs.items():
+        mine = {k: v for k, v in attrs.items() if k in PER_GRANULE_ATTRS}
+        if mine:
+            out["/".join(p for p in (group, name) if p)] = mine
+    return out
 
 
 def _create_virtual(group, name: str, var, granules: int, attrs: dict[str, Any]):
@@ -214,8 +248,27 @@ def _group(root, path: str):
         return root.create_group(path)
 
 
-def day_keys(root, day: pd.Timestamp) -> set[str]:
-    """Source keys already stored for ``day`` (reads only that day's own classes)."""
+INDEX = "granule_index"
+
+
+def _index_path(day: pd.Timestamp) -> str:
+    return f"{INDEX}/{day:%Y/%m}"
+
+
+def day_keys(root, day: pd.Timestamp, scope: str = "day") -> set[str]:
+    """Source keys already stored for ``day``.
+
+    In the ``"day"`` scope this reads only that day's own classes; in the ``"global"`` scope the
+    month of the store-wide :data:`INDEX` holding the day (about 450 rows).
+    """
+    if scope == "global":
+        try:
+            month = root[_index_path(day)]
+        except KeyError:
+            return set()
+        listed = month["listing_day"][...]
+        keys = month["key"][...]
+        return {str(k) for k, d in zip(keys, listed, strict=True) if d == np.datetime64(day, "ns")}
     try:
         node = root[f"{day:%Y/%m/%d}"]
     except KeyError:
@@ -227,18 +280,22 @@ def day_keys(root, day: pd.Timestamp) -> set[str]:
     return keys
 
 
-def stage_day(root, day: pd.Timestamp, items: Sequence[Item]) -> int:
-    """Stack the files of ``day`` that the store lacks into its class groups.
+def stage_day(root, day: pd.Timestamp, items: Sequence[Item], scope: str = "day") -> int:
+    """Stack the files of ``day`` that the store lacks into their class groups.
 
     Args:
         root: Writable root group of an open session (``zarr.open_group(session.store, "a")``).
-        day: The UTC day of the files' start.
+        day: The UTC day of the files' start (the listing day).
         items: Parsed files of that day.
+        scope: ``"day"`` for classes under ``<year>/<month>/<day>``; ``"global"`` for classes at
+            the store root, each with one time-sorted granule axis for all days, plus the
+            store-wide :data:`INDEX` table.
 
     Returns:
         Files written.
     """
-    known = day_keys(root, day)
+    known = day_keys(root, day, scope)
+    parent = "" if scope == "global" else f"{day:%Y/%m/%d}"
     fresh = [item for item in items if item.key not in known]
     classes: dict[str, list[Item]] = {}
     signatures: dict[str, dict[str, Any]] = {}
@@ -247,7 +304,7 @@ def stage_day(root, day: pd.Timestamp, items: Sequence[Item]) -> int:
         classes.setdefault(name, []).append(item)
         signatures[name] = sig
     for name, members in classes.items():
-        base = f"{day:%Y/%m/%d}/{name}"
+        base = f"{parent}/{name}" if parent else name
         target = base
         try:
             starts = root[base]["granule_start_time"]
@@ -255,18 +312,43 @@ def stage_day(root, day: pd.Timestamp, items: Sequence[Item]) -> int:
         except (KeyError, IndexError):
             tail = None
         if tail is not None and pd.Timestamp(members[0].start).to_datetime64() < tail:
-            late = [g for g, _ in root[f"{day:%Y/%m/%d}"].groups() if g.startswith(f"{name}_late")]
+            siblings = root[parent] if parent else root
+            late = [g for g, _ in siblings.groups() if g.startswith(f"{name}_late")]
             target = f"{base}_late{len(late) + 1}"
             logger.warning(
                 f"{base}: {len(members)} late granule(s) from {members[0].start} precede the "
                 f"stored tail {tail}; writing {target}"
             )
-        _write_class(root, target, members, signatures[name])
+        first = _write_class(root, target, members, signatures[name])
+        if scope == "global":
+            _index_rows(root, day, target, first, members)
     return len(fresh)
 
 
-def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) -> None:
-    """Append ``members`` (one signature) to the class group at ``path``."""
+def _index_rows(root, day: pd.Timestamp, path: str, first: int, members: Sequence[Item]) -> None:
+    """Append the store-wide index rows (key, class group, position, times) of ``members``."""
+    month = _index_path(day)
+    try:
+        start = root[f"{month}/key"].shape[0]
+    except KeyError:
+        start = 0
+    count = len(members)
+    columns = {
+        "key": _text([m.key for m in members], _width_of(root, f"{month}/key", TEXT_WIDTH), "key"),
+        "class_group": _text(
+            [path] * count, _width_of(root, f"{month}/class_group", TEXT_WIDTH), "class_group"
+        ),
+        "position": np.arange(first, first + count, dtype="int64"),
+        "start": _times([m.start for m in members]),
+        "end": _times([m.end for m in members]),
+        "listing_day": _times([day] * count),
+    }
+    for name, values in columns.items():
+        _put(root, f"{month}/{name}", values, start)
+
+
+def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) -> int:
+    """Append ``members`` (one signature) to the class group at ``path``; the first position."""
     try:
         group = root[path]
         first = group[KEY_ARRAY].shape[0]
@@ -337,6 +419,10 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
             [json.dumps(m.granule.group_attrs[""], sort_keys=True) for m in members],
         ),
         (
+            "granule_array_attrs",
+            [json.dumps(granule_array_attrs(m.granule), sort_keys=True) for m in members],
+        ),
+        (
             "granule_group_attrs",
             [
                 json.dumps({g: a for g, a in m.granule.group_attrs.items() if g}, sort_keys=True)
@@ -349,6 +435,7 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
             raise Unreferenceable(f"{path}: {label} of {longest} characters exceeds the cap")
         width = _width_of(root, f"{path}/{label}", _json_width(longest))
         _put(root, f"{path}/{label}", _text(texts, width, f"{path}/{label}"), first)
+    return first
 
 
 def _times(stamps: Sequence[pd.Timestamp]) -> np.ndarray:
@@ -362,6 +449,15 @@ def _set_ref(store, key: str, ref: dict[str, Any]) -> None:
 def sample_granules(root, per_month: int) -> list[tuple[str, int]]:
     """``(class path, granule index)`` pairs spread over the store, ``per_month`` a month."""
     picks: list[tuple[str, int]] = []
+    if INDEX in root:
+        for year, ygroup in root[INDEX].groups():
+            for _, month in ygroup.groups():
+                rows = month["key"].shape[0]
+                classes = month["class_group"][...]
+                positions = month["position"][...]
+                for row in np.linspace(0, rows - 1, per_month).astype(int):
+                    picks.append((str(classes[row]), int(positions[row])))
+        return sorted(set(picks))
     for year, ygroup in root.groups():
         for month, mgroup in ygroup.groups():
             entries = [
@@ -409,6 +505,8 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
             if not _equal_attrs(file_attrs, attrs_of(handle)):
                 mismatches.append(f"{label}: file attrs")
             stored_groups = json.loads(str(klass["granule_group_attrs"][index]))
+            stored_varying = json.loads(str(klass["granule_array_attrs"][index]))
+            seen_varying: set[str] = set()
             found: list[tuple[str, Any]] = []
             handle.visititems(lambda n, o, found=found: found.append((n, o)))
             source_groups = {n for n, o in found if isinstance(o, h5py.Group)}
@@ -437,19 +535,33 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
                     ok = stored.dtype.newbyteorder("=") == direct.dtype.newbyteorder(
                         "="
                     ) and np.array_equal(stored, direct, equal_nan=stored.dtype.kind == "f")
-                attrs_ok = _equal_attrs(array.attrs.asdict(), stored_attrs(attrs_of(obj)))
+                varying = {k: v for k, v in attrs_of(obj).items() if k in PER_GRANULE_ATTRS}
+                if varying:
+                    seen_varying.add(name)
+                attrs_ok = _equal_attrs(
+                    array.attrs.asdict(), stored_attrs(attrs_of(obj))
+                ) and _equal_attrs(stored_varying.get(name, {}), varying)
                 if not (ok and stored.shape == direct.shape and attrs_ok):
                     mismatches.append(f"{label}: {name}")
+            if set(stored_varying) != seen_varying:
+                mismatches.append(f"{label}: per-granule attribute set")
     return {
         "sampled": len(picks),
         "mismatches": mismatches,
-        "months": len({p.rsplit("/", 2)[0] for p, _ in picks}),
+        "months": _months(root, picks),
     }
 
 
 def _equal_attrs(stored: dict[str, Any], direct: dict[str, Any]) -> bool:
     """True when both hold the same names with equal values."""
     return set(stored) == set(direct) and all(_same(stored[k], v) for k, v in direct.items())
+
+
+def _months(root, picks: Sequence[tuple[str, int]]) -> int:
+    """Months the sample spans (index months for a global store)."""
+    if INDEX in root:
+        return sum(1 for _, year in root[INDEX].groups() for _ in year.groups())
+    return len({p.rsplit("/", 2)[0] for p, _ in picks})
 
 
 def _same(stored: Any, direct: Any) -> bool:

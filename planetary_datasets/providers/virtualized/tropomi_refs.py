@@ -1,22 +1,26 @@
 r"""Sentinel-5P TROPOMI L2 aerosol layer height and aerosol index as chunk references.
 
 The granules of ``s3://meeo-s5p`` (anonymous, eu-central-1) are not copied. Each file's HDF5
-chunks are referenced in place (VirtualiZarr). A day's granules are stacked by shape class
-(:mod:`planetary_datasets.providers.virtualized.stacked_refs`): the scanline count differs per
-file (about 3700 to 4200) and so does the HDF5 chunk shape (``scanline / 2``), and a Zarr array
-has one chunk shape, so granules of equal layout share arrays on a leading ``granule``
-dimension and others get their own class. A day is a few hundred arrays however many files it
-has, so a commit is seconds and the snapshot grows slowly.
+chunks are referenced in place (VirtualiZarr). A Zarr array has one chunk shape and the HDF5
+chunk shape follows the scanline count of each file (3200 to 4200), so granules are stacked by
+shape class (:mod:`planetary_datasets.providers.virtualized.stacked_refs`, ``"global"`` scope):
+every class is one group at the store root whose arrays carry a leading ``granule`` dimension
+for all days, sorted by time. Distinct classes are few (a dozen in a month, tens over years;
+the rare ones are truncated files), so the node count and the commit cost do not grow with the
+number of days.
 
 Layout, one store per stream, product and collection
-(``bkr/polar/tropomi_<stream>_<product>_c<collection>_virtual_stacked.icechunk``)::
+(``bkr/polar/tropomi_<stream>_<product>_c<collection>_stacked.icechunk``)::
 
-    /<year>/<month>/<day>/<shape class>/<every group of the file, same paths>   (granule, ...)
-    /<year>/<month>/<day>/<shape class>/granule_*                               (granule,)
+    /<class>/<every group of the file, same paths>   (granule, ...)
+    /<class>/granule_*                               (granule,)
+    /<class>_late<n>/...                             (a file earlier than the class's last)
+    /granule_index/<year>/<month>/{key,class_group,position,start,end,listing_day}
 
-The day is the listing day of the file. Every group and subgroup of the file is written (about
-290: ``PRODUCT`` and its ``SUPPORT_DATA`` groups, ``METADATA/QA_STATISTICS``,
-``ALGORITHM_SETTINGS``, ``GRANULE_DESCRIPTION``, ``ISO_METADATA``, ``EOP_METADATA``,
+``granule_index`` finds a granule across classes and is the resume ledger. Every group and
+subgroup of the file is written (about 290: ``PRODUCT`` and its ``SUPPORT_DATA`` groups,
+``METADATA/QA_STATISTICS``, ``ALGORITHM_SETTINGS``, ``GRANULE_DESCRIPTION``, ``ISO_METADATA``,
+``EOP_METADATA``,
 ``ESA_METADATA`` ...). Numeric arrays are chunk references; string arrays (``time_utc``,
 ``state_vector_length``) are inlined as fixed-width Unicode arrays (a vlen string cannot be
 referenced), and so are compact-layout datasets (their bytes sit in the object header, where
@@ -24,7 +28,8 @@ the parser would silently read zeros) and loaded index coordinates. ``granule_st
 ``granule_end_time``, ``granule_source_key``, ``granule_source_url``, ``granule_orbit``,
 ``granule_collection``, ``granule_processor``, ``granule_created`` and ``granule_size_bytes``
 are the ledger fields; ``granule_file_attrs`` (the file's root attributes) and
-``granule_group_attrs`` (every group's attributes) are JSON. The only attributes not copied are
+``granule_group_attrs`` (every group's attributes) and ``granule_array_attrs`` (per-file
+histogram statistics kept as array attributes) are JSON. The only attributes not copied are
 the HDF5 object-reference attributes ``DIMENSION_LIST`` and ``REFERENCE_LIST``, which Zarr
 carries as ``dimension_names``. Datasets at the file root are written at the class root. A file
 holding anything that can be neither referenced nor inlined (a compound or reference dataset,
@@ -100,7 +105,7 @@ class Granule:
 def store_prefix(stream: str, product: str, collection: str) -> str:
     """Store prefix of one stream, product and collection (the day-stacked layout)."""
     name = f"{stream.lower()}_{product.strip('_').lower()}_c{collection}"
-    return f"bkr/polar/tropomi_{name}_virtual_stacked.icechunk"
+    return f"bkr/polar/tropomi_{name}_stacked.icechunk"
 
 
 def source_url(key: str) -> str:
@@ -351,7 +356,7 @@ def append_days(
     for day in days:
         listing = list_day(stream, product, day, fs) if entries is None else entries(day)
         rows = _rows(listing, collection)
-        known = stacked_refs.day_keys(root, day)
+        known = stacked_refs.day_keys(root, day, "global")
         todo = [r for r in rows if r["key"] not in known]
         if not todo:
             continue
@@ -374,7 +379,7 @@ def append_days(
 
         with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
             items = list(pool.map(load, todo))
-        written += stacked_refs.stage_day(root, day, items)
+        written += stacked_refs.stage_day(root, day, items, scope="global")
         logger.info(f"tropomi refs {stream} {product} c{collection} {day:%Y-%m-%d}: {len(items)}")
     if not written:
         return 0
@@ -423,6 +428,8 @@ def open_repo(stream: str, product: str, collection: str, create: bool = True):
         virtual_buckets=f"s3://{BUCKET}",
         source_region=REGION,
         create=create,
+        split_dim="granule",
+        split_size=64,
     )
 
 
