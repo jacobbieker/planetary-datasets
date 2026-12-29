@@ -32,15 +32,31 @@ own subgroup. The kind group's ``encodings`` attribute lists them with the first
 
 ``step`` is the output index within a cycle (hourly for fields, 6-minutely for points), not a
 lead time: ESTOFS writes its outputs at minutes past the hour that change from cycle to cycle.
-``valid_time(init_time, step)`` holds every output's time as the file states it. No cycle is
-dropped; a cycle missing one of its files is listed in the kind group's ``skipped_cycles``.
+``valid_time(init_time, step)`` holds every output's time as the file states it (maxima keep
+theirs as ``source_time``); ``model_run_id(init_time)`` keeps the file's run identification,
+which changes within a mesh (STOFS-2D v5.3 to v5.6.5).
+
+No cycle is dropped and ``init_time`` is never reordered. A cycle that arrives after later
+ones were written goes to the sibling group ``<kind>/late`` (time-sorted, logged). A cycle
+missing one of its files is listed once in the kind group's ``skipped_cycles``. Every key of
+a day folder is accounted for in the root attributes: ``skipped_keys`` per key or day (missing
+day folders, files of no known kind) and ``excluded_files_per_day`` (counts of the files below
+that are deliberately not referenced).
 
 The mesh (``x``, ``y``, ``depth``, ``element`` and the boundary tables) is in the ``mesh``
-group, referenced once from the version's first ``fields.cwl`` file. Nothing is regridded and
-nothing is masked: dry nodes keep the source's -99999 where the source writes it.
+group, loaded (not referenced) once from the version's first ``fields.cwl`` file, with a digest
+of ``x`` and ``y`` that later runs compare against. Compact HDF5 datasets elsewhere are refused,
+since VirtualiZarr reads them as zeros. Nothing is regridded and nothing is masked: dry nodes
+keep the source's -99999 where the source writes it.
 
-Not referenced: the GRIB2 and SHEF products (regional regrids of the same fields) and the GFS
-forcing files (``icec``, ``pressfc``, ``uvgrd10m``), which are not STOFS output.
+Not referenced: the GRIB2 and SHEF products (regional regrids of the same fields), the GFS
+forcing files (``icec``, ``pressfc``, ``uvgrd10m``), which are not STOFS output, and the
+``rerun/`` folders of model reruns.
+
+Concurrent writers: each commit uses Icechunk's conflict detection. A writer that loses a race
+gets ``icechunk.ConflictError`` with nothing of its commit kept; rerunning it skips what the
+other wrote. ``--verify N`` reads back N random cycles per group against the source files
+after a run and exits non-zero on any difference.
 
 Licence: NOAA NODD, "open to the public and can be used as desired"; NOAA requests attribution
 and no implied endorsement. Cite: Office of Coast Survey; National Centers for Environmental
@@ -55,7 +71,9 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import json
+import random
 import re
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -75,8 +93,21 @@ CONTAINER = f"s3://{BUCKET}/"
 CYCLES = ("00", "06", "12", "18")
 #: Cycles per manifest split and per commit: one month of four cycles a day.
 SPLIT_CYCLES = 124
-#: Source request timeouts: a stalled range read fails and is retried rather than hanging.
-CLIENT_OPTIONS = {"timeout": "120s", "connect_timeout": "20s"}
+#: Generic client name sent with every source request.
+USER_AGENT = "planetary-datasets"
+#: Source client options: request timeouts, so a stalled range read fails and is retried
+#: rather than hanging, and a bounded pool of idle connections.
+CLIENT_OPTIONS = {
+    "timeout": "120s",
+    "connect_timeout": "20s",
+    "pool_idle_timeout": "30s",
+    "pool_max_idle_per_host": "16",
+    "user_agent": USER_AGENT,
+}
+#: Stream timeout of the store's virtual chunk container, in seconds.
+CONTAINER_TIMEOUT_SECONDS = 120
+#: Cycles of a ``fields`` kind opened at once: each holds its chunk manifests in memory.
+OPEN_BATCH = 16
 LICENSE = (
     "NOAA data disseminated through NODD are open to the public and can be used as desired; "
     "NOAA requests attribution and no implied endorsement"
@@ -94,9 +125,22 @@ MESH_VARIABLES = frozenset(
 #: Station table of a points file, stored once per group and compared on every cycle.
 STATION_VARIABLES = ("station_name", "x", "y")
 #: Encoding of the time coordinates: whole seconds, so appends never round a cycle time.
-TIME_ENCODING = {"units": "seconds since 1970-01-01T00:00:00", "dtype": "int64"}
+#: Missing times are int64 min, which reads back as NaT.
+TIME_ENCODING = {
+    "units": "seconds since 1970-01-01T00:00:00",
+    "dtype": "int64",
+    "_FillValue": np.iinfo("int64").min,
+}
 #: Dimensions of the source whose sizes define a file's structure.
 STRUCTURE_DIMS = ("node", "nfaces", "station", "time")
+#: Files of a day folder deliberately not referenced, by category (counted per day):
+#: regional GRIB2 regrids and SHEF text of the same output, the GFS forcing files, and
+#: model reruns (``rerun/`` folders).
+EXCLUDED = (
+    ("regional_grib2", re.compile(r"\.grib2$")),
+    ("shef", re.compile(r"\.shef$")),
+    ("gfs_forcing", re.compile(r"\.t\d\dz\.(icec|pressfc|uvgrd10m)\.nc$")),
+)
 
 
 @dataclass(frozen=True)
@@ -284,6 +328,12 @@ def virtual_config(store=None, split_cycles: int = SPLIT_CYCLES):
 
     from planetary_datasets.providers.noaa_cdr_lai_fapar import virtual_config as base
 
+    if store is None:
+        store = icechunk.s3_store(
+            region=REGION,
+            anonymous=True,
+            network_stream_timeout_seconds=CONTAINER_TIMEOUT_SECONDS,
+        )
     config = base(CONTAINER, store)
     split = icechunk.ManifestSplittingConfig.from_dict(
         {
@@ -304,17 +354,108 @@ def _magic(url: str, registry) -> bytes:
     return bytes(obstore.get_range(store, path, start=0, length=4))
 
 
+class CompactDataset(ValueError):
+    """An HDF5 dataset stored compact (in its object header), which has no chunk to reference.
+
+    Compact data would read back as fill or zeros through a reference, so such a dataset must
+    be loaded into the store or the file refused.
+    """
+
+
+def _loadable(kind: str) -> list[str]:
+    """Variables VirtualiZarr loads (rather than references) for files of ``kind``.
+
+    VirtualiZarr reads compact HDF5 datasets as zeros, so these must not be compact
+    (:func:`refuse_compact`); the mesh is loaded separately (:func:`load_mesh`).
+    """
+    if kind.startswith("points"):
+        return ["time", *STATION_VARIABLES]
+    return ["time"]
+
+
+@functools.lru_cache(maxsize=None)
+def _filesystem(protocol: str):
+    """One fsspec filesystem per protocol, shared by the direct reads."""
+    import fsspec
+
+    if protocol == "s3":
+        return fsspec.filesystem(
+            "s3",
+            anon=True,
+            client_kwargs={"region_name": REGION},
+            config_kwargs={"user_agent_extra": USER_AGENT},
+        )
+    if protocol in ("http", "https"):
+        return fsspec.filesystem(protocol, headers={"User-Agent": USER_AGENT})
+    return fsspec.filesystem(protocol)
+
+
+def _fs_open(url: str):
+    protocol = url.split("://", 1)[0] if "://" in url else "file"
+    return _filesystem(protocol).open(url, "rb", block_size=2**22)
+
+
+def compact_datasets(url: str) -> list[str]:
+    """Names of the HDF5 datasets of ``url`` stored compact; classic netCDF has none."""
+    import h5py
+
+    with _fs_open(url) as f:
+        if not f.read(4).startswith(b"\x89HDF"):
+            return []
+        f.seek(0)
+        found: list[str] = []
+        with h5py.File(f, "r") as src:
+
+            def visit(name, obj):
+                if isinstance(obj, h5py.Dataset):
+                    if obj.id.get_create_plist().get_layout() == h5py.h5d.COMPACT:
+                        found.append(name)
+
+            src.visititems(visit)
+        return sorted(found)
+
+
+def refuse_compact(url: str, kind: str) -> None:
+    """Raise :class:`CompactDataset` when ``url`` has a compact dataset other than the mesh's.
+
+    Mesh variables are read with h5netcdf (:func:`load_mesh`), which handles compact data;
+    any other compact dataset can be neither referenced nor loaded through VirtualiZarr.
+    """
+    bad = [n for n in compact_datasets(url) if n.split("/")[-1] not in MESH_VARIABLES]
+    if bad:
+        raise CompactDataset(f"{url}: compact datasets {bad} cannot be referenced")
+
+
+def load_mesh(url: str) -> xr.Dataset:
+    """The mesh variables of ``url``, read in full with h5netcdf (or netCDF4 for classic)."""
+    with _fs_open(url) as f:
+        hdf5 = f.read(4).startswith(b"\x89HDF")
+    if hdf5:
+        with _fs_open(url) as f:
+            with xr.open_dataset(
+                f, engine="h5netcdf", mask_and_scale=False, decode_times=False
+            ) as ds:
+                return ds[[v for v in ds.variables if v in MESH_VARIABLES]].load()
+    target = url
+    if target.startswith("s3://"):
+        bucket, key = target[5:].split("/", 1)
+        target = f"https://{bucket}.s3.amazonaws.com/{key}#mode=bytes"
+    elif target.startswith("file://"):
+        target = target[7:]
+    with xr.open_dataset(target, engine="netcdf4", mask_and_scale=False, decode_times=False) as ds:
+        return ds[[v for v in ds.variables if v in MESH_VARIABLES]].load()
+
+
 def open_file(url: str, kind: str, registry) -> xr.Dataset:
     """Virtual dataset of one native file, with ``time`` (and a station table) loaded."""
     from virtualizarr import open_virtual_dataset
     from virtualizarr.parsers import HDFParser, NetCDF3Parser
 
     parser = NetCDF3Parser() if _magic(url, registry).startswith(b"CDF") else HDFParser()
-    loadable = ["time", *STATION_VARIABLES] if kind.startswith("points") else ["time"]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return open_virtual_dataset(
-            url, registry=registry, parser=parser, loadable_variables=loadable
+            url, registry=registry, parser=parser, loadable_variables=_loadable(kind)
         )
 
 
@@ -354,42 +495,72 @@ class StructureMismatch(ValueError):
     """A file whose structure differs from the group it would be appended to."""
 
 
+def run_id(ds: xr.Dataset) -> str:
+    """The model's run identification (``runid``) of a file, e.g. ``STOFS 2D GLOBAL v5.3``."""
+    raw = ds.attrs.get("runid", "")
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", "replace")
+    return str(raw).split("!")[0].strip()
+
+
 def cycle_dataset(ds: xr.Dataset, kind: str, init: np.datetime64) -> xr.Dataset:
-    """One cycle of one kind, as ``(init_time, step, ...)`` (maxima: ``(init_time, node)``)."""
+    """One cycle of one kind, as ``(init_time, step, ...)`` (maxima: ``(init_time, node)``).
+
+    ``model_run_id(init_time)`` keeps the file's run identification, which changes within a
+    mesh version (STOFS-2D v5.3 to v5.6.5). Maxima keep the file's own ``time`` values as
+    ``source_time(init_time, source_output)``.
+    """
     keep = [
         name
         for name in ds.data_vars
         if name not in MESH_VARIABLES and name not in STATION_VARIABLES and name != "time"
     ]
     out = ds[keep]
+    times = ds["time"].values.astype("datetime64[ns]") if "time" in ds.variables else None
+    if times is not None and times.size and not is_maximum(kind):
+        early, late = init - np.timedelta64(2, "D"), init + np.timedelta64(10, "D")
+        if not ((times >= early) & (times <= late)).all():
+            raise StructureMismatch(
+                f"{kind} {init}: file times {times.min()}..{times.max()} are not near the "
+                "cycle (a compact or unreadable time variable?)"
+            )
     if is_maximum(kind):
         out = out.drop_vars([c for c in out.coords if c != "node"], errors="ignore")
+        if times is not None:
+            out = out.assign_coords(source_time=(("source_output",), times))
     else:
-        valid = ds["time"].values.astype("datetime64[ns]")
         out = out.drop_vars("time", errors="ignore").rename_dims(time="step")
-        out = out.assign_coords(step=np.arange(valid.size, dtype="int32"))
-        out = out.assign_coords(valid_time=(("step",), valid))
-        out = out.set_coords("valid_time")
+        out = out.assign_coords(step=np.arange(times.size, dtype="int32"))
+        out = out.assign_coords(valid_time=(("step",), times))
     out = out.expand_dims(init_time=[init])
-    if "valid_time" in out.coords:
-        out = out.assign_coords(
-            valid_time=(("init_time", "step"), out["valid_time"].values.reshape(1, -1))
-        )
+    for name, dim in (("valid_time", "step"), ("source_time", "source_output")):
+        if name in out.coords:
+            out = out.assign_coords({name: (("init_time", dim), out[name].values.reshape(1, -1))})
+    out = out.assign_coords(model_run_id=(("init_time",), np.array([run_id(ds)], dtype=object)))
     for node in (out, *out.variables.values()):
         safe = _safe_attrs(node.attrs)
         node.attrs.clear()
         node.attrs.update(safe)
-    for name in ("init_time", "valid_time"):
+    for name in ("init_time", "valid_time", "source_time"):
         if name in out.coords:
             out[name].encoding = dict(TIME_ENCODING)
     return out
 
 
+def station_names(values) -> np.ndarray:
+    """Station names as strings, from a character array ``(station, namelen[, 1])``."""
+    names = np.asarray(values)
+    if names.dtype.kind == "S" and names.dtype.itemsize == 1 and names.ndim > 1:
+        rows = names.reshape(names.shape[0], -1)
+        return np.array([b"".join(row).decode("ascii", "replace").strip() for row in rows])
+    if names.dtype.kind == "S":
+        return np.array([n.decode("ascii", "replace").strip() for n in names])
+    return np.array([str(n).strip() for n in names])
+
+
 def station_table(ds: xr.Dataset) -> xr.Dataset:
     """The station table of a points file (names as strings), for storing and comparing."""
-    names = ds["station_name"].values
-    if names.ndim == 2:
-        names = np.array([b"".join(row).decode("ascii", "replace").strip() for row in names])
+    names = station_names(ds["station_name"].values)
     return xr.Dataset(
         {
             "station_name": (("station",), names.astype(str)),
@@ -466,31 +637,83 @@ def ensure_root(repo, version: Version) -> None:
     session.commit(f"{version.name}: store attributes", rebase_with=icechunk.ConflictDetector())
 
 
+def _digest(*arrays: np.ndarray) -> str:
+    """SHA-256 of arrays' bytes, to compare meshes and station tables cheaply."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for array in arrays:
+        h.update(np.ascontiguousarray(array).tobytes())
+    return h.hexdigest()
+
+
 def write_mesh(repo, version: Version, url: str, registry) -> bool:
-    """Reference the mesh of ``url`` into the ``mesh`` group once; returns whether written."""
+    """Load the mesh of ``url`` into the ``mesh`` group once; returns whether written.
+
+    The mesh variables are loaded, not referenced, so compact or contiguous HDF5 layouts read
+    back correctly. When the store has a mesh, ``url``'s is compared with it instead (node
+    count and a digest of ``x`` and ``y``).
+
+    Raises:
+        StructureMismatch: when the node count is not the version's or the mesh differs
+            from the stored one.
+    """
     import icechunk
 
     session = repo.writable_session("main")
-    if _open_group(session, "mesh") is not None:
-        return False
-    ds = open_file(url, "fields.cwl", registry)
+    held = _open_group(session, "mesh")
+    _with_retries(lambda: refuse_compact(url, "mesh"))
+    ds = _with_retries(lambda: load_mesh(url))
     if int(ds.sizes["node"]) != version.nodes:
         raise StructureMismatch(f"{url}: {ds.sizes['node']} nodes, expected {version.nodes}")
-    mesh = ds[[v for v in ds.variables if v in MESH_VARIABLES and v != "time"]]
-    mesh = mesh.drop_vars("time", errors="ignore")
+    digest = _digest(ds["x"].values, ds["y"].values)
+    if held is not None:
+        if held.attrs.get("mesh_xy_sha256") != digest:
+            raise StructureMismatch(
+                f"{url}: mesh x/y differ from the stored mesh ({held.attrs.get('mesh_source')})"
+            )
+        return False
+    mesh = ds.drop_vars([v for v in ds.coords if v not in MESH_VARIABLES])
     for node in (mesh, *mesh.variables.values()):
         safe = _safe_attrs(node.attrs)
         node.attrs.clear()
         node.attrs.update(safe)
-    mesh.attrs.update({"title": f"{version.name} native mesh", "mesh_source": url})
-    mesh.vz.to_icechunk(session.store, group="mesh")
+    mesh.attrs.update(
+        {
+            "title": f"{version.name} native mesh",
+            "mesh_source": url,
+            "mesh_nodes": int(ds.sizes["node"]),
+            "mesh_xy_sha256": digest,
+            "mesh_note": "loaded from the source file, not referenced",
+        }
+    )
+    for var in mesh.variables.values():
+        var.encoding = {}
+    mesh.to_zarr(session.store, group="mesh", mode="w", consolidated=False, zarr_format=3)
     session.commit(f"{version.name}: mesh from {url}", rebase_with=icechunk.ConflictDetector())
     return True
 
 
-def _note_skipped(group, skipped: list[dict]) -> None:
-    held = json.loads(group.attrs.get("skipped_cycles", "[]"))
-    group.attrs["skipped_cycles"] = json.dumps(held + skipped)
+def _ledger_id(entry: dict) -> tuple:
+    return tuple(str(entry.get(k)) for k in ("init_time", "day", "key", "reason"))
+
+
+def note_skipped(group, skipped: Iterable[dict], attr: str = "skipped_cycles") -> list[dict]:
+    """Add ``skipped`` to the JSON list ``attr`` of ``group``, once per entry; returns the new.
+
+    Entries are keyed on ``(init_time, day, key, reason)``, so a rerun over the same days
+    adds nothing.
+    """
+    held = json.loads(group.attrs.get(attr, "[]"))
+    seen = {_ledger_id(e) for e in held}
+    new = []
+    for entry in skipped:
+        if _ledger_id(entry) not in seen:
+            seen.add(_ledger_id(entry))
+            new.append(entry)
+    if new:
+        group.attrs[attr] = json.dumps(held + new)
+    return new
 
 
 def encodings(session, base: str) -> list[dict]:
@@ -518,12 +741,17 @@ def _key(ds: xr.Dataset, kind: str) -> dict:
     """Everything that must be equal for two cycles to share an encoding group."""
     out = structure(ds)
     if kind.startswith("points"):
-        out["stations"] = station_table(ds)["station_name"].values.tolist()
+        table = station_table(ds)
+        out["stations"] = table["station_name"].values.tolist()
+        out["stations_xy_sha256"] = _digest(table["station_x"].values, table["station_y"].values)
     return out
 
 
-def _write_run(session, version: Version, kind: str, path: str, parts: list, new: bool, sig):
-    """Write consecutive cycles of one encoding to group ``path``: create or append."""
+def _write_run(session, version: Version, kind: str, path: str, parts: list, sig, table=None):
+    """Write consecutive cycles of one encoding to group ``path``: create it or append.
+
+    ``table`` is the station table of a points kind, stored when the group is created.
+    """
     import zarr
 
     with warnings.catch_warnings():
@@ -536,8 +764,14 @@ def _write_run(session, version: Version, kind: str, path: str, parts: list, new
             compat="override",
             combine_attrs="drop_conflicts",
         )
-    ds.attrs = _group_attrs(version, kind, {k: v for k, v in sig.items() if k != "stations"})
-    if new:
+    ds.attrs = _group_attrs(
+        version, kind, {k: v for k, v in sig.items() if not k.startswith("stations")}
+    )
+    if _open_group(session, path) is None:
+        if table is not None:
+            ds = ds.assign_coords(
+                {name: (("station",), table[name].values) for name in table.data_vars}
+            )
         ds.vz.to_icechunk(session.store, group=path)
         return
     held_coords = set(str(_open_group(session, path).attrs.get("coordinates", "")).split())
@@ -548,6 +782,65 @@ def _write_run(session, version: Version, kind: str, path: str, parts: list, new
     written.attrs["coordinates"] = " ".join(sorted(held_coords | set(ds.coords)))
 
 
+def _append_runs(
+    session, version: Version, kind: str, base: str, items, registry, workers: int, batch: int
+) -> None:
+    """Append cycles ``items`` (time-ordered, all after ``base``'s tail) to its encodings.
+
+    Cycles are opened ``batch`` at a time, so at most ``batch`` cycles' manifests are in
+    memory. A cycle whose structure differs from the latest encoding's starts the next one;
+    its files are first checked for compact datasets (:func:`refuse_compact`).
+    """
+    import zarr
+
+    root = zarr.open_group(session.store, path=base, mode="a")
+    known = encodings(session, base)
+    current = known[-1] if known else None
+    for i in range(0, len(items), batch):
+        chunk = items[i : i + batch]
+        with ThreadPoolExecutor(workers) as pool:
+            opened = list(
+                pool.map(lambda tu: _with_retries(lambda: open_cycle(tu[1], kind, registry)), chunk)
+            )
+        parts: list = []
+        table = None
+        for (init, urls), ds in zip(chunk, opened):
+            sig = json.loads(json.dumps(_key(ds, kind), sort_keys=True))
+            nodes = sig["dims"].get("node")
+            if nodes is not None and nodes != version.nodes:
+                raise StructureMismatch(f"{urls[0]}: {nodes} nodes, not {version.nodes}")
+            if current is None or sig != current["structure"]:
+                if parts:
+                    path = f"{base}/{current['group']}"
+                    _write_run(session, version, kind, path, parts, current["structure"], table)
+                for url in urls:
+                    _with_retries(lambda: refuse_compact(url, kind))
+                current = {
+                    "group": f"e{len(known) + 1}",
+                    "first_init_time": str(init)[:16],
+                    "first_file": urls[0],
+                    "structure": sig,
+                }
+                known.append(current)
+                parts = []
+                if len(known) > 1:
+                    logger.warning(
+                        f"{version.name} {base}: new encoding {current['group']} at {init}"
+                    )
+            if not parts:
+                table = station_table(ds) if kind.startswith("points") else None
+            parts.append(cycle_dataset(ds, kind, init))
+        if parts:
+            path = f"{base}/{current['group']}"
+            _write_run(session, version, kind, path, parts, current["structure"], table)
+        del opened
+    root.attrs["encodings"] = json.dumps(known)
+
+
+def _ns(values) -> set[int]:
+    return {int(v) for v in np.asarray(values).astype("datetime64[ns]").astype("int64")}
+
+
 def append_cycles(
     repo,
     version: Version,
@@ -556,98 +849,137 @@ def append_cycles(
     registry,
     workers: int = 4,
     incomplete: Sequence[dict] = (),
+    batch: int | None = None,
 ) -> int:
-    """Append the cycles ``[(init_time, urls), ...]`` of one kind in one commit.
+    """Append the cycles ``[(init_time, urls), ...]`` of one kind; returns the cycles written.
 
-    ``urls`` are a cycle's files in time order (see :meth:`Version.segments`). Cycles at or
-    before the kind's last ``init_time`` are skipped, so a rerun is a no-op.
+    ``urls`` are a cycle's files in time order (see :meth:`Version.segments`). Only cycles the
+    store already holds are skipped, so a rerun is a no-op. The main axis is never reordered:
 
-    A kind group holds one subgroup per encoding (``e1``, ``e2`` ...). A cycle whose
-    structure (output count, dtypes, chunks, codecs; for points, the station table) differs
-    from the latest encoding's starts the next one, recorded in the kind group's
+    * cycles after the kind's last ``init_time`` are appended to the kind group, in one
+      commit;
+    * cycles not held but at or before that tail (a late upload, a gap filled) go to the
+      sibling group ``<kind>/late``, time-sorted, in a second commit, each logged. A late
+      cycle at or before ``late``'s own tail is recorded with reason ``late_unordered``.
+
+    Each group holds one subgroup per encoding (``e1``, ``e2`` ...), recorded in its
     ``encodings`` attribute, so no cycle is dropped and no array mixes encodings.
-    ``incomplete`` lists cycles missing a file; those later than the kind's last cycle are
-    recorded in the kind group's ``skipped_cycles`` attribute. Returns the cycles appended.
+    ``incomplete`` lists cycles missing a file. Those not held are recorded once each in the
+    kind group's ``skipped_cycles`` attribute with reason ``incomplete``.
 
     Raises:
-        StructureMismatch: when a file's mesh has a node count other than the version's.
+        StructureMismatch: when a cycle is outside ``version`` or a file's mesh has a node
+            count other than the version's.
+        CompactDataset: when a file of a new encoding has a compact dataset.
+        icechunk.ConflictError: when another writer committed to the same groups first. Nothing
+            of this call is kept; rerun it, and it skips what the other writer wrote.
     """
     import icechunk
     import zarr
 
+    for init, urls in cycles:
+        if not version.holds(init):
+            raise StructureMismatch(f"{urls[0]}: cycle {init} is outside {version.name}")
     base = group_name(kind)
+    late_base = f"{base}/late"
+    batch = batch or (OPEN_BATCH if kind.startswith("fields") else max(len(cycles), 1))
     session = repo.writable_session("main")
-    held = committed_inits(session, base)
-    last = held.max() if held.size else None
-    todo = sorted((t, tuple(u)) for t, u in cycles if last is None or t > last)
-    newer = [c for c in incomplete if last is None or np.datetime64(c["init_time"]) > last]
-    if not todo and not newer:
-        return 0
-    with ThreadPoolExecutor(workers) as pool:
-        opened = list(
-            pool.map(lambda tu: _with_retries(lambda: open_cycle(tu[1], kind, registry)), todo)
-        )
-
-    root = zarr.open_group(session.store, path=base, mode="a")
-    known = encodings(session, base)
-    current = known[-1] if known else None
-    run_parts: list = []
-    run_new = False
-    for (init, urls), ds in zip(todo, opened):
-        sig = json.loads(json.dumps(_key(ds, kind), sort_keys=True))
-        nodes = sig["dims"].get("node")
-        if nodes is not None and nodes != version.nodes:
-            raise StructureMismatch(f"{urls[0]}: {nodes} nodes, not {version.nodes}")
-        if current is None or sig != current["structure"]:
-            if run_parts:
-                path = f"{base}/{current['group']}"
-                _write_run(session, version, kind, path, run_parts, run_new, current["structure"])
-            current = {
-                "group": f"e{len(known) + 1}",
-                "first_init_time": str(init)[:16],
-                "first_file": urls[0],
-                "structure": sig,
-            }
-            known.append(current)
-            run_parts, run_new = [], True
-            if len(known) > 1:
-                logger.warning(f"{version.name} {kind}: new encoding {current['group']} at {init}")
-        part = cycle_dataset(ds, kind, init)
-        if run_new and not run_parts and kind.startswith("points"):
-            table = station_table(ds)
-            part = part.assign_coords(
-                {name: (("station",), table[name].values) for name in table.data_vars}
-            )
-        run_parts.append(part)
-    if run_parts:
-        path = f"{base}/{current['group']}"
-        _write_run(session, version, kind, path, run_parts, run_new, current["structure"])
-    root.attrs["encodings"] = json.dumps(known)
-    root.attrs["source_kind"] = kind
-    if newer:
-        _note_skipped(root, list(newer))
-        for item in newer:
-            logger.warning(f"{version.name} {kind}: incomplete cycle {item}")
-    span = [str(t)[:13] for t, _ in todo] or [c["init_time"][:13] for c in newer]
-    session.commit(
-        f"{version.name} {kind}: {span[0]}..{span[-1]} ({len(todo)} cycles, virtual)",
-        rebase_with=icechunk.ConflictDetector(),
+    main_held = committed_inits(session, base)
+    late_held = committed_inits(session, late_base)
+    held = _ns(main_held) | _ns(late_held)
+    last = main_held.max() if main_held.size else None
+    fresh = sorted(
+        {int(np.datetime64(t, "ns").astype("int64")): (t, tuple(u)) for t, u in cycles}.items()
     )
-    return len(todo)
+    fresh = [c for n, c in fresh if n not in held]
+    todo = [c for c in fresh if last is None or c[0] > last]
+    late = [c for c in fresh if last is not None and c[0] <= last]
+    gaps = [
+        {**c, "reason": "incomplete"}
+        for c in incomplete
+        if int(np.datetime64(c["init_time"], "ns").astype("int64")) not in held
+    ]
+    written = 0
+    if todo or gaps:
+        if todo:
+            _append_runs(session, version, kind, base, todo, registry, workers, batch)
+        root = zarr.open_group(session.store, path=base, mode="a")
+        if root.attrs.get("source_kind") != kind:
+            root.attrs["source_kind"] = kind
+        for item in note_skipped(root, gaps):
+            logger.warning(f"{version.name} {kind}: incomplete cycle {item}")
+        if session.has_uncommitted_changes:
+            span = [str(t)[:13] for t, _ in todo] or [c["init_time"][:13] for c in gaps]
+            session.commit(
+                f"{version.name} {kind}: {span[0]}..{span[-1]} ({len(todo)} cycles, virtual)",
+                rebase_with=icechunk.ConflictDetector(),
+            )
+        written += len(todo)
+    if late:
+        session = repo.writable_session("main")
+        tail = late_held.max() if late_held.size else None
+        ordered = [c for c in late if tail is None or c[0] > tail]
+        unordered = [
+            {"init_time": str(t)[:16], "key": urls[0], "reason": "late_unordered"}
+            for t, urls in late
+            if tail is not None and t <= tail
+        ]
+        for init, urls in ordered:
+            logger.warning(f"{version.name} {kind}: late cycle {init} goes to {late_base}")
+        if ordered:
+            _append_runs(session, version, kind, late_base, ordered, registry, workers, batch)
+            group = zarr.open_group(session.store, path=late_base, mode="a")
+            group.attrs["late_note"] = (
+                "cycles that arrived after later cycles were written; the kind group's "
+                "init_time is never reordered"
+            )
+        root = zarr.open_group(session.store, path=base, mode="a")
+        for item in note_skipped(root, unordered):
+            logger.warning(f"{version.name} {kind}: late cycle not appended {item}")
+        if session.has_uncommitted_changes:
+            session.commit(
+                f"{version.name} {kind}: {len(ordered)} late cycle(s), virtual",
+                rebase_with=icechunk.ConflictDetector(),
+            )
+        written += len(ordered)
+    return written
 
 
-def list_cycles(
-    version: Version, start: datetime.date, end: datetime.date, fs=None
-) -> tuple[dict[str, list[tuple[np.datetime64, tuple[str, ...]]]], dict[str, list[dict]]]:
+@dataclass
+class Listing:
+    """What :func:`list_cycles` found.
+
+    Attributes:
+        complete: Per kind, the cycles with every file, as ``[(init_time, urls), ...]``.
+        partial: Per kind, the cycles missing a file:
+            ``{"init_time", "missing": [file kinds], "present": [keys]}``.
+        ledger: Store-level entries, one per key or day: ``{"day", "reason": "missing_day"}``
+            for a day folder that does not exist, ``{"day", "key", "reason": "unknown_kind"}``
+            for a file of no known kind.
+        excluded: Per day, files counted per :data:`EXCLUDED` category (and ``rerun`` for
+            rerun folders, ``other_version`` for cycles of the neighbouring version).
+    """
+
+    complete: dict[str, list[tuple[np.datetime64, tuple[str, ...]]]]
+    partial: dict[str, list[dict]]
+    ledger: list[dict]
+    excluded: dict[str, dict[str, int]]
+
+
+def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=None) -> Listing:
     """Cycles of ``version`` on ``[start, end]``, complete and incomplete, per kind.
 
-    Returns ``({kind: [(init_time, urls), ...]}, {kind: [incomplete cycle, ...]})``: a cycle
-    is complete when every file of :meth:`Version.segments` is listed.
+    A cycle is complete when every file of :meth:`Version.segments` is listed. Every other
+    key of the day folders is accounted for in :class:`Listing`'s ``ledger`` or ``excluded``.
     """
     if fs is None:
         import s3fs
 
-        fs = s3fs.S3FileSystem(anon=True, client_kwargs={"region_name": REGION})
+        fs = s3fs.S3FileSystem(
+            anon=True,
+            client_kwargs={"region_name": REGION},
+            config_kwargs={"user_agent_extra": USER_AGENT},
+        )
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
     pattern = re.compile(rf"^{re.escape(version.prefix)}\.t(?P<cycle>\d\d)z\.(?P<kind>.+)\.nc$")
@@ -655,21 +987,44 @@ def list_cycles(
     found_files: dict[str, dict[np.datetime64, dict[str, str]]] = {
         kind: {} for kind in version.kind_names
     }
+    ledger: list[dict] = []
+    excluded: dict[str, dict[str, int]] = {}
     for day in pd.date_range(start, end, freq="D").date:
+        stamp = day.isoformat()
         folder = f"{BUCKET}/{version.prefix}.{day.strftime('%Y%m%d')}"
         try:
-            keys = fs.ls(folder, detail=False)
+            entries = fs.ls(folder, detail=True)
         except FileNotFoundError:
+            ledger.append({"day": stamp, "reason": "missing_day"})
+            logger.warning(f"{version.name}: no day folder {folder}")
             continue
-        for key in keys:
-            found = pattern.match(key.rsplit("/", 1)[-1])
+        counts = excluded.setdefault(stamp, {})
+        for entry in entries:
+            key = entry["name"] if isinstance(entry, dict) else entry
+            name = key.rsplit("/", 1)[-1]
+            if isinstance(entry, dict) and entry.get("type") == "directory":
+                counts["rerun"] = counts.get("rerun", 0) + 1
+                continue
+            found = pattern.match(name)
             if found and found["kind"] in owner and found["cycle"] in CYCLES:
                 init = init_time(day, found["cycle"])
                 if not version.holds(init):
+                    counts["other_version"] = counts.get("other_version", 0) + 1
                     continue
                 kind = owner[found["kind"]]
                 cycle = found_files[kind].setdefault(init, {})
                 cycle[found["kind"]] = f"s3://{key}"
+                continue
+            category = next((c for c, rx in EXCLUDED if rx.search(name)), None)
+            if category:
+                counts[category] = counts.get(category, 0) + 1
+            else:
+                ledger.append({"day": stamp, "key": f"s3://{key}", "reason": "unknown_kind"})
+        if counts.get("other_version"):
+            logger.info(
+                f"{version.name}: {counts['other_version']} file(s) of {stamp} belong to "
+                "the neighbouring version"
+            )
     complete: dict[str, list[tuple[np.datetime64, tuple[str, ...]]]] = {}
     partial: dict[str, list[dict]] = {}
     for kind, cycles in found_files.items():
@@ -680,8 +1035,28 @@ def list_cycles(
                 complete[kind].append((init, tuple(files[seg] for seg in segs)))
             else:
                 missing = [seg for seg in segs if seg not in files]
-                partial[kind].append({"init_time": str(init)[:16], "missing": missing})
-    return complete, partial
+                present = [files[seg] for seg in segs if seg in files]
+                partial[kind].append(
+                    {"init_time": str(init)[:16], "missing": missing, "present": present}
+                )
+    return Listing(complete, partial, ledger, excluded)
+
+
+def note_listing(repo, version: Version, listing: Listing) -> None:
+    """Record a listing's store-level ledger and excluded counts in the root attributes."""
+    import icechunk
+    import zarr
+
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    for item in note_skipped(root, listing.ledger, attr="skipped_keys"):
+        logger.warning(f"{version.name}: not referenced {item}")
+    held = json.loads(root.attrs.get("excluded_files_per_day", "{}"))
+    merged = {**held, **{day: c for day, c in listing.excluded.items() if c}}
+    if merged != held:
+        root.attrs["excluded_files_per_day"] = json.dumps(merged, sort_keys=True)
+    if session.has_uncommitted_changes:
+        session.commit(f"{version.name}: listing ledger", rebase_with=icechunk.ConflictDetector())
 
 
 def resume_day(repo, version: Version) -> datetime.date:
@@ -712,11 +1087,14 @@ def run(
     repo=None,
     registry=None,
     fs=None,
+    relist_days: int = 3,
 ) -> dict[str, int]:
     """Append every kind's cycles of ``[start, end]``; returns cycles appended per kind.
 
-    ``start=None`` resumes from :func:`resume_day`. Run ``end`` at least a day behind the
-    present: a cycle still being uploaded is recorded as incomplete and never appended.
+    ``start=None`` resumes from :func:`resume_day`, less ``relist_days`` days, so files that
+    arrived late for days already written are found (they go to the ``late`` groups). Run
+    ``end`` at least a day behind the present: a cycle still being uploaded is recorded as
+    incomplete, and appended to ``late`` once complete.
     """
     if repo is None:
         from planetary_datasets.config import get_config
@@ -725,8 +1103,10 @@ def run(
     registry = registry or make_registry()
     ensure_root(repo, version)
     if start is None:
-        start = resume_day(repo, version)
-    listed, partial = list_cycles(version, start, end, fs=fs)
+        start = resume_day(repo, version) - datetime.timedelta(days=relist_days)
+    listing = list_cycles(version, start, end, fs=fs)
+    note_listing(repo, version, listing)
+    listed, partial = listing.complete, listing.partial
     mesh_source = listed.get("fields.cwl") or []
     if mesh_source:
         write_mesh(repo, version, mesh_source[0][1][0], registry)
@@ -749,61 +1129,132 @@ def run(
     return totals
 
 
-def _with_retries(read, attempts: int = 4):
-    """``read()``, retried with backoff on transient storage and network errors."""
-    import time
+#: Error texts of transient failures: throttling, server errors, timeouts, dropped links.
+TRANSIENT = re.compile(
+    r"\b(429|50[0-4])\b|slow ?down|throttl|service ?unavailable|internal ?error|time[d ]?out|"
+    r"connection|reset by peer|broken pipe|closed before message|temporarily",
+    re.IGNORECASE,
+)
 
+
+def is_transient(exc: BaseException) -> bool:
+    """Whether ``exc`` is worth retrying: throttling, 5xx, timeouts and connection errors.
+
+    Missing objects (404, ``NotFound``), refused access and commit conflicts are not.
+    """
     import icechunk
-    from obstore.exceptions import BaseError
+    from obstore.exceptions import NotFoundError, PermissionDeniedError
+
+    if isinstance(exc, (icechunk.ConflictError, FileNotFoundError, NotFoundError)):
+        return False
+    if isinstance(exc, (PermissionError, PermissionDeniedError)):
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    text = f"{type(exc).__name__}: {exc}"
+    if re.search(r"\b404\b|not ?found|no ?such ?key", text, re.IGNORECASE):
+        return False
+    return bool(TRANSIENT.search(text))
+
+
+def _with_retries(read, attempts: int = 5, base: float = 1.0, cap: float = 30.0):
+    """``read()``, retried with full-jitter backoff while :func:`is_transient` holds.
+
+    Anything else, a 404 included, is raised at once.
+    """
+    import time
 
     for attempt in range(1, attempts + 1):
         try:
             return read()
-        except (icechunk.IcechunkError, OSError, BaseError) as exc:
-            if attempt == attempts:
+        except Exception as exc:
+            if attempt == attempts or not is_transient(exc):
                 raise
-            logger.warning(f"read failed ({type(exc).__name__}); retry {attempt}")
-            time.sleep(2**attempt)
+            delay = random.uniform(0, min(cap, base * 2**attempt))
+            logger.warning(f"read failed ({type(exc).__name__}: {exc}); retry {attempt}")
+            time.sleep(delay)
 
 
-def _direct_read(url: str, var: str, step: int | None, lo: int, width: int):
-    """``var[step, lo:lo+width]`` (or ``var[lo:lo+width]``) of a source file, read directly.
+class _Source:
+    """One source file opened directly (h5py for netCDF-4, netCDF4 for classic netCDF)."""
 
-    Classic netCDF goes through netCDF4's byte-range reader, netCDF-4 through h5py over HTTP;
-    neither uses the references. Returns ``(outputs in the file, values)``, with values None
-    when ``step`` is past the file's outputs.
-    """
-    import fsspec
+    def __init__(self, url: str):
+        self.url = url
 
-    fs = fsspec.filesystem("https", headers={"User-Agent": "planetary-datasets (stofs)"})
-    with fs.open(url, "rb", block_size=2**22) as f:
-        magic = f.read(4)
-        if magic.startswith(b"\x89HDF"):
-            import h5py
+    def __enter__(self):
+        import h5py
 
-            f.seek(0)
-            with h5py.File(f, "r") as src:
-                n = src["time"].shape[0] if "time" in src else 1
-                if step is not None and step >= n:
-                    return n, None
-                data = src[var]
-                return n, data[step, lo : lo + width] if step is not None else data[lo : lo + width]
-    import netCDF4
+        self._file = _fs_open(self.url)
+        if self._file.read(4).startswith(b"\x89HDF"):
+            self._file.seek(0)
+            self._src = h5py.File(self._file, "r")
+            self.hdf5 = True
+        else:
+            import netCDF4
 
-    with netCDF4.Dataset(f"{url}#mode=bytes") as src:
-        n = src.dimensions["time"].size if "time" in src.dimensions else 1
-        if step is not None and step >= n:
-            return n, None
-        data = src[var]
-        data.set_auto_maskandscale(False)
-        return n, data[step, lo : lo + width] if step is not None else data[lo : lo + width]
+            self._file.close()
+            target = self.url
+            if target.startswith("s3://"):
+                bucket, key = target[5:].split("/", 1)
+                target = f"https://{bucket}.s3.amazonaws.com/{key}#mode=bytes"
+            elif target.startswith("file://"):
+                target = target[7:]
+            self._src = netCDF4.Dataset(target)
+            self._src.set_auto_maskandscale(False)
+            self.hdf5 = False
+        return self
+
+    def __exit__(self, *exc):
+        self._src.close()
+        if self.hdf5:
+            self._file.close()
+
+    def has(self, var: str) -> bool:
+        return var in self._src.variables if not self.hdf5 else var in self._src
+
+    def outputs(self) -> int:
+        """Outputs (``time`` length) of the file."""
+        if not self.has("time"):
+            return 1
+        return int(self._src["time"].shape[0])
+
+    def read(self, var: str, index=()) -> np.ndarray:
+        """Raw values of ``var[index]``: no scaling, no masking."""
+        return np.asarray(self._src[var][index])
+
+    def attr(self, var: str, name: str) -> str:
+        value = self._src[var].attrs[name] if self.hdf5 else self._src[var].getncattr(name)
+        return value.decode() if isinstance(value, bytes) else str(value)
+
+    def times(self) -> np.ndarray:
+        """The file's ``time`` decoded, as ``datetime64[ns]``."""
+        from xarray.coding.times import decode_cf_datetime
+
+        units = self.attr("time", "units")
+        return np.asarray(decode_cf_datetime(self.read("time"), units)).astype("datetime64[ns]")
 
 
-def open_parts(store, kind: str) -> list[tuple[str, xr.Dataset]]:
-    """The encoding groups of ``kind`` in ``store`` as ``[(path, dataset)]``, oldest first."""
+def _diff(mine: np.ndarray, theirs: np.ndarray) -> float:
+    """Largest absolute difference; NaN against NaN is equal, a shape mismatch is infinite."""
+    mine, theirs = np.asarray(mine), np.asarray(theirs)
+    if mine.shape != theirs.shape:
+        return float("inf")
+    if mine.dtype.kind in "OUSb" or theirs.dtype.kind in "OUSb":
+        return float(np.sum(mine.astype(str) != theirs.astype(str)))
+    if mine.dtype.kind == "M":
+        mine, theirs = mine.astype("int64"), theirs.astype("int64")
+        bad = mine != theirs
+        return float(bad.sum())
+    m, t = mine.astype("f8"), theirs.astype("f8")
+    both_nan = np.isnan(m) & np.isnan(t)
+    return float(np.nanmax(np.where(both_nan, 0, np.abs(m - t)), initial=0))
+
+
+def open_parts(store, kind: str, late: bool = False) -> list[tuple[str, xr.Dataset]]:
+    """The encoding groups of ``kind`` (or of its ``late`` group) as ``[(path, dataset)]``."""
     import zarr
 
-    base = group_name(kind)
+    base = group_name(kind) + ("/late" if late else "")
     try:
         root = zarr.open_group(store, path=base, mode="r")
     except (FileNotFoundError, KeyError, zarr.errors.GroupNotFoundError):
@@ -819,76 +1270,134 @@ def open_parts(store, kind: str) -> list[tuple[str, xr.Dataset]]:
 
 
 def readback(
-    store, version: Version, samples: int = 3, seed: int = 0, width: int = 2000
+    store,
+    version: Version,
+    samples: int = 3,
+    seed: int = 0,
+    width: int = 2000,
+    source_root: str | None = None,
 ) -> list[dict]:
-    """Compare values read through ``store`` with the source file read directly.
+    """Compare what ``store`` reads with the source files read directly (not by reference).
 
-    For each group, ``samples`` random cycles: one output step (or the maxima) over ``width``
-    nodes or every station, read through the store's references and through netCDF4's
-    byte-range reader on the HTTPS object. Returns one record per check with ``max_abs_diff``;
-    NaN-vs-NaN counts as equal.
+    Checks, each a record with ``max_abs_diff`` (0 when equal; for times and names, the count
+    of mismatches):
+
+    * the mesh: ``width`` nodes of every mesh variable against the mesh's source file;
+    * per group (late groups included), ``samples`` random cycles: one output step (or the
+      maxima) of every variable over ``width`` nodes or every station, the cycle's
+      ``valid_time`` (or ``source_time``) in full, and for points the station table.
+
+    ``source_root`` replaces ``s3://<bucket>/`` (tests).
     """
+    import zarr
+
+    root_url = source_root or CONTAINER
     rng = np.random.default_rng(seed)
-    out = []
+    out: list[dict] = []
+    try:
+        mesh = xr.open_zarr(store, group="mesh", consolidated=False)
+    except (FileNotFoundError, KeyError, zarr.errors.GroupNotFoundError):
+        mesh = None
+    if mesh is not None:
+        url = mesh.attrs["mesh_source"]
+        if source_root:
+            url = source_root + url.split(CONTAINER, 1)[-1] if url.startswith(CONTAINER) else url
+        with _Source(url) as src:
+            for var in mesh.data_vars:
+                dims = mesh[var].dims
+                sel, index = {}, ()
+                if "node" in dims and dims[0] == "node":
+                    lo = int(rng.integers(max(mesh.sizes["node"] - width, 1)))
+                    sel, index = {"node": slice(lo, lo + width)}, (slice(lo, lo + width),)
+                mine = _with_retries(lambda: mesh[var].isel(sel).values)
+                theirs = _with_retries(lambda: src.read(var, index))
+                out.append(
+                    {"group": "mesh", "var": var, "file": url, "max_abs_diff": _diff(mine, theirs)}
+                )
     groups = [
-        (kind, path, got) for kind in version.kind_names for path, got in open_parts(store, kind)
+        (kind, path, got)
+        for kind in version.kind_names
+        for late in (False, True)
+        for path, got in open_parts(store, kind, late=late)
     ]
     for kind, path, got in groups:
         for i in rng.choice(got.sizes["init_time"], min(samples, got.sizes["init_time"]), False):
             init = got.init_time.values[i]
             day = init.astype("datetime64[D]").astype(datetime.date)
             cycle = str(init)[11:13]
-            segs = version.segments(kind)
+            urls = [root_url + version.key(day, cycle, seg) for seg in version.segments(kind)]
             step = int(rng.integers(got.sizes["step"])) if "step" in got.sizes else None
-            for var in got.data_vars:
-                if "init_time" not in got[var].dims:
-                    continue
-                along = "node" if "node" in got[var].dims else "station"
-                size = got.sizes[along]
-                lo = int(rng.integers(max(size - width, 1)))
-                sel = {"init_time": i, along: slice(lo, lo + width)}
-                if step is not None:
-                    sel["step"] = step
-                mine = _with_retries(lambda: got[var].isel(sel).values)
-                offset, seg = step or 0, segs[0]
-                for seg in segs:
-                    url = f"https://{BUCKET}.s3.amazonaws.com/{version.key(day, cycle, seg)}"
-                    n, theirs = _with_retries(
-                        lambda: _direct_read(
-                            url, var, offset if step is not None else None, lo, width
-                        )
-                    )
-                    if theirs is None:
-                        offset -= n
-                        continue
-                    break
-                theirs = np.asarray(theirs, dtype=mine.dtype)
-                diff = np.abs(mine.astype("f8") - theirs.astype("f8"))
-                both_nan = np.isnan(mine.astype("f8")) & np.isnan(theirs.astype("f8"))
-                out.append(
-                    {
-                        "group": path,
-                        "kind": kind,
-                        "var": var,
-                        "init_time": str(init)[:16],
-                        "step": step,
-                        "file": seg,
-                        "max_abs_diff": float(np.nanmax(np.where(both_nan, 0, diff), initial=0)),
+            record = {"group": path, "kind": kind, "init_time": str(init)[:16], "step": step}
+            sources = [_with_retries(lambda: _Source(u).__enter__()) for u in urls]
+            try:
+                times = np.concatenate([s.times() for s in sources])
+                for name in ("valid_time", "source_time"):
+                    if name in got.coords:
+                        mine = got[name].isel(init_time=i).values
+                        out.append({**record, "var": name, "max_abs_diff": _diff(mine, times)})
+                if kind.startswith("points"):
+                    table = {
+                        "station_name": station_names(sources[0].read("station_name")),
+                        "station_x": sources[0].read("x").astype("float64"),
+                        "station_y": sources[0].read("y").astype("float64"),
                     }
-                )
+                    for name, theirs in table.items():
+                        diff = _diff(got[name].values, theirs)
+                        out.append({**record, "var": name, "max_abs_diff": diff})
+                for var in got.data_vars:
+                    if "init_time" not in got[var].dims:
+                        continue
+                    along = "node" if "node" in got[var].dims else "station"
+                    lo = int(rng.integers(max(got.sizes[along] - width, 1)))
+                    sel = {"init_time": i, along: slice(lo, lo + width)}
+                    if step is not None:
+                        sel["step"] = step
+                    mine = _with_retries(lambda: got[var].isel(sel).values)
+                    offset, theirs, seg_url = step or 0, None, urls[0]
+                    for src in sources:
+                        if step is None:
+                            theirs = src.read(var, (slice(lo, lo + width),))
+                            seg_url = src.url
+                            break
+                        if offset < src.outputs():
+                            theirs = src.read(var, (offset, slice(lo, lo + width)))
+                            seg_url = src.url
+                            break
+                        offset -= src.outputs()
+                    diff = float("inf") if theirs is None else _diff(mine, theirs)
+                    out.append({**record, "var": var, "file": seg_url, "max_abs_diff": diff})
+            finally:
+                for src in sources:
+                    src.__exit__(None, None, None)
     return out
+
+
+class VerifyFailed(AssertionError):
+    """A readback found values that differ from the source."""
+
+
+def verify(store, version: Version, samples: int = 3, seed: int = 0, **kwargs) -> list[dict]:
+    """:func:`readback`, raising :class:`VerifyFailed` on any difference or when nothing ran."""
+    rows = readback(store, version, samples=samples, seed=seed, **kwargs)
+    bad = [r for r in rows if r["max_abs_diff"] != 0]
+    if not rows or bad:
+        raise VerifyFailed(f"{len(bad)} of {len(rows)} checks differ: {bad[:5]}")
+    logger.info(f"{version.name}: verify passed, {len(rows)} checks")
+    return rows
 
 
 def open_stofs_2d(version: str, kind: str = "fields.cwl", prefix: str | None = None):
     """Open one kind of a store lazily and anonymously; reads go to the NOAA bucket.
 
     Returns the kind's encoding groups as one dataset joined on ``init_time``: the groups
-    differ in how the source encodes its chunks, which a lazy read does not see.
+    differ in how the source encodes its chunks, which a lazy read does not see. Late cycles
+    (``<kind>/late``) are not included; open them with :func:`open_parts`.
     ``kind="mesh"`` opens the mesh.
 
     Raises:
-        ValueError: when the groups' station tables or output counts differ; open them one
-            by one with :func:`open_parts` then.
+        ValueError: when the groups' station tables or output counts differ (open them one
+            by one with :func:`open_parts` then), or ``init_time`` is not strictly
+            increasing.
     """
     import icechunk
 
@@ -909,13 +1418,31 @@ def open_stofs_2d(version: str, kind: str = "fields.cwl", prefix: str | None = N
     store = repo.readonly_session("main").store
     if kind == "mesh":
         return xr.open_zarr(store, group="mesh", consolidated=False)
-    parts = [ds for _, ds in open_parts(store, kind)]
-    if len(parts) == 1:
-        return parts[0]
-    sizes = {(ds.sizes.get("station"), ds.sizes.get("step")) for ds in parts}
-    if len(sizes) > 1:
-        raise ValueError(f"{kind}: encoding groups differ in stations or outputs: {sizes}")
-    return xr.concat(parts, dim="init_time", join="exact", combine_attrs="drop_conflicts")
+    return join_parts([ds for _, ds in open_parts(store, kind)], kind)
+
+
+def join_parts(parts: list[xr.Dataset], kind: str) -> xr.Dataset:
+    """Encoding groups joined on ``init_time``; see :func:`open_stofs_2d` for what raises."""
+    if not parts:
+        raise ValueError(f"{kind}: no groups")
+    if len(parts) > 1:
+        sizes = {(ds.sizes.get("station"), ds.sizes.get("step")) for ds in parts}
+        if len(sizes) > 1:
+            raise ValueError(f"{kind}: encoding groups differ in stations or outputs: {sizes}")
+        for name in ("station_name", "station_x", "station_y"):
+            if name in parts[0].coords:
+                first = parts[0][name].values
+                if any(not np.array_equal(ds[name].values, first) for ds in parts[1:]):
+                    raise ValueError(f"{kind}: encoding groups differ in {name}")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            joined = xr.concat(parts, dim="init_time", join="exact", combine_attrs="drop_conflicts")
+    else:
+        joined = parts[0]
+    inits = joined.init_time.values
+    if inits.size > 1 and not (np.diff(inits.astype("int64")) > 0).all():
+        raise ValueError(f"{kind}: init_time is not strictly increasing")
+    return joined
 
 
 def main(argv=None) -> None:
@@ -927,15 +1454,37 @@ def main(argv=None) -> None:
     parser.add_argument("--kinds", nargs="*", default=None)
     parser.add_argument("--chunk-cycles", type=int, default=SPLIT_CYCLES)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--verify",
+        type=int,
+        default=0,
+        metavar="N",
+        help="after the run, read back N random cycles per group against the source; "
+        "exit non-zero on any difference",
+    )
     args = parser.parse_args(argv)
+    version = version_named(args.version)
     run(
-        version_named(args.version),
+        version,
         args.start,
         args.end,
         kinds=args.kinds,
         chunk_cycles=args.chunk_cycles,
         workers=args.workers,
     )
+    if args.verify:
+        import icechunk
+
+        from planetary_datasets.config import get_config
+
+        repo = icechunk.Repository.open(
+            get_config().icechunk_storage(version.store_prefix),
+            config=virtual_config(),
+            authorize_virtual_chunk_access=icechunk.containers_credentials(
+                {CONTAINER: icechunk.s3_anonymous_credentials()}
+            ),
+        )
+        verify(repo.readonly_session("main").store, version, samples=args.verify)
 
 
 if __name__ == "__main__":
