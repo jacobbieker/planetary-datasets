@@ -48,12 +48,16 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
+import hashlib
+import random
 import re
 import resource
 import sys
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 import numpy as np
@@ -72,6 +76,11 @@ LEDGER_ATTR = "ingested_runs"
 ABSENT_ATTR = "absent_runs"
 RECONCILIATION_ATTR = "reconciliation"
 SKIPPED_ATTR = "skipped_files"
+RUN_FILES_ATTR = "run_files"
+PARTIAL_ATTR = "partial_runs"
+SKIPPED_ARRAYS = ("skipped_files_key", "skipped_files_reason")
+#: The ``skipped_files`` attribute keeps this many example keys; the sidecar arrays hold all.
+SKIPPED_EXAMPLES = 20
 UNPARSED_ATTR = "unparsed_files"
 REVISIONS_ATTR = "revisions"
 
@@ -116,6 +125,16 @@ ROOT_ATTRS = {
 }
 
 
+#: How ``init_time`` is stored in every batch: fixed, so appends never disagree on units, and
+#: with an explicit missing value instead of xarray's default choice.
+INIT_TIME_ENCODING = {
+    "units": "seconds since 1970-01-01 00:00:00",
+    "calendar": "proleptic_gregorian",
+    "dtype": "int64",
+    "_FillValue": int(np.iinfo(np.int64).min),
+}
+
+
 @dataclass(frozen=True)
 class GefsProduct:
     """One store: a grid and the forecast steps (hours) its arrays carry."""
@@ -142,6 +161,14 @@ class SchemaDrift(RuntimeError):
     """A run holds levels a stored variable has no slot for."""
 
 
+class LateFilesError(RuntimeError):
+    """A run already stored (or recorded as absent) now lists different files."""
+
+
+class PartialRunError(RuntimeError):
+    """A run's files look half-published; nothing is written for it."""
+
+
 class ReconciliationError(RuntimeError):
     """Messages of the source files are unaccounted for: nothing is committed."""
 
@@ -149,11 +176,63 @@ class ReconciliationError(RuntimeError):
 # ---------------------------------------------------------------------------- listing
 
 
+USER_AGENT = "planetary-datasets (gefsv12-reforecast)"
+_RETRYABLE_STATUS = re.compile(r"\b(429|500|502|503|504)\b")
+_RETRYABLE_TEXT = (
+    "slowdown",
+    "throttl",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection closed",
+    "connection error",
+    "temporarily unavailable",
+    "service unavailable",
+)
+
+
+def _retryable(exc: BaseException) -> bool:
+    """Whether an S3 error is worth another try: throttling, 5xx and timeouts; never a 404."""
+    if isinstance(exc, FileNotFoundError):
+        return False
+    text = str(exc).lower()
+    if "404" in text or "not found" in text or "nosuchkey" in text:
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return bool(_RETRYABLE_STATUS.search(text)) or any(t in text for t in _RETRYABLE_TEXT)
+
+
+def retry_call(fn, *args, attempts: int = 6, base: float = 0.5, cap: float = 30.0, **kwargs):
+    """Call ``fn``, retrying 429, 5xx and timeouts with bounded full-jitter backoff.
+
+    The wait before try ``n`` is uniform on ``[0, min(cap, base * 2**n)]``. A 404 and any other
+    error are raised at once. ``time.sleep`` and ``random.random`` are looked up at call time,
+    so tests can replace them.
+    """
+    for attempt in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - re-raised unless retryable
+            if attempt == attempts - 1 or not _retryable(exc):
+                raise
+            wait = random.random() * min(cap, base * 2**attempt)
+            logger.warning(
+                f"gefs: retrying after {type(exc).__name__}: {str(exc)[:120]} ({wait:.1f}s)"
+            )
+            time.sleep(wait)
+
+
 def listing_fs():
     """An anonymous S3 filesystem that keeps no directory listings (see ``noaa_nests``)."""
     import fsspec
 
-    return fsspec.filesystem("s3", anon=True, use_listings_cache=False)
+    return fsspec.filesystem(
+        "s3",
+        anon=True,
+        use_listings_cache=False,
+        config_kwargs={"user_agent_extra": USER_AGENT, "retries": {"max_attempts": 1}},
+    )
 
 
 @dataclass(frozen=True)
@@ -180,34 +259,95 @@ def cycle_folder(date: pd.Timestamp) -> str:
     return f"{BUCKET}/{ROOT}/{date:%Y}/{date:%Y%m%d}00"
 
 
+@dataclass
+class RunListing:
+    """Everything listed under one run's folder."""
+
+    files: List[SourceFile] = field(default_factory=list)
+    #: ``(key, reason)`` of every key that is not a referenced GRIB file or its index.
+    outside: List[Tuple[str, str]] = field(default_factory=list)
+    keys: List[str] = field(default_factory=list)
+
+    @property
+    def digest(self) -> str:
+        """A short hash of every key listed: a file published later changes it."""
+        return hashlib.sha1("\n".join(sorted(self.keys)).encode()).hexdigest()[:12]
+
+
+def list_run(date: pd.Timestamp, fs=None) -> RunListing:
+    """The files under the run at ``date`` (00 UTC), referenced ones highest priority first."""
+    fs = fs or listing_fs()
+    listing = RunListing()
+    try:
+        keys = retry_call(fs.find, cycle_folder(date))
+    except FileNotFoundError:
+        return listing
+    listing.keys = list(keys)
+    names = set(keys)
+    for key in keys:
+        if key.endswith(".idx"):
+            if key.removesuffix(".idx") not in names:
+                listing.outside.append((key, "idx_without_grib2"))
+            continue
+        if not key.endswith(".grib2"):
+            listing.outside.append((key, "not_grib2"))
+            continue
+        parts = key.split("/")
+        member, forecast_range, name = parts[-3], parts[-2], parts[-1]
+        if member not in MEMBERS:
+            listing.outside.append((key, "unknown_member"))
+            continue
+        if forecast_range not in RANGES:
+            listing.outside.append((key, "unknown_range"))
+            continue
+        token = name.split(f"_{date:%Y%m%d}00_")[0]
+        listing.files.append(
+            SourceFile(MEMBERS.index(member), forecast_range, token, f"s3://{key}")
+        )
+    listing.files.sort(key=lambda f: (RANGES.index(f.forecast_range), f.member, f.token))
+    return listing
+
+
 def list_cycle(date: pd.Timestamp, fs=None, outside: List[str] | None = None) -> List[SourceFile]:
-    """The GRIB files of the run at ``date`` (00 UTC), highest-priority range first.
+    """The referenced GRIB files of the run at ``date``.
 
     Args:
         date: The run.
         fs: Filesystem to list with.
-        outside: If given, receives the keys of GRIB files whose member or forecast range is
-            not one of :data:`MEMBERS` and :data:`RANGES` (they are not referenced).
+        outside: If given, receives the keys of the other files (see :func:`list_run`).
     """
-    fs = fs or listing_fs()
-    try:
-        keys = fs.find(cycle_folder(date))
-    except FileNotFoundError:
-        return []
-    files = []
-    for key in keys:
-        if key.endswith(".idx") or not key.endswith(".grib2"):
-            continue
-        parts = key.split("/")
-        member, forecast_range, name = parts[-3], parts[-2], parts[-1]
-        if member not in MEMBERS or forecast_range not in RANGES:
-            if outside is not None:
-                outside.append(key)
-            continue
-        token = name.split(f"_{date:%Y%m%d}00_")[0]
-        files.append(SourceFile(MEMBERS.index(member), forecast_range, token, f"s3://{key}"))
-    files.sort(key=lambda f: (RANGES.index(f.forecast_range), f.member, f.token))
-    return files
+    listing = list_run(date, fs)
+    if outside is not None:
+        outside.extend(key for key, _ in listing.outside)
+    return listing.files
+
+
+def partial_reason(date: pd.Timestamp, files: Sequence[SourceFile]) -> str | None:
+    """Why the listed files cannot be a whole run, or None if they can.
+
+    A run has eleven members on a Wednesday and five otherwise, and every member has the same
+    files in its two main ranges (``Days:1-10`` and ``Days:10-35`` on a Wednesday, else
+    ``Days:10-16``). A cycle still being published fails this.
+    """
+    if not files:
+        return None
+    wanted = 11 if date.weekday() == 2 else 5
+    members = {f.member for f in files}
+    if members != set(range(wanted)):
+        return f"members {sorted(members)}, expected {wanted}"
+    main = ("Days:1-10", "Days:10-35" if date.weekday() == 2 else "Days:10-16")
+    for forecast_range in main:
+        tokens = {
+            m: {f.token for f in files if f.member == m and f.forecast_range == forecast_range}
+            for m in members
+        }
+        union = set().union(*tokens.values())
+        short = {m: len(union - t) for m, t in tokens.items() if union - t}
+        if short:
+            return f"{forecast_range}: members lack files {short}"
+        if not union:
+            return f"{forecast_range}: no files"
+    return None
 
 
 # ---------------------------------------------------------------------------- parsing
@@ -270,9 +410,22 @@ def _registry():
     from obspec_utils.registry import ObjectStoreRegistry
     from obstore.store import S3Store
 
-    return ObjectStoreRegistry(
-        {f"s3://{BUCKET}": S3Store(BUCKET, region="us-east-1", skip_signature=True)}
+    store = S3Store(
+        BUCKET,
+        region="us-east-1",
+        skip_signature=True,
+        client_options={"user_agent": USER_AGENT},
+        retry_config={
+            "max_retries": 5,
+            "backoff": {
+                "init_backoff": timedelta(seconds=0.5),
+                "max_backoff": timedelta(seconds=30),
+                "base": 2,
+            },
+            "retry_timeout": timedelta(minutes=3),
+        },
     )
+    return ObjectStoreRegistry({f"s3://{BUCKET}": store})
 
 
 @dataclass
@@ -291,8 +444,9 @@ def _index_entries(registry, url: str):
     from gribberish import parse_grib_index
 
     store, path = registry.resolve(url)
-    text = obstore.get(store, f"{path}.idx").bytes().to_bytes().decode()
-    return parse_grib_index(text, file_size=obstore.head(store, path)["size"])
+    text = retry_call(lambda: obstore.get(store, f"{path}.idx").bytes().to_bytes()).decode()
+    size = retry_call(lambda: obstore.head(store, path)["size"])
+    return parse_grib_index(text, file_size=size)
 
 
 def _parse(url: str, registry) -> Parsed:
@@ -417,7 +571,7 @@ def _file_pieces(file: SourceFile, init: pd.Timestamp, registry) -> _FileResult:
     """Parse ``file`` into pieces; a failure is returned, not raised."""
     result = _FileResult(init, file)
     try:
-        parsed = _parse(file.url, registry)
+        parsed = retry_call(_parse, file.url, registry)
     except (FileNotFoundError, ValueError) as exc:
         result.error = f"{type(exc).__name__}: {exc}"[:200]
         return result
@@ -486,10 +640,8 @@ def _same_bytes(first: tuple, second: tuple) -> bool:
     """Whether two ``(url, offset, length)`` byte ranges hold identical bytes."""
     if first[2] != second[2]:
         return False
-    import fsspec
-
-    fs = fsspec.filesystem("s3", anon=True, use_listings_cache=False)
-    a, b = (fs.cat_file(u, start=o, end=o + n) for u, o, n in (first, second))
+    fs = listing_fs()
+    a, b = (retry_call(fs.cat_file, u, start=o, end=o + n) for u, o, n in (first, second))
     return a == b
 
 
@@ -643,6 +795,42 @@ def _year_batches(days: Sequence[pd.Timestamp], size: int) -> Iterable[List[pd.T
         yield batch
 
 
+@dataclass
+class _Gaps:
+    """What a batch learned about its runs besides their references."""
+
+    absent: List[pd.Timestamp] = field(default_factory=list)
+    #: ``(key, reason)`` of files not referenced.
+    skipped: List[Tuple[str, str]] = field(default_factory=list)
+    run_files: Dict[str, dict] = field(default_factory=dict)
+    partial: Dict[str, str] = field(default_factory=dict)
+
+
+def _note_skipped(root, entries: Sequence[Tuple[str, str]]) -> None:
+    """Add skipped files: all of them to the sidecar arrays, a bounded summary to the attrs."""
+    if not entries and SKIPPED_ARRAYS[0] not in root:
+        return
+    key_name, reason_name = SKIPPED_ARRAYS
+    if key_name not in root:
+        for name in SKIPPED_ARRAYS:
+            root.create_array(name, shape=(0,), chunks=(4096,), dtype=str)
+    held = set(zip(root[key_name][:].tolist(), root[reason_name][:].tolist()))
+    fresh = sorted({(k.removeprefix(f"{BUCKET}/{ROOT}/"), r) for k, r in entries} - held)
+    if fresh:
+        size = root[key_name].shape[0]
+        for name, column in zip(SKIPPED_ARRAYS, zip(*fresh)):
+            root[name].resize((size + len(fresh),))
+            root[name][size:] = np.array(column, dtype=object)
+    held |= set(fresh)
+    reasons = Counter(r for _, r in held)
+    root.attrs[SKIPPED_ATTR] = {
+        "count": len(held),
+        "by_reason": dict(sorted(reasons.items())),
+        "examples": sorted(k for k, _ in held)[:SKIPPED_EXAMPLES],
+        "sidecar": list(SKIPPED_ARRAYS),
+    }
+
+
 class GefsReforecastProvider:
     """Reference runs of the GEFS v12 reforecast into one grid's virtual store."""
 
@@ -712,21 +900,51 @@ class GefsReforecastProvider:
 
     # ------------------------------------------------------------------ one batch
 
-    def run_range(self, days: Sequence[pd.Timestamp], batch_days: int | None = None) -> int:
+    def run_range(
+        self,
+        days: Sequence[pd.Timestamp],
+        batch_days: int | None = None,
+        accept_partial: bool = False,
+    ) -> int:
         """Reference ``days`` (ascending) in commits of ``batch_days`` runs; returns commits."""
         pending = self.missing_days(days)
         commits = 0
         for batch in _year_batches(pending, batch_days or self.product.split_size):
-            commits += int(self.run_batch(batch))
+            commits += int(self.run_batch(batch, accept_partial))
         return commits
 
-    def run_year(self, year: int, verify: bool = True, samples: int = 4) -> int:
+    def audit_runs(self, days: Iterable[pd.Timestamp]) -> None:
+        """Raise if a run already stored, or recorded as having no files, lists other files now.
+
+        Every run's file listing is hashed into the ``run_files`` attribute when it is
+        written; a file published afterwards changes the hash. Nothing is changed here: the
+        late files would need their own, time-sorted commit, which is a decision for a person.
+        """
+        recorded = self._root_attrs().get(RUN_FILES_ATTR, {})
+        fs, late = listing_fs(), []
+        for day in days:
+            known = recorded.get(pd.Timestamp(day).date().isoformat())
+            if known is None:
+                continue
+            listing = list_run(pd.Timestamp(day), fs)
+            if listing.digest != known["sha"]:
+                late.append(f"{day:%Y-%m-%d}: {known['n']} files then, {len(listing.files)} now")
+        if late:
+            raise LateFilesError(f"{self.name}: runs changed since they were written: {late[:20]}")
+
+    def run_year(
+        self, year: int, verify: bool = True, samples: int = 4, accept_partial: bool = False
+    ) -> int:
         """Reference one year and, unless ``verify`` is off, check it back.
 
-        The check is a sampled readback of every array against ecCodes plus the full count
-        reconciliation (see ``gefsv12_reforecast_check.verify_year``); it raises on a mismatch.
+        Runs of the year already written are first checked for files published since. The
+        check afterwards is a sampled readback of every array against ecCodes plus the full
+        count reconciliation (see ``gefsv12_reforecast_check.verify_year``); it raises on a
+        mismatch.
         """
-        commits = self.run_range(pd.date_range(f"{year}-01-01", f"{year}-12-31"))
+        days = pd.date_range(f"{year}-01-01", f"{year}-12-31")
+        self.audit_runs(days)
+        commits = self.run_range(days, accept_partial=accept_partial)
         if verify:
             from planetary_datasets.providers.virtualized.gefsv12_reforecast_check import (
                 verify_year,
@@ -735,9 +953,18 @@ class GefsReforecastProvider:
             verify_year(self.repo(), year, samples=samples)
         return commits
 
-    def run_batch(self, days: Sequence[pd.Timestamp]) -> bool:
-        """One commit for consecutive ``days`` of one year. False when nothing was referenced."""
+    def run_batch(self, days: Sequence[pd.Timestamp], accept_partial: bool = False) -> bool:
+        """One commit for ascending ``days`` of one year. False when nothing was referenced.
+
+        Raises:
+            ValueError: ``days`` are not strictly ascending, or leave the archive or the year.
+            PartialRunError: a run looks half-published (unless ``accept_partial``, which
+                writes it and lists it in the ``partial_runs`` attribute).
+            ReconciliationError: messages of the files are not all accounted for.
+        """
         days = [pd.Timestamp(d).normalize() for d in days]
+        if days != sorted(set(days)):
+            raise ValueError(f"{self.name}: days must be strictly ascending and unique")
         if any(not (START <= d <= END) for d in days):
             raise ValueError(f"{self.name}: runs outside {START.date()}..{END.date()}")
         if len({d.year for d in days}) != 1:
@@ -747,24 +974,34 @@ class GefsReforecastProvider:
             raise RuntimeError(f"{self.name}: batch starts before the newest stored run")
         fs, registry = listing_fs(), _registry()
         counts: Counter = Counter()
-        outside: List[str] = []
-        listed = {d: list_cycle(d, fs, outside) for d in days}
-        counts["files_outside_layout"] = len(outside)
-        absent = [d for d, files in listed.items() if not files]
+        listings = {d: list_run(d, fs) for d in days}
+        gaps = _Gaps()
+        for d, listing in listings.items():
+            gaps.run_files[d.date().isoformat()] = {"n": len(listing.files), "sha": listing.digest}
+            gaps.skipped.extend(listing.outside)
+            if listing.files and (reason := partial_reason(d, listing.files)):
+                if not accept_partial:
+                    raise PartialRunError(
+                        f"{self.name}: {d:%Y-%m-%d} looks half-published: {reason}"
+                    )
+                gaps.partial[d.date().isoformat()] = reason
+        counts["files_outside_layout"] = len(gaps.skipped)
+        gaps.absent = [d for d, listing in listings.items() if not listing.files]
         jobs = []
-        for d, files in listed.items():
-            for f in files:
+        for d, listing in listings.items():
+            for f in listing.files:
                 if self.members is not None and f.member not in self.members:
                     continue
                 if grid_of(f) == self.product.name:
                     jobs.append((f, d))
                 else:
+                    counts[f"other_grid_store[{f.forecast_range}/{f.token}]"] += 1
                     counts["files_other_grid_store"] += 1
         with ThreadPoolExecutor(self.parse_workers) as pool:
             results = list(pool.map(lambda j: _file_pieces(j[0], j[1], registry), jobs))
-        skipped = self._screen(results, counts)
+        gaps.skipped.extend(self._screen(results, counts))
         results = [r for r in results if r.error is None]
-        present = [d for d in days if d not in absent]
+        present = [d for d in days if d not in gaps.absent]
         day_index = {d: i for i, d in enumerate(present)}
         variables: Dict[Tuple[str, str], _Var] = {}
         coords: Dict[Tuple[str, int], xr.Dataset] = {}
@@ -789,22 +1026,22 @@ class GefsReforecastProvider:
                         var.levels[dim] = values if seen is None else np.union1d(seen, values)
                     var.pieces.append(((day_index[result.day], file.member), piece))
         if not variables:
-            self._record_absent(absent, skipped, outside)
+            self._record_gaps(gaps)
             return False
         group_coords = {g: ds for (g, n), ds in coords.items() if n == self.product.grid[0]}
-        return self._write(present, variables, group_coords, absent, skipped, outside, counts)
+        return self._write(present, variables, group_coords, gaps, counts)
 
     @staticmethod
-    def _screen(results: List[_FileResult], counts: Counter) -> List[str]:
+    def _screen(results: List[_FileResult], counts: Counter) -> List[Tuple[str, str]]:
         """Fail on a file that did not parse or whose parsed messages are not its index's.
 
-        Returns the files set aside by :data:`KNOWN_UNPARSEABLE`.
+        Returns the files set aside by :data:`KNOWN_UNPARSEABLE`, with their reason.
         """
         skipped, bad = [], []
         for r in results:
             if r.error is not None:
                 if r.file.url.endswith(KNOWN_UNPARSEABLE):
-                    skipped.append(r.file.url.removeprefix(f"s3://{BUCKET}/{ROOT}/"))
+                    skipped.append((r.file.url.removeprefix("s3://"), "known_unparseable"))
                     r.error = "known unparseable"
                     counts["files_known_unparseable"] += 1
                 else:
@@ -817,29 +1054,32 @@ class GefsReforecastProvider:
             )
         return skipped
 
-    def _record_absent(self, absent, skipped, outside) -> None:
-        if not (absent or skipped or outside):
-            return
+    def _record_gaps(self, gaps: "_Gaps") -> None:
+        """Commit what is known about runs that produced no references."""
         session = self.repo().writable_session("main")
         root = zarr.open_group(session.store, mode="a")
-        self._note_gaps(root, absent, skipped, outside)
+        self._note_gaps(root, gaps)
         session.commit(f"{self.name}: runs without source files")
 
     @staticmethod
-    def _note_gaps(root, absent, skipped, outside) -> None:
-        iso = {d.date().isoformat() for d in absent}
+    def _note_gaps(root, gaps: "_Gaps") -> None:
+        """Record absent runs, each run's file listing, partial runs and the skipped keys."""
+        iso = {d.date().isoformat() for d in gaps.absent}
         root.attrs[ABSENT_ATTR] = sorted(set(root.attrs.get(ABSENT_ATTR, [])) | iso)
-        aside = {k.removeprefix(f"{BUCKET}/{ROOT}/") for k in outside} | set(skipped)
-        root.attrs[SKIPPED_ATTR] = sorted(set(root.attrs.get(SKIPPED_ATTR, [])) | aside)
+        root.attrs[RUN_FILES_ATTR] = {**root.attrs.get(RUN_FILES_ATTR, {}), **gaps.run_files}
+        if gaps.partial:
+            root.attrs[PARTIAL_ATTR] = {**root.attrs.get(PARTIAL_ATTR, {}), **gaps.partial}
+        _note_skipped(root, gaps.skipped)
 
     def _group_dataset(self, group, schema, present, coords, first, stored) -> xr.Dataset:
         """The coordinates of a group: all of them on creation, ``init_time`` on append."""
         times = np.array([np.datetime64(d, "ns") for d in present])
         if first:
             times = np.concatenate([stored, times])
-        else:
-            return xr.Dataset(coords={"init_time": times})
         ds = xr.Dataset(coords={"init_time": times})
+        ds["init_time"].encoding = dict(INIT_TIME_ENCODING)
+        if not first:
+            return ds
         ds = ds.assign_coords(
             member=("member", np.arange(len(MEMBERS), dtype=np.int8)),
             step=("step", pd.to_timedelta(self.product.steps, unit="h").values),
@@ -859,7 +1099,7 @@ class GefsReforecastProvider:
             ds = ds.assign_coords({k: extra[k] for k in extra.variables})
         return ds
 
-    def _write(self, present, variables, coords, absent, skipped, outside, counts) -> bool:
+    def _write(self, present, variables, coords, gaps, counts) -> bool:
         import virtualizarr  # noqa: F401 - registers the ``.vz`` accessor
 
         product = self.product
@@ -935,7 +1175,7 @@ class GefsReforecastProvider:
         root = zarr.open_group(session.store, mode="a")
         iso = {d.date().isoformat() for d in present}
         root.attrs[LEDGER_ATTR] = sorted(set(root.attrs.get(LEDGER_ATTR, [])) | iso)
-        self._note_gaps(root, absent, skipped, outside)
+        self._note_gaps(root, gaps)
         self._reconcile(root, present[0].year, counts)
         if first:
             import gribberish

@@ -58,11 +58,13 @@ def _array_paths(root) -> List[str]:
 
 
 def _fetch(url: str, offset: int, length: int) -> bytes:
-    """The byte range of an anonymous S3 object."""
-    import fsspec
+    """The byte range of an anonymous S3 object (retried on throttling and 5xx)."""
+    from planetary_datasets.providers.virtualized.gefsv12_reforecast import (
+        listing_fs,
+        retry_call,
+    )
 
-    fs = fsspec.filesystem("s3", anon=True, use_listings_cache=False)
-    return fs.cat_file(url, start=offset, end=offset + length)
+    return retry_call(listing_fs().cat_file, url, start=offset, end=offset + length)
 
 
 def _decode_eccodes(data: bytes) -> tuple[np.ndarray, Dict[str, Any]]:
@@ -140,14 +142,26 @@ def _year_range(root, path: str, year: int | None) -> tuple[int, int]:
     return (int(inside[0]), int(inside[-1]) + 1) if len(inside) else (0, 0)
 
 
-def check_store(repo, samples: int = 6, year: int | None = None) -> List[Row]:
+def check_store(
+    repo,
+    samples: int = 6,
+    year: int | None = None,
+    fetch=None,
+    decode=None,
+    read=None,
+) -> List[Row]:
     """Compare sampled messages of every array of ``repo`` against ecCodes.
 
     Args:
         repo: The store's repository.
         samples: Messages sampled per array.
         year: Restrict to the runs of this year (counts and samples).
+        fetch: ``(url, offset, length) -> bytes``; defaults to an anonymous S3 range read.
+        decode: ``bytes -> (values, info)``; defaults to ecCodes.
+        read: ``(array, index) -> values`` of a chunk through the store; defaults to zarr.
     """
+    fetch, decode = fetch or _fetch, decode or _decode_eccodes
+    read = read or (lambda array, index: np.asarray(array[(*index[:-2], slice(None), slice(None))]))
     session = repo.readonly_session("main")
     root = zarr.open_group(session.store, mode="r")
     rows = []
@@ -161,8 +175,8 @@ def check_store(repo, samples: int = 6, year: int | None = None) -> List[Row]:
         step_hours = _step_hours(root[f"{path.rsplit('/', 1)[0].lstrip('/')}/step"])
         worst, rel, nan_bad, names, steps_ok = 0.0, 0.0, 0, set(), True
         for index, url, offset, length in picked:
-            via_store = np.asarray(array[(*index[:-2], slice(None), slice(None))])
-            direct, info = _decode_eccodes(_fetch(url, offset, length))
+            via_store = read(array, index)
+            direct, info = decode(fetch(url, offset, length))
             names.add(info["shortName"])
             steps_ok &= info["endStep"] == int(step_hours[index[2]])
             nan_bad += int((np.isnan(via_store) != np.isnan(direct)).sum())
@@ -179,7 +193,7 @@ def check_store(repo, samples: int = 6, year: int | None = None) -> List[Row]:
     return rows
 
 
-def verify_year(repo, year: int, samples: int = 4) -> List[Row]:
+def verify_year(repo, year: int, samples: int = 4, **hooks) -> List[Row]:
     """The post-year check of a production run; raises if anything is off.
 
     Sampled readback against ecCodes (every array), then the count reconciliation: the
@@ -191,7 +205,7 @@ def verify_year(repo, year: int, samples: int = 4) -> List[Row]:
         ReconciliationError,
     )
 
-    rows = check_store(repo, samples=samples, year=year)
+    rows = check_store(repo, samples=samples, year=year, **hooks)
     bad = [r for r in rows if r.max_rel_diff > TOLERANCE or r.nan_mismatch or not r.steps_ok]
     if bad:
         raise ReconciliationError(f"{year}: readback differs from ecCodes: {bad[:5]}")

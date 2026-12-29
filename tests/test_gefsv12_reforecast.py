@@ -269,16 +269,18 @@ def test_batches_never_straddle_a_year():
     assert all(len({d.year for d in b}) == 1 for b in batches)
 
 
-def _fake_source(monkeypatch, tokens_by_day, indexed_extra=0):
+def _fake_source(monkeypatch, tokens_by_day, indexed_extra=0, outside=(), whole=True):
     """List and 'parse' synthetic files: ``tokens_by_day[date]`` are the variables of a run."""
     lat, lon = np.linspace(90, -90, 361), np.linspace(0, 359.5, 720)
 
-    def list_cycle(date, fs=None, outside=None):
-        return [
+    def list_run(date, fs=None):
+        files = [
             gefs.SourceFile(m, "Days:10-16", t, f"s3://noaa-gefs-retrospective/{date:%Y%m%d}/{t}")
             for t in tokens_by_day.get(date, [])
             for m in (0, 1)
         ]
+        keys = [f.url for f in files] + [k for k, _ in outside]
+        return gefs.RunListing(files, list(outside) if files else [], keys)
 
     def file_pieces(file, init, registry):
         coords = xr.Dataset(coords={"latitude": lat, "longitude": lon}).reset_coords()
@@ -295,7 +297,10 @@ def _fake_source(monkeypatch, tokens_by_day, indexed_extra=0):
             pieces={("/sfc/instant", file.token): [item]},
         )
 
-    monkeypatch.setattr(gefs, "list_cycle", list_cycle)
+    monkeypatch.setattr(gefs, "list_run", list_run)
+    if whole:
+        monkeypatch.setattr(gefs, "partial_reason", lambda date, files: None)
+    monkeypatch.setattr(gefs, "listing_fs", lambda: None)
     monkeypatch.setattr(gefs, "_file_pieces", file_pieces)
     monkeypatch.setattr(gefs, "_registry", lambda: None)
 
@@ -390,3 +395,366 @@ def test_every_indexed_message_of_a_real_file_is_referenced(token):
     result = gefs._file_pieces(file, day, gefs._registry())
     assert result.error is None
     assert result.indexed == result.parsed > 0
+
+
+# ------------------------------------------------------------------ review round 3
+
+
+def _root(provider):
+    import zarr
+
+    return zarr.open_group(provider.repo().readonly_session("main").store, mode="r")
+
+
+def test_days_out_of_order_or_repeated_are_refused(local_config, monkeypatch):
+    one, two = pd.Timestamp("2019-01-03"), pd.Timestamp("2019-01-04")
+    _fake_source(monkeypatch, {one: ["tmp"], two: ["tmp"]})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    for days in ([two, one], [one, one]):
+        with pytest.raises(ValueError, match="ascending"):
+            provider.run_batch(days)
+    assert provider.ledger() == set()
+
+
+def test_a_file_published_after_a_run_was_stored_is_raised_on_resume(local_config, monkeypatch):
+    day = pd.Timestamp("2019-01-03")
+    tokens = {day: ["tmp"]}
+    _fake_source(monkeypatch, tokens)
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    provider.audit_runs([day])
+    assert provider.run_batch([day])
+    provider.audit_runs([day])
+    tokens[day].append("gust")
+    with pytest.raises(gefs.LateFilesError, match="2019-01-03"):
+        provider.audit_runs([day])
+    with pytest.raises(gefs.LateFilesError):
+        provider.run_year(2019, verify=False)
+    assert provider.ledger() == {"2019-01-03"}
+
+
+def test_a_run_that_was_empty_and_later_has_files_is_raised(local_config, monkeypatch):
+    day = pd.Timestamp("2019-01-03")
+    tokens = {day: []}
+    _fake_source(monkeypatch, tokens)
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert not provider.run_batch([day])
+    tokens[day].append("tmp")
+    with pytest.raises(gefs.LateFilesError):
+        provider.audit_runs([day])
+
+
+def _files(members, ranges=("Days:1-10", "Days:10-16"), tokens=("tmp", "gust")):
+    return [
+        gefs.SourceFile(m, r, t, f"s3://b/{m}/{r}/{t}")
+        for m in members
+        for r in ranges
+        for t in tokens
+    ]
+
+
+def test_partial_reason_demands_the_members_and_the_same_files_for_each():
+    thursday, wednesday = pd.Timestamp("2019-01-03"), pd.Timestamp("2019-01-02")
+    assert gefs.partial_reason(thursday, []) is None
+    assert gefs.partial_reason(thursday, _files(range(5))) is None
+    assert "expected 5" in gefs.partial_reason(thursday, _files(range(4)))
+    assert "expected 11" in gefs.partial_reason(wednesday, _files(range(5)))
+    short = [f for f in _files(range(5)) if not (f.member == 3 and f.token == "gust")]
+    assert "lack files" in gefs.partial_reason(thursday, short)
+    wed = _files(range(11), ("Days:1-10", "Days:10-35"))
+    assert gefs.partial_reason(wednesday, wed) is None
+    # A lone supplementary Days:10-16 file on a Wednesday is not a reason.
+    assert gefs.partial_reason(wednesday, wed + _files([0], ("Days:10-16",), ("tmp",))) is None
+
+
+def test_a_half_published_run_is_refused_unless_accepted(local_config, monkeypatch):
+    day = pd.Timestamp("2019-01-03")
+    _fake_source(monkeypatch, {day: ["tmp"]}, whole=False)
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    with pytest.raises(gefs.PartialRunError, match="2019-01-03"):
+        provider.run_batch([day])
+    assert provider.ledger() == set()
+    assert provider.run_batch([day], accept_partial=True)
+    assert "2019-01-03" in _root(provider).attrs[gefs.PARTIAL_ATTR]
+
+
+def test_list_run_names_the_reason_for_every_key_it_does_not_reference():
+    base = "noaa-gefs-retrospective/GEFSv12/reforecast/2019/2019010200"
+    keys = [
+        f"{base}/c00/Days:1-10/tmp_2m_2019010200_c00.grib2",
+        f"{base}/c00/Days:1-10/tmp_2m_2019010200_c00.grib2.idx",
+        f"{base}/c00/Days:1-10/orphan_2019010200_c00.grib2.idx",
+        f"{base}/c00/Days:1-10/notes.txt",
+        f"{base}/p11/Days:1-10/tmp_2m_2019010200_p11.grib2",
+        f"{base}/c00/Days:2-3/tmp_2m_2019010200_c00.grib2",
+    ]
+
+    class Fs:
+        def find(self, path):
+            return keys
+
+    listing = gefs.list_run(pd.Timestamp("2019-01-02"), Fs())
+    assert [f.token for f in listing.files] == ["tmp_2m"]
+    assert dict(listing.outside) == {
+        keys[2]: "idx_without_grib2",
+        keys[3]: "not_grib2",
+        keys[4]: "unknown_member",
+        keys[5]: "unknown_range",
+    }
+    assert listing.digest == gefs.list_run(pd.Timestamp("2019-01-02"), Fs()).digest
+
+
+def test_skipped_keys_are_listed_in_a_bounded_attr_and_in_full_in_a_sidecar(
+    local_config, monkeypatch
+):
+    day = pd.Timestamp("2019-01-03")
+    outside = [(f"b/extra{i}", "not_grib2") for i in range(50)] + [("b/odd", "unknown_member")]
+    _fake_source(monkeypatch, {day: ["tmp"]}, outside=outside)
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([day])
+    root = _root(provider)
+    attr = root.attrs[gefs.SKIPPED_ATTR]
+    assert attr["count"] == 51 and attr["by_reason"] == {"not_grib2": 50, "unknown_member": 1}
+    assert len(attr["examples"]) == gefs.SKIPPED_EXAMPLES
+    keys, reasons = (root[n][:] for n in gefs.SKIPPED_ARRAYS)
+    assert len(keys) == 51 and set(reasons) == {"not_grib2", "unknown_member"}
+    assert "b/odd" in set(keys)
+    assert root.attrs["reconciliation"]["2019"]["files_outside_layout"] == 51
+
+
+def test_retry_call_backs_off_on_throttling_and_server_errors(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(gefs.time, "sleep", sleeps.append)
+    monkeypatch.setattr(gefs.random, "random", lambda: 1.0)
+    outcomes = [OSError("429 Too Many Requests"), TimeoutError("timed out"), OSError("503"), "ok"]
+
+    def flaky():
+        value = outcomes.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    assert gefs.retry_call(flaky) == "ok"
+    assert sleeps == [0.5, 1.0, 2.0]
+
+
+def test_retry_call_gives_up_after_its_attempts_and_never_retries_a_404(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(gefs.time, "sleep", sleeps.append)
+    calls = []
+
+    def always():
+        calls.append(1)
+        raise OSError("500 Internal Server Error")
+
+    with pytest.raises(OSError):
+        gefs.retry_call(always, attempts=4)
+    assert len(calls) == 4 and len(sleeps) == 3 and max(sleeps) <= 4.0
+    calls.clear()
+
+    def missing():
+        calls.append(1)
+        raise FileNotFoundError("NoSuchKey 404")
+
+    with pytest.raises(FileNotFoundError):
+        gefs.retry_call(missing)
+    assert len(calls) == 1
+    assert "planetary-datasets" in gefs.USER_AGENT
+
+
+def test_init_time_has_an_explicit_fill_value_and_decodes_across_appends(local_config, monkeypatch):
+    days = [pd.Timestamp(f"2019-01-0{d}") for d in (3, 4, 5)]
+    _fake_source(monkeypatch, {d: ["tmp"] for d in days})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_range(days, batch_days=1) == 3
+    store = provider.repo().readonly_session("main").store
+    ds = xr.open_zarr(store, group="sfc/instant", consolidated=False)
+    assert list(ds["init_time"].values) == [np.datetime64(d, "ns") for d in days]
+    import zarr
+
+    array = zarr.open_group(store, mode="r")["sfc/instant/init_time"]
+    assert array.dtype == np.int64
+    assert array.attrs["_FillValue"] == np.iinfo(np.int64).min
+    assert array.attrs["units"].startswith("seconds since 1970-01-01")
+    assert gefs.INIT_TIME_ENCODING["_FillValue"] == np.iinfo(np.int64).min
+
+
+def test_a_failed_reconciliation_leaves_the_store_untouched(local_config, monkeypatch):
+    one, two = pd.Timestamp("2019-01-03"), pd.Timestamp("2019-01-04")
+    _fake_source(monkeypatch, {one: ["tmp"], two: ["tmp"]})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([one])
+    before = provider.repo().lookup_branch("main")
+    monkeypatch.setattr(
+        gefs.GefsReforecastProvider,
+        "_reconcile",
+        staticmethod(
+            lambda root, year, counts: (_ for _ in ()).throw(gefs.ReconciliationError("x"))
+        ),
+    )
+    with pytest.raises(gefs.ReconciliationError):
+        provider.run_batch([two])
+    assert provider.repo().lookup_branch("main") == before
+    root = _root(provider)
+    assert provider.ledger() == {"2019-01-03"}
+    assert root["sfc/instant/tmp"].shape[0] == 1 and root["sfc/instant/init_time"].shape == (1,)
+
+
+def test_resuming_a_finished_range_is_idempotent(local_config, monkeypatch):
+    days = [pd.Timestamp(f"2019-01-0{d}") for d in (3, 4)]
+    _fake_source(monkeypatch, {d: ["tmp"] for d in days})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_range(days) == 1
+    before = provider.repo().lookup_branch("main")
+    attrs = dict(_root(provider).attrs)
+    provider.audit_runs(days)
+    assert provider.run_range(days) == 0
+    assert provider.repo().lookup_branch("main") == before
+    assert dict(_root(provider).attrs) == attrs
+
+
+def test_a_concurrent_commit_raises_and_the_loser_writes_nothing(local_config, monkeypatch):
+    import icechunk
+
+    day = pd.Timestamp("2019-01-03")
+    _fake_source(monkeypatch, {day: ["tmp"]})
+    loser = gefs.GefsReforecastProvider("0p50", config=local_config)
+    winner = gefs.GefsReforecastProvider("0p50", config=local_config)
+    real = gefs.GefsReforecastProvider._reconcile
+    fired = []
+
+    def reconcile(root, year, counts):
+        if not fired:
+            fired.append(1)
+            assert winner.run_batch([day])
+        real(root, year, counts)
+
+    monkeypatch.setattr(gefs.GefsReforecastProvider, "_reconcile", staticmethod(reconcile))
+    with pytest.raises(icechunk.ConflictError):
+        loser.run_batch([day])
+    root = _root(loser)
+    assert loser.ledger() == {"2019-01-03"}
+    assert root["sfc/instant/tmp"].shape[0] == 1
+    assert root.attrs[gefs.RECONCILIATION_ATTR]["2019"]["refs_written"] == 4
+
+
+def _verify_hooks(provider, decoded=0.0, steps=None):
+    """Hooks that serve zeros through the store and ``decoded`` as the ecCodes values."""
+    seen = {}
+    hours = PRODUCTS["0p50"].steps
+
+    def read(array, index):
+        seen["step"] = hours[index[2]]
+        return np.zeros((361, 720))
+
+    def decode(data):
+        return np.full((361, 720), decoded), {"shortName": "t", "endStep": seen["step"]}
+
+    return {"fetch": lambda url, offset, length: b"", "decode": decode, "read": read}
+
+
+def test_verify_year_passes_when_store_and_source_agree(local_config, monkeypatch):
+    from planetary_datasets.providers.virtualized.gefsv12_reforecast_check import verify_year
+
+    day = pd.Timestamp("2019-01-03")
+    _fake_source(monkeypatch, {day: ["tmp"]})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([day])
+    rows = verify_year(provider.repo(), 2019, samples=2, **_verify_hooks(provider))
+    assert sum(r.chunks for r in rows) == 4
+
+
+def test_verify_year_detects_a_value_mismatch(local_config, monkeypatch):
+    from planetary_datasets.providers.virtualized.gefsv12_reforecast_check import verify_year
+
+    day = pd.Timestamp("2019-01-03")
+    _fake_source(monkeypatch, {day: ["tmp"]})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([day])
+    with pytest.raises(gefs.ReconciliationError, match="differs from ecCodes"):
+        verify_year(provider.repo(), 2019, samples=2, **_verify_hooks(provider, decoded=1.0))
+
+
+def test_verify_year_detects_a_reference_count_mismatch(local_config, monkeypatch):
+    import zarr
+
+    from planetary_datasets.providers.virtualized.gefsv12_reforecast_check import verify_year
+
+    day = pd.Timestamp("2019-01-03")
+    _fake_source(monkeypatch, {day: ["tmp"]})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([day])
+    session = provider.repo().writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    ledger = root.attrs[gefs.RECONCILIATION_ATTR]
+    ledger["2019"]["refs_written"] += 1
+    root.attrs[gefs.RECONCILIATION_ATTR] = ledger
+    session.commit("tamper")
+    with pytest.raises(gefs.ReconciliationError, match="references stored"):
+        verify_year(provider.repo(), 2019, samples=2, **_verify_hooks(provider))
+
+
+def _grib(keys, seed):
+    eccodes = pytest.importorskip("eccodes")
+    handle = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    for key, value in (("Ni", 12), ("Nj", 7), ("jScansPositively", 0), ("stepRange", "3")):
+        eccodes.codes_set(handle, key, value)
+    for key, value in keys.items():
+        eccodes.codes_set(handle, key, value)
+    eccodes.codes_set_values(handle, np.random.default_rng(seed).normal(size=84))
+    message = eccodes.codes_get_message(handle)
+    eccodes.codes_release(handle)
+    return message
+
+
+def _synthetic_file(tmp_path, entries):
+    """Write ``entries`` (ecCodes keys, idx level text, idx variable) as a GRIB and its index."""
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+
+    data, lines = b"", []
+    for number, (keys, level, name) in enumerate(entries, 1):
+        lines.append(f"{number}:{len(data)}:d=2019010300:{name}:{level}:3 hour fcst\n")
+        data += _grib(keys, number)
+    (tmp_path / "s.grib2").write_bytes(data)
+    (tmp_path / "s.grib2.idx").write_text("".join(lines))
+    return ObjectStoreRegistry({f"file://{tmp_path}": LocalStore(str(tmp_path))})
+
+
+def _layer(top, bottom):
+    keys = {"typeOfFirstFixedSurface": 106, "typeOfSecondFixedSurface": 106}
+    for side, value in (("First", top), ("Second", bottom)):
+        keys[f"scaleFactorOf{side}FixedSurface"] = 1
+        keys[f"scaledValueOf{side}FixedSurface"] = value
+    return keys
+
+
+def test_every_soil_layer_is_referenced_including_the_top_one(tmp_path):
+    layers = [(0, 1), (1, 4), (4, 10), (10, 20)]
+    entries = [(_layer(a, b), f"{a / 10:g}-{b / 10:g} m below ground", "SOILW") for a, b in layers]
+    registry = _synthetic_file(tmp_path, entries)
+    file = gefs.SourceFile(0, "Days:1-10", "soilw_bgrnd", f"file://{tmp_path}/s.grib2")
+    result = gefs._file_pieces(file, pd.Timestamp("2019-01-03"), registry)
+    assert result.error is None and result.indexed == result.parsed == 4
+    depths = sorted(
+        float(v) for items in result.pieces.values() for *_, p, _s in items for v in p.levels[0]
+    )
+    assert depths == [0.0, 0.1, 0.4, 1.0]
+
+
+def test_every_isentropic_level_is_referenced(tmp_path):
+    entries = []
+    for kelvin in (310, 320, 350):
+        keys = {
+            "typeOfFirstFixedSurface": 107,
+            "scaleFactorOfFirstFixedSurface": 0,
+            "scaledValueOfFirstFixedSurface": kelvin,
+        }
+        entries.append((keys, f"{kelvin} K isentropic level", "PVORT"))
+    registry = _synthetic_file(tmp_path, entries)
+    file = gefs.SourceFile(0, "Days:1-10", "pvort_isen", f"file://{tmp_path}/s.grib2")
+    result = gefs._file_pieces(file, pd.Timestamp("2019-01-03"), registry)
+    assert result.error is None and result.indexed == result.parsed == 3
+    levels = sorted(
+        float(v) for items in result.pieces.values() for *_, p, _s in items for v in p.levels[0]
+    )
+    assert levels == [310.0, 320.0, 350.0]
