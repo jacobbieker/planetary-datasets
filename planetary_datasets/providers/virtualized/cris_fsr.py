@@ -893,6 +893,11 @@ def _open_many(url_base: str, store, items, threads: int) -> list:
         return list(pool.map(lambda g: open_granule(url_base, store, *g[1:]), items))
 
 
+def _init_worker(dim_sizes: dict[str, int]) -> None:
+    """Give a spawned worker the parent's layout, which a fresh import does not carry."""
+    DIM_SIZES.update(dim_sizes)
+
+
 def _open_slice(url_base: str, store, chunk, workers: int, pool, processes: int) -> list:
     """Open one slice of granules, spread over the worker processes of ``pool`` when given.
 
@@ -946,7 +951,14 @@ def _write_granules(
         pool = None
         if processes > 1:
             context = multiprocessing.get_context(MP_START_METHOD)
-            pool = stack.enter_context(ProcessPoolExecutor(processes, mp_context=context))
+            pool = stack.enter_context(
+                ProcessPoolExecutor(
+                    processes,
+                    mp_context=context,
+                    initializer=_init_worker,
+                    initargs=(dict(DIM_SIZES),),
+                )
+            )
         for chunk in _slices(list(granules), SLICE_GRANULES):
             opened = _open_slice(url_base, store, chunk, workers, pool, processes)
             parts = []
