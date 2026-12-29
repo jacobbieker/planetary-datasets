@@ -37,6 +37,8 @@ MAX_GAP = 16
 START, END = b"BUFR", b"7777"
 #: Bytes read from the start of a message to cover section 0, 1 and the start of 2.
 HEAD_BYTES = 40
+#: Shortest possible message: the 4-byte marker, 3-byte length, edition and the end marker.
+MIN_LENGTH = 12
 
 #: BUFRLIB's per-subset byte count descriptor (0-63-000).
 BYTE_COUNT = 63000
@@ -244,6 +246,32 @@ class _Stream:
         return dropped
 
 
+def _read_header(stream: "_Stream", head: bytes, offset: int) -> tuple[MessageHeader, bytes]:
+    """Parse a message header, peeking further when section 2 pushes section 3 out of ``head``.
+
+    Raises:
+        ScanError: If the header is not BUFR or is cut short.
+        IndexError: If ``head`` is too short to index (the caller turns it into ScanError).
+        ValueError: If ``head`` is too short for the time fields (likewise).
+    """
+    header = parse_header(head, offset)
+    sec3 = section3_start(head)
+    if sec3 < 0 or len(head) < sec3 + 7:
+        head = stream.peek(max(HEAD_BYTES, 8 + _int(head[8:11]) + 512))
+        sec3 = section3_start(head)
+    if sec3 < 0 or len(head) < sec3 + 7:
+        raise ScanError(f"truncated header at offset {offset}")
+    header = MessageHeader(
+        **{
+            **header.__dict__,
+            "subsets": _int(head[sec3 + 4 : sec3 + 6]),
+            "observed": bool(head[sec3 + 6] & 0x80),
+            "compressed": bool(head[sec3 + 6] & 0x40),
+        }
+    )
+    return header, head
+
+
 def scan_messages(
     chunks: Iterable[bytes], keep_dx: bool = True
 ) -> Iterator[tuple[MessageHeader, bytes | None]]:
@@ -278,30 +306,27 @@ def scan_messages(
             stream.skip(at)
             continue
         head = stream.peek(HEAD_BYTES)
-        header = parse_header(head, offset)
-        sec3 = section3_start(head)
-        if sec3 < 0 or len(head) < sec3 + 7:
-            head = stream.peek(max(HEAD_BYTES, 8 + _int(head[8:11]) + 512))
-            sec3 = section3_start(head)
-        if sec3 < 0 or len(head) < sec3 + 7:
-            raise ScanError(f"truncated header at offset {offset}")
-        header = MessageHeader(
-            **{
-                **header.__dict__,
-                "subsets": _int(head[sec3 + 4 : sec3 + 6]),
-                "observed": bool(head[sec3 + 6] & 0x80),
-                "compressed": bool(head[sec3 + 6] & 0x40),
-            }
-        )
+        try:
+            header, head = _read_header(stream, head, offset)
+        except (IndexError, ValueError):
+            raise ScanError(f"truncated header at offset {offset}") from None
+        if header.length < MIN_LENGTH:
+            raise ScanError(f"message at offset {offset} has impossible length {header.length}")
         if header.is_dx and keep_dx:
             raw = stream.read(header.length)
             if len(raw) != header.length:
                 raise ScanError(f"message at offset {offset} is cut short")
             tail = raw
         else:
-            if stream.skip(header.length) != header.length:
+            body = header.length - len(END)
+            if stream.skip(body) != body:
+                raise ScanError(f"message at offset {offset} is cut short")
+            end = stream.read(len(END))
+            if len(end) != len(END):
                 raise ScanError(f"message at offset {offset} is cut short")
             tail = None
+            if end != END:
+                raise ScanError(f"message at offset {offset} lacks the 7777 end marker")
         if tail is not None and tail[-4:] != END:
             raise ScanError(f"message at offset {offset} lacks the 7777 end marker")
         yield header, tail

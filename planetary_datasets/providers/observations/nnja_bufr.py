@@ -107,6 +107,8 @@ TIME_ENCODING = {
 #: Most bytes between two messages of one run: BUFRLIB's pad, and the 4-byte record markers
 #: that dumps before about 2013 carry around each message.
 MAX_PAD = decode.MAX_GAP
+#: How far observations in a dump lie from the message reference time.
+OBS_MARGIN = pd.Timedelta(hours=3)
 #: Chunk size of the object stream while scanning.
 STREAM_CHUNK = 8 << 20
 #: Objects scanned at once, and per commit.
@@ -297,7 +299,9 @@ def is_dump_name(key: str) -> bool:
     return cycle_of(key) is not None and not key.endswith(NOT_BUFR_SUFFIXES)
 
 
-def list_feed(store, feed: str, start=None, end=None) -> list[ObjectInfo]:
+def list_feed(
+    store, feed: str, start=None, end=None, skipped: list | None = None
+) -> list[ObjectInfo]:
     """List the dump objects of one feed, optionally restricted to a cycle window.
 
     Args:
@@ -305,6 +309,8 @@ def list_feed(store, feed: str, start=None, end=None) -> list[ObjectInfo]:
         feed: Feed path, e.g. ``atms/atms``.
         start: First cycle to keep (inclusive); None for no limit.
         end: Last cycle to keep (inclusive); None for no limit.
+        skipped: If given, receives ``(key, reason)`` for every listed object that is left
+            out for its name (``no_cycle_in_name``, ``not_bufr_suffix``, ``other_feed``).
 
     Returns:
         The objects, sorted by cycle then key.
@@ -322,9 +328,18 @@ def list_feed(store, feed: str, start=None, end=None) -> list[ObjectInfo]:
         for batch in obstore.list(store, prefix=prefix):
             for item in batch:
                 key = item["path"]
-                if not is_dump_name(key) or feed_of(key) != feed:
-                    continue
                 cycle = cycle_of(key)
+                reason = None
+                if cycle is None:
+                    reason = "no_cycle_in_name"
+                elif key.endswith(NOT_BUFR_SUFFIXES):
+                    reason = "not_bufr_suffix"
+                elif feed_of(key) != feed:
+                    reason = "other_feed"
+                if reason is not None:
+                    if skipped is not None:
+                        skipped.append((key, reason))
+                    continue
                 if (lower is not None and cycle < lower) or (upper is not None and cycle > upper):
                     continue
                 found.append(
@@ -528,7 +543,7 @@ def read_group(session, group: str):
 
 def held_files(session) -> pd.DataFrame:
     """The ``files`` rows held (key, etag, size, revision, feed, cycle), empty if new."""
-    columns = ["key", "etag", "size", "revision", "feed", "cycle"]
+    columns = ["key", "etag", "size", "revision", "feed", "cycle", "status"]
     ds = read_group(session, "files")
     if ds is None:
         return pd.DataFrame(columns=columns)
@@ -641,7 +656,12 @@ def structure_id(root_state: dict, feed: str, info: ObjectInfo, scan: ScanResult
 
 
 def plan_objects(
-    held: pd.DataFrame, listing: Sequence[ObjectInfo], feed: str, start=None, end=None
+    held: pd.DataFrame,
+    listing: Sequence[ObjectInfo],
+    feed: str,
+    start=None,
+    end=None,
+    rescan: bool = False,
 ):
     """Split a listing into new objects, rewritten ones and held keys no longer listed.
 
@@ -651,6 +671,8 @@ def plan_objects(
         feed: The feed the listing is of.
         start: First cycle the listing covers (None for no limit).
         end: Last cycle the listing covers (None for no limit).
+        rescan: Also plan objects held with a status other than ``ok`` (``truncated`` or
+            ``not_bufr``) for a new revision, as if they had been rewritten.
 
     Returns:
         ``(new, rewritten, vanished)``: objects to append at revision 0, ``(object,
@@ -666,6 +688,8 @@ def plan_objects(
         if row is None:
             new.append(info)
         elif int(row.size) != info.size or (row.etag and info.etag and row.etag != info.etag):
+            rewritten.append((info, row))
+        elif rescan and str(getattr(row, "status", "ok")) != "ok":
             rewritten.append((info, row))
     listed = {info.key for info in listing}
     lower = pd.Timestamp(start) if start is not None else pd.Timestamp.min
@@ -785,17 +809,45 @@ def _typed_files(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+def _same_object(info: ObjectInfo, row) -> bool:
+    """Whether a held row describes the object as listed now (same size and etag)."""
+    return int(row.size) == info.size and (not row.etag or not info.etag or row.etag == info.etag)
+
+
+def _entry_id(entry: dict) -> tuple:
+    """Identity of a log or ledger entry: what it is about, not when it was written."""
+    return tuple(entry.get(k) for k in ("kind", "key", "revision", "reason"))
+
+
 def commit_batch(
     repo,
     scans: Sequence[tuple[ObjectInfo, ScanResult, int]],
     revision_log: Sequence[dict],
     message: str,
+    ledger: Sequence[dict] = (),
 ) -> None:
-    """Append one batch of scanned objects to the store in a single commit."""
+    """Append one batch of scanned objects to the store in a single commit.
+
+    Entries of ``revision_log`` and ``ledger`` that the root attributes already hold (same
+    kind, key and revision/reason) are not added again. Objects that scanned as anything but
+    ``ok`` get a ledger entry of their own, flagged for rescan.
+    """
     import icechunk
     import zarr
 
-    if not scans and not revision_log:
+    ledger = list(ledger) + [
+        {
+            "date": datetime.date.today().isoformat(),
+            "kind": scan.status.split(":")[0],
+            "key": info.key,
+            "revision": revision,
+            "reason": scan.status.partition(": ")[2],
+            "rescan": True,
+        }
+        for info, scan, revision in scans
+        if scan.status != "ok"
+    ]
+    if not scans and not revision_log and not ledger:
         return
     session = repo.writable_session("main")
     ensure_root(session)
@@ -819,14 +871,30 @@ def commit_batch(
         append_frame(session, "dx_sets", "dx_set", dx_sets, FILE_CHUNK)
     root = zarr.open_group(session.store, mode="a")
     root.attrs["structures"] = json.dumps(structures)
-    if revision_log:
-        log = _json_attr(root, "revisions", [])
-        root.attrs["revisions"] = json.dumps(log + list(revision_log))
+    for name, entries in (("revisions", revision_log), ("ledger", ledger)):
+        held = _json_attr(root, name, [])
+        seen = {_entry_id(entry) for entry in held}
+        fresh = []
+        for entry in entries:
+            if _entry_id(entry) not in seen:
+                seen.add(_entry_id(entry))
+                fresh.append(entry)
+        if fresh:
+            root.attrs[name] = json.dumps(held + fresh)
+    if not session.has_uncommitted_changes:
+        return
     session.commit(message, rebase_with=icechunk.ConflictDetector())
 
 
 def index_feed(
-    repo, store, feed: str, start=None, end=None, workers: int = WORKERS, limit: int | None = None
+    repo,
+    store,
+    feed: str,
+    start=None,
+    end=None,
+    workers: int = WORKERS,
+    limit: int | None = None,
+    rescan: bool = False,
 ) -> dict:
     """Index the dumps of one feed that the store does not hold (or holds under another etag).
 
@@ -840,14 +908,20 @@ def index_feed(
         end: Last cycle, or None.
         workers: Objects scanned at once.
         limit: Stop after this many objects (for samples).
+        rescan: Scan again the held dumps whose status is ``truncated`` or ``not_bufr`` (each
+            becomes a new revision), e.g. after the object was completed.
 
     Returns:
-        Counts: ``listed``, ``new``, ``rewritten``, ``vanished`` and ``bytes_streamed``.
+        Counts: ``listed``, ``new``, ``rewritten``, ``vanished``, ``skipped`` (names left
+            out), ``unreadable`` (objects scanned as ``truncated`` or ``not_bufr`` now) and
+            ``bytes_streamed``. Skipped names and unreadable dumps are also written to the
+            root ``ledger`` attribute, the latter flagged ``rescan``.
     """
-    listing = list_feed(store or source_store(), feed, start, end)
+    skipped: list[tuple[str, str]] = []
+    listing = list_feed(store or source_store(), feed, start, end, skipped)
     session = repo.readonly_session("main")
     held = held_files(session)
-    new, rewritten, vanished = plan_objects(held, listing, feed, start, end)
+    new, rewritten, vanished = plan_objects(held, listing, feed, start, end, rescan)
     todo = [(info, 0) for info in new] + [(info, int(row.revision) + 1) for info, row in rewritten]
     todo.sort(key=lambda item: (item[0].cycle, item[0].key))
     if limit is not None:
@@ -857,6 +931,8 @@ def index_feed(
         "new": len(new),
         "rewritten": len(rewritten),
         "vanished": len(vanished),
+        "skipped": len(skipped),
+        "unreadable": 0,
         "bytes_streamed": 0,
     }
     logger.info(
@@ -867,7 +943,7 @@ def index_feed(
     log = [
         {
             "date": today,
-            "kind": "rewritten",
+            "kind": "rescanned" if _same_object(info, row) else "rewritten",
             "key": info.key,
             "revision": int(row.revision) + 1,
             "previous_etag": row.etag,
@@ -878,8 +954,16 @@ def index_feed(
         for info, row in rewritten
         if (info, int(row.revision) + 1) in todo
     ]
-    log += [{"date": today, "kind": "vanished", "key": key} for key in vanished]
+    last_revision = held.groupby("key").revision.max() if len(held) else {}
+    log += [
+        {"date": today, "kind": "vanished", "key": key, "revision": int(last_revision[key])}
+        for key in vanished
+    ]
     pending_log = log
+    pending_ledger = [
+        {"date": today, "kind": "skipped", "key": key, "reason": reason, "rescan": False}
+        for key, reason in skipped
+    ]
     for at in range(0, len(todo), COMMIT_FILES):
         batch = todo[at : at + COMMIT_FILES]
         keys = [info.key for info, _ in batch]
@@ -897,11 +981,13 @@ def index_feed(
             pending_log,
             f"{feed}: {len(batch)} dumps {batch[0][0].cycle:%Y-%m-%d %Hz}.."
             f"{batch[-1][0].cycle:%Y-%m-%d %Hz}",
+            pending_ledger,
         )
-        pending_log = []
+        counts["unreadable"] += sum(scan.status != "ok" for _, scan, _ in scans)
+        pending_log, pending_ledger = [], []
         logger.info(f"{feed}: committed {at + len(batch)}/{len(todo)} dumps")
-    if not todo and pending_log:
-        commit_batch(repo, [], pending_log, f"{feed}: log")
+    if pending_log or pending_ledger:
+        commit_batch(repo, [], pending_log, f"{feed}: log", pending_ledger)
     return counts
 
 
@@ -921,8 +1007,9 @@ def select_runs(
 ):
     """Find the runs of a feed that may hold data in a window.
 
-    Dumps hold messages within three hours of their cycle, and the run time is the message
-    reference time, so a run is kept when its time is inside the window widened by one hour.
+    Dumps hold observations within three hours of their cycle, and the run time is the message
+    reference time, so a run is kept when its time is inside the window widened by
+    ``OBS_MARGIN`` (three hours). Runs without a time are always kept.
 
     Args:
         session: A read session on the index.
@@ -964,8 +1051,8 @@ def select_runs(
         return frame, pd.DataFrame(columns=RUN_COLUMNS), pd.DataFrame()
     runs = pd.concat(pieces)
     runs = runs[~runs.is_dx & (runs.n_subsets > 0)]
-    margin = pd.Timedelta(hours=1)
-    runs = runs[(runs.time_max >= start - margin) & (runs.time_min <= end + margin)]
+    inside = (runs.time_max >= start - OBS_MARGIN) & (runs.time_min <= end + OBS_MARGIN)
+    runs = runs[inside | runs.time_min.isna() | runs.time_max.isna()]
     if category is not None:
         runs = runs[runs.category == category]
     if subcategory is not None:
@@ -999,7 +1086,8 @@ def read(
 
     For every selected dump it makes one ranged GET for its DX tables and one per selected run
     (neighbouring runs are not merged). Rows are filtered to the window by their observation
-    time when the message type has ``YEAR``/``MNTH``/``DAYS``/``HOUR`` elements.
+    time (``YEAR``/``MNTH``/``DAYS``/``HOUR`` elements); rows without a decodable time are
+    dropped.
 
     Args:
         feed: Feed path, e.g. ``atms/atms``.
@@ -1015,7 +1103,7 @@ def read(
 
     Returns:
         One row per subset: ``key``, ``offset`` of its message, ``subset`` number, ``cycle``,
-        ``time`` (observation time, NaT when not decodable) and one column per element
+        ``time`` (observation time) and one column per element
         mnemonic. Elements that repeat inside a subset hold lists.
     """
     session = session or open_repo().readonly_session("main")
@@ -1031,8 +1119,7 @@ def read(
     if len(out):
         out = out.astype({"offset": "int64", "subset": "int32"})
         out["time"] = decode.observation_time(out)
-        known = out["time"].notna()
-        keep = ~known | ((out["time"] >= pd.Timestamp(start)) & (out["time"] <= pd.Timestamp(end)))
+        keep = (out["time"] >= pd.Timestamp(start)) & (out["time"] <= pd.Timestamp(end))
         out = out[keep].reset_index(drop=True)
     return out
 
@@ -1056,6 +1143,9 @@ def read_runs(
     out = []
     by_set = runs.groupby("dx_set", sort=True)
     for set_row, group in by_set:
+        if set_row < 0 or set_row not in dx_sets.index:
+            logger.warning(f"{info.key}: {len(group)} runs have no DX tables; skipped")
+            continue
         dx = dx_sets.loc[set_row]
         spans = [(int(dx.offset), int(dx.length))] + [
             (int(r.offset), int(r.length)) for r in group.itertuples()

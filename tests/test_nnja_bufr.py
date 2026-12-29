@@ -254,6 +254,7 @@ def test_vanished_object_is_logged_not_dropped(local_config, source):
         "date": json.loads(root.attrs["revisions"])[-1]["date"],
         "kind": "vanished",
         "key": KEY,
+        "revision": 0,
     }
 
 
@@ -406,3 +407,157 @@ def test_several_commits_with_different_dates_keep_every_row(local_config, blob)
     assert runs.file.tolist() == [0] * 3 + [1] * 3 + [2] * 3
     assert runs.time_min.dropna().dt.year.tolist() == [2020, 2019] * 3
     assert runs.is_dx.tolist() == [True, False, False] * 3
+
+
+def set_length(data: bytes, offset: int, length: int) -> bytes:
+    """Return ``data`` with the section-0 length of the message at ``offset`` replaced."""
+    return data[: offset + 4] + length.to_bytes(3, "big") + data[offset + 7 :]
+
+
+@pytest.mark.parametrize("length", [0, 4, 7])
+def test_impossible_message_length_raises_instead_of_looping(blob, length):
+    """Impossible message length raises instead of looping."""
+    with pytest.raises(decode.ScanError, match="impossible length"):
+        list(decode.scan_messages([set_length(blob, 6864, length)]))
+
+
+def test_wrong_length_of_a_data_message_is_caught_by_the_end_marker(blob):
+    """A length that is wrong by 4 bytes used to be accepted silently for data messages."""
+    with pytest.raises(decode.ScanError, match="7777"):
+        list(decode.scan_messages([set_length(blob, 6864, 52)]))
+    with pytest.raises(decode.ScanError, match="7777"):
+        list(decode.scan_messages([set_length(blob, 6864, 60)]))
+
+
+@pytest.mark.parametrize("cut", [4, 12, 20, 38])
+def test_short_tail_is_a_scan_error_and_the_dump_is_truncated(blob, cut):
+    """Short tail is a scan error and the dump is truncated."""
+    data = blob[: 6864 + cut]
+    with pytest.raises(decode.ScanError):
+        list(decode.scan_messages([data]))
+    result = nb.scan_stream([data])
+    assert result.status.startswith("truncated")
+    assert result.n_messages == 2
+
+
+def indexed_sample(source):
+    """Index the sample and return the repository and the ``runs`` frame."""
+    repo = nb.open_repo()
+    nb.index_feed(repo, source, FEED)
+    runs = nb.read_group(repo.readonly_session("main"), "runs").to_dataframe()
+    return repo, runs[~runs.is_dx & (runs.n_subsets > 0)]
+
+
+def test_runs_within_three_hours_are_selected_and_untimed_runs_always(local_config, source):
+    """Runs within three hours are selected and untimed runs always."""
+    repo, runs = indexed_sample(source)
+    when = runs.time_max.max()
+    session = repo.readonly_session("main")
+    after = when + pd.Timedelta(hours=2, minutes=30)
+    _, selected, _ = nb.select_runs(session, FEED, after, after + pd.Timedelta(minutes=10))
+    assert len(selected) == len(runs)
+    late = when + pd.Timedelta(hours=3, minutes=30)
+    _, selected, _ = nb.select_runs(session, FEED, late, late + pd.Timedelta(minutes=10))
+    assert len(selected) == 0
+
+
+def test_runs_without_time_are_kept(local_config, source):
+    """Runs without time are kept."""
+    info = nb.list_feed(source, FEED)[0]
+    scan = nb.scan_stream([source.get(KEY).bytes()])
+    for run in scan.runs:
+        run["time_min"] = run["time_max"] = pd.NaT
+    repo = nb.open_repo()
+    nb.commit_batch(repo, [(info, scan, 0)], [], "untimed")
+    session = repo.readonly_session("main")
+    _, selected, _ = nb.select_runs(session, FEED, info.cycle, info.cycle + pd.Timedelta("1h"))
+    assert len(selected) == sum(not r["is_dx"] and r["n_subsets"] > 0 for r in scan.runs)
+    assert len(selected) > 0
+
+
+def test_rows_without_observation_time_are_not_returned(local_config, source, monkeypatch):
+    """Rows without observation time are not returned."""
+    repo, runs = indexed_sample(source)
+    window = (runs.time_min.min() - pd.Timedelta("1h"), runs.time_max.max() + pd.Timedelta("1h"))
+    session = repo.readonly_session("main")
+    assert len(nb.read(FEED, *window, session=session, store=source)) > 0
+    monkeypatch.setattr(
+        decode,
+        "observation_time",
+        lambda frame: pd.Series(pd.NaT, index=frame.index, dtype="datetime64[ns]"),
+    )
+    assert len(nb.read(FEED, *window, session=session, store=source)) == 0
+
+
+def test_runs_without_dx_tables_are_skipped_not_a_key_error(source):
+    """Runs without dx tables are skipped not a key error."""
+    runs = pd.DataFrame({"dx_set": [-1], "offset": [21200], "length": [22757]})
+    info = pd.Series({"key": KEY, "cycle": pd.Timestamp("2020-01-01")})
+    assert nb.read_runs(source, info, runs, pd.DataFrame()).empty
+
+
+def test_vanished_is_logged_once(local_config, source):
+    """Vanished is logged once."""
+    import zarr
+    from obstore.store import MemoryStore
+
+    repo = nb.open_repo()
+    nb.index_feed(repo, source, FEED)
+    for _ in range(3):
+        nb.index_feed(repo, MemoryStore(), FEED)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    kinds = [e["kind"] for e in json.loads(root.attrs["revisions"])]
+    assert kinds == ["created", "vanished"] or kinds.count("vanished") == 1
+
+
+def test_skipped_names_go_to_the_ledger_once(local_config, source):
+    """Skipped names go to the ledger once."""
+    import zarr
+
+    base = "observations/reanalysis/gps/gpsro/2020/01/bufr/"
+    source.put(base + "README.txt", b"x")
+    source.put(base + "gdas.20200101.t06z.gpsro.nc", b"x")
+    source.put("observations/reanalysis/gps/other/2020/01/bufr/gdas.20200101.t00z.x.bufr", b"x")
+    repo = nb.open_repo()
+    counts = nb.index_feed(repo, source, FEED)
+    again = nb.index_feed(repo, source, FEED)
+    assert counts["skipped"] == 2 and again["skipped"] == 2
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    ledger = json.loads(root.attrs["ledger"])
+    reasons = sorted(e["reason"] for e in ledger if e["kind"] == "skipped")
+    assert reasons == ["no_cycle_in_name", "not_bufr_suffix"]
+
+
+def test_truncated_dumps_get_a_ledger_entry_and_a_report_count(local_config, blob):
+    """Truncated dumps get a ledger entry and a report count."""
+    import zarr
+    from obstore.store import MemoryStore
+
+    store = MemoryStore()
+    store.put(KEY, blob[:30000])
+    repo = nb.open_repo()
+    counts = nb.index_feed(repo, store, FEED)
+    assert counts["unreadable"] == 1
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    (entry,) = json.loads(root.attrs["ledger"])
+    assert entry["kind"] == "truncated" and entry["key"] == KEY and entry["rescan"] is True
+
+
+def test_rescan_plans_held_unreadable_dumps_again():
+    """Rescan plans held unreadable dumps again."""
+    cycle = pd.Timestamp("2020-01-01")
+    held = pd.DataFrame(
+        {
+            "key": ["a"],
+            "etag": ["1"],
+            "size": [10],
+            "revision": [0],
+            "feed": ["f"],
+            "cycle": [cycle],
+            "status": ["truncated: cut"],
+        }
+    )
+    listing = [nb.ObjectInfo("a", 10, "1", cycle, "f", cycle)]
+    assert nb.plan_objects(held, listing, "f")[1] == []
+    (planned,) = nb.plan_objects(held, listing, "f", rescan=True)[1]
+    assert planned[0].key == "a"
