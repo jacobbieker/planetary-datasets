@@ -106,14 +106,25 @@ def split_overlapping(repo, batch):
             newest[name] = pvol._newest(root, name) if root is not None else -(2**62)
         return newest[name]
 
+    def target(sweep):
+        """The group :func:`pvol._place` would take the sweep to: the first compatible one."""
+        for n in range(1, pvol.MAX_VARIANTS + 1):
+            name = sweep.base if n == 1 else f"{sweep.base}_v{n}"
+            if root is None or name not in root:
+                return name
+            if pvol._compatible(dict(root[name].attrs["layout"]), sweep.layout):
+                return name
+        return name
+
     kept, late = [], []
     for item in batch:
         sweeps = item.index.sweeps if item.index is not None else []
-        if any(sweep.start <= last(sweep.base) for sweep in sweeps):
+        names = [target(sweep) for sweep in sweeps]
+        if any(sweep.start <= last(name) for sweep, name in zip(sweeps, names, strict=True)):
             late.append(item)
             continue
-        for sweep in sweeps:
-            newest[sweep.base] = max(last(sweep.base), sweep.start)
+        for sweep, name in zip(sweeps, names, strict=True):
+            newest[name] = max(last(name), sweep.start)
         kept.append(item)
     return kept, late
 
@@ -143,7 +154,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
     same = rows["time"].duplicated()
     if last_time is not None:
         same |= rows["time"] == last_time
-    pvol.record_late(repo, rows[same], reason=SAME_TIME)
+    same_time = pvol.record_late(repo, rows[same], reason=SAME_TIME)
     rows = rows[~same]
     out = pvol.ingest_rows(
         rows,
@@ -159,6 +170,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         **kw,
     )
     _set_attribution(repo)
+    out["late"] += same_time
     out["problems"] = out["volumes"] - out["referenced"]
     if out["problems"]:
         logger.warning(f"{out['problems']} files recorded with a problem (see /skipped)")

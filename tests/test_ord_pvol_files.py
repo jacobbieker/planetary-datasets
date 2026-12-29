@@ -134,3 +134,31 @@ def test_a_file_with_a_sweep_not_after_its_group_goes_to_late_with_the_reason(in
     assert list(late["key"]) == [key] and list(late["reason"]) == [ord_pvol_files.OVERLAP]
     assert run(_rows(first, {"row": row}))["volumes"] == 0
     assert len(pvol.late_volumes(repo)) == 1
+
+
+def test_same_time_files_are_counted_in_the_late_total(ingest):
+    repo, root, run = ingest
+    out = run(_rows(_file(root, 0, ("DBZH",), seed=1), _file(root, 0, ("TH",), seed=2)))
+    assert (out["referenced"], out["late"]) == (1, 1)
+
+
+def test_an_overlapping_sweep_of_a_variant_group_goes_to_late(ingest):
+    """A file whose layout needs the _v2 group is checked against that group's newest."""
+    repo, root, run = ingest
+    first = _file(root, 5, ("DBZH",), seed=1)
+    run(_rows(first))
+    session = repo.writable_session("main")
+    top = zarr.open_group(session.store, mode="a")
+    layout = dict(top["sweep_shape_40x40_500m"].attrs["layout"])
+    layout["rstart"] = 123.0
+    top["sweep_shape_40x40_500m"].attrs["layout"] = layout
+    session.commit("make the base group incompatible")
+    second = _file(root, 8, ("DBZH",), seed=2)
+    run(_rows(second))
+    assert "sweep_shape_40x40_500m_v2" in _open(repo)
+    stale = _file(root, 0, ("DBZH",), seed=3)
+    key = _key(12, ("DBZH",))
+    (root / key).write_bytes((root / stale["row"]["key"]).read_bytes())
+    row = {**stale["row"], "key": key, "time": ord_pvol.parse_key(key)[0]}
+    out = run(_rows({"row": row}))
+    assert (out["referenced"], out["late"], out["problems"]) == (0, 1, 0)
