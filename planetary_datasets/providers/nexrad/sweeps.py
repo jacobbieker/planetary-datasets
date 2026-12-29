@@ -66,6 +66,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -182,20 +184,31 @@ def fetch(key: str, store) -> bytes:
     return ledger.with_retries(lambda: bytes(obstore.get(store, key).bytes()))
 
 
+class ReadError(RuntimeError):
+    """A volume could not be read whole (retries exhausted, or a short or changed object).
+
+    Raised, never recorded: the batch writes nothing and a rerun reads the volume again.
+    """
+
+
 def index_row(row, store, fetcher: Callable = fetch) -> Indexed:
     """Read and index one ledger row (or skip it by its suffix).
 
-    Nothing is raised: a read or index failure is the volume's ``problem``.
+    A volume that does not index (malformed, unknown layout) is the volume's ``problem``.
+
+    Raises:
+        ReadError: The read failed after its retries, or returned other than the listed
+            size (a half-uploaded or replaced object), so nothing is recorded for it.
     """
     reason = skip_reason(row.suffix)
     if reason:
         return Indexed(row, None, reason)
     try:
         raw = fetcher(row.key, store)
-    except Exception as exc:  # noqa: BLE001 - recorded on the volume row
-        return Indexed(row, None, f"read failed: {type(exc).__name__}: {exc}"[:500])
+    except Exception as exc:
+        raise ReadError(f"{row.key}: read failed: {type(exc).__name__}: {exc}"[:500]) from exc
     if len(raw) != int(row.size):
-        return Indexed(row, None, f"read {len(raw)} bytes, ledger lists {row.size}", len(raw))
+        raise ReadError(f"{row.key}: read {len(raw)} bytes, listing says {row.size}")
     try:
         index = l2.index_volume(raw)
     except Exception as exc:  # noqa: BLE001 - one malformed volume must not stop a batch
@@ -774,7 +787,7 @@ def ingest_rows(
     site: str,
     rows: pd.DataFrame,
     repo,
-    batch_volumes: int = 288,
+    batch_volumes: int | None = 288,
     workers: int = 8,
     store=None,
     fetcher: Callable = fetch,
@@ -786,8 +799,9 @@ def ingest_rows(
     ``rows`` has ``key``, ``time``, ``suffix``, ``size`` and ``last_modified``, time ascending.
     Rows at or before the store's newest that it does not hold are written to ``/late`` (one
     commit); the rest are read with ``workers`` threads and committed ``batch_volumes`` at a
-    time. A commit that loses a race raises ``icechunk.ConflictError`` with nothing written
-    for that batch; a rerun picks up from the store's newest volume.
+    time, or one UTC day at a time with ``batch_volumes=None``. A commit that loses a race
+    raises ``icechunk.ConflictError`` with nothing written for that batch; a rerun picks up
+    from the store's newest volume.
 
     With ``start`` (naive UTC) rows before it are left out (counted in ``before_start``)
     and the store records it; see :func:`write_batch`.
@@ -809,8 +823,14 @@ def ingest_rows(
     totals["late"] = record_late(repo, late, now=now)
     store = store if store is not None else ledger.source_store()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for first in range(0, len(rows), batch_volumes):
-            chunk = list(rows.iloc[first : first + batch_volumes].itertuples(index=False))
+        if batch_volumes is None:
+            days = pd.to_datetime(rows["time"]).dt.floor("D")
+            batches = [rows[days == day] for day in days.unique()]
+        else:
+            step = batch_volumes
+            batches = [rows.iloc[i : i + step] for i in range(0, len(rows), step)]
+        for batch in batches:
+            chunk = list(batch.itertuples(index=False))
             indexed = list(pool.map(lambda r: index_row(r, store, fetcher), chunk))
             out = write_batch(
                 repo,
@@ -831,6 +851,8 @@ def ingest_rows(
 #: A volume is indexed forward only once it is this old, so late uploads of earlier volumes
 #: of the same site have arrived; the store refuses a volume older than its newest.
 FORWARD_SETTLE = dt.timedelta(hours=2)
+#: Days before the newest volume's day that forward lists again, so late uploads reach /late.
+FORWARD_RELIST_DAYS = 2
 #: Days listed back from today when a store has no volumes yet.
 FORWARD_START_DAYS = 2
 #: The first volume time of the forward stores (naive UTC); earlier volumes are the
@@ -894,17 +916,26 @@ def forward(
     store=None,
     lister: Callable = list_site_days,
     start=FORWARD_START,
+    daily: bool = True,
     **kwargs,
 ) -> dict:
     """Reference the volumes of ``site`` newer than its store's newest, up to settled ones.
 
-    Lists the site's day prefixes from the day of the store's newest volume (or the last
+    With ``daily`` (the default) only whole UTC days that ended at least
+    :data:`FORWARD_SETTLE` ago are indexed, one commit per day, so each commit adds a day to
+    the ray chunks and manifest splits instead of rewriting them (data lands about 02:00 UTC
+    the next day); ``batch_volumes`` is then refused. Without it every volume at least
+    :data:`FORWARD_SETTLE` old is indexed, ``batch_volumes`` a commit.
+
+    Lists the site's day prefixes from :data:`FORWARD_RELIST_DAYS` days before the day of
+    the store's newest volume (or the last
     :data:`FORWARD_START_DAYS` days for a new store, never before ``start``) to today,
     without the ledger, and indexes the volumes at least :data:`FORWARD_SETTLE` old. A
     volume that arrives behind the newest indexed one is written to ``/late`` with its reason.
 
     Raises:
-        ValueError: The store cannot take a run from ``start`` (see :func:`ingest_rows`).
+        ValueError: The store cannot take a run from ``start`` (see :func:`ingest_rows`), or
+            ``batch_volumes`` is given with ``daily``.
 
     Returns:
         :func:`ingest_rows` totals.
@@ -917,14 +948,21 @@ def forward(
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
     else:
-        first = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+        newest = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+        first = max(newest - dt.timedelta(days=FORWARD_RELIST_DAYS), pd.Timestamp(start).date())
     if first > today:
         empty = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "bytes": 0}
         return {**empty, "late": 0, "before_start": 0}
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
     rows = lister(site, days, store)
     cutoff = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
-    rows = rows[rows["time"] <= cutoff]
+    if daily:
+        if kwargs.get("batch_volumes") is not None:
+            raise ValueError("daily forward commits one day at a time; pass daily=False")
+        rows = rows[rows["time"] < cutoff.floor("D")]
+        kwargs = {**kwargs, "batch_volumes": None}
+    else:
+        rows = rows[rows["time"] <= cutoff]
     return ingest_rows(site, rows, repo=repo, store=store, start=start, **kwargs)
 
 
@@ -990,6 +1028,8 @@ def readback(
     fetcher: Callable = fetch,
     atol: float = 1e-4,
     reference: Callable[[bytes], list[dict[str, np.ndarray]]] = xradar_sweeps,
+    retries: int = 3,
+    backoff: float = 10.0,
 ) -> dict:
     """Compare referenced volumes, read through the store, with an independent reader.
 
@@ -998,41 +1038,97 @@ def readback(
     ``reference`` (xradar's reader by default) on the downloaded object, as are the sorted ray
     azimuths and the sweep count. A moment held by one side only is a mismatch.
 
+    A volume whose store read fails with a transient ``icechunk.StorageError`` (see
+    :func:`transient_storage_error`) is read again, up to ``retries`` times
+    ``backoff * attempt`` seconds apart; every retry is counted in ``retries`` and listed in
+    ``retried``. A volume that still fails, any other StorageError (not found, access
+    denied) and any other exception raise at once.
+
     Returns:
-        ``{"volumes", "sweeps", "moments", "mismatches"}``, ``mismatches`` a list of strings.
+        ``{"volumes", "sweeps", "moments", "mismatches", "retries", "retried"}``,
+        ``mismatches`` and ``retried`` lists of strings.
     """
+    import icechunk
     import zarr
 
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    out: dict[str, Any] = {"volumes": 0, "sweeps": 0, "moments": 0, "mismatches": []}
+    out: dict[str, Any] = {
+        "volumes": 0,
+        "sweeps": 0,
+        "moments": 0,
+        "mismatches": [],
+        "retries": 0,
+        "retried": [],
+    }
     for row in rows:
-        found = _volume_sweeps(root, _seconds(row.time))
-        theirs = reference(fetcher(row.key, store))
-        out["volumes"] += 1
-        if len(theirs) != len(found):
-            out["mismatches"].append(f"{row.key}: {len(found)} sweeps, reference {len(theirs)}")
-            continue
-        for sweep, (_, path, index) in zip(theirs, found, strict=True):
-            group = root[path]
-            out["sweeps"] += 1
-            if not np.allclose(group["ray_azimuth"][index], sweep["azimuth"], atol=1e-3):
-                out["mismatches"].append(f"{row.key} {path}: azimuths differ")
-            ours = set(group.attrs["layout"]["moments"])
-            other = set(sweep) - {"azimuth"}
-            for moment in sorted(ours ^ other):
-                side = "store" if moment in ours else "reference"
-                out["mismatches"].append(f"{row.key} {path}/{moment}: only in the {side}")
-            for moment in sorted(ours & other):
-                mine, ref = physical(group, moment, index), sweep[moment]
-                gates = min(mine.shape[1], ref.shape[1])
-                extra = np.concatenate([mine[:, gates:].ravel(), ref[:, gates:].ravel()])
-                same = np.isnan(extra).all() and np.allclose(
-                    mine[:, :gates], ref[:, :gates], atol=atol, equal_nan=True
-                )
-                if not same:
-                    out["mismatches"].append(f"{row.key} {path}/{moment}: values differ")
-                out["moments"] += 1
+        for attempt in range(retries + 1):
+            one: dict[str, Any] = {"volumes": 0, "sweeps": 0, "moments": 0, "mismatches": []}
+            try:
+                _readback_volume(root, row, store, fetcher, atol, reference, one)
+                break
+            except icechunk.StorageError as exc:
+                if attempt == retries or not transient_storage_error(exc):
+                    raise
+                out["retries"] += 1
+                out["retried"].append(f"{row.key}: {type(exc).__name__}: {str(exc)[:200]}")
+                logger.warning(f"readback retry {attempt + 1} of {row.key}: {str(exc)[:200]}")
+                time.sleep(backoff * (attempt + 1))
+        for key in ("volumes", "sweeps", "moments"):
+            out[key] += one[key]
+        out["mismatches"] += one["mismatches"]
     return out
+
+
+_PERMANENT = re.compile(
+    r"\b(404|403|401)\b|not ?found|nosuchkey|nosuchbucket|access ?denied|forbidden|"
+    r"unauthori[sz]ed|invalid ?credential|signature",
+    re.IGNORECASE,
+)
+_TRANSIENT = re.compile(
+    r"time[d ]?out|timeout|connect|connection|reset by peer|broken pipe|dispatch failure|"
+    r"throttl|slow ?down|too many requests|temporar|unavailable|\b(429|500|502|503|504)\b",
+    re.IGNORECASE,
+)
+
+
+def transient_storage_error(exc: BaseException) -> bool:
+    """Whether a store error is worth retrying: timeouts, connection errors, 5xx, throttling.
+
+    Not found, access denied and credential errors are permanent, as is anything the
+    message does not name as transient.
+    """
+    text = str(exc)
+    return not _PERMANENT.search(text) and bool(_TRANSIENT.search(text))
+
+
+def _readback_volume(root, row, store, fetcher, atol, reference, out: dict) -> None:
+    """Compare one volume, adding to ``out``; see :func:`readback`."""
+    found = _volume_sweeps(root, _seconds(row.time))
+    theirs = reference(fetcher(row.key, store))
+    out["volumes"] += 1
+    if len(theirs) != len(found):
+        out["mismatches"].append(f"{row.key}: {len(found)} sweeps, reference {len(theirs)}")
+        return
+    for sweep, (_, path, index) in zip(theirs, found, strict=True):
+        group = root[path]
+        out["sweeps"] += 1
+        if not np.allclose(group["ray_azimuth"][index], sweep["azimuth"], atol=1e-3):
+            out["mismatches"].append(f"{row.key} {path}: azimuths differ")
+        ours = set(group.attrs["layout"]["moments"])
+        other = set(sweep) - {"azimuth"}
+        for moment in sorted(ours ^ other):
+            side = "store" if moment in ours else "reference"
+            out["mismatches"].append(f"{row.key} {path}/{moment}: only in the {side}")
+        for moment in sorted(ours & other):
+            mine, ref = physical(group, moment, index), sweep[moment]
+            gates = min(mine.shape[1], ref.shape[1])
+            extra = np.concatenate([mine[:, gates:].ravel(), ref[:, gates:].ravel()])
+            same = np.isnan(extra).all() and np.allclose(
+                mine[:, :gates], ref[:, :gates], atol=atol, equal_nan=True
+            )
+            if not same:
+                out["mismatches"].append(f"{row.key} {path}/{moment}: values differ")
+            out["moments"] += 1
 
 
 def main(argv: Sequence[str] | None = None) -> None:
