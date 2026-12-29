@@ -176,10 +176,10 @@ def threaded_blosc(threads: int | None = None) -> Iterator[None]:
         threads: Blosc thread count, or None to keep numcodecs's current count.
     """
     previous = numcodecs.blosc.use_threads, numcodecs.blosc.get_nthreads()
-    numcodecs.blosc.use_threads = True
-    if threads is not None:
-        numcodecs.blosc.set_nthreads(threads)
     try:
+        numcodecs.blosc.use_threads = True
+        if threads is not None:
+            numcodecs.blosc.set_nthreads(threads)
         yield
     finally:
         numcodecs.blosc.use_threads = previous[0]
