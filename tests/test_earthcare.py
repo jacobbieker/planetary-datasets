@@ -495,3 +495,34 @@ def test_default_products_leave_out_the_later_additions(local_config):
     )
     named = EarthCAREProvider(config=local_config, products=["BBR_NOM_1B"])
     assert [p.code for p in named.products] == ["BBR_NOM_1B"]
+
+
+def test_a_batch_lists_the_store_once(provider, monkeypatch):
+    """Layout, stored names and rank matching share one listing of the store's arrays."""
+    assert provider.run_partition(pd.Timestamp("2026-10-20"))
+    group = zarr.open_group(provider.get_icechunk_repo().readonly_session("main").store, mode="r")
+    arrays = earthcare.stored_arrays(group)
+    assert earthcare.stored_layout(arrays) == earthcare.stored_layout(group)
+    ds = xr.Dataset({"cpr_cld_2a_status": (("cpr_cld_2a_along_track",), np.ones(3, "int8"))})
+    if "cpr_cld_2a_status" in arrays:
+        xr.testing.assert_identical(
+            earthcare.match_stored_rank(ds, arrays), earthcare.match_stored_rank(ds, group)
+        )
+    listings = []
+    original = earthcare.stored_arrays
+
+    def counted(group):
+        listings.append(1)
+        return original(group)
+
+    monkeypatch.setattr(earthcare, "stored_arrays", counted)
+    monkeypatch.setattr(
+        earthcare.naming,
+        "stored_arrays",
+        lambda *a, **k: pytest.fail("the store's names come from the batch's listing"),
+    )
+    directory = next(iter(provider.test_maap.files.values())).parent
+    later = frame_name("CPR_CLD_2A", "20261021T015847", "13602E")
+    provider.test_maap.files = {later: write_frame(directory, later, offset=50.0)}
+    assert provider.run_partition(pd.Timestamp("2026-10-21"))
+    assert listings == [1]
