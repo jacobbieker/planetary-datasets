@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import icechunk
+import numcodecs.blosc
 import numpy as np
 import pandas as pd
 import pytest
@@ -22,6 +23,7 @@ from planetary_datasets.common.hres_repair import (
     find_flipped,
     is_flipped,
     sort_to_grid,
+    threaded_blosc,
 )
 
 GRID = pd.date_range("2026-01-01", periods=24, freq="6h")  # six days
@@ -160,6 +162,70 @@ def test_flipped_slabs_are_found_bisected_and_rewritten(tmp_path):
     assert flip_slabs(repo, [12, 13]) == []  # already in order: a re-run does nothing
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert find_flipped(group, 8, stride_below=1) == (None, [])  # complete: nothing to do
+
+
+def _flipped_store(tmp_path):
+    days = _days()
+    flipped = tuple(t for d in days[3:] for t in [d + pd.Timedelta(hours=6 * i) for i in range(4)])
+    return _build(tmp_path, days, flipped=flipped)
+
+
+@pytest.mark.parametrize("workers,blosc_threads", [(1, None), (3, 2), (8, 4)])
+def test_the_flip_is_the_same_whatever_the_concurrency(tmp_path, workers, blosc_threads):
+    serial = _flipped_store(tmp_path / "serial")
+    parallel = _flipped_store(tmp_path / "parallel")
+    positions = list(range(12, 24))
+    assert flip_slabs(serial, positions, workers=1, memory_budget=1) == positions
+    done = flip_slabs(
+        parallel, positions, workers=workers, blosc_threads=blosc_threads, memory_budget=1 << 20
+    )
+    assert done == positions
+    one, other = _read(serial), _read(parallel)
+    for name in ("geopotential", "temperature", "t2m"):
+        np.testing.assert_array_equal(one[name].values, other[name].values)
+    assert [c.message for c in parallel.ancestry(branch="main")][:12] == [
+        f"Reverse the level axis of slab {i}" for i in range(23, 11, -1)
+    ]
+
+
+def test_a_failed_readback_stops_the_concurrent_slab(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    real = np.array_equal
+    monkeypatch.setattr(np, "array_equal", lambda *args, **kwargs: False)
+    with pytest.raises(RepairError, match="does not read back"):
+        flip_slabs(repo, [12], workers=3)
+    monkeypatch.setattr(np, "array_equal", real)
+
+
+def _stored_bytes(array: np.ndarray) -> bytes:
+    """The compressed chunk the store's blosc settings (zstd 9, bitshuffle) write for ``array``."""
+    store = zarr.storage.MemoryStore()
+    codec = zarr.codecs.BloscCodec(
+        typesize=array.dtype.itemsize, cname="zstd", clevel=9, shuffle="bitshuffle", blocksize=0
+    )
+    made = zarr.create_array(
+        store, shape=array.shape, chunks=array.shape, dtype=array.dtype,
+        compressors=codec, zarr_format=3,
+    )
+    made[:] = array
+    return bytes(store._store_dict["c/0/0/0"].to_bytes())
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+def test_threaded_blosc_writes_the_same_compressed_bytes(dtype):
+    rng = np.random.default_rng(0)
+    field = np.cumsum(rng.standard_normal((25, 64, 128)), axis=2).astype(dtype)
+    plain = _stored_bytes(field)
+    with threaded_blosc(4):
+        threaded = _stored_bytes(field)
+    assert threaded == plain
+
+
+def test_threaded_blosc_restores_the_previous_settings():
+    before = numcodecs.blosc.use_threads, numcodecs.blosc.get_nthreads()
+    with threaded_blosc(3):
+        assert numcodecs.blosc.use_threads is True and numcodecs.blosc.get_nthreads() == 3
+    assert (numcodecs.blosc.use_threads, numcodecs.blosc.get_nthreads()) == before
 
 
 def test_bisect_refuses_bad_bounds(tmp_path):
