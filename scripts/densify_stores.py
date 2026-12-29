@@ -84,11 +84,13 @@ def group_problems(group: zarr.Group, dim: str) -> list[str]:
 
 def _first_step(total: int, length: int, alignment: str) -> int:
     """Axis step of the first row of an array of ``length`` rows: end- or start-aligned."""
+    if alignment not in ("end", "start"):
+        raise DenseLayoutError(f"alignment must be 'end' or 'start', got {alignment!r}")
     return total - length if alignment == "end" else 0
 
 
 def _forward(old_axis: pd.Index, new_axis: pd.Index) -> np.ndarray | None:
-    """New position of each old step, or None when the new axis holds duplicates."""
+    """New position of each old step, or None when either axis holds duplicates."""
     try:
         return new_axis.get_indexer(old_axis)
     except pd.errors.InvalidIndexError:
@@ -107,7 +109,7 @@ def spot_check(old: zarr.Group, new: zarr.Group, dim: str, alignment: str = "end
     new_axis = _axis_values(new, dim)
     forward = _forward(old_axis, new_axis)
     if forward is None:
-        return [f"{dim} of the new layout holds duplicated values"]
+        return [f"{dim} holds duplicated values (old or new layout)"]
     if not new_axis.equals(old_axis.sort_values()):
         return [f"{dim} is not the old axis sorted"]
     total = len(new_axis)
@@ -205,7 +207,7 @@ def ref_check(
     old_axis = _axis_values(old, dim)
     forward = _forward(old_axis, new_axis)
     if forward is None:
-        return [f"{dim} of the new layout holds duplicated values"], {}
+        return [f"{dim} holds duplicated values (old or new layout)"], {}
     total = len(new_axis)
     problems: list[str] = []
     compared: dict[str, int] = {}

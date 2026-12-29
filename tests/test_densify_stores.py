@@ -10,6 +10,7 @@ import pathlib
 import icechunk
 import numpy as np
 import pandas as pd
+import pytest
 import zarr
 from zarr.core.sync import sync
 
@@ -369,6 +370,14 @@ def test_time_dimension_need_not_be_axis_zero(tmp_path):
     assert result["status"] == "committed" and result["problems"] == []
     assert result["refs_compared"] == 4
     assert root_of(repo)["v"][0].tolist() == [0.0, 2.0, 1.0, 3.0]
+
+
+def test_unknown_alignment_is_refused(tmp_path):
+    """A misspelt alignment raises instead of silently meaning start-aligned."""
+    repo = fixture.build(tmp_path / "s")
+    old_store, old, session = _densified_session(repo)
+    with pytest.raises(script.DenseLayoutError):
+        script.ref_check(old_store, session.store, old, "time", "End")
 
 
 def test_duplicated_new_axis_is_a_failure_not_an_exception(tmp_path):
