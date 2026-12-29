@@ -704,6 +704,8 @@ def write_batch(
             raise ValueError(f"{item.row.key}: some of its files are already in the store")
         kept.append(item)
     batch = kept
+    if not batch:
+        return {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "groups": 0}
     for item in batch:
         row = item.row
         volume_time = _seconds(row.time)
@@ -1367,7 +1369,7 @@ def merge_volumes(
         series: The volume's elevation set; its sweeps go only to groups of that set, named
             by the set's nominal elevation nearest to each sweep's measured one.
         tolerance: With ``series``, the farthest a sweep's elevation may be from its
-            nominal one, in degrees.
+            nominal one, in degrees; None requires an exact match.
 
     Raises:
         VolumeError: The files disagree on the radar, or hold one quantity of a sweep twice.
@@ -1382,11 +1384,12 @@ def merge_volumes(
         seen: Counter = Counter()
         for sweep in index.sweeps:
             nominal = nominal_elevation(series, sweep.elangle) if series else None
-            if nominal is not None and tolerance is not None:
-                if abs(nominal - sweep.elangle) > tolerance:
+            if nominal is not None:
+                allowed = 1e-9 if tolerance is None else tolerance
+                if abs(nominal - sweep.elangle) > allowed:
                     raise VolumeError(
                         f"{key} {sweep.dataset}: elevation {sweep.elangle} is not within "
-                        f"{tolerance} degrees of the scan's {nominal}"
+                        f"{allowed} degrees of the scan's {nominal}"
                     )
             level = round(sweep.elangle, 4) if nominal is None else nominal
             nth = seen[level, sweep.rscale]

@@ -340,11 +340,8 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         reach = reach[reach["time"] >= pd.Timestamp(start)]
     failed = {part for key in pvol._read_failed_keys(repo) for part in key.split(pvol.KEY_SEP)}
     reach = reach[~reach["key"].isin(failed - {part for k in again for part in k.split(pvol.KEY_SEP)})]
-    floors = pvol.series_newest(repo)
-    for key, time in zip(reach["key"], reach["time"], strict=True):
-        found = book.match(key)
-        if found is None or pvol._seconds(time) > floors.get(found, -(2**62)):
-            book.series(key)
+    for key in reach["key"]:
+        book.series(key)
     book.save(repo)
     out = pvol.ingest_rows(
         rows,

@@ -59,7 +59,7 @@ def manifest_bytes(country: str, site: str) -> int:
     return int(sum(v["size"] for v in fs.find(path, detail=True).values()))
 
 
-def do_radar(country: str, site: str, start, end, store) -> dict:
+def do_radar(country: str, site: str, start, end, store, fetcher=ord_pvol.fetch) -> dict:
     """Backfill and read back one radar; its receipt."""
     import zarr
 
@@ -72,14 +72,24 @@ def do_radar(country: str, site: str, start, end, store) -> dict:
     repo = ord_pvol.open_site_repo(country, site)
     store_at = ord_pvol.store_start(repo) or start
     with pvol.writer_claim(repo, ord_pvol.BACKFILL_WRITER):
-        out = ord_pvol.ingest(rows, repo, store, start=pd.Timestamp(store_at), workers=WORKERS)
+        out = ord_pvol.ingest(
+            rows, repo, store, fetcher, start=pd.Timestamp(store_at), workers=WORKERS
+        )
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    if "volumes" not in root or not root["volumes"]["key"].shape[0]:
+        return {
+            "radar": f"{country}/{site}",
+            "files": len(rows),
+            "volumes": 0,
+            "note": "no volume written (files before the store's start, late, or skipped)",
+            **{k: out.get(k, 0) for k in ("late", "read_failed", "before_start")},
+        }
     book = ord_pvol.ScanBook.load(repo)
-    volume_keys = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]["key"]
-    held = {str(k) for k in volume_keys[:]}
+    held = {str(k) for k in root["volumes"]["key"][:]}
     volumes = ord_pvol.group_rows(rows, book)
     volumes = volumes[volumes["key"].isin(held)]
     sample = volumes.sample(min(READBACK_VOLUMES, len(volumes)), random_state=0)
-    check = pvol.readback(repo, sample, store, ord_pvol.fetch)
+    check = pvol.readback(repo, sample, store, fetcher)
     return {
         "radar": f"{country}/{site}",
         "files": len(rows),

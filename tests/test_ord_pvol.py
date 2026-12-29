@@ -400,3 +400,159 @@ def test_sweeps_are_matched_by_nominal_elevation_and_none_is_dropped(ingest):
     assert group["sweep_00.50_500m/time"].shape == (2,)
     assert group["sweep_01.50_500m/time"].shape == (1,)
     assert "DBZH" in group["sweep_00.50_500m"] and "VRAD" in group["sweep_00.50_500m"]
+
+
+def _backfill_script():
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "ord_pvol_backfill.py"
+    spec = importlib.util.spec_from_file_location("ord_pvol_backfill", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_writer_claim_release_failure_never_hides_the_original_error(site_repo, monkeypatch):
+    repo, _ = site_repo
+
+    def broken(repo, name):
+        raise OSError("release failed")
+
+    monkeypatch.setattr(pvol, "release_writer", broken)
+    with pytest.raises(ValueError, match="the block"):
+        with pvol.writer_claim(repo, "w"):
+            raise ValueError("the block")
+    monkeypatch.undo()
+    with pvol.writer_claim(repo, "w"):
+        assert _open(repo).attrs["writer"] == "w"
+    assert _open(repo).attrs["writer"] == ""
+
+
+def test_write_batch_skips_held_volumes_and_refuses_partly_held_ones(ingest):
+    from types import SimpleNamespace
+
+    repo, root, run = ingest
+    files = [_file(root, 0, ("DBZH",)), _file(root, 0, ("TH",))]
+    run(_rows(*files))
+    keys = [f["row"]["key"] for f in files]
+
+    def item(key, minute):
+        row = SimpleNamespace(
+            key=key,
+            time=pd.Timestamp(BASE) + pd.Timedelta(minutes=minute),
+            size=1,
+            last_modified=pd.Timestamp(BASE),
+            series="0.3_0.7",
+        )
+        return pvol.Indexed(row, None, "problem")
+
+    out = pvol.write_batch(repo, [item(pvol.KEY_SEP.join(keys), 5)], ord_pvol.SOURCE, "dup")
+    assert out["volumes"] == 0
+    with pytest.raises(ValueError, match="already in the store"):
+        pvol.write_batch(
+            repo, [item(pvol.KEY_SEP.join([keys[0], "new.h5"]), 10)], ord_pvol.SOURCE, "part"
+        )
+
+
+def test_ingest_leaves_read_failed_and_late_files_out_of_the_scans(ingest):
+    repo, root, run = ingest
+    base = [_file(root, m, ("DBZH",), seed=m) for m in (0, 10)]
+    run(_rows(*base))
+    failed = _file(root, 15, ("DBZH",), elevations=("0.5", "7.0"))
+    pvol.record_read_failures(repo, [(pd.Series(failed["row"]).to_frame().T.itertuples().__next__(), "x")], 1)
+    late = _file(root, 5, ("DBZH",), elevations=("0.3", "0.7"), seed=9)
+    out = run(_rows(*base, failed, late))
+    assert out["late"] == 1
+    assert ord_pvol.ScanBook.load(repo).sets == [[0.3, 0.7]]
+
+
+def test_merge_with_no_tolerance_needs_an_exact_nominal_match():
+    raw, _ = build_volume(0, sweeps=_sweeps(("DBZH",)), nrays=40)
+    index = pvol.index_volume(raw)
+    merged = pvol.merge_volumes([("a.h5", None, index)], "0.3_0.7")
+    assert [s.nominal for s in merged.sweeps] == [0.3, 0.7]
+    with pytest.raises(pvol.VolumeError, match="not within"):
+        pvol.merge_volumes([("a.h5", None, pvol.index_volume(raw))], "0.31_0.7")
+
+
+def test_backfill_radars_are_the_union_over_days_and_receipts_are_per_radar(
+    ingest, tmp_path, monkeypatch
+):
+    script = _backfill_script()
+    days = {
+        "2025/06/15/": ["BE", "HU"],
+        "2025/06/16/": ["NL", "xx"],
+        "2025/06/15/BE/": ["behel"],
+        "2025/06/15/HU/": ["hubud", "hupog"],
+        "2025/06/16/NL/": ["nldhl"],
+    }
+    monkeypatch.setattr(ord_pvol, "_prefixes", lambda store, prefix: days.get(prefix, []))
+    start, end = pd.Timestamp("2025-06-15"), pd.Timestamp("2025-06-17")
+    assert script.radars(start, end, object()) == [("BE", "behel"), ("HU", "hupog"), ("NL", "nldhl")]
+
+    seen = []
+    monkeypatch.setattr(script, "radars", lambda s, e, store: [("BE", "behel"), ("NL", "nldhl")])
+    monkeypatch.setattr(ord_pvol, "source_store", object)
+    monkeypatch.setattr(ord_pvol, "list_site_days", lambda *a: pd.DataFrame({"size": [3]}))
+    monkeypatch.setattr(
+        script, "do_radar", lambda c, s, *a: seen.append((c, s)) or {"radar": f"{c}/{s}"}
+    )
+    for shard in (0, 1):
+        monkeypatch.setattr(
+            "sys.argv", ["x", str(shard), "2", str(tmp_path), "2025-06-15", "2025-06-17"]
+        )
+        script.main()
+    names = sorted(p.name for p in (tmp_path / "receipts").iterdir())
+    assert names == ["BE-behel.json", "NL-nldhl.json"] and sorted(seen) == [
+        ("BE", "behel"),
+        ("NL", "nldhl"),
+    ]
+
+
+def test_do_radar_reads_back_only_stored_volumes_and_a_radar_with_none_gets_a_receipt(
+    ingest, monkeypatch
+):
+    repo, root, run = ingest
+    script = _backfill_script()
+    files = [_file(root, m, (q,), seed=m) for m in (0, 5) for q in ("DBZH", "TH")]
+    rows = _rows(*files)
+    monkeypatch.setattr(ord_pvol, "open_site_repo", lambda c, s: repo)
+    monkeypatch.setattr(ord_pvol, "list_site_days", lambda *a: rows)
+    monkeypatch.setattr(script, "manifest_bytes", lambda c, s: 123)
+    receipt = script.do_radar(
+        "BE", "behel", pd.Timestamp(BASE), pd.Timestamp(BASE) + pd.Timedelta("1D"), None,
+        Fetcher(root),
+    )
+    assert (receipt["volumes"], receipt["referenced"], receipt["problems"]) == (2, 2, 0)
+    assert receipt["readback"]["quantities"] > 0 and receipt["readback"]["mismatches"] == []
+    assert receipt["manifest_bytes"] == 123
+
+    # a radar whose files are all before the store's start writes no volume: a receipt, not an error
+    other = ord_pvol.open_site_repo
+    early = pd.Timestamp(BASE) + pd.Timedelta("1D")
+    monkeypatch.setattr(
+        ord_pvol, "list_site_days", lambda *a: rows.assign(time=rows["time"] - pd.Timedelta("2D"))
+    )
+    del other
+    fresh = _fresh_repo(root.parent)
+    monkeypatch.setattr(ord_pvol, "open_site_repo", lambda c, s: fresh)
+    monkeypatch.setattr(ord_pvol, "store_start", lambda repo: early)
+    got = script.do_radar(
+        "BE", "behel", early - pd.Timedelta("3D"), early, None, Fetcher(root)
+    )
+    assert got["volumes"] == 0 and "note" in got
+
+
+def _fresh_repo(tmp_path):
+    import icechunk
+
+    storage = icechunk.local_filesystem_storage(str(tmp_path / "other.icechunk"))
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(
+            f"file://{tmp_path}/objects/", icechunk.local_filesystem_store(str(tmp_path / "objects"))
+        )
+    )
+    credentials = icechunk.containers_credentials({f"file://{tmp_path}/objects/": None})
+    return icechunk.Repository.create(storage, config, authorize_virtual_chunk_access=credentials)
