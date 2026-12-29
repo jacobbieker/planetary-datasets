@@ -105,3 +105,32 @@ def test_process_needs_salt(local_config, monkeypatch, tmp_path):
     config_module.reset_config_cache()
     with pytest.raises(MissingCredential, match="PIREP_ID_SALT"):
         madis_acars.MadisAcarsEdrProvider().process([], pd.Timestamp("2020-01-01"))
+
+
+def _rows(day: str, n: int) -> xr.Dataset:
+    times = pd.Timestamp(day) + pd.to_timedelta(np.arange(n) * 60, unit="s")
+    return xr.Dataset(
+        {
+            "med_edr": ("time", np.arange(n, dtype="float32")),
+            "tail_hash": ("time", np.array([f"h{i}" for i in range(n)], dtype=object)),
+        },
+        coords={"time": ("time", times.values)},
+    )
+
+
+def test_append_part_way_through_a_chunk_with_several_dask_chunks(local_config):
+    """A day bigger than one dask chunk appends after a partial stored chunk, unchanged."""
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    provider = madis_acars.MadisAcarsEdrProvider()
+    repo = provider.get_icechunk_repo()
+    first, second = _rows("2004-03-22", 7), _rows("2004-03-23", 13)
+    assert append_point_observations(repo, first, chunk_rows=5)
+    # 7 stored rows end part-way through the second 5-row chunk; 4-row dask chunks then
+    # straddle stored chunk boundaries, which failed before align_chunks.
+    assert provider.write_to_icechunk(repo, second.chunk({"time": 4}))
+    stored = read_store(provider)
+    expected = xr.concat([first, second], dim="time")
+    np.testing.assert_array_equal(stored["time"].values, expected["time"].values)
+    np.testing.assert_array_equal(stored["med_edr"].values, expected["med_edr"].values)
+    assert stored["tail_hash"].values.tolist() == expected["tail_hash"].values.tolist()

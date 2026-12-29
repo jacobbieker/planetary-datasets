@@ -533,16 +533,31 @@ def stored_windows(
 
 
 def _scan(array, attrs: dict, bounds: list, total: int, block: int) -> List[bool]:
-    """Whether each ``[lo, hi)`` bound holds a stored time, scanning the coordinate in blocks."""
-    answers = [False] * len(bounds)
+    """Whether each ``[lo, hi)`` bound holds a stored time, scanning the coordinate in blocks.
+
+    Each block is sorted once and every open window is answered by two binary searches:
+    ``[lo, hi)`` holds a stamp exactly when fewer stamps are below ``lo`` than below ``hi``.
+    Comparing the whole block against each window instead cost windows x rows per block;
+    for the MADIS backfill (7,675 open days against 178 M rows) that was ~1.3 h per restart.
+    """
+    if not bounds:
+        return []
+    answers = np.zeros(len(bounds), dtype=bool)
+    lows = np.array([lo for lo, _ in bounds], dtype="datetime64[ns]")
+    highs = np.array([hi for _, hi in bounds], dtype="datetime64[ns]")
     for offset in range(0, total, block):
         stamps = _decode_block(np.asarray(array[offset : offset + block]), attrs)
-        for index, (lo, hi) in enumerate(bounds):
-            if not answers[index] and ((stamps >= lo) & (stamps < hi)).any():
-                answers[index] = True
-        if all(answers):
+        # NaT matches no window (every comparison with it is False), so it is dropped
+        # rather than sorted to the end where it would count as above every bound.
+        stamps = np.sort(stamps[~np.isnat(stamps)])
+        pending = np.flatnonzero(~answers)
+        found = np.searchsorted(stamps, highs[pending], side="left") > np.searchsorted(
+            stamps, lows[pending], side="left"
+        )
+        answers[pending[found]] = True
+        if answers.all():
             break
-    return answers
+    return answers.tolist()
 
 
 class PointObservationProvider(BaseProvider):
@@ -575,9 +590,7 @@ class PointObservationProvider(BaseProvider):
         """
         desired = list(desired)
         windows = [self.partition_bounds(it) for it in desired]
-        covered = stored_windows(
-            self.get_icechunk_repo(), windows, append_dim=self.append_dim
-        )
+        covered = stored_windows(self.get_icechunk_repo(), windows, append_dim=self.append_dim)
         return [it for it, done in zip(desired, covered) if not done]
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
