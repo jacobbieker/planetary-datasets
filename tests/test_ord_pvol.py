@@ -573,3 +573,32 @@ def test_backfill_end_is_clamped_to_the_last_settled_day(tmp_path, monkeypatch):
     script.main()
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     assert ends[0] in {(now - ord_pvol.FORWARD_SETTLE).floor("D"), (now - ord_pvol.FORWARD_SETTLE - pd.Timedelta("1min")).floor("D")}
+
+
+def test_a_failed_first_day_readback_stops_the_radar_and_marks_it_failed(ingest, monkeypatch):
+    repo, root, run = ingest
+    script = _backfill_script()
+    files = [_file(root, m, ("DBZH",), seed=m) for m in (0, 5)]
+    later = [_file(root, m + 1440, ("DBZH",), seed=m) for m in (0, 5)]
+    rows = _rows(*files, *later)
+    monkeypatch.setattr(ord_pvol, "open_site_repo", lambda c, s: repo)
+    monkeypatch.setattr(ord_pvol, "list_site_days", lambda *a: rows)
+    monkeypatch.setattr(script, "manifest_bytes", lambda c, s: 0)
+    calls = []
+    real = ord_pvol.ingest
+
+    def ingest_days(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ord_pvol, "ingest", ingest_days)
+    monkeypatch.setattr(
+        script, "sample_readback",
+        lambda *a: {"volumes": 1, "quantities": 1, "mismatches": ["x"]},
+    )
+    receipt = script.do_radar(
+        "BE", "behel", pd.Timestamp(BASE), pd.Timestamp(BASE) + pd.Timedelta("3D"), None,
+        Fetcher(root),
+    )
+    assert "failed" in receipt and len(calls) == 1
+    assert zarr.open_group(repo.readonly_session("main").store, mode="r").attrs["writer"] == ""

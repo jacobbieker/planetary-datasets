@@ -104,6 +104,16 @@ def do_radar(country: str, site: str, start, end, store, fetcher=ord_pvol.fetch)
             if first_day is None and got.get("referenced"):
                 first_day = {"day": str(day), **sample_readback(repo, of_day, store, fetcher)}
                 logger.info(f"{country}/{site} first-day readback: {first_day}")
+                if first_day["mismatches"] or not first_day["quantities"]:
+                    logger.error(f"{country}/{site}: first-day readback failed, stopping")
+                    break
+    if first_day and (first_day["mismatches"] or not first_day["quantities"]):
+        return {
+            "radar": f"{country}/{site}",
+            "failed": "first-day readback has mismatches or is vacuous",
+            "first_day_readback": first_day,
+            "volumes": out.get("volumes", 0),
+        }
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     if "volumes" not in root or not root["volumes"]["key"].shape[0]:
         return {
@@ -155,6 +165,10 @@ def main() -> None:
             error = f"{type(exc).__name__}: {exc}"[:400]
             logger.error(f"{country}/{site}: {error}")
             (logs / "receipts" / f"{country}-{site}.error").write_text(error)
+            continue
+        if receipt.get("failed"):
+            logger.error(f"{country}/{site}: {receipt['failed']}")
+            (logs / "receipts" / f"{country}-{site}.error").write_text(json.dumps(receipt))
             continue
         path.write_text(json.dumps(receipt))
         logger.info(f"{receipt}")
