@@ -8,7 +8,12 @@ import pytest
 import xarray as xr
 import zarr
 
-from planetary_datasets.common.codec_level import WRITE_CLEVEL_ENV, set_blosc_level, write_clevel
+from planetary_datasets.common.codec_level import (
+    WRITE_CLEVEL_ENV,
+    set_blosc_level,
+    set_codecs_zstd_level,
+    write_clevel,
+)
 from planetary_datasets.common.store import build_encoding, write_to_icechunk
 
 LAT = np.linspace(-80.0, 80.0, 32)
@@ -115,3 +120,49 @@ def test_bad_levels_are_refused(raw, monkeypatch):
 def test_empty_means_unset(monkeypatch):
     monkeypatch.setenv(WRITE_CLEVEL_ENV, " ")
     assert write_clevel() is None
+
+
+def test_codec_walk_reaches_sharding_and_skips_other_compressors():
+    codecs = [
+        {
+            "name": "sharding_indexed",
+            "configuration": {
+                "codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}},
+                    {"name": "blosc", "configuration": {"cname": "zstd", "clevel": 9}},
+                ],
+                "index_codecs": [{"name": "crc32c"}],
+            },
+        },
+        {"name": "blosc", "configuration": {"cname": "lz4", "clevel": 9}},
+    ]
+    assert set_codecs_zstd_level(codecs, 7)
+    assert codecs[0]["configuration"]["codecs"][1]["configuration"]["clevel"] == 7
+    assert codecs[1]["configuration"]["clevel"] == 9
+    assert not set_codecs_zstd_level(codecs, 7)
+
+
+def test_sharded_array_is_relevelled_and_reads_back(tmp_path):
+    repo = repo_at(tmp_path)
+    session = repo.writable_session("main")
+    values = np.arange(64 * 64, dtype="float32").reshape(64, 64)
+    array = zarr.create_array(
+        session.store,
+        name="v",
+        shape=values.shape,
+        dtype=values.dtype,
+        chunks=(16, 16),
+        shards=(32, 32),
+        compressors=zarr.codecs.BloscCodec(cname="zstd", clevel=9, shuffle="bitshuffle"),
+    )
+    array[:] = values
+    session.commit("sharded")
+
+    session = repo.writable_session("main")
+    assert set_blosc_level(session.store, ["v"], 7) == ["v"]
+    session.commit("level 7")
+    stored = zarr.open_array(repo.readonly_session("main").store, path="v", mode="r")
+    (sharding,) = stored.metadata.to_dict()["codecs"]
+    inner = [c for c in sharding["configuration"]["codecs"] if c["name"] == "blosc"]
+    assert inner[0]["configuration"]["clevel"] == 7
+    np.testing.assert_array_equal(stored[:], values)

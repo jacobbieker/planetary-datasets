@@ -53,6 +53,40 @@ def write_clevel() -> int | None:
     return level
 
 
+def check_clevel(clevel: int) -> int:
+    """Return ``clevel`` if it is a Blosc level (1-9).
+
+    Raises:
+        ValueError: If it is not.
+    """
+    if not 1 <= clevel <= 9:
+        raise ValueError(f"Blosc clevel must be between 1 and 9, not {clevel}")
+    return clevel
+
+
+def set_codecs_zstd_level(codecs: list, clevel: int) -> bool:
+    """Set every Blosc/zstd codec in a ``zarr.json`` codec list to ``clevel``, in place.
+
+    Codecs nested in a sharding codec (its ``codecs`` and ``index_codecs``) are changed
+    too. Blosc codecs using another compressor than zstd, and every other codec, are left
+    alone.
+
+    Returns:
+        True if any level was changed.
+    """
+    changed = False
+    for codec in codecs:
+        config = codec.get("configuration") or {}
+        if codec.get("name") == "blosc" and config.get("cname") == "zstd":
+            if config.get("clevel") != clevel:
+                config["clevel"] = clevel
+                changed = True
+        for key in ("codecs", "index_codecs"):
+            if isinstance(config.get(key), list):
+                changed |= set_codecs_zstd_level(config[key], clevel)
+    return changed
+
+
 def create_clevel(default: int = DEFAULT_CLEVEL) -> int:
     """Level a new store is created at: :func:`write_clevel` if set, else ``default``."""
     level = write_clevel()
@@ -67,9 +101,10 @@ def _metadata_key(group: str | None, name: str) -> str:
 def set_blosc_level(store, names: Iterable[str], clevel: int, group: str | None = None) -> list:
     """Set the Blosc level in the ``zarr.json`` of each array in ``names``.
 
-    Only the top-level Blosc codec's ``clevel`` is changed; the rest of the document is
-    written back as it was read. Arrays that are absent, use no Blosc codec or already use
-    ``clevel`` are left alone.
+    Only the ``clevel`` of Blosc/zstd codecs, including those inside a sharding codec, is
+    changed (:func:`set_codecs_zstd_level`); the rest of the document is written back as
+    it was read. Arrays that are absent, use no Blosc/zstd codec or already use ``clevel``
+    are left alone.
 
     Args:
         store: A writable zarr store, e.g. an icechunk session's.
@@ -91,14 +126,7 @@ def set_blosc_level(store, names: Iterable[str], clevel: int, group: str | None 
         if buffer is None:
             continue
         document = json.loads(buffer.to_bytes())
-        touched = False
-        for codec in document.get("codecs") or []:
-            if codec.get("name") != "blosc":
-                continue
-            configuration = codec.setdefault("configuration", {})
-            if configuration.get("clevel") != clevel:
-                configuration["clevel"] = clevel
-                touched = True
+        touched = set_codecs_zstd_level(document.get("codecs") or [], clevel)
         if touched:
             sync(store.set(key, prototype.buffer.from_bytes(json.dumps(document).encode())))
             changed.append(str(name))

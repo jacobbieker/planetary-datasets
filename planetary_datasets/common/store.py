@@ -25,7 +25,13 @@ import zarr.errors
 from icechunk.xarray import to_icechunk
 from loguru import logger
 
-from planetary_datasets.common.codec_level import create_clevel, set_blosc_level, write_clevel
+from planetary_datasets.common.codec_level import (
+    check_clevel,
+    create_clevel,
+    set_blosc_level,
+    set_codecs_zstd_level,
+    write_clevel,
+)
 from planetary_datasets.common.dataset import coords_match, snap_coords_to
 
 # Coordinates that must line up with the existing store or an append will corrupt it.
@@ -168,21 +174,6 @@ def build_encoding(
     return encoding
 
 
-def _set_zstd_level(codecs: list, clevel: int) -> bool:
-    """Set every Blosc/zstd codec in ``codecs`` (and in nested sharding codecs) to ``clevel``."""
-    changed = False
-    for codec in codecs:
-        config = codec.get("configuration") or {}
-        if codec.get("name") == "blosc" and config.get("cname") == "zstd":
-            if config.get("clevel") != clevel:
-                config["clevel"] = clevel
-                changed = True
-        for key in ("codecs", "index_codecs"):
-            if isinstance(config.get(key), list):
-                changed |= _set_zstd_level(config[key], clevel)
-    return changed
-
-
 def set_zstd_level(
     repo: icechunk.Repository,
     clevel: int,
@@ -219,8 +210,7 @@ def set_zstd_level(
     from zarr.core.buffer import default_buffer_prototype
     from zarr.core.sync import sync
 
-    if not 1 <= clevel <= 9:
-        raise ValueError(f"Blosc clevel must be between 1 and 9, not {clevel}")
+    check_clevel(clevel)
     session = repo.readonly_session("main") if dry_run else repo.writable_session("main")
     store = session.store
     prototype = default_buffer_prototype()
@@ -231,7 +221,7 @@ def set_zstd_level(
             continue
         key = f"{node.path}/zarr.json"
         meta = json.loads(sync(store.get(key, prototype=prototype)).to_bytes())
-        if not _set_zstd_level(meta.get("codecs", []), clevel):
+        if not set_codecs_zstd_level(meta.get("codecs", []), clevel):
             continue
         changed.append(node.path)
         if not dry_run:
@@ -1659,7 +1649,7 @@ def _write_once(
 
     clevel = write_clevel()
     if clevel is not None:
-        appended = [name for name, var in ds.data_vars.items() if append_dim in var.dims]
+        appended = [name for name, var in ds.variables.items() if append_dim in var.dims]
         set_blosc_level(session.store, appended, clevel, group=group)
 
     # "a-" appends only the variables that have append_dim. Everything else - static
