@@ -93,11 +93,14 @@ def parse_key(key: str) -> tuple[pd.Timestamp, str, str] | None:
 
 
 def key_elevations(key: str) -> str:
-    """The elevation set text of a PVOL key (``0.3_0.5_...``)."""
+    """The canonical elevation set of a PVOL key: sorted, ``0.3_0.5_...``, ``:g`` formatted.
+
+    ``0.50_0.3`` and ``0.3_0.5`` are one scan.
+    """
     parsed = parse_key(key)
     if parsed is None:
         raise ValueError(f"not an ORD PVOL key: {key!r}")
-    return parsed[1]
+    return "_".join(f"{e:g}" for e in sorted(float(e) for e in parsed[1].split("_")))
 
 
 def group_rows(rows: pd.DataFrame) -> pd.DataFrame:

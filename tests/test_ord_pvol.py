@@ -131,6 +131,7 @@ def test_two_scans_at_one_time_get_their_own_groups(ingest):
     volumes = ord_pvol.group_rows(rows)
     result = pvol.readback(repo, volumes, None, Fetcher(root))
     assert result["mismatches"] == [] and result["volumes"] == 4
+    assert result["quantities"] > 0
     assert run(rows)["volumes"] == 0
     later = _file(root, 10, ("VRAD",), elevations=doppler)
     assert run(_rows(*files, later))["referenced"] == 1
@@ -225,3 +226,44 @@ def test_a_read_failed_volume_joins_its_own_scans_axis_on_retry(ingest):
     assert again["referenced"] == 1 and again["late"] == 0
     assert _open(repo)["sweep_00.70_500m_v2/time"].shape == (2,)
     assert len(pvol.late_volumes(repo)) == 0
+    result = pvol.readback(repo, ord_pvol.group_rows(rows), None, flaky)
+    assert result["mismatches"] == [] and result["quantities"] > 0
+
+
+def test_elevation_sets_are_canonical():
+    one = _key(0, ("DBZH",), ("0.3", "0.5", "1.0"))
+    other = _key(0, ("DBZH",), ("1.0", "0.50", "0.3"))
+    assert ord_pvol.key_elevations(one) == ord_pvol.key_elevations(other) == "0.3_0.5_1"
+    rows = pd.DataFrame(
+        [
+            {"key": k, "time": ord_pvol.parse_key(k)[0], "size": 1, "last_modified": BASE}
+            for k in (one, other.replace("@DBZH", "@TH"))
+        ]
+    )
+    volumes = ord_pvol.group_rows(rows)
+    assert len(volumes) == 1 and list(volumes["series"]) == ["0.3_0.5_1"]
+
+
+def test_too_many_variants_fails_loudly_and_writes_nothing(ingest, monkeypatch):
+    """A sweep with no variant slot left raises; the files stay unreferenced and retryable."""
+    repo, root, run = ingest
+    monkeypatch.setattr(pvol, "MAX_SERIES_VARIANTS", 1)
+    files = [_file(root, 0, ("DBZH",)), _file(root, 5, ("DBZH", "TH"))]
+    rows = _rows(*files)
+    with pytest.raises(pvol.VariantLimitError):
+        run(rows)
+    assert pvol.last_volume(repo) is None
+    monkeypatch.setattr(pvol, "MAX_SERIES_VARIANTS", 8)
+    out = run(rows)
+    assert (out["volumes"], out["referenced"]) == (2, 2)
+
+
+def test_a_store_without_a_series_column_is_refused(ingest):
+    """A store written by the one-file-per-volume path cannot take partial volumes."""
+    repo, root, run = ingest
+    rows = _rows(_file(root, 0, ("DBZH",)))
+    pvol.ingest_rows(
+        rows, repo, ord_pvol.SOURCE, None, Fetcher(root), start=pd.Timestamp(BASE)
+    )
+    with pytest.raises(ValueError, match="no series column"):
+        run(_rows(_file(root, 5, ("DBZH",))))

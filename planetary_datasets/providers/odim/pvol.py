@@ -70,6 +70,9 @@ from loguru import logger
 KEY_SEP = "|"
 SCALE_FIELDS = ("gain", "offset", "nodata", "undetect")
 MAX_VARIANTS = 8
+#: Variant groups of one sweep name for partial volumes, where every scan and quantity set
+#: of a radar takes one. Past it a run fails (:class:`VariantLimitError`) and writes nothing.
+MAX_SERIES_VARIANTS = 64
 TIME_CHUNK = 512
 #: HDF5 filter ids this reader turns into zarr codecs: deflate and shuffle.
 DEFLATE, SHUFFLE = 1, 2
@@ -98,6 +101,14 @@ LATE_ARRAYS = {
     "reason": str,
     "arrival": "int64",
 }
+
+
+class VariantLimitError(RuntimeError):
+    """A sweep needs more variant groups than :data:`MAX_SERIES_VARIANTS`.
+
+    Raised, never recorded: the batch commits nothing and the files stay unreferenced, so a
+    rerun after the limit is raised reads them again.
+    """
 
 
 class VolumeError(ValueError):
@@ -439,6 +450,27 @@ def last_volume(repo) -> tuple[int, str] | None:
     return int(group["time"][count - 1]), str(group["key"][count - 1])
 
 
+def require_series(repo) -> None:
+    """Refuse a store whose ``/volumes`` holds rows but has no ``series`` column.
+
+    Raises:
+        ValueError: The store was written without scans, so a per-scan order check cannot
+            be made on it.
+    """
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
+    except (GroupNotFoundError, KeyError):
+        return
+    if group["time"].shape[0] and "series" not in group:
+        raise ValueError(
+            "the store's /volumes has no series column (written without scans); "
+            "it cannot take partial volumes"
+        )
+
+
 def series_newest(repo) -> dict[str, int]:
     """Newest volume time per series (elevation set); ``""`` for stores without series."""
     import zarr
@@ -594,7 +626,8 @@ def _add_quantity(group, quantity: str, spec: dict, count: int) -> None:
 def _place(root, sweep: SweepIndex, newest: dict, planned: dict):
     """The group name a sweep goes to, or ``(None, problem)``; plans a new group if needed."""
     wanted = sweep.layout
-    for n in range(1, MAX_VARIANTS + 1):
+    limit = MAX_SERIES_VARIANTS if sweep.series else MAX_VARIANTS
+    for n in range(1, limit + 1):
         name = sweep.base if n == 1 else f"{sweep.base}_v{n}"
         if name in planned:
             layout = planned[name].layout
@@ -610,7 +643,10 @@ def _place(root, sweep: SweepIndex, newest: dict, planned: dict):
             if sweep.start <= planned[name].newest(held):
                 return None, f"{sweep.dataset} ({name}) is not after the group's newest sweep"
             return name, None
-    return None, f"{sweep.dataset}: more than {MAX_VARIANTS} layouts of {sweep.base}"
+    message = f"{sweep.dataset}: more than {limit} layouts of {sweep.base}"
+    if sweep.series:
+        raise VariantLimitError(message)
+    return None, message
 
 
 def _newest(root, name: str) -> int:
@@ -639,10 +675,12 @@ def write_batch(
     root = zarr.open_group(session.store, mode="a")
     if start is not None:
         root.attrs["start"] = refuse_start(root, start)
+    partial = bool(batch) and hasattr(batch[0].row, "series")
+    if partial:
+        require_series(repo)
     floors = series_newest(repo)
     planned: dict[str, _Pending] = {}
     newest: dict[str, int] = {}
-    partial = bool(batch) and hasattr(batch[0].row, "series")
     arrays = {**VOLUME_ARRAYS, "series": str} if partial else VOLUME_ARRAYS
     rows: dict[str, list] = {c: [] for c in arrays}
     referenced = refs_total = 0
@@ -1142,6 +1180,8 @@ def ingest_rows(
         _record_before_start(repo, rows[~keep], start, now=now)
         rows = rows[keep]
     rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
+    if grouper is not None:
+        require_series(repo)
     volumes = grouper(rows) if grouper is not None else rows
     fresh = _newer_read_failed(repo, volumes) if retry_read_failed else set()
     if retry_problems or retry_read_failed:
