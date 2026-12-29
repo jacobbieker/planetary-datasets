@@ -608,3 +608,14 @@ def test_bad_length_or_marker_is_corrupt_not_truncated(local_config):
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     (entry,) = json.loads(root.attrs["ledger"])
     assert entry["kind"] == "corrupt" and entry["rescan"] is True
+
+
+def test_an_unknown_edition_is_corrupt_not_truncated():
+    """A message of an unsupported BUFR edition after valid ones is corrupt."""
+    for edition in (1, 9):
+        data = bytearray(SAMPLE.read_bytes())
+        assert data[6864:6868] == b"BUFR"
+        data[6864 + 7] = edition
+        with pytest.raises(decode.CorruptError, match="edition"):
+            list(decode.scan_messages([bytes(data)]))
+        assert nb.scan_stream([bytes(data)]).status.startswith("corrupt")

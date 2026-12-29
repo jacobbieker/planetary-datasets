@@ -147,7 +147,7 @@ def parse_header(head: bytes, offset: int) -> MessageHeader:
         raise NotBufrError(f"no BUFR marker at offset {offset}")
     length, edition = _int(head[4:7]), head[7]
     sec1 = 8
-    if edition >= 4:
+    if edition == 4:  # no later edition exists: a higher byte is corruption, not edition 4
         flags = head[sec1 + 9]
         fields = [_int(head[sec1 + 15 : sec1 + 17])] + list(head[sec1 + 17 : sec1 + 21])
         values = dict(
@@ -316,6 +316,8 @@ def scan_messages(
         head = stream.peek(HEAD_BYTES)
         try:
             header, head = _read_header(stream, head, offset)
+        except ScanError:
+            raise  # a corrupt header (an unknown edition) is not a truncated one
         except (IndexError, ValueError):
             raise ScanError(f"truncated header at offset {offset}") from None
         if header.length < MIN_LENGTH:
