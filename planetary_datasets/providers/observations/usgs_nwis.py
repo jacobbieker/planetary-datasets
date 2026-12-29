@@ -24,6 +24,17 @@ estimated (e), revised (R), below (<) or above (>) the measurable range, or any 
 code. Provisional data are revised by USGS afterwards and are not rewritten here; values
 the service prints as text (``Ice``, ``Eqp``, ...) have no number and are dropped.
 
+A month is some 35 million rows, so gauges are held as integer codes into one sorted
+table of ids from the download to the store.
+
+The RDB output answers 503 to some windows: seen for Mountain and Pacific gauges over the
+hour the clocks go forward in March. A refused instantaneous window is asked for again in
+halves, and a piece of :data:`SMALLEST_WINDOW` or less that is still refused is read from
+the JSON output. A partition with a state that did not answer is not written.
+
+The answers of a partition are kept under ``<data_dir>/<provider name>/<partition>`` until
+it is committed, so a retry asks only for what is missing.
+
 Only whole, ended periods are taken. The legacy Water Services are being replaced by the
 OGC API at https://api.waterdata.usgs.gov; the RDB endpoint is the one used here.
 
@@ -35,7 +46,13 @@ https://waterdata.usgs.gov/provisional-data-statement/.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import io
+import json
+import os
+import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Tuple
@@ -69,6 +86,8 @@ STATES = (
 WORKERS = 2
 #: Padding of an instantaneous-values window, see :func:`data_url`.
 IV_PAD = pd.Timedelta(3, "h")
+#: A refused window this long or shorter is read as JSON instead of being halved again.
+SMALLEST_WINDOW = pd.Timedelta(6, "h")
 FIRST_IV_MONTH = "2007-10-01"
 FIRST_DV_YEAR = "1900-01-01"
 
@@ -283,12 +302,49 @@ def data_url(state: str, daily: bool, start: pd.Timestamp, end: pd.Timestamp) ->
         )
     # The service answers a UTC window an hour early while a site is on daylight time
     # (checked against its JSON output), so the window is padded and the rows clipped.
-    first = start - IV_PAD
-    last = end + IV_PAD - pd.Timedelta(1, "min")
+    return _iv_url(state, start - IV_PAD, end + IV_PAD - pd.Timedelta(1, "min"))
+
+
+def _iv_url(state: str, first: pd.Timestamp, last: pd.Timestamp, kind: str = "rdb") -> str:
+    """The instantaneous-values request from ``first`` to ``last`` (UTC, inclusive)."""
     return (
-        f"{SERVICE}/iv/?format=rdb&stateCd={state}&parameterCd={codes}"
+        f"{SERVICE}/iv/?format={kind}&stateCd={state}&parameterCd={','.join(PARAMETERS)}"
         f"&startDT={first:%Y-%m-%dT%H:%M}Z&endDT={last:%Y-%m-%dT%H:%M}Z"
     )
+
+
+def parse_json(raw: bytes | None) -> pd.DataFrame:
+    """An instantaneous-values JSON answer as :func:`parse_values` gives the RDB one."""
+    series = json.loads(raw)["value"]["timeSeries"] if raw else []
+    tables = []
+    for code, name in PARAMETERS.items():
+        records = []
+        for entry in series:
+            if entry["variable"]["variableCode"][0]["value"] != code:
+                continue
+            site = entry["sourceInfo"]["siteCode"][0]["value"]
+            missing = float(entry["variable"]["noDataValue"])
+            # As in RDB, which leaves out sensors with nothing and keeps the first listed.
+            values = next((m["value"] for m in entry["values"] if m["value"]), [])
+            for v in values:
+                number = float(pd.to_numeric(v["value"], errors="coerce"))
+                codes = v["qualifiers"]
+                if number == missing:
+                    # RDB prints the reason (Ice, Eqp, ...) in place of the number.
+                    number, codes = np.nan, [c for c in codes if c in QUALIFIER_BITS]
+                records.append((site, v["dateTime"], number, ":".join(codes)))
+        table = pd.DataFrame(records, columns=["station_id", "time", name, "codes"])
+        table[f"{name}_qualifier"] = qualifier_bits(table.pop("codes"))
+        tables.append(table.drop_duplicates(["station_id", "time"]))
+    rows = tables[0].merge(tables[1], on=["station_id", "time"], how="outer")
+    if rows.empty:
+        return _empty_rows()
+    rows["time"] = pd.to_datetime(rows["time"], utc=True, format="ISO8601").dt.tz_localize(None)
+    for name in PARAMETERS.values():
+        rows[f"{name}_qualifier"] = rows[f"{name}_qualifier"].fillna(0).astype("uint8")
+    rows["station_id"] = rows["station_id"].astype("category")
+    rows = rows[np.isfinite(rows[list(PARAMETERS.values())].to_numpy("float64")).any(axis=1)]
+    return rows.reset_index(drop=True)[list(_empty_rows().columns)]
 
 
 def site_url(state: str, daily: bool) -> str:
@@ -300,15 +356,61 @@ def site_url(state: str, daily: bool) -> str:
     )
 
 
-def pack(rows: pd.DataFrame, sites: pd.DataFrame, partition: str) -> xr.Dataset:
-    """Rows and the stations they need as one dataset (``row`` and ``site`` dimensions)."""
-    data = {
-        "station_id": ("row", rows["station_id"].to_numpy(object)),
-        "time": ("row", rows["time"].to_numpy("datetime64[ns]")),
-    }
-    for name in PARAMETERS.values():
-        data[name] = ("row", rows[name].to_numpy("float64"))
-        data[f"{name}_qualifier"] = ("row", rows[f"{name}_qualifier"].to_numpy("uint8"))
+def _stack(frames: list, start: pd.Timestamp, end: pd.Timestamp) -> Tuple[np.ndarray, dict]:
+    """The frames' rows inside ``[start, end)``, sorted by time and station id.
+
+    Returns the sorted station ids and one array per column, ``station_code`` indexing the
+    ids; of rows with the same station and time the first in ``frames`` is kept. ``frames``
+    is emptied, so that each state's rows are freed once copied.
+    """
+    ids = sorted(set().union(*(f["station_id"].cat.categories for f in frames)))
+    index = pd.Index(ids, dtype=object)
+    low, high = np.datetime64(start, "ns"), np.datetime64(end, "ns")
+
+    def inside(frame: pd.DataFrame) -> np.ndarray:
+        times = frame["time"].to_numpy("datetime64[ns]")
+        return (times >= low) & (times < high)
+
+    total = sum(int(inside(f).sum()) for f in frames)
+    empty = _empty_rows()
+    columns = {"station_code": np.empty(total, "int32"), "time": np.empty(total, "datetime64[ns]")}
+    for name in empty.columns[2:]:
+        columns[name] = np.empty(total, empty[name].dtype)
+    at = 0
+    frames.reverse()
+    while frames:
+        frame = frames.pop()
+        keep = inside(frame)
+        stop = at + int(keep.sum())
+        codes = index.get_indexer(frame["station_id"].cat.categories)
+        columns["station_code"][at:stop] = codes[frame["station_id"].cat.codes.to_numpy()[keep]]
+        columns["time"][at:stop] = frame["time"].to_numpy("datetime64[ns]")[keep]
+        for name in empty.columns[2:]:
+            columns[name][at:stop] = frame[name].to_numpy()[keep]
+        at = stop
+        del frame
+    # lexsort is stable, so the first of equal (time, station) is the first stacked.
+    order = np.lexsort((columns["station_code"], columns["time"]))
+    for name in columns:
+        columns[name] = columns[name][order]
+    del order
+    times, codes = columns["time"], columns["station_code"]
+    first = np.ones(total, dtype=bool)
+    first[1:] = (times[1:] != times[:-1]) | (codes[1:] != codes[:-1])
+    del times, codes
+    if not first.all():
+        for name in columns:
+            columns[name] = columns[name][first]
+    return np.array(ids, dtype=object), columns
+
+
+def pack(ids: np.ndarray, columns: dict, sites: pd.DataFrame, partition: str) -> xr.Dataset:
+    """:func:`_stack`'s rows and the site table as one dataset, without copying the rows.
+
+    Dimensions ``row``, ``gauge`` (the ids ``station_code`` indexes) and ``site``.
+    """
+    data = {name: ("row", values) for name, values in columns.items()}
+    data["gauge_id"] = ("gauge", ids.astype(str))
     for c in _SITE_STRINGS:
         data[f"site_{c}"] = ("site", sites[c].fillna("").to_numpy(str))
     for c in _SITE_FLOATS:
@@ -321,13 +423,31 @@ def to_dataset(
 ) -> xr.Dataset:
     """A partition's rows in the store's layout (``observation``, ``station``, ``day``).
 
+    Rows already in time and station order, with sorted categories, are not copied.
+
     Raises:
         ValueError: A row's gauge is not in ``sites``.
     """
-    rows = rows.sort_values(["time", "station_id"], kind="stable")
+    station = pd.Categorical(rows["station_id"])
+    if not station.categories.is_monotonic_increasing:
+        station = station.reorder_categories(sorted(station.categories))
+    ids = np.asarray(station.categories, dtype=object)
+    codes = station.codes
+    times = rows["time"].to_numpy("datetime64[ns]")
+    values = {}
+    for name in PARAMETERS.values():
+        values[name] = rows[name].to_numpy("float64")
+        values[f"{name}_qualifier"] = rows[f"{name}_qualifier"].to_numpy("uint8")
+    later = times[1:] > times[:-1]
+    if not (later | ((times[1:] == times[:-1]) & (codes[1:] >= codes[:-1]))).all():
+        order = np.lexsort((codes, times))
+        codes, times = codes[order], times[order]
+        values = {name: column[order] for name, column in values.items()}
+    del later
     known = pd.Index(np.asarray(stored_ids, dtype=object))
-    present = pd.unique(rows["station_id"].to_numpy(object))
-    new_ids = [s for s in sorted(present) if s not in known]
+    present = np.zeros(len(ids), dtype=bool)
+    present[codes] = True
+    new_ids = [s for s in ids[present] if s not in known]
     table = sites.drop_duplicates("station_id").set_index("station_id")
     missing = [s for s in new_ids if s not in table.index]
     if missing:
@@ -339,20 +459,22 @@ def to_dataset(
         table = pd.concat([table, blank.fillna({c: "" for c in _SITE_STRINGS[1:]})])
     new = table.loc[new_ids].reset_index() if new_ids else table.iloc[:0].reset_index()
     index = known.append(pd.Index(new_ids, dtype=object))
-    times = rows["time"].to_numpy("datetime64[ns]")
-    days = times.astype("datetime64[D]").astype("datetime64[ns]")
-    dates, first, counts = np.unique(days, return_index=True, return_counts=True)
+    if len(times):
+        day = np.timedelta64(1, "D")
+        every = np.arange(times[0].astype("datetime64[D]"), times[-1].astype("datetime64[D]") + day)
+        first = np.searchsorted(times, every.astype("datetime64[ns]"))
+    else:
+        every, first = np.array([], "datetime64[D]"), np.array([], "int64")
+    counts = np.diff(np.append(first, len(times)))
+    held = counts > 0
+    dates, first, counts = every[held].astype("datetime64[ns]"), first[held], counts[held]
     obs = "observation"
     data = {
         "time": (obs, times),
-        "station_index": (
-            obs,
-            index.get_indexer(rows["station_id"].to_numpy(object)).astype("int32"),
-        ),
+        "station_index": (obs, index.get_indexer(ids).astype("int32")[codes]),
     }
-    for name in PARAMETERS.values():
-        data[name] = (obs, rows[name].to_numpy("float64"))
-        data[f"{name}_qualifier"] = (obs, rows[f"{name}_qualifier"].to_numpy("uint8"))
+    for name, column in values.items():
+        data[name] = (obs, column)
     data["day_date"] = ("day", dates)
     data["day_start"] = ("day", (start + first).astype("int64"))
     data["day_count"] = ("day", counts.astype("int64"))
@@ -407,6 +529,8 @@ class _NWISProvider(BaseProvider):
         super().__init__(config=config)
         self.states = list(states) if states is not None else list(STATES)
         self.workers = workers
+        #: Where the current partition's answers are kept; None keeps none.
+        self._kept = None
 
     # -- partitions -------------------------------------------------------------------
     def bounds(self, it) -> Tuple[pd.Timestamp, pd.Timestamp]:
@@ -429,9 +553,21 @@ class _NWISProvider(BaseProvider):
         return [it for it in desired if self.label(it) not in done]
 
     # -- fetching ---------------------------------------------------------------------
-    def _get(self, url: str) -> bytes | None:
+    def _get(self, url: str, retries: int = 5) -> bytes | None:
+        kept = None
+        if self._kept is not None:
+            kept = self._kept / f"{hashlib.sha1(url.encode()).hexdigest()}.gz"
+            if kept.exists():
+                return gzip.decompress(kept.read_bytes())
         time.sleep(self.request_interval)
-        return read_bytes(url, retries=5, backoff=10.0, timeout=900.0)
+        raw = read_bytes(url, retries=retries, backoff=10.0, timeout=900.0)
+        # Only what looks like RDB or JSON: an error page must be asked for again.
+        if kept is not None and raw and raw[:1] in (b"#", b"{"):
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            partial = kept.with_suffix(f".{os.getpid()}-{threading.get_ident()}")
+            partial.write_bytes(gzip.compress(raw, compresslevel=1))
+            partial.replace(kept)
+        return raw
 
     def fetch(self, it: pd.Timestamp, temp_dir=None, **kwargs) -> List[str]:
         """One request per state, once the partition has ended."""
@@ -441,11 +577,55 @@ class _NWISProvider(BaseProvider):
             return []
         return [data_url(s, self.daily, start, end) for s in self.states]
 
+    def _window(
+        self, state: str, first: pd.Timestamp, last: pd.Timestamp, retries: int = 3
+    ) -> Tuple[List[pd.DataFrame], bool]:
+        """The rows from ``first`` to ``last``, halving a window answered 503.
+
+        Returns the frames and whether anything was answered. A 503 to a JSON request
+        raises, as does any other error.
+        """
+        try:
+            raw = self._get(_iv_url(state, first, last), retries)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 503:
+                raise
+        else:
+            return [parse_values(raw, daily=False)], raw is not None
+        return self._split(state, first, last)
+
+    def _split(
+        self, state: str, first: pd.Timestamp, last: pd.Timestamp
+    ) -> Tuple[List[pd.DataFrame], bool]:
+        """A refused window in two halves, or from the JSON output once it is small."""
+        length = last - first + pd.Timedelta(1, "min")
+        if length <= SMALLEST_WINDOW:
+            logger.warning(f"{self.name}: {state} {first} to {last} refused, reading JSON")
+            raw = self._get(_iv_url(state, first, last, "json"))
+            return [parse_json(raw)], raw is not None
+        logger.warning(f"{self.name}: {state} {first} to {last} refused, asking in halves")
+        middle = first + (length / 2).floor("h")
+        # An hour of overlap: the service shifts windows by an hour under daylight time.
+        early = self._window(state, first, middle + pd.Timedelta(59, "min"))
+        late = self._window(state, middle, last)
+        return early[0] + late[0], early[1] or late[1]
+
     def _one(self, url: str) -> Tuple[pd.DataFrame, pd.DataFrame, bool]:
         state = url.split("stateCd=")[1].split("&")[0]
-        raw = self._get(url)
-        answered = raw is not None
-        rows = parse_values(raw, self.daily)
+        try:
+            raw = self._get(url)
+        except Exception as exc:
+            if self.daily or getattr(exc, "status", None) != 503:
+                raise
+            first, last = (
+                pd.Timestamp(url.split(f"{key}=")[1].split("&")[0].rstrip("Z"))
+                for key in ("startDT", "endDT")
+            )
+            frames, answered = self._split(state, first, last)
+            rows = _concat([f for f in frames if not f.empty] or [_empty_rows()])
+        else:
+            answered = raw is not None
+            rows = parse_values(raw, self.daily)
         sites = pd.DataFrame()
         if not rows.empty:
             sites = parse_sites(self._get(site_url(state, self.daily)))
@@ -453,27 +633,52 @@ class _NWISProvider(BaseProvider):
         return rows, sites, answered
 
     def process(self, input_files: List[str], it: pd.Timestamp, temp_dir=None, **kwargs):
-        """Every state's rows and sites, as one dataset."""
+        """Every state's rows and sites, as one dataset.
+
+        Raises:
+            RuntimeError: A state, or every state, did not answer.
+        """
+        self._kept = self.config.data_dir / self.name / self.label(it)
+
+        def ask(url: str):
+            try:
+                return self._one(url)
+            except Exception as exc:  # noqa: BLE001 - the other states are still asked
+                logger.warning(f"{self.name}: no answer for {url}: {type(exc).__name__}")
+                return exc
+
         with ThreadPoolExecutor(self.workers) as pool:
-            results = list(pool.map(self._one, input_files))
+            results = list(pool.map(ask, input_files))
+        failed = [(url, r) for url, r in zip(input_files, results) if isinstance(r, Exception)]
+        if failed:
+            states = ", ".join(url.split("stateCd=")[1].split("&")[0] for url, _ in failed)
+            raise RuntimeError(
+                f"{self.name}: no answer from {states} for {self.label(it)}; nothing written, "
+                f"the other answers are kept in {self._kept}"
+            ) from failed[0][1]
         if not any(answered for _, _, answered in results):
             # 404 is the service's "no data for this state"; nothing at all is a refusal,
             # which must not be ledgered as an empty partition.
             raise RuntimeError(f"{self.name}: no state answered for {self.label(it)}")
-        rows = _concat([r for r, _, _ in results if not r.empty] or [_empty_rows()])
-        start, end = self.bounds(it)
-        rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
         sites = pd.concat([s for _, s, _ in results if not s.empty] or [parse_sites(None)])
-        rows = rows.drop_duplicates(["station_id", "time"], keep="first")
-        return pack(rows.reset_index(drop=True), sites, self.label(it))
+        frames = [r for r, _, _ in results if not r.empty] or [_empty_rows()]
+        results.clear()
+        if frames[0].empty:
+            frames[0]["station_id"] = frames[0]["station_id"].astype("category")
+        ids, columns = _stack(frames, *self.bounds(it))
+        return pack(ids, columns, sites, self.label(it))
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
         """Append the partition's rows, its new stations and its day index, with the ledger."""
         partition = processed.attrs["usgs_partition"]
-        rows = pd.DataFrame(
-            {c: processed[c].values for c in processed.data_vars if processed[c].dims == ("row",)}
-        )
-        rows["station_id"] = rows["station_id"].astype(object)
+        columns = {
+            c: processed[c].values
+            for c in processed.data_vars
+            if processed[c].dims == ("row",) and c != "station_code"
+        }
+        ids = processed["gauge_id"].values.astype(object)
+        columns["station_id"] = pd.Categorical.from_codes(processed["station_code"].values, ids)
+        rows = pd.DataFrame(columns, copy=False)
         sites = pd.DataFrame(
             {
                 c.removeprefix("site_"): processed[c].values
@@ -482,9 +687,11 @@ class _NWISProvider(BaseProvider):
             }
         )
         if partition in multidim.ledger(repo):
+            self._forget(partition)
             return False
         if rows.empty:
             multidim.mark_written(repo, partition, label=self.name)
+            self._forget(partition)
             return False
         attrs = {
             "title": self.title,
@@ -501,13 +708,19 @@ class _NWISProvider(BaseProvider):
             stored_ids, start = _stored(repo)
             ds = to_dataset(rows, sites, stored_ids, start, attrs)
             try:
-                return multidim._append_once(repo, ds, partition, set(), self.name)
+                written = multidim._append_once(repo, ds, partition, set(), self.name)
+                self._forget(partition)
+                return written
             except (icechunk.ConflictError, icechunk.RebaseFailedError) as exc:
                 if attempt == multidim.COMMIT_ATTEMPTS:
                     raise
                 logger.warning(f"{self.name}: commit conflicted ({exc}); writing it again")
                 time.sleep(attempt)
         raise AssertionError("unreachable")
+
+    def _forget(self, partition: str) -> None:
+        """Delete the answers kept for a partition that is now in the store."""
+        shutil.rmtree(self.config.data_dir / self.name / partition, ignore_errors=True)
 
 
 class USGSInstantaneousProvider(_NWISProvider):
@@ -587,6 +800,7 @@ __all__ = [
     "USGSInstantaneousProvider",
     "data_url",
     "open_usgs_nwis",
+    "parse_json",
     "parse_sites",
     "parse_values",
     "qualifier_bits",

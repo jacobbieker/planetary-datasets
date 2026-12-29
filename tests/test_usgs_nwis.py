@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 from planetary_datasets.common import multidim
 from planetary_datasets.common.store import StoreReadError
@@ -195,3 +198,183 @@ def test_the_first_real_partition_keeps_the_ledger_of_empty_ones(local_config, m
     )
     assert provider.run_partition(pd.Timestamp("2024-01-01")) is True
     assert multidim.ledger(provider.get_icechunk_repo()) == {"2023", "2024"}
+
+
+def _rdb(rows):
+    """RDB blocks, one per site, from ``(site, time, discharge, qualifier)`` tuples."""
+    return "".join(
+        iv_block(
+            site, "1", "", [f"USGS\t{site}\t{t}\tUTC\t{v}\t{q}" for s, t, v, q in rows if s == site]
+        )
+        for site in dict.fromkeys(r[0] for r in rows)
+    ).encode()
+
+
+def test_a_month_is_stored_as_a_plain_pandas_sort_and_dedupe_would(local_config, monkeypatch):
+    rng = np.random.default_rng(0)
+    sites = [f"{i:08d}" for i in (7, 3, 11, 5, 2)]  # no site data for the last two
+    states = ["md", "ak", "az"]
+    answers = {}
+    for month, pool in (("2024-02", sites[:3]), ("2024-01", sites)):  # new and known gauges
+        for state in states:
+            answers[state, month] = [
+                (
+                    str(site),
+                    f"{month}-{rng.integers(1, 4):02d} {rng.integers(0, 3):02d}:00",
+                    str(rng.choice(["1.5", "20", "Ice"])),
+                    str(rng.choice(["A", "P:e", "<", ""])),
+                )
+                for site in rng.choice(pool, 3, replace=False)  # shared between states
+                for _ in range(8)
+            ]
+    site_rows = SITES.split("USGS\t")[0] + "".join(
+        f"USGS\t{s}\tNAME {s}\tST\t38\t-77\t\t5\t02\t24\n" for s in sites[:3]
+    )
+
+    def fake(url, **kwargs):
+        if "/site/" in url:
+            return site_rows.encode()
+        state = url.split("stateCd=")[1].split("&")[0]
+        month = "2024-02" if "endDT=2024-03" in url else "2024-01"
+        return _rdb(answers[state, month])
+
+    monkeypatch.setattr(nwis, "read_bytes", fake)
+    monkeypatch.setattr(nwis._NWISProvider, "request_interval", 0.0)
+    provider = USGSInstantaneousProvider(config=local_config, states=states)
+    stations, expected = [], []
+    for month in ("2024-02", "2024-01"):
+        assert provider.run_partition(pd.Timestamp(month)) is True
+        rows = pd.concat([parse_values(_rdb(answers[s, month]), False) for s in states])
+        rows["station_id"] = rows["station_id"].astype(object)
+        rows = rows.drop_duplicates(["station_id", "time"]).sort_values(["time", "station_id"])
+        stations += sorted(set(rows["station_id"]) - set(stations))
+        expected.append(rows)
+    expected = pd.concat(expected, ignore_index=True)
+    stored = xr.open_zarr(
+        provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
+    ).load()
+    assert stored["station_id"].values.tolist() == stations
+    assert stored["station_name"].values.tolist() == [
+        f"NAME {s}" if s in sites[:3] else "" for s in stations
+    ]
+    assert stored["station_index"].dtype == "int32"
+    assert stored["station_index"].values.tolist() == [
+        stations.index(s) for s in expected["station_id"]
+    ]
+    np.testing.assert_array_equal(stored["time"].values, expected["time"].values)
+    for name in ("discharge", "discharge_qualifier", "gage_height", "gage_height_qualifier"):
+        np.testing.assert_array_equal(stored[name].values, expected[name].values)
+    days = expected["time"].dt.floor("D")
+    starts = np.flatnonzero(days.ne(days.shift()).to_numpy())
+    np.testing.assert_array_equal(stored["day_date"].values, days.to_numpy()[starts])
+    assert stored["day_start"].values.tolist() == starts.tolist()
+    assert stored["day_count"].values.tolist() == np.diff([*starts, len(days)]).tolist()
+    assert stored.attrs["title"] == provider.title
+
+
+class Refused(Exception):
+    status = 503
+
+
+JSON = {
+    "value": {
+        "timeSeries": [
+            {
+                "sourceInfo": {"siteCode": [{"value": "01646500"}]},
+                "variable": {"variableCode": [{"value": code}], "noDataValue": -999999.0},
+                "values": [{"value": []}, {"value": values}],
+            }
+            for code, values in (
+                (
+                    "00060",
+                    [
+                        {
+                            "value": "5",
+                            "qualifiers": ["P", "e"],
+                            "dateTime": "2024-03-10T02:00:00.000-07:00",
+                        },
+                        {
+                            "value": "-999999",
+                            "qualifiers": ["P", "Ice"],
+                            "dateTime": "2024-03-10T02:15:00.000-07:00",
+                        },
+                    ],
+                ),
+                (
+                    "00065",
+                    [
+                        {
+                            "value": "1.5",
+                            "qualifiers": ["A"],
+                            "dateTime": "2024-03-10T02:00:00.000-07:00",
+                        },
+                    ],
+                ),
+            )
+        ]
+    }
+}
+
+
+def test_parse_json_matches_the_rdb_columns():
+    rows = nwis.parse_json(json.dumps(JSON).encode())
+    assert rows["time"].tolist() == [pd.Timestamp("2024-03-10 09:00")]
+    assert rows["discharge"].tolist() == [5.0] and rows["gage_height"].tolist() == [1.5]
+    assert rows["discharge_qualifier"].tolist() == [6]
+    assert rows["gage_height_qualifier"].tolist() == [1]
+    assert nwis.parse_json(None).empty
+
+
+def test_a_refused_window_is_halved_and_read_as_json(local_config, monkeypatch):
+    bad = pd.Timestamp("2024-03-10 09:30")
+    asked = []
+
+    def fake(url, **kwargs):
+        if "/site/" in url:
+            return SITES.encode()
+        asked.append(url)
+        first, last = (
+            pd.Timestamp(url.split(f"{k}=")[1].split("&")[0].rstrip("Z"))
+            for k in ("startDT", "endDT")
+        )
+        if "format=json" in url:
+            assert last - first < nwis.SMALLEST_WINDOW
+            return json.dumps(JSON).encode()
+        if first <= bad <= last:
+            raise Refused
+        return b"# nothing\n"
+
+    monkeypatch.setattr(nwis, "read_bytes", fake)
+    monkeypatch.setattr(nwis._NWISProvider, "request_interval", 0.0)
+    provider = USGSInstantaneousProvider(config=local_config, states=["az"])
+    assert provider.run_partition(pd.Timestamp("2024-03-01")) is True
+    assert any("format=json" in url for url in asked)
+    out = open_usgs_nwis("2024-03-01", "2024-04-01", repo=provider.get_icechunk_repo())
+    assert out["discharge"].values.tolist() == [5.0]
+
+
+def test_a_state_without_an_answer_stops_the_month_and_keeps_the_others(local_config, monkeypatch):
+    asked, down = [], [True]
+
+    def fake(url, **kwargs):
+        asked.append(url)
+        if "stateCd=az" in url and down[0]:
+            raise Refused
+        if "/site/" in url:
+            return SITES.encode()
+        return IV.encode() if "stateCd=md" in url else b"# nothing\n"
+
+    monkeypatch.setattr(nwis, "read_bytes", fake)
+    monkeypatch.setattr(nwis._NWISProvider, "request_interval", 0.0)
+    provider = USGSInstantaneousProvider(config=local_config, states=["az", "md"])
+    month = pd.Timestamp("2024-02-01")
+    with pytest.raises(RuntimeError, match="no answer from az"):
+        provider.run_partition(month)
+    assert multidim.ledger(provider.get_icechunk_repo()) == set()
+    kept = local_config.data_dir / "usgs_nwis_iv" / "2024-02"
+    assert len(list(kept.glob("*.gz"))) == 2  # md's values and sites
+    down[0] = False
+    asked.clear()
+    assert provider.run_partition(month) is True
+    assert not any("stateCd=md" in url for url in asked)
+    assert not kept.exists()
