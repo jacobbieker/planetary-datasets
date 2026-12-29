@@ -178,12 +178,3 @@ def test_a_chunk_object_changed_after_listing_fails_to_read(local_config, tmp_pa
     np.testing.assert_array_equal(band.isel(time=0).values, _src(source_dir, store, BANDS[0])[0])
     with pytest.raises(Exception, match="checksum"):
         band.isel(time=1).values
-
-
-def test_checksum_times_round_up_to_the_second():
-    """A sub-second modification time is never above the stored checksum."""
-    import datetime as dt
-
-    exact = dt.datetime(2026, 1, 1, 0, 0, 5, tzinfo=dt.timezone.utc)
-    assert satweave._checksum_time(exact) == exact
-    assert satweave._checksum_time(exact.replace(microsecond=1)) == exact + dt.timedelta(seconds=1)

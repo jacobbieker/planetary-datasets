@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import datetime
 import posixpath
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Iterable, List
@@ -67,6 +68,7 @@ from loguru import logger
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import naming
 from planetary_datasets.common.earthdata import EarthdataS3, granules, s3_url
+from planetary_datasets.common.ref_checksums import checksum_time
 from planetary_datasets.common.store import STORE_READ_ERRORS
 from planetary_datasets.providers.polar.pace import day_epoch, rebase_day_seconds
 
@@ -79,7 +81,9 @@ BATCH_GRANULES = 48
 #: Attribute of ``<p>_granule_name`` listing the product's complete days.
 DAYS_ATTR = "days_complete"
 #: Root attribute: ``{product prefix: [refusal, ...]}`` of granules not referenced, each
-#: ``{"granule", "url", "reason", "detail"}`` once per granule and reason.
+#: ``{"granule", "url", "reason", "detail"}`` once per granule and reason. ``detail`` holds the
+#: error type and a redacted message (:func:`redact`). When the granule is written later the
+#: entry is kept and gains ``"resolved_by": {"written_at", "granule_index"}``.
 REFUSED_ATTR = "refused_granules"
 #: Days after a day ends before it is recorded complete and no longer listed.
 SETTLE_DAYS = 120
@@ -154,17 +158,46 @@ class Granule:
     etag: str | None = None
 
 
+_URL_QUERY = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s'\"<>?]*)\?[^\s'\"<>]*", re.IGNORECASE)
+_AUTHORIZATION = re.compile(r"\bAuthorization\b\s*[:=]\s*[^\n'\"]*", re.IGNORECASE)
+_AMZ_FIELD = re.compile(r"\bX-Amz-[A-Za-z0-9-]*\s*[:=]\s*[^\s&,'\"]*", re.IGNORECASE)
+_SECRET_FIELD = re.compile(
+    r"\b(?:[\w-]*(?:signature|token|secret|password|passwd|api[_-]?key|access[_-]?key[_-]?id|"
+    r"credential)[\w-]*)\s*[:=]\s*[^\s&,'\"]*",
+    re.IGNORECASE,
+)
+_AWS4 = re.compile(r"\bAWS4-HMAC-SHA256\S*", re.IGNORECASE)
+_LONG_RUN = re.compile(r"[A-Za-z0-9+/=]{32,}")
+_REDACTED = "<redacted>"
+
+
+def redact(message: str) -> str:
+    """``message`` without URL query strings or anything that looks like a credential.
+
+    Removes everything after ``?`` in a URL, ``Authorization:`` values, ``AWS4-HMAC`` strings,
+    ``X-Amz-*``, ``Signature=``, ``token=`` and similar fields, and runs of 32 or more base64 or
+    hex characters (session tokens, signatures, keys).
+
+    Args:
+        message: Free text, such as an exception message.
+
+    Returns:
+        The text with those parts replaced by ``<redacted>`` (a URL keeps its path).
+    """
+    message = _URL_QUERY.sub(r"\1", message)
+    for pattern in (_AUTHORIZATION, _AMZ_FIELD, _AWS4, _SECRET_FIELD, _LONG_RUN):
+        message = pattern.sub(_REDACTED, message)
+    return message
+
+
+def describe_error(exc: BaseException) -> str:
+    """The exception type and its redacted message, short enough for a store attribute."""
+    return f"{type(exc).__name__}: {redact(str(exc))}"[:300]
+
+
 def _refusal(name: str, url: str, reason: str, detail: str) -> dict:
     """One entry of :data:`REFUSED_ATTR`."""
     return {"granule": name, "url": url, "reason": reason, "detail": detail}
-
-
-def checksum_time(modified: datetime.datetime) -> datetime.datetime:
-    """``modified`` as a UTC time rounded up to the whole second, as Icechunk compares it."""
-    if modified.tzinfo is None:
-        modified = modified.replace(tzinfo=datetime.timezone.utc)
-    whole = modified.replace(microsecond=0)
-    return whole if whole == modified else whole + datetime.timedelta(seconds=1)
 
 
 def _dim_names(dataset: h5py.Dataset) -> tuple[str, ...]:
@@ -406,8 +439,10 @@ class PaceVirtualProvider(BaseProvider):
                 return granule
             except Exception as exc:  # noqa: BLE001 - any read error is worth retrying
                 error = exc
-                logger.warning(f"{self.name}: {url} attempt {attempt} failed: {exc}")
-        return _refusal(name, url, "unreadable", f"{type(error).__name__}: {error}"[:300])
+                logger.warning(
+                    f"{self.name}: {url} attempt {attempt} failed: {describe_error(exc)}"
+                )
+        return _refusal(name, url, "unreadable", describe_error(error))
 
     def _record_refused(self, product: VirtualProduct, refusals: list[dict]) -> int:
         """Add ``refusals`` to the product's entry of :data:`REFUSED_ATTR`; returns how many.
@@ -441,6 +476,33 @@ class PaceVirtualProvider(BaseProvider):
                 if attempt == 5:
                     raise
         raise AssertionError("unreachable")
+
+    @staticmethod
+    def _resolve_refused(group: zarr.Group, product: VirtualProduct, written: dict[str, int]):
+        """Mark the product's refusals of granules now ``written`` as resolved.
+
+        The entry stays in :data:`REFUSED_ATTR`; a ``resolved_by`` record
+        ``{"written_at": <UTC ISO time>, "granule_index": <row>}`` is added once.
+
+        Args:
+            group: The writable root group, committed by the caller.
+            product: The product being written.
+            written: Row index in the store of each granule name written in this batch.
+        """
+        ledger = dict(group.attrs.get(REFUSED_ATTR, {}))
+        held = [dict(r) for r in ledger.get(product.prefix, [])]
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        changed = False
+        for record in held:
+            if record["granule"] in written and "resolved_by" not in record:
+                record["resolved_by"] = {
+                    "written_at": now,
+                    "granule_index": written[record["granule"]],
+                }
+                changed = True
+        if changed:
+            ledger[product.prefix] = held
+            group.attrs[REFUSED_ATTR] = ledger
 
     def _create(self, group: zarr.Group, product: VirtualProduct, first: Granule) -> None:
         """The product's arrays, empty along the granule dimension, shaped from ``first``."""
@@ -583,6 +645,7 @@ class PaceVirtualProvider(BaseProvider):
                 failed = store.set_virtual_refs(key, specs, validate_containers=True)
                 if failed:
                     raise RuntimeError(f"{key}: {len(failed)} reference(s) outside the container")
+            self._resolve_refused(group, product, {g.name: i for i, g in enumerate(batch, start)})
             try:
                 session.commit(
                     f"{self.name} {p}: {len(batch)} granule(s) from {batch[0].name}",

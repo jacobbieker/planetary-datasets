@@ -242,3 +242,73 @@ def test_an_unreadable_granule_is_refused_after_retries(provider, monkeypatch):
     refusal = provider._describe("s3://ob-cumulus-prod-public/a.nc", PRODUCT)
     assert refusal["reason"] == "unreadable" and "connection reset" in refusal["detail"]
     assert len(calls) == 3
+
+
+def test_error_details_are_redacted_before_they_reach_the_store(provider, monkeypatch):
+    """A presigned URL and a session token in the error never reach the store attributes."""
+    from planetary_datasets.providers.polar.pace_virtual import REFUSED_ATTR
+
+    token = "IQoJb3JpZ2luX2VjEJr" + "A" * 120 + "=="
+    message = (
+        "HTTP 403 for https://ob-cumulus.s3.us-west-2.amazonaws.com/PACE/a.nc"
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAEXAMPLEKEY%2F20261220"
+        f"&X-Amz-Security-Token={token}&X-Amz-Signature=9b2cf535f27731c974343645a3985328abcdef"
+        f" token={token} Authorization: AWS4-HMAC-SHA256 Credential=ASIAEXAMPLEKEY/x,"
+        " Signature=0123456789abcdef0123456789abcdef"
+    )
+
+    class Bucket:
+        """An S3 whose ``info`` always fails with ``message``."""
+
+        def info(self, url):
+            raise PermissionError(message)
+
+    class Earthdata:
+        """Stands in for ``EarthdataS3``."""
+
+        def filesystem(self):
+            return Bucket()
+
+    monkeypatch.setattr(type(provider), "s3", property(lambda self: Earthdata()))
+    refusal = provider._describe("s3://ob-cumulus-prod-public/PACE/a.nc", PRODUCT)
+    detail = refusal["detail"]
+    assert detail.startswith("PermissionError: HTTP 403 for https://")
+    for secret in (token, "ASIAEXAMPLEKEY", "9b2cf535", "X-Amz", "Signature=", "AWS4-HMAC", "?"):
+        assert secret not in detail
+    assert provider._record_refused(PRODUCT, [refusal]) == 1
+    attrs = open_store(provider).attrs
+    assert attrs[REFUSED_ATTR][PRODUCT.prefix][0]["detail"] == detail
+    assert token not in str(attrs)
+
+
+def test_a_refused_granule_written_later_is_marked_resolved_not_deleted(provider):
+    """The refusal stays in the ledger and gains a ``resolved_by`` record."""
+    from planetary_datasets.providers.polar.pace_virtual import REFUSED_ATTR, _refusal
+
+    refusal = _refusal("b.nc", provider.prefix + "b.nc", "unreadable", "OSError: x")
+    provider._record_refused(PRODUCT, [refusal])
+    assert "resolved_by" not in open_store(provider).attrs[REFUSED_ATTR][PRODUCT.prefix][0]
+    provider._write(PRODUCT, [reference(provider, "a.nc", 4), reference(provider, "b.nc", 4)])
+    (entry,) = open_store(provider).attrs[REFUSED_ATTR][PRODUCT.prefix]
+    assert entry["granule"] == "b.nc" and entry["reason"] == "unreadable"
+    resolved = entry["resolved_by"]
+    assert resolved["granule_index"] == 1
+    datetime.datetime.fromisoformat(resolved["written_at"])
+    assert provider._record_refused(PRODUCT, [refusal]) == 0
+
+
+def test_a_multipart_etag_is_passed_through_unchanged(provider, monkeypatch):
+    """Quotes and the ``-N`` part count stay in ``etag_checksum``."""
+    etag = '"9b2cf535f27731c974343645a3985328-12"'
+    seen = []
+    real = icechunk.VirtualChunkSpec
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("etag_checksum"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(icechunk, "VirtualChunkSpec", spy)
+    granule = reference(provider, "a.nc", 4)
+    granule.etag = etag
+    provider._write(PRODUCT, [granule])
+    assert seen and set(seen) == {etag}
