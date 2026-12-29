@@ -91,6 +91,9 @@ LICENCES: list[tuple[str, dict[str, Any]]] = [
     ("gfs/gfs", NOAA),
     ("gfs/gfs_analysis", NOAA),
     ("gfs/gfs_forecast_6hr", NOAA),
+    ("dmi/kenda_*", UNVERIFIED),
+    ("dmi/*_woof", UNVERIFIED),
+    ("gfs/gfs_forecast_6hr_1deg", UNVERIFIED),
     ("icon/icon_*", UNVERIFIED),
     ("geos/geos_*", UNVERIFIED),
 ]

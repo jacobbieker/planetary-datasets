@@ -13,7 +13,7 @@ import json
 import random
 import time
 import warnings
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 import icechunk
 import numpy as np
@@ -1371,6 +1371,7 @@ def write_to_icechunk(
     attempts: int = COMMIT_ATTEMPTS,
     encoding_overrides: Mapping[str, Mapping] | None = None,
     group: str | None = None,
+    before_commit: Callable[[icechunk.Session], None] | None = None,
 ) -> bool:
     """Write ``ds`` to ``repo``, creating the store or adding to it along ``append_dim``.
 
@@ -1414,6 +1415,8 @@ def write_to_icechunk(
             group is created by its own first write and every commit touches only its own
             group, so lanes writing different groups of one repository rebase past each
             other instead of conflicting.
+        before_commit: Called with the writable session after the data is staged and before
+            the commit. Raising from it abandons the write, so nothing is committed.
     """
     if append_dim not in ds.coords:
         raise ValueError(f"dataset has no {append_dim!r} coordinate to append along")
@@ -1431,6 +1434,7 @@ def write_to_icechunk(
                 coord_atol=coord_atol,
                 encoding_overrides=encoding_overrides,
                 group=group,
+                before_commit=before_commit,
             )
         except RACE_ERRORS as exc:
             # Another writer committed under us. Everything the decision rested on - what
@@ -1456,6 +1460,7 @@ def _write_once(
     coord_atol: float = 0.0,
     encoding_overrides: Mapping[str, Mapping] | None = None,
     group: str | None = None,
+    before_commit: Callable[[icechunk.Session], None] | None = None,
 ) -> bool:
     """One attempt at :func:`write_to_icechunk`; raises on a raced commit."""
     session = repo.writable_session("main")
@@ -1486,6 +1491,8 @@ def _write_once(
                 encoding[name] = {**encoding.get(name, {}), **extra}
         with quiet_timedelta_decoding():
             to_icechunk(ds, session, encoding=encoding, group=group)
+        if before_commit is not None:
+            before_commit(session)
         # A group can be created while another lane appends to a sibling group; the
         # detector lets the two commits rebase past each other. Two groups created at
         # once both write the root group and do conflict; the retry above settles that.
@@ -1575,6 +1582,8 @@ def _write_once(
     # against it; plain "a" would rewrite it on every append.
     with quiet_timedelta_decoding():
         to_icechunk(ds, session, append_dim=append_dim, mode="a-", group=group)
+    if before_commit is not None:
+        before_commit(session)
     session.commit(
         message or f"Append {append_dim} {incoming[0]}",
         rebase_with=icechunk.ConflictDetector(),
