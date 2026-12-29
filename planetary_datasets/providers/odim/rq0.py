@@ -639,6 +639,18 @@ def writer_claim(repo):
     return pvol.writer_claim(repo, claim_name())
 
 
+def store_start(repo):
+    """The start a store records, or None for a new store or one without a start."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return None
+    return root.attrs.get("start") or None
+
+
 def check_workers(workers: int) -> int:
     """``workers`` if it is 1..MAX_WORKERS, else ValueError."""
     if not 1 <= workers <= MAX_WORKERS:
@@ -653,7 +665,7 @@ def forward(
     source: Source | None = None,
     lister: Callable = list_site_days,
     fetcher: Callable = fetch,
-    start=FORWARD_START,
+    start=None,
     workers: int = 16,
     retry_problems: bool = False,
     retry_read_failed: bool = False,
@@ -663,7 +675,8 @@ def forward(
     Lists from the day of the newest volume (the last :data:`FORWARD_START_DAYS` days for a
     new store), never before ``start``, and indexes the zips last modified at least
     :data:`FORWARD_SETTLE` ago; the :data:`FORWARD_RELIST_DAYS` days before the newest
-    volume's day are listed again, so volumes that arrive late reach ``/late``.
+    volume's day are listed again, so volumes that arrive late reach ``/late``. ``start``
+    defaults to the store's recorded start, else :data:`FORWARD_START`.
 
     Raises:
         ValueError: The store records another start, or holds volumes and records none.
@@ -675,6 +688,8 @@ def forward(
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
     repo = repo or open_site_repo(site)
+    start = pd.Timestamp(start if start is not None else (store_start(repo) or FORWARD_START))
+    start = start.tz_convert(None) if start.tz is not None else start
     try:
         pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
     except GroupNotFoundError:
@@ -752,7 +767,7 @@ def main(argv=None) -> None:
             SOURCE,
             source,
             fetch,
-            start=min(start, FORWARD_START),
+            start=store_start(repo) or min(start, FORWARD_START),
             batch_volumes=None,
             workers=args.workers,
             indexer=index_row,

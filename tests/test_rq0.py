@@ -238,7 +238,7 @@ def test_forward_commits_each_settled_day_and_records_the_licence(site_repo):
     now = dt.datetime(2025, 6, 17, 2, 0, tzinfo=dt.timezone.utc)
     out = rq0.forward(SITE, repo=repo, now=now, source=source, start="2025-06-15", workers=2)
     assert out["volumes"] == 4 and len(commits()) == 2
-    again = rq0.forward(SITE, repo=repo, now=now, source=source, start="2025-06-15", workers=2)
+    again = rq0.forward(SITE, repo=repo, now=now, source=source, workers=2)
     assert again["volumes"] == 0 and again["late"] == 0
     group = _open(repo)
     assert group["volumes/time"].shape == (4,)
