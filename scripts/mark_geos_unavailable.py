@@ -32,13 +32,16 @@ _DAY = re.compile(r"/(v2/fcst/Y(\d{4})/M(\d{2})/D(\d{2}))/")
 
 
 def group_by_run(urls) -> dict[str, list[str]]:
-    """Referenced file names by run day directory (``v2/fcst/Y2026/M10/D22``)."""
-    runs: dict[str, list[str]] = defaultdict(list)
+    """Distinct referenced file names by run day directory (``v2/fcst/Y2026/M10/D22``).
+
+    A store lists a file once for every chunk that points into it, so URLs repeat.
+    """
+    runs: dict[str, set[str]] = defaultdict(set)
     for url in urls:
         match = _DAY.search(url)
         if match:
-            runs[match.group(1)].append(urllib.parse.unquote(url.rsplit("/", 1)[1]))
-    return runs
+            runs[match.group(1)].add(urllib.parse.unquote(url.rsplit("/", 1)[1]))
+    return {directory: sorted(names) for directory, names in runs.items()}
 
 
 def _has_files(names) -> bool:
