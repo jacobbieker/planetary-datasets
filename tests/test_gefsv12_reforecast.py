@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -154,6 +155,75 @@ def test_three_and_six_hour_windows_of_one_file_are_all_referenced(tmp_path):
         for da in ds.data_vars.values()
     )
     assert refs == parsed.indexed
+
+
+def _dswrf_file(tmp_path, windows):
+    """A GRIB file of DSWRF messages with an ``.idx``; ``windows`` repeats give repeats."""
+    eccodes = pytest.importorskip("eccodes")
+    data, lines, offset = b"", [], 0
+    for number, (start, end, seed) in enumerate(windows, start=1):
+        handle = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        for key, value in (
+            ("Ni", 12),
+            ("Nj", 7),
+            ("jScansPositively", 0),
+            ("productDefinitionTemplateNumber", 8),
+            ("typeOfStatisticalProcessing", 0),
+            ("lengthOfTimeRange", end - start),
+            ("indicatorOfUnitOfTimeRange", 1),
+            ("stepRange", f"{start}-{end}"),
+        ):
+            eccodes.codes_set(handle, key, value)
+        eccodes.codes_set_values(handle, np.random.default_rng(seed).normal(size=84))
+        message = eccodes.codes_get_message(handle)
+        eccodes.codes_release(handle)
+        lines.append(f"{number}:{offset}:d=2019010300:DSWRF:surface:{start}-{end} hour ave fcst\n")
+        data, offset = data + message, offset + len(message)
+    (tmp_path / "w.grib2").write_bytes(data)
+    (tmp_path / "w.grib2.idx").write_text("".join(lines))
+
+
+def _parse_local(tmp_path):
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+
+    registry = ObjectStoreRegistry({f"file://{tmp_path}": LocalStore(str(tmp_path))})
+    parsed = gefs._parse(f"file://{tmp_path}/w.grib2", registry)
+    refs = sum(
+        int((np.asarray(da.data.manifest._paths) != "").sum())
+        for ds in parsed.groups.values()
+        for da in ds.data_vars.values()
+    )
+    return parsed, refs
+
+
+def test_a_byte_identical_repeat_within_a_file_is_counted_and_not_parsed(tmp_path):
+    """2000-11-05 p02 lists 81 messages twice, byte for byte; each is referenced once."""
+    _dswrf_file(tmp_path, [(0, 6, 1), (6, 12, 2), (0, 6, 1)])
+
+    parsed, refs = _parse_local(tmp_path)
+
+    assert (parsed.indexed, parsed.duplicates, refs) == (3, 1, 2)
+
+
+def test_a_differing_repeat_within_a_file_is_not_dropped(tmp_path):
+    _dswrf_file(tmp_path, [(0, 6, 1), (6, 12, 2), (0, 6, 3)])
+
+    try:
+        parsed, refs = _parse_local(tmp_path)
+    except ValueError:
+        return
+    assert parsed.duplicates == 0 and parsed.indexed - parsed.duplicates != refs
+
+
+def test_screen_accepts_a_file_short_by_exactly_its_identical_repeats():
+    result = gefs._FileResult(pd.Timestamp("2000-11-05"), None)
+    result.file = gefs.SourceFile(2, "Days:1-10", "spfh_pres_abv700mb", "s3://b/f.grib2")
+    result.indexed, result.duplicates, result.parsed = 801, 81, 720
+    assert gefs.GefsReforecastProvider._screen([result], Counter()) == []
+    result.duplicates = 80
+    with pytest.raises(gefs.ReconciliationError, match="81 identical|80 identical"):
+        gefs.GefsReforecastProvider._screen([result], Counter())
 
 
 def _piece(steps, levels, tag, forecast_range="Days:10-35"):
