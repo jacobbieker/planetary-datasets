@@ -254,6 +254,12 @@ def test_per_granule_histogram_attributes_do_not_split_the_class(local_config, s
         "milliseconds since 2024-03-11 00:00:00",
     ]
     assert "units" not in klass["PRODUCT/delta_time"].attrs
+    assert klass["PRODUCT/delta_time"].attrs["per_granule_attrs"] == ["units"]
+    assert "granule_array_attrs" in klass["PRODUCT/delta_time"].attrs["comment"]
+    assert klass["PRODUCT/hist"].attrs["per_granule_attrs"] == [
+        "geolocation_sampling_total",
+        "number_of_overflow_values",
+    ]
     assert refs.verify(repo, 50, fetch=odd.__getitem__)["mismatches"] == []
     changed = {}
     for name, data in odd.items():

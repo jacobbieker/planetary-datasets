@@ -180,14 +180,22 @@ def stored_attrs(attrs: dict[str, Any], split: bool = False, name: str = "") -> 
     """Array attributes as stored.
 
     The source ``_FillValue`` goes under :data:`FILL_ATTR`. With ``split`` (the global scope)
-    the per-granule statistics (:data:`PER_GRANULE_ATTRS`) are left out, to live in
-    ``granule_array_attrs``.
+    the per-granule attributes (:data:`PER_GRANULE_ATTRS`) are left out, to live in
+    ``granule_array_attrs``, and the array says so in ``per_granule_attrs`` and ``comment``.
     """
-    return {
+    out = {
         (FILL_ATTR if k == "_FillValue" else k): v
         for k, v in attrs.items()
         if not (split and per_granule(name, k))
     }
+    moved = sorted(k for k in attrs if split and per_granule(name, k))
+    if moved:
+        out["per_granule_attrs"] = moved
+        out["comment"] = (
+            "these attributes differ between granules and are in the class's "
+            "granule_array_attrs (JSON, by granule), not here"
+        )
+    return out
 
 
 def granule_array_attrs(granule: Granule) -> dict[str, dict[str, Any]]:
