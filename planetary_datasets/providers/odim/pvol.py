@@ -54,6 +54,7 @@ manifests per volume; a volume is downloaded once (about 25 MB) to read its chun
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
 import json
@@ -688,11 +689,21 @@ def write_batch(
     if partial:
         require_series(repo)
     floors = series_newest(repo)
+    held_files = _held_keys(repo) if partial else set()
     planned: dict[str, _Pending] = {}
     newest: dict[str, int] = {}
     arrays = {**VOLUME_ARRAYS, "series": str} if partial else VOLUME_ARRAYS
     rows: dict[str, list] = {c: [] for c in arrays}
     referenced = refs_total = 0
+    kept = []
+    for item in batch:
+        files = set(item.row.key.split(KEY_SEP)) if partial else set()
+        if files and files <= held_files:
+            continue
+        if files & held_files:
+            raise ValueError(f"{item.row.key}: some of its files are already in the store")
+        kept.append(item)
+    batch = kept
     for item in batch:
         row = item.row
         volume_time = _seconds(row.time)
@@ -1361,14 +1372,28 @@ def merge_volumes(
     Raises:
         VolumeError: The files disagree on the radar, or hold one quantity of a sweep twice.
     """
+    from collections import Counter
+
     first = parts[0][2]
     merged: dict[tuple, SweepIndex] = {}
     for key, modified, index in parts:
         if (index.lat, index.lon, index.height) != (first.lat, first.lon, first.height):
             raise VolumeError(f"{key}: another radar position than {parts[0][0]}")
+        seen: Counter = Counter()
         for sweep in index.sweeps:
+            nominal = nominal_elevation(series, sweep.elangle) if series else None
+            if nominal is not None and tolerance is not None:
+                if abs(nominal - sweep.elangle) > tolerance:
+                    raise VolumeError(
+                        f"{key} {sweep.dataset}: elevation {sweep.elangle} is not within "
+                        f"{tolerance} degrees of the scan's {nominal}"
+                    )
+            level = round(sweep.elangle, 4) if nominal is None else nominal
+            nth = seen[level, sweep.rscale]
+            seen[level, sweep.rscale] += 1
             sig = (
-                round(sweep.elangle, 4),
+                level,
+                nth,
                 sweep.rscale,
                 sweep.rstart,
                 sweep.nrays,
@@ -1378,11 +1403,11 @@ def merge_volumes(
                 sweep.a1gate,
                 sweep.odim_version,
             )
-            for name, quantity in sweep.quantities.items():
+            for quantity in sweep.quantities.values():
                 quantity.key, quantity.modified = key, modified
             if sig not in merged:
                 merged[sig] = SweepIndex(
-                    **{**sweep.__dict__, "quantities": dict(sweep.quantities)}
+                    **{**sweep.__dict__, "quantities": dict(sweep.quantities), "nominal": nominal}
                 )
                 continue
             held = merged[sig]
@@ -1394,13 +1419,6 @@ def merge_volumes(
     for sweep in sweeps:
         sweep.exact_quantities = True
         sweep.series = series
-        if series:
-            sweep.nominal = nominal_elevation(series, sweep.elangle)
-            if tolerance is not None and abs(sweep.nominal - sweep.elangle) > tolerance:
-                raise VolumeError(
-                    f"{sweep.dataset}: elevation {sweep.elangle} is not within {tolerance} "
-                    f"degrees of the scan's {sweep.nominal}"
-                )
     return VolumeIndex(first.version, first.source, first.lat, first.lon, first.height, sweeps)
 
 
@@ -1476,6 +1494,24 @@ def release_writer(repo, name: str) -> None:
     if root.attrs.get("writer") == name:
         root.attrs["writer"] = ""
         session.commit(f"writer {name} released")
+
+
+@contextlib.contextmanager
+def writer_claim(repo, name: str):
+    """Hold the store's writer claim as ``name`` for the block, then release it.
+
+    A failure to release is logged and never hides an exception from the block.
+    """
+    claim_writer(repo, name)
+    try:
+        yield
+    except BaseException:
+        try:
+            release_writer(repo, name)
+        except Exception as exc:  # noqa: BLE001 - the block's exception is the one to raise
+            logger.error(f"releasing writer {name}: {type(exc).__name__}: {exc}")
+        raise
+    release_writer(repo, name)
 
 
 def _attempt(indexer, row, store, fetcher):

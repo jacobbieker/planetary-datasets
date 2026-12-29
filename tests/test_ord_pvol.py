@@ -333,3 +333,70 @@ def test_forward_continues_a_backfilled_store_with_an_earlier_start(ingest):
     )
     assert out["referenced"] == 2
     assert _open(repo).attrs["start"].startswith("2025-06-15")
+
+
+def test_a_held_file_keeps_its_scan_when_a_nearer_scan_appears(ingest):
+    """Reclassifying a held file would change its series: it never happens."""
+    repo, root, run = ingest
+    first = [
+        _file(root, 0, ("DBZH",), elevations=("0.5", "1.0")),
+        _file(root, 5, ("DBZH",), elevations=("0.5", "1.15"), seed=1),
+    ]
+    run(_rows(*first))
+    nearer = _file(root, 10, ("DBZH",), elevations=("0.5", "1.25"), seed=2)
+    rows = _rows(*first, nearer)
+    out = run(rows)
+    assert out["referenced"] == 1
+    book = ord_pvol.ScanBook.load(repo)
+    assert book.sets == [[0.5, 1.0], [0.5, 1.2]]
+    key = first[1]["row"]["key"]
+    assert book.match(key) == "0.5_1" and book.sets[1] == [0.5, 1.2]
+    volumes = ord_pvol.group_rows(rows, book)
+    assert list(volumes["series"]) == ["0.5_1", "0.5_1", "0.5_1.2"]
+    again = run(rows)
+    assert again["volumes"] == 0 and again["referenced"] == 0
+    result = pvol.readback(repo, volumes, None, Fetcher(root))
+    assert result["mismatches"] == [] and result["quantities"] > 0
+
+
+def test_no_scan_is_made_for_a_file_that_cannot_be_indexed(ingest):
+    """Files before the start create no scan."""
+    repo, root, run = ingest
+    old = _file(root, -60, ("DBZH",), elevations=("0.5", "9.0"))
+    new = _file(root, 0, ("DBZH",), elevations=("0.5", "1.0"))
+    run(_rows(old, new))
+    assert ord_pvol.ScanBook.load(repo).sets == [[0.5, 1.0]]
+
+
+def test_a_store_with_volumes_and_no_scan_sets_is_refused(ingest):
+    repo, root, run = ingest
+    run(_rows(_file(root, 0, ("DBZH",))))
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, mode="a")
+    del group.attrs["scan_sets"]
+    session.commit("drop scans")
+    with pytest.raises(ValueError, match="scan_sets"):
+        run(_rows(_file(root, 5, ("DBZH",))))
+
+
+def test_saving_scans_keeps_what_another_writer_recorded(ingest):
+    repo, root, run = ingest
+    a, b = ord_pvol.ScanBook.load(repo), ord_pvol.ScanBook.load(repo)
+    a.series(_key(0, ("DBZH",), ("0.5", "1.0")))
+    a.save(repo)
+    b.series(_key(0, ("DBZH",), ("0.5", "2.0")))
+    b.save(repo)
+    assert ord_pvol.ScanBook.load(repo).sets == [[0.5, 1.0], [0.5, 2.0]]
+
+
+def test_sweeps_are_matched_by_nominal_elevation_and_none_is_dropped(ingest):
+    """Files whose measured elevations differ still merge, and repeated elevations stay."""
+    repo, root, run = ingest
+    a = _file(root, 0, ("DBZH",), elevations=("0.46", "0.46", "1.5"))
+    b = _file(root, 0, ("VRAD",), elevations=("0.52", "0.52", "1.47"), seed=3)
+    out = run(_rows(a, b))
+    assert (out["volumes"], out["referenced"], out["sweeps"]) == (1, 1, 3)
+    group = _open(repo)
+    assert group["sweep_00.50_500m/time"].shape == (2,)
+    assert group["sweep_01.50_500m/time"].shape == (1,)
+    assert "DBZH" in group["sweep_00.50_500m"] and "VRAD" in group["sweep_00.50_500m"]

@@ -3,12 +3,13 @@
 Each radar is a store with one writer: the backfill claims the store as
 ``ord_pvol_backfill`` (a forward run waits for the claim) and releases it when the radar is
 done. For each radar it indexes the range, reads a sample of its volumes back against the
-source files and appends one receipt line to ``<logs>/receipts-<shard>.jsonl``: volumes,
+source files and appends one receipt file: volumes,
 referenced, refs, late, problems, manifest bytes, readback.
 
-Radars are the ones with PVOL files on the first, middle and last day of the range, sorted
-by size and dealt to the shards in turn. A radar whose receipt already exists is skipped,
-so a restart resumes.
+Radars are those with a prefix on any day of the range, sorted by size (middle day) and
+dealt to the shards in turn. Receipts are one file per radar, ``<logs>/receipts/<CC>-<site>.json``,
+so they do not depend on the shard count; a radar with a receipt is skipped, so a restart
+resumes. Run in time order and before forward writes the stores.
 
 Usage: ``python scripts/ord_pvol_backfill.py <shard> <shards> <logs dir> <start> <end>``
 (AWS profile with write access to the bkr bucket in ``AWS_PROFILE``).
@@ -29,12 +30,15 @@ WORKERS = 4
 
 
 def radars(start: pd.Timestamp, end: pd.Timestamp, store) -> list[tuple[str, str]]:
-    """The radars with PVOL files on the first, middle and last day of the range."""
-    last = (end - pd.Timedelta("1ns")).date()
-    days = {start.date(), (start + (end - start) / 2).date(), last}
+    """Every radar with a prefix on any day of the range (a radar without PVOL files has none)."""
     found = set()
-    for day in sorted(days):
-        found |= set(ord_pvol.listed_sites(day, store))
+    for day in pd.date_range(start.floor("D"), end - pd.Timedelta("1ns"), freq="D").date:
+        for country in ord_pvol._prefixes(store, f"{day:%Y/%m/%d}/"):
+            if not ord_pvol.COUNTRY.fullmatch(country):
+                continue
+            for site in ord_pvol._prefixes(store, f"{day:%Y/%m/%d}/{country}/"):
+                if ord_pvol.SITE.fullmatch(site) and (country, site) not in ord_pvol.REFUSED:
+                    found.add((country, site))
     return sorted(found)
 
 
@@ -57,18 +61,23 @@ def manifest_bytes(country: str, site: str) -> int:
 
 def do_radar(country: str, site: str, start, end, store) -> dict:
     """Backfill and read back one radar; its receipt."""
+    import zarr
+
     t = time.time()
-    repo = ord_pvol.open_site_repo(country, site)
     days = pd.date_range(start.floor("D"), end - pd.Timedelta("1ns"), freq="D").date
     rows = ord_pvol.list_site_days(country, site, days, store)
     rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
+    if rows.empty:
+        return {"radar": f"{country}/{site}", "files": 0, "note": "no PVOL files in the range"}
+    repo = ord_pvol.open_site_repo(country, site)
     store_at = ord_pvol.store_start(repo) or start
-    pvol.claim_writer(repo, ord_pvol.BACKFILL_WRITER)
-    try:
+    with pvol.writer_claim(repo, ord_pvol.BACKFILL_WRITER):
         out = ord_pvol.ingest(rows, repo, store, start=pd.Timestamp(store_at), workers=WORKERS)
-    finally:
-        pvol.release_writer(repo, ord_pvol.BACKFILL_WRITER)
-    volumes = ord_pvol.group_rows(rows, ord_pvol.ScanBook.load(repo))
+    book = ord_pvol.ScanBook.load(repo)
+    volume_keys = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]["key"]
+    held = {str(k) for k in volume_keys[:]}
+    volumes = ord_pvol.group_rows(rows, book)
+    volumes = volumes[volumes["key"].isin(held)]
     sample = volumes.sample(min(READBACK_VOLUMES, len(volumes)), random_state=0)
     check = pvol.readback(repo, sample, store, ord_pvol.fetch)
     return {
@@ -76,7 +85,7 @@ def do_radar(country: str, site: str, start, end, store) -> dict:
         "files": len(rows),
         **{k: out.get(k, 0) for k in ("volumes", "referenced", "refs", "late", "read_failed")},
         "problems": out.get("volumes", 0) - out.get("referenced", 0),
-        "scans": len(ord_pvol.ScanBook.load(repo).sets),
+        "scans": len(book.sets),
         "manifest_bytes": manifest_bytes(country, site),
         "readback": {
             "volumes": check["volumes"],
@@ -88,39 +97,33 @@ def do_radar(country: str, site: str, start, end, store) -> dict:
 
 
 def main() -> None:
-    """Backfill this shard's radars, one receipt line each."""
+    """Backfill this shard's radars, one receipt file each (keyed by radar, not by shard)."""
     shard, shards = int(sys.argv[1]), int(sys.argv[2])
     logs = pathlib.Path(sys.argv[3])
     start, end = pd.Timestamp(sys.argv[4]), pd.Timestamp(sys.argv[5])
-    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "receipts").mkdir(parents=True, exist_ok=True)
     logger.add(logs / f"backfill-{shard}.log", rotation="100 MB", retention=20)
-    receipts = logs / f"receipts-{shard}.jsonl"
-    done = (
-        {json.loads(line)["radar"] for line in receipts.read_text().splitlines()}
-        if receipts.exists()
-        else set()
-    )
     store = ord_pvol.source_store()
     sizes = {}
+    middle = (start + (end - start) / 2).date()
     for country, site in radars(start, end, store):
-        rows = ord_pvol.list_site_days(country, site, [(start + (end - start) / 2).date()], store)
+        rows = ord_pvol.list_site_days(country, site, [middle], store)
         sizes[country, site] = int(rows["size"].sum())
-    order = sorted(sizes, key=lambda k: -sizes[k])
+    order = sorted(sizes, key=lambda k: (-sizes[k], k))
     mine = [r for i, r in enumerate(order) if i % shards == shard]
-    logger.info(f"shard {shard}/{shards}: {len(mine)} radars")
+    logger.info(f"shard {shard}/{shards}: {len(mine)} of {len(order)} radars")
     for country, site in mine:
-        if f"{country}/{site}" in done:
+        path = logs / "receipts" / f"{country}-{site}.json"
+        if path.exists():
             continue
         try:
             receipt = do_radar(country, site, start, end, store)
         except Exception as exc:  # noqa: BLE001 - recorded; the next radar goes on
-            receipt = {"radar": f"{country}/{site}", "error": f"{type(exc).__name__}: {exc}"[:400]}
-            logger.error(f"{country}/{site}: {receipt['error']}")
-            with open(logs / f"errors-{shard}.jsonl", "a") as f:
-                f.write(json.dumps(receipt) + "\n")
+            error = f"{type(exc).__name__}: {exc}"[:400]
+            logger.error(f"{country}/{site}: {error}")
+            (logs / "receipts" / f"{country}-{site}.error").write_text(error)
             continue
-        with open(receipts, "a") as f:
-            f.write(json.dumps(receipt) + "\n")
+        path.write_text(json.dumps(receipt))
         logger.info(f"{receipt}")
 
 
