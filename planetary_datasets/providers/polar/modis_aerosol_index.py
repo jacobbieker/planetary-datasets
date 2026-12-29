@@ -653,9 +653,11 @@ def append_day(
         for name in ds.data_vars:
             if name in group and ds[name].dtype.kind == "f" and group[name].dtype != ds[name].dtype:
                 ds[name] = ds[name].astype(group[name].dtype)
-        ds.attrs["revisions"] = list(group.attrs.get("revisions", []))
     hook = stage_ledger if (refused or back) else None
     for attempt in range(1, 4):
+        group = _stored_group(repo)
+        if group is not None:
+            ds.attrs["revisions"] = list(group.attrs.get("revisions", []))
         try:
             return append_period(
                 repo,
