@@ -654,3 +654,24 @@ def test_a_file_without_time_is_refused_clearly():
     ds = xr.Dataset({"zeta": (("node",), np.zeros(3))})
     with pytest.raises(s2.StructureMismatch, match="no time"):
         s2.cycle_dataset(ds, "fields.cwl", s2.init_time(DAY, "00"))
+
+
+def test_a_source_changed_after_the_write_fails_to_read(source, local_config):
+    """References carry the write time as their checksum; a newer source object raises."""
+    import os
+    import time
+
+    src, registry, config, creds = source
+    version = _version()
+    repo = local_config.icechunk_repo("test/stofs_ck.icechunk", config=config)
+    (c00,) = _cycle_files(src, (0,))
+    assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
+    store = _reader(local_config, "test/stofs_ck.icechunk", config, creds)
+    got = xr.open_zarr(store, group="fields_cwl/e1", consolidated=False)
+    assert np.isfinite(got.zeta.values).any()
+    later = time.time() + 120
+    os.utime(c00[1][0].removeprefix("file://"), (later, later))
+    store = _reader(local_config, "test/stofs_ck.icechunk", config, creds)
+    got = xr.open_zarr(store, group="fields_cwl/e1", consolidated=False)
+    with pytest.raises(Exception, match="checksum"):
+        got.zeta.values
