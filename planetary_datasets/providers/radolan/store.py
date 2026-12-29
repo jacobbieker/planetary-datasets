@@ -22,7 +22,8 @@ One store per product and version, never mixed on one time axis::
 
 Inside a store each grid layout is a group ``g<rows>x<cols>`` (``_vN`` if the same shape
 carries a different projection, format or scaling), with ``late/<group>`` for composites
-older than the group's newest, so ``time`` is monotonic in every group. A group holds
+older than the group's newest, so ``time`` is strictly increasing in every main group. ``late/<group>`` is in arrival order
+and not sorted: readers merge it with the main group and sort. A group holds
 ``raw`` (``uint16``, the source words with their flag bits and no-data codes), ``time``
 (end of the accumulation, UTC), per-composite strings, ``x``/``y`` in metres of ``crs`` and
 2-D ``latitude``/``longitude``.
@@ -40,12 +41,14 @@ import re
 import sys
 import tarfile
 import time
+import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr.errors
 from loguru import logger
 
 from planetary_datasets.providers.radolan import decode
@@ -59,10 +62,19 @@ ROTATING = "https://opendata.dwd.de/weather/radar/radolan"
 CDC = "https://opendata.dwd.de/climate_environment/CDC/grids_germany/hourly/radolan"
 #: Composites written per commit.
 BATCH = 48
-#: Frames read back from the store after each write.
-VERIFY = 3
 WORKERS = 4
 TIME_CHUNK = 4096
+
+
+#: What an absent store, group or array raises; anything else (network, credentials, a
+#: corrupt store) must propagate rather than read as "empty".
+NOT_FOUND = (zarr.errors.GroupNotFoundError, zarr.errors.ArrayNotFoundError, FileNotFoundError)
+#: What a truncated or corrupt source file raises.
+READ_FAILURES = (EOFError, zlib.error, tarfile.ReadError, OSError, ValueError, KeyError)
+
+
+class WriteError(RuntimeError):
+    """A write that must stop the run: a failed verification or a skipped write."""
 
 
 @dataclass(frozen=True)
@@ -165,20 +177,35 @@ def archive_items(source: str, start: pd.Timestamp, end: pd.Timestamp) -> list[t
     return items
 
 
-def _expand_tar(blob: bytes) -> Iterator[list[tuple[str, bytes]]]:
-    """Members of a tar (gzipped or not), one list per nested tar and one for the rest.
+def _expand_tar(blob: bytes, name: str = "archive") -> Iterator[list[tuple[str, bytes]]]:
+    """Members of a tar (gzipped or not) in name order, as lists of at most ``BATCH`` files.
 
-    The monthly 2021-2024 archives nest daily tars; yielding each on its own keeps a month
-    of 10-minute composites out of memory at once.
+    Members are read one at a time and handed on in bounded lists, so peak memory is the
+    archive's bytes plus ``BATCH`` members. A nested tar (the monthly 2021-2024 archives
+    hold daily tars) is expanded on its own, again in bounded lists. A member or archive
+    that cannot be read comes out as ``(name, b"")``, which :func:`decode_files` reports as
+    failed, and the rest of the archive is still read where possible.
     """
-    plain = []
-    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as tar:
-        for member in sorted((m for m in tar if m.isfile()), key=lambda m: m.name):
-            data = tar.extractfile(member).read()
-            if member.name.endswith((".tar.gz", ".tar")):
-                yield from _expand_tar(data)
-            else:
+    plain: list[tuple[str, bytes]] = []
+    try:
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as tar:
+            for member in sorted((m for m in tar if m.isfile()), key=lambda m: m.name):
+                try:
+                    data = tar.extractfile(member).read()
+                except READ_FAILURES as exc:
+                    logger.warning(f"{name}/{member.name}: read failed ({exc})")
+                    plain.append((member.name, b""))
+                    continue
+                if member.name.endswith((".tar.gz", ".tar")):
+                    yield from _expand_tar(data, member.name)
+                    continue
                 plain.append((member.name, data))
+                if len(plain) >= BATCH:
+                    yield plain
+                    plain = []
+    except READ_FAILURES as exc:
+        logger.warning(f"{name}: archive read failed ({exc})")
+        plain.append((name, b""))
     if plain:
         yield plain
 
@@ -194,7 +221,7 @@ def fetch_archive(items: list[tuple[str, str]]) -> Iterator[tuple[str, list[tupl
         singles = []
         for url, blob in zip(urls, blobs):
             if url.endswith(".tar.gz"):
-                for files in _expand_tar(blob):
+                for files in _expand_tar(blob, url.rsplit("/", 1)[1]):
                     yield label, files
             else:
                 singles.append((url.rsplit("/", 1)[1], blob))
@@ -228,7 +255,7 @@ def _groups(repo) -> dict[str, dict]:
 
     try:
         root = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    except (FileNotFoundError, KeyError, ValueError):
+    except NOT_FOUND:
         return {}
     return {
         name: json.loads(group.attrs["layout"])
@@ -253,11 +280,9 @@ def plan_group(repo, layout: dict) -> str:
 
 def stored(repo, group: str, variable: str = "time") -> np.ndarray:
     """Values of a time-length variable of ``group`` (empty if the group does not exist)."""
-    from planetary_datasets.common.store import STORE_READ_ERRORS
-
     try:
         ds = xr.open_zarr(repo.readonly_session("main").store, group=group, consolidated=False)
-    except STORE_READ_ERRORS:
+    except NOT_FOUND:
         return np.array([])
     return ds[variable].values if variable in ds.variables else np.array([])
 
@@ -269,6 +294,41 @@ def stored_files(repo) -> set[str]:
         for g in (group, f"late/{group}"):
             names |= {str(n) for n in stored(repo, g, "source_file")}
     return names
+
+
+def conflict_files(repo) -> set[str]:
+    """Names of source files recorded as conflicting with what is stored."""
+    import zarr
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except NOT_FOUND:
+        return set()
+    return set(root.attrs.get("conflict_files", []))
+
+
+def record_conflicts(repo, names: list[str]) -> None:
+    """Remember conflicting source files so they are neither re-fetched nor re-reported."""
+    import icechunk
+    import zarr
+
+    if not names:
+        return
+    for _ in range(5):
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="a")
+        known = set(root.attrs.get("conflict_files", []))
+        if set(names) <= known:
+            return
+        root.attrs["conflict_files"] = sorted(known | set(names))
+        try:
+            session.commit(
+                f"{len(names)} conflicting source file(s)", rebase_with=icechunk.ConflictDetector()
+            )
+            return
+        except (icechunk.ConflictError, icechunk.RebaseFailedError):
+            continue
+    raise WriteError("could not record conflicting files")
 
 
 def to_dataset(frames: list[decode.Frame], group: str) -> xr.Dataset:
@@ -333,7 +393,22 @@ def to_dataset(frames: list[decode.Frame], group: str) -> xr.Dataset:
     return ds
 
 
-def _write(repo, ds: xr.Dataset, group: str) -> bool:
+def _verify_staged(group: str, frames: list[decode.Frame]):
+    """A ``before_commit`` hook: every frame must read back from the staged session unchanged."""
+
+    def check(session) -> None:
+        ds = xr.open_zarr(session.store, group=group, consolidated=False)
+        times = ds["time"].values
+        for f in frames:
+            at = np.flatnonzero(times == np.datetime64(f.time, "ns"))
+            if at.size != 1 or not np.array_equal(ds["raw"].isel(time=at[0]).values, f.raw):
+                raise WriteError(f"{group}: {f.source_name} does not read back; nothing committed")
+
+    return check
+
+
+def _write(repo, ds: xr.Dataset, group: str, frames: list[decode.Frame]) -> None:
+    """Write one batch, verifying every frame before the commit; skipping is an error."""
     from planetary_datasets.common.store import write_to_icechunk
 
     rows, cols = ds.sizes["y"], ds.sizes["x"]
@@ -341,24 +416,34 @@ def _write(repo, ds: xr.Dataset, group: str) -> bool:
     for name, var in ds.data_vars.items():
         if var.dims == ("time",):
             overrides[name] = {"chunks": (TIME_CHUNK,)}
-    return write_to_icechunk(
+    done = write_to_icechunk(
         repo,
         ds,
         message=f"{group}: {ds.sizes['time']} composite(s) from {ds.time.values[0]}",
         alignment_coords=("x", "y", "latitude", "longitude"),
         encoding_overrides=overrides,
         group=group,
+        before_commit=_verify_staged(group, frames),
     )
+    if not done:
+        raise WriteError(
+            f"{group}: write of {ds.sizes['time']} composite(s) from {ds.time.values[0]} was "
+            "skipped (variables or coordinates do not match the store)"
+        )
 
 
-def write_frames(spec: Spec, frames: list[decode.Frame], repo=None, verify: int = VERIFY) -> dict:
+def write_frames(spec: Spec, frames: list[decode.Frame], repo=None) -> dict:
     """Append composites; composites older than a group's newest go to ``late/<group>``.
 
-    Returns counts: ``new``, ``late``, ``duplicate`` and ``mismatches`` of a readback of up
-    to ``verify`` composites written.
+    Every composite is read back from the staged session before its commit; a mismatch or a
+    skipped write raises :class:`WriteError` and commits nothing of that batch.
+
+    Returns counts: ``new``, ``late``, ``duplicate``, and ``conflicts`` (source files whose
+    words differ from the composite already stored at the same time; recorded in the store
+    and never overwritten).
     """
     repo = repo or open_repo(spec)
-    out = {"new": 0, "late": 0, "duplicate": 0, "conflicts": [], "mismatches": []}
+    out = {"new": 0, "late": 0, "duplicate": 0, "conflicts": []}
     by_layout: dict[str, list[decode.Frame]] = {}
     for f in frames:
         if f.product != spec.product:
@@ -379,7 +464,7 @@ def write_frames(spec: Spec, frames: list[decode.Frame], repo=None, verify: int 
                     out["conflicts"].append(f.source_name)
             elif key in known:
                 out["duplicate"] += 1
-                # Same time already stored: it must hold the same words, else report it.
+                # Same time already stored: it must hold the same words, else record it.
                 for name in (group, f"late/{group}"):
                     out["conflicts"] += check_frames(repo, name, [f], missing_ok=True)
             else:
@@ -391,9 +476,9 @@ def write_frames(spec: Spec, frames: list[decode.Frame], repo=None, verify: int 
         for name, batch in todo:
             for i in range(0, len(batch), BATCH):
                 part = batch[i : i + BATCH]
-                if _write(repo, to_dataset(part, group), name):
-                    out["late" if name.startswith("late/") else "new"] += len(part)
-                    out["mismatches"] += check_frames(repo, name, part[-verify:])
+                _write(repo, to_dataset(part, group), name, part)
+                out["late" if name.startswith("late/") else "new"] += len(part)
+    record_conflicts(repo, out["conflicts"])
     return out
 
 
@@ -402,12 +487,12 @@ def check_frames(
 ) -> list[str]:
     """Names of ``frames`` whose stored words differ from the decoded source words.
 
-    With ``missing_ok`` a frame whose time is not in ``group`` (or a missing group) is not
-    reported.
+    With ``missing_ok`` a frame whose time is not in ``group``, or a group that does not
+    exist, is not reported. Any other error (network, credentials, a damaged store) raises.
     """
     try:
         ds = xr.open_zarr(repo.readonly_session("main").store, group=group, consolidated=False)
-    except Exception:  # noqa: BLE001 - an absent late group
+    except NOT_FOUND:
         if missing_ok:
             return []
         raise
@@ -433,7 +518,8 @@ def decode_files(files: list[tuple[str, bytes]]) -> tuple[list[decode.Frame], di
             continue
         try:
             frames.append(decode.parse(blob, name.rsplit("/", 1)[-1]))
-        except (ValueError, KeyError, OSError) as exc:
+        except READ_FAILURES as exc:
+            logger.warning(f"{name}: read failed, skipped ({type(exc).__name__}: {exc})")
             failed[name] = f"{type(exc).__name__}: {exc}"[:200]
     return frames, failed
 
@@ -453,12 +539,14 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
     repo = repo or open_repo(spec)
     if source_dir:
         directory = pathlib.Path(source_dir) / spec.rotating
+        if not directory.is_dir():
+            raise FileNotFoundError(f"mirror directory {directory} does not exist")
         listing = sorted(p.name for p in directory.glob("raa01-*.hdf5") if "latest" not in p.name)
         read = lambda n: (directory / n).read_bytes()  # noqa: E731
     else:
         listing = rotating_names(spec.rotating)
         read = lambda n: http_get(f"{ROTATING}/{spec.rotating}/{n}")  # noqa: E731
-    have = stored_files(repo)
+    have = stored_files(repo) | conflict_files(repo)
     names = [n for n in listing if n not in have]
     out = {
         "listed": len(listing),
@@ -468,7 +556,6 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
         "duplicate": 0,
         "failed": {},
         "conflicts": [],
-        "mismatches": [],
     }
     for i in range(0, len(names), BATCH):
         part = names[i : i + BATCH]
@@ -479,7 +566,6 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
         got = write_frames(spec, frames, repo)
         for key in ("new", "late", "duplicate"):
             out[key] += got[key]
-        out["mismatches"] += got["mismatches"]
         out["conflicts"] += got["conflicts"]
     return out
 
@@ -494,7 +580,6 @@ def backfill(spec: Spec, source: str, start: pd.Timestamp, end: pd.Timestamp, re
         "duplicate": 0,
         "failed": {},
         "conflicts": [],
-        "mismatches": [],
     }
     for label, files in fetch_archive(archive_items(source, start, end)):
         files.sort(key=lambda item: item[0].rsplit("/", 1)[-1])
@@ -506,7 +591,6 @@ def backfill(spec: Spec, source: str, start: pd.Timestamp, end: pd.Timestamp, re
             for key in counts:
                 counts[key] += got[key]
             totals["failed"].update(failed)
-            totals["mismatches"] += got["mismatches"]
             totals["conflicts"] += got["conflicts"]
         for key, value in counts.items():
             totals[key] += value
@@ -518,7 +602,7 @@ def readback(spec: Spec, source: str, start: pd.Timestamp, end: pd.Timestamp, n:
     """Re-download the archive of ``n`` random stored times and compare every word."""
     repo = open_repo(spec)
     out = {"checked": 0, "mismatches": [], "missing": []}
-    rng = random.Random(0)
+    rng = random.Random(int(start.value))
     for group in _groups(repo):
         for g in (group, f"late/{group}"):
             times = [pd.Timestamp(t) for t in stored(repo, g) if start <= pd.Timestamp(t) < end]
@@ -558,13 +642,13 @@ def main(argv=None) -> int:
             [s.name for s in SPECS.values() if s.rotating] if args.spec == "all" else [args.spec]
         )
         results = {n: forward(SPECS[n], args.source_dir) for n in names}
-        bad = any(r["failed"] or r["mismatches"] or r["conflicts"] for r in results.values())
+        bad = any(r["failed"] or r["conflicts"] for r in results.values())
     else:
         start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
         spec = SPECS[args.spec]
         if args.command == "backfill":
             results = backfill(spec, args.source, start, end)
-            bad = bool(results["failed"] or results["mismatches"] or results["conflicts"])
+            bad = bool(results["failed"] or results["conflicts"])
         else:
             results = readback(spec, args.source, start, end, args.n)
             bad = bool(results["mismatches"] or results["missing"])

@@ -125,7 +125,7 @@ def test_write_is_lossless_monotonic_and_routes_late(spec):
     base = pd.Timestamp("2026-12-29 10:00")
     first = frames_of([base + pd.Timedelta(5 * i, unit="min") for i in (0, 1, 2)])
     out = store.write_frames(spec, first)
-    assert out["new"] == 3 and out["late"] == 0 and out["mismatches"] == []
+    assert out["new"] == 3 and out["late"] == 0
     # newer ones append, an older one and a repeat do not touch the main time axis
     more = frames_of([base + pd.Timedelta(5 * i, unit="min") for i in (4, 1, 3, 2)])
     out = store.write_frames(spec, more)
@@ -192,7 +192,7 @@ def test_forward_reads_a_byte_mirror_and_skips_stored_files(local_config, tmp_pa
     (directory / "raa01-ry_10000-latest-dwd---bin.hdf5").write_bytes(b"alias")
     spec = store.SPECS["hdf5-ry"]
     out = store.forward(spec, str(tmp_path / "mirror"))
-    assert out["new"] == 3 and out["failed"] == {} and out["mismatches"] == []
+    assert out["new"] == 3 and out["failed"] == {}
     again = store.forward(spec, str(tmp_path / "mirror"))
     assert again["to_copy"] == 0
 
@@ -241,6 +241,8 @@ def test_forward_loop_pass_logs_one_line_per_product(local_config, tmp_path):
     loader.loader.exec_module(loop)
     directory = tmp_path / "mirror" / "ry"
     directory.mkdir(parents=True)
+    for other in ("rw", "sf", "yw"):
+        (tmp_path / "mirror" / other).mkdir()
     when = pd.Timestamp("2026-12-29 10:00")
     (directory / f"raa01-ry_10000-{when:%y%m%d%H%M}-dwd---bin.hdf5").write_bytes(make_hdf5(when)[0])
     logs = tmp_path / "logs"
@@ -258,7 +260,7 @@ def test_longer_strings_append_to_a_store_made_with_shorter_ones(local_config):
     long, _ = make_bin(pd.Timestamp("2020-12-01 01:50"), nodes="asb,boo,ros,hnr,umd,pro,ess")
     store.write_frames(spec, [decode.parse(short, "a")])
     out = store.write_frames(spec, [decode.parse(long, "b")])
-    assert out["new"] == 1 and out["mismatches"] == []
+    assert out["new"] == 1
 
 
 def test_same_time_with_other_words_is_reported_as_conflict(spec):
@@ -268,3 +270,126 @@ def test_same_time_with_other_words_is_reported_as_conflict(spec):
     other = [decode.parse(make_hdf5(t, seed=99)[0], "reissue")]
     out = store.write_frames(spec, other)
     assert out["duplicate"] == 1 and out["conflicts"] == ["reissue"]
+
+
+def test_a_frame_that_does_not_read_back_aborts_before_the_commit(spec, monkeypatch):
+    """Verification runs on the staged session; a mismatch raises and commits nothing."""
+    t = pd.Timestamp("2026-12-29 10:00")
+    frames = frames_of([t, t + pd.Timedelta(5, unit="min")])
+    store.write_frames(spec, frames[:1])
+    bad = frames_of([t + pd.Timedelta(10, unit="min"), t + pd.Timedelta(15, unit="min")])
+    real = store.to_dataset
+
+    def corrupt(part, group):
+        ds = real(part, group)
+        ds["raw"].values[-1, 0, 0] ^= 1
+        return ds
+
+    monkeypatch.setattr(store, "to_dataset", corrupt)
+    with pytest.raises(store.WriteError, match="does not read back"):
+        store.write_frames(spec, bad)
+    monkeypatch.undo()
+    repo = store.open_repo(spec)
+    assert len(store.stored(repo, "g12x11")) == 1
+
+
+def test_a_skipped_write_raises(spec, monkeypatch):
+    """write_to_icechunk returning False is an error, not a silent drop."""
+    import planetary_datasets.common.store as common
+
+    monkeypatch.setattr(common, "write_to_icechunk", lambda *a, **k: False)
+    with pytest.raises(store.WriteError, match="skipped"):
+        store.write_frames(spec, frames_of([pd.Timestamp("2026-12-29 10:00")]))
+
+
+def test_store_errors_are_not_read_as_empty_or_no_conflict(spec, monkeypatch):
+    """Only a not-found error means empty; anything else propagates."""
+    t = pd.Timestamp("2026-12-29 10:00")
+    frames = frames_of([t])
+    store.write_frames(spec, frames)
+    repo = store.open_repo(spec)
+    assert store.check_frames(repo, "late/g12x11", frames, missing_ok=True) == []
+
+    def boom(*a, **k):
+        raise PermissionError("credentials")
+
+    monkeypatch.setattr(store.xr, "open_zarr", boom)
+    with pytest.raises(PermissionError):
+        store.check_frames(repo, "g12x11", frames, missing_ok=True)
+    with pytest.raises(PermissionError):
+        store.stored(repo, "g12x11")
+
+
+def test_corrupt_files_are_skipped_and_reported_not_fatal():
+    """Truncated gzip, empty and broken members fail one file, not the batch."""
+    good, _ = make_bin(pd.Timestamp("2020-12-01 00:50"))
+    files = [
+        ("a.gz", gzip.compress(good)[:-40]),
+        ("b", b""),
+        ("c.hdf5", b"\x89HDF broken"),
+        ("d", good),
+    ]
+    frames, failed = store.decode_files(files)
+    assert [f.source_name for f in frames] == ["d"]
+    assert set(failed) == {"a.gz", "b", "c.hdf5"}
+
+
+def test_a_truncated_tar_member_is_reported(monkeypatch):
+    """A tar cut short still yields what could be read plus a failed marker."""
+    import tarfile
+
+    good, _ = make_bin(pd.Timestamp("2020-12-01 00:50"))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        info = tarfile.TarInfo("x1")
+        info.size = len(good)
+        tar.addfile(info, io.BytesIO(good))
+    chunks = list(store._expand_tar(buf.getvalue()[:-200], "t.tar.gz"))
+    assert any(name == "t.tar.gz" and not blob for part in chunks for name, blob in part) or any(
+        blob == b"" for part in chunks for _, blob in part
+    )
+
+
+def test_missing_mirror_directory_is_an_error(local_config, tmp_path):
+    """A mirror path that does not exist must not read as zero files listed."""
+    with pytest.raises(FileNotFoundError):
+        store.forward(store.SPECS["hdf5-ry"], str(tmp_path / "nope"))
+
+
+def test_expand_tar_hands_on_bounded_lists(monkeypatch):
+    """Plain members come out BATCH at a time."""
+    import tarfile
+
+    monkeypatch.setattr(store, "BATCH", 4)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for i in range(10):
+            info = tarfile.TarInfo(f"f{i:02d}")
+            info.size = 3
+            tar.addfile(info, io.BytesIO(b"abc"))
+    sizes = [len(part) for part in store._expand_tar(buf.getvalue())]
+    assert sizes == [4, 4, 2]
+
+
+def test_conflicting_files_are_recorded_and_not_fetched_again(local_config, tmp_path):
+    """A conflicting mirror file is recorded once, skipped on the next pass, and not fatal."""
+    directory = tmp_path / "m" / "ry"
+    directory.mkdir(parents=True)
+    when = pd.Timestamp("2026-12-29 10:00")
+    (directory / "raa01-ry_10000-2612291000-dwd---bin.hdf5").write_bytes(make_hdf5(when, seed=1)[0])
+    spec = store.SPECS["hdf5-ry"]
+    store.forward(spec, str(tmp_path / "m"))
+    (directory / "raa01-ry_10000-2612291001-dwd---bin.hdf5").write_bytes(make_hdf5(when, seed=2)[0])
+    out = store.forward(spec, str(tmp_path / "m"))
+    assert out["conflicts"] == ["raa01-ry_10000-2612291001-dwd---bin.hdf5"]
+    again = store.forward(spec, str(tmp_path / "m"))
+    assert again["to_copy"] == 0 and again["conflicts"] == []
+    assert store.conflict_files(store.open_repo(spec)) == set(out["conflicts"])
+
+
+def test_negative_sign_flag_gives_negative_precip():
+    """decode_bin_words honours the negative_sign bit."""
+    raw = np.array([[0x4000 | 25, 25]], dtype="uint16")
+    assert decode.decode_bin_words(raw)["precip"].tolist() == [
+        [pytest.approx(-2.5), pytest.approx(2.5)]
+    ]

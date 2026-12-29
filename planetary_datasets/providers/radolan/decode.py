@@ -31,7 +31,9 @@ BIN_FLAGS = {
     0x4000: "negative_sign",
     0x8000: "clutter",
 }
-#: Codes the binary format uses in the 12 value bits for "no value" (older and newer).
+#: Codes the binary format uses in the 12 value bits for "no value". 2500 is what every
+#: composite read so far uses (2005 to 2026); 2490 is the code listed in older format
+#: descriptions and is treated the same way.
 BIN_NODATA_VALUES = (2490, 2500)
 #: Spherical earth of the RADOLAN grids of the binary format.
 BIN_PROJ = "+proj=stere +lat_0=90 +lat_ts=60 +lon_0=10 +a=6370040 +b=6370040 +units=m +no_defs"
@@ -231,6 +233,8 @@ def latlon(frame: Frame) -> tuple[np.ndarray, np.ndarray]:
 def decode_bin_words(raw: np.ndarray, precision: str = "E-01") -> dict[str, np.ndarray]:
     """Split binary words into ``value`` (source units), ``flags`` and ``precip`` (mm, NaN no-data).
 
+    ``precip`` is negative where the ``negative_sign`` flag (0x4000) is set.
+
     Args:
         raw: Source words as stored.
         precision: Header ``PR`` field, ``E-01`` meaning 0.1 mm per unit.
@@ -238,5 +242,6 @@ def decode_bin_words(raw: np.ndarray, precision: str = "E-01") -> dict[str, np.n
     value = raw & 0x0FFF
     nodata = np.isin(value, BIN_NODATA_VALUES)
     precip = value.astype("float32") * np.float32(10.0 ** int(precision[1:] or 0))
+    precip[(raw & 0x4000) != 0] *= -1
     precip[nodata] = np.nan
     return {"value": value, "flags": (raw >> 12).astype("uint8"), "precip": precip}

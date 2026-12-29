@@ -57,6 +57,8 @@ def one_pass(logs: pathlib.Path, mirror: str | None) -> bool:
             repo = store.open_repo(spec)
             out = store.forward(spec, mirror, repo)
             check = readback(spec, repo) if mirror is None else None
+        except store.WriteError:
+            raise  # a failed verification or skipped write stops the service
         except Exception as exc:  # noqa: BLE001 - one product must not stop the others
             out, check = {"error": f"{type(exc).__name__}: {exc}"[:300]}, None
             logger.error(f"{spec.name}: {out['error']}\n{traceback.format_exc()[-2000:]}")
@@ -66,12 +68,7 @@ def one_pass(logs: pathlib.Path, mirror: str | None) -> bool:
             "wall_s": round(time.time() - started),
             **out,
         }
-        ok &= not (
-            line.get("error")
-            or line.get("failed")
-            or line.get("mismatches")
-            or line.get("conflicts")
-        )
+        ok &= not (line.get("error") or line.get("failed") or line.get("mismatches"))
         with open(logs / "stats.jsonl", "a") as f:
             f.write(json.dumps(line, default=str) + "\n")
         if check is not None:
@@ -91,6 +88,8 @@ def main() -> None:
     while True:
         try:
             ok = one_pass(logs, mirror)
+        except store.WriteError:
+            raise
         except Exception as exc:  # noqa: BLE001 - a network error must not end the service
             logger.error(f"pass: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-2000:]}")
             ok = False
