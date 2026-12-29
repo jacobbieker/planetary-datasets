@@ -42,6 +42,10 @@ structure: each structure lists every type seen in it with the first cycle it ap
 are only added). The reader takes the tables from the object it reads, so a changed table never
 breaks a read; ``structures`` says where the change is.
 
+A first build appends about 1.76 million dumps in a few thousand commits. Each commit rewrites
+the last chunk of every array, so the repository keeps superseded chunks: after a big build run
+``repo.expire_snapshots`` and ``repo.garbage_collect`` (the history of the build has no use).
+
 Rewritten objects. NOAA does rewrite dumps (reprocessing). The index is append-only: an object
 whose size or etag differs from the row held is scanned again and added as ``revision + 1``,
 and the change is logged in ``revisions``. The old row stays. The reader uses the newest
@@ -100,10 +104,10 @@ MAX_PAD = decode.MAX_GAP
 STREAM_CHUNK = 8 << 20
 #: Objects scanned at once, and per commit.
 WORKERS = 6
-COMMIT_FILES = 240
+COMMIT_FILES = 1000
 #: Chunk lengths of the three groups' arrays.
 FILE_CHUNK = 20_000
-RUN_CHUNK = 200_000
+RUN_CHUNK = 100_000
 
 #: Cycle in a dump's name: ``gdas.20180116.t18z.crisf4...``, ``airs_disc_final.20020831.t00z...``
 #: or ``sbuv_v87.19991015.00z.bufr``.
@@ -936,7 +940,7 @@ def select_runs(
     if not pieces:
         return frame, pd.DataFrame(columns=RUN_COLUMNS), pd.DataFrame()
     runs = pd.concat(pieces)
-    runs = runs[~runs.is_dx]
+    runs = runs[~runs.is_dx & (runs.n_subsets > 0)]
     margin = pd.Timedelta(hours=1)
     runs = runs[(runs.time_max >= start - margin) & (runs.time_min <= end + margin)]
     if category is not None:
