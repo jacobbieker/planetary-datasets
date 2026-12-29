@@ -72,6 +72,9 @@ from planetary_datasets.providers.opera import (
 )
 from planetary_datasets.providers.opera_download import DEFAULT_TARGET as OPERA_CONTAINER_DIR
 from planetary_datasets.providers.opera_download import EXIT_UNAVAILABLE as OPERA_EXIT_UNAVAILABLE
+from planetary_datasets.providers.opera_download import (
+    EXTRA_MIRRORS_ENV as OPERA_EXTRA_MIRRORS_ENV,
+)
 from planetary_datasets.providers.polar.metop_sg import (
     MetopSgMetimageProvider,
     MetopSgMwsProvider,
@@ -215,6 +218,12 @@ class OperaCatchUp(CatchUp):
             f"{OPERA_CONTAINER_MEMORY_GB}g",
             "--user",
             f"{os.getuid()}:{os.getgid()}",
+            # Passed on by name only when set; see opera_download.EXTRA_MIRRORS_ENV.
+            *(
+                ["--env", OPERA_EXTRA_MIRRORS_ENV]
+                if os.environ.get(OPERA_EXTRA_MIRRORS_ENV)
+                else []
+            ),
             os.environ.get(OPERA_IMAGE_ENV, OPERA_DEFAULT_IMAGE),
             "opera",
             "--product",

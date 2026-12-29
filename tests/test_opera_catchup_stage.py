@@ -129,3 +129,21 @@ def test_a_container_that_fails_is_not_retried(monkeypatch, tmp_path):
     stager = catchup.OperaCatchUp(Provider(), days=0, freq="1h")
     assert stager.stage(pd.Timestamp("2025-05-13T07:00"), tmp_path) is False
     assert calls == [["docker", "run"]]
+
+
+def test_extra_mirrors_are_passed_into_the_container_only_when_set(monkeypatch, tmp_path):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 1, "", "")
+
+    monkeypatch.setattr(catchup.subprocess, "run", run)
+    stager = catchup.OperaCatchUp(Provider(), days=0, freq="1h")
+    monkeypatch.delenv(catchup.OPERA_EXTRA_MIRRORS_ENV, raising=False)
+    stager.stage(pd.Timestamp("2026-12-21T06:00"), tmp_path)
+    monkeypatch.setenv(catchup.OPERA_EXTRA_MIRRORS_ENV, "http://172.17.0.1:8765")
+    stager.stage(pd.Timestamp("2026-12-21T06:00"), tmp_path)
+    assert "--env" not in commands[0]
+    flag = commands[1].index("--env")
+    assert commands[1][flag + 1] == catchup.OPERA_EXTRA_MIRRORS_ENV

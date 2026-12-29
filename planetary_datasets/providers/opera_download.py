@@ -137,6 +137,10 @@ ECMWF_BACKUP = "https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup"
 #: The original archive, which earth2studio builds its URLs on. It stopped growing on
 #: 2026-11-11 but still serves what it has, so it is asked last.
 CLOUDFERRO_ARCHIVE = "https://s3.waw3-1.cloudferro.com/openradar-archive"
+#: Comma-separated base URLs asked after all of the above, for a copy kept elsewhere once
+#: the rolling caches have dropped it: for instance a directory in the archive's layout
+#: served over plain HTTP on the docker host.
+EXTRA_MIRRORS_ENV = "OPERA_EXTRA_MIRRORS"
 
 
 def mirror_bases(key: str) -> list[str]:
@@ -144,14 +148,17 @@ def mirror_bases(key: str) -> list[str]:
 
     Args:
         key: Key relative to the archive root, ``YYYY/MM/DD/OPERA/COMP/OPERA@...h5``.
+            Any bases in ``$OPERA_EXTRA_MIRRORS`` come last.
     """
     year, month = key.split("/", 2)[:2]
-    return [
+    bases = [
         MONTHLY_ARCHIVE.format(month=f"{year}{month}"),
         LIVE_CACHE,
         ECMWF_BACKUP,
         CLOUDFERRO_ARCHIVE,
+        *(b.strip().rstrip("/") for b in os.environ.get(EXTRA_MIRRORS_ENV, "").split(",")),
     ]
+    return [base for base in bases if base]
 
 
 async def read_from_mirrors(
@@ -201,7 +208,11 @@ def _opera_source():
 
         def _open(self, base: str) -> Any:
             if base not in self._stores:
-                self._stores[base] = obstore_store_from_url(base)
+                # An extra mirror may be plain HTTP, which obstore refuses unless told.
+                options = {"pool_max_idle_per_host": str(self._async_workers)}
+                if base.startswith("http://"):
+                    options["allow_http"] = "true"
+                self._stores[base] = obstore_store_from_url(base, client_options=options)
             return self._stores[base]
 
         async def fetch_array(self, task: Any) -> Any:

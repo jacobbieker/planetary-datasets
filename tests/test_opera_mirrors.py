@@ -88,12 +88,13 @@ def test_the_source_reads_earth2studio_keys_through_the_mirrors(monkeypatch):
     class OPERA:
         def __init__(self, cache: bool = True, verbose: bool = True):
             self.store = None
+            self._async_workers = 16
 
         def _decode_odim_h5(self, data: bytes, quantity: str):
             return (data, quantity)
 
-    def store_from_url(base: str) -> str:
-        opened.append(base)
+    def store_from_url(base: str, client_options: dict) -> str:
+        opened.append((base, client_options.get("allow_http")))
         return base
 
     data = types.ModuleType("earth2studio.data")
@@ -122,4 +123,12 @@ def test_the_source_reads_earth2studio_keys_through_the_mirrors(monkeypatch):
     assert asyncio.run(run()) == (b"live", "DBZH")
     assert stores.asked == [MONTHLY, LIVE_CACHE]
     # Each base gets one store, however many frames are read through it.
-    assert sorted(opened) == sorted({LIVE_CACHE, MONTHLY})
+    assert sorted(opened) == sorted({(LIVE_CACHE, None), (MONTHLY, None)})
+
+
+def test_extra_mirrors_from_the_environment_are_asked_last(monkeypatch):
+    local = "http://172.17.0.1:8765"
+    monkeypatch.setenv(opera_download.EXTRA_MIRRORS_ENV, f" {local}/ ,")
+    assert mirror_bases(KEY)[-2:] == [CLOUDFERRO_ARCHIVE, local]
+    stores = FakeStores({local: {KEY: b"kept"}})
+    assert fetch(stores) == b"kept"
