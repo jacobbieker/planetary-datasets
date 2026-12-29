@@ -462,3 +462,90 @@ def test_day_scope_class_names_and_attributes_are_unchanged(local_config, source
     assert klass["Latitude"].attrs["number_of_overflow_values"] == 5
     assert "granule_array_attrs" not in klass
     assert viirs_refs.verify(repo, 50, fetch=by_key(files))["mismatches"] == []
+
+
+def test_references_carry_the_object_last_modified_when_asked(local_config, source, monkeypatch):
+    """The checksum callable's value reaches every reference; none means no checksum."""
+    import datetime as dt
+
+    import icechunk
+
+    base, entries, files = source
+    seen = []
+    original = icechunk.IcechunkStore.set_virtual_ref
+
+    def spy(self, key, location, **kwargs):
+        seen.append(kwargs.get("checksum"))
+        return original(self, key, location, **kwargs)
+
+    monkeypatch.setattr(icechunk.IcechunkStore, "set_virtual_ref", spy)
+    stamp = dt.datetime(2018, 1, 5, 6, 0, tzinfo=dt.timezone.utc)
+    repo = open_repo(local_config, base)
+    written = viirs_refs.append_days(
+        repo,
+        STREAM,
+        [pd.Timestamp("2018-01-05")],
+        fetch=files.__getitem__,
+        entries=lambda day: entries,
+        workers=1,
+        chunk_url=lambda url: url.replace(f"{HOST.rsplit('/', 1)[0]}/", f"file://{base}/"),
+        checksum=lambda href: stamp,
+    )
+    assert written == 3
+    assert seen and set(seen) == {stamp}
+
+
+def test_the_store_says_checksums_are_recorded_but_not_enforced(local_config, source):
+    """The root attributes tell a reader that HTTP containers do not enforce the checksum."""
+    import icechunk
+
+    base, entries, files = source
+    repo = open_repo(local_config, base)
+    run(repo, base, entries, files)
+    note = stored(repo).attrs["checksum"]
+    assert "not enforced for HTTP containers" in note and icechunk.__version__ in note
+
+
+def test_a_404_is_not_retried_but_a_503_and_a_429_are():
+    """Only transient errors are retried; a not-found or auth answer is final."""
+    from planetary_datasets.common.earthdata import EarthdataHTTPError, EarthdataTransientError
+    from planetary_datasets.providers.virtualized import stacked_refs
+
+    for status in (401, 403, 404):
+        calls = []
+
+        def fail(status=status, calls=calls):
+            calls.append(1)
+            raise EarthdataHTTPError(status, "prod-lads/x.nc")
+
+        with pytest.raises(EarthdataHTTPError):
+            stacked_refs.retry(fail, sleep=lambda pause: None)
+        assert calls == [1]
+    assert stacked_refs.is_transient(EarthdataHTTPError(429, "p"))
+    assert stacked_refs.is_transient(EarthdataTransientError("503 for p"))
+
+
+def test_the_logged_failure_never_carries_a_token_or_a_signed_link(monkeypatch, tmp_path):
+    """main() logs the error type and a redacted message: no bearer value, no query string."""
+    from loguru import logger
+
+    lines = []
+    sink = logger.add(lines.append, level="ERROR")
+    monkeypatch.setattr(viirs_refs, "open_repo", lambda stream: None)
+
+    def boom(repo, stream, batch, **kwargs):
+        raise RuntimeError(
+            "GET https://cdn.example/f.nc?Signature=SECRETSIG failed, "
+            "Authorization: Bearer TOKEN123"
+        )
+
+    monkeypatch.setattr(viirs_refs, "append_days", boom)
+    monkeypatch.setattr(viirs_refs.stacked_refs.time, "sleep", lambda pause: None)
+    with pytest.raises(SystemExit):
+        viirs_refs.main(
+            ["--stream", "aerdb_noaa20", "--start", "2018-01-05", "--end", "2018-01-05"]
+        )
+    logger.remove(sink)
+    text = "".join(str(line) for line in lines)
+    assert "failed" in text
+    assert "SECRETSIG" not in text and "TOKEN123" not in text

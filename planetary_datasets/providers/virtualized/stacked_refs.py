@@ -39,6 +39,7 @@ jitter and a bounded number of tries; refused data is never retried.
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import hashlib
 import io
 import json
@@ -106,6 +107,9 @@ class Item:
         end: End time.
         meta: Further scalar fields kept per granule (``str`` or ``int``), e.g. the orbit.
         granule: The parsed file.
+        checksum: The source object's last-modified time (UTC) or ETag from its listing, passed
+            to every reference so a source replaced after listing fails to read instead of
+            returning other bytes. ``None`` writes no checksum.
     """
 
     key: str
@@ -114,6 +118,7 @@ class Item:
     end: pd.Timestamp
     meta: dict[str, str | int]
     granule: Granule
+    checksum: str | dt.datetime | None = None
 
 
 def _virtual_arrays(granule: Granule) -> dict[tuple[str, str], Any]:
@@ -427,7 +432,7 @@ def _write_class(
                 if not ref["path"]:
                     continue
                 coords = "/".join([str(index), *(chunk.split(".") if data.shape else [])])
-                _set_ref(store, f"{array_path}/c/{coords}", ref)
+                _set_ref(store, f"{array_path}/c/{coords}", ref, item.checksum)
     # Copied arrays (strings, compact datasets, loaded coordinates).
     for (gname, name), (values, dims, attrs) in template.inline.items():
         array_path = "/".join(p for p in (path, gname, name) if p)
@@ -487,8 +492,19 @@ def _times(stamps: Sequence[pd.Timestamp]) -> np.ndarray:
     return np.array([pd.Timestamp(s).to_datetime64() for s in stamps], dtype="datetime64[ns]")
 
 
-def _set_ref(store, key: str, ref: dict[str, Any]) -> None:
-    store.set_virtual_ref(key, ref["path"], offset=ref["offset"], length=ref["length"])
+def utc(stamp: Any) -> dt.datetime | None:
+    """A listing's last-modified time as the ``datetime.timezone.utc`` datetime Icechunk takes."""
+    if stamp is None:
+        return None
+    stamp = pd.Timestamp(stamp)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    return stamp.to_pydatetime().astimezone(dt.timezone.utc)
+
+
+def _set_ref(store, key: str, ref: dict[str, Any], checksum: str | dt.datetime | None) -> None:
+    store.set_virtual_ref(
+        key, ref["path"], offset=ref["offset"], length=ref["length"], checksum=checksum
+    )
 
 
 def sample_granules(root, per_month: int) -> list[tuple[str, int]]:
@@ -630,12 +646,27 @@ _TRANSIENT_TEXT = re.compile(
 )
 
 
+_SECRET = re.compile(r"(?i)(bearer\s+\S+|authorization\S*|\?\S*)")
+
+
+def redact(text: object) -> str:
+    """``text`` with URL query strings (signed links) and bearer or authorization values cut."""
+    return _SECRET.sub("<redacted>", str(text))
+
+
 def is_transient(error: BaseException) -> bool:
-    """True for a lost commit race or a transient network error; refused data is never."""
+    """True for a lost commit race or a transient network error; refused data is never.
+
+    An HTTP 4xx answer (not found, forbidden, an expired login) is final, bar 408 and 429.
+    """
     import icechunk
+
+    from planetary_datasets.common.earthdata import EarthdataHTTPError
 
     if isinstance(error, Unreferenceable):
         return False
+    if isinstance(error, EarthdataHTTPError):
+        return getattr(error, "status", 0) in (408, 429)
     if isinstance(error, icechunk.ConflictError | ConnectionError | TimeoutError):
         return True
     if isinstance(error, FileNotFoundError | PermissionError):
@@ -664,7 +695,10 @@ def retry(
             if attempt == tries - 1 or not is_transient(error):
                 raise
             pause = random.uniform(0, min(cap, base * 2**attempt))
-            logger.warning(f"retry {attempt + 1}/{tries - 1} in {pause:.1f}s after: {error!r}")
+            logger.warning(
+                f"retry {attempt + 1}/{tries - 1} in {pause:.1f}s after: "
+                f"{type(error).__name__}: {redact(error)}"
+            )
             sleep(pause)
     raise AssertionError("unreachable")
 
@@ -687,6 +721,7 @@ __all__ = [
     "class_name",
     "day_keys",
     "is_transient",
+    "redact",
     "retry",
     "sample_granules",
     "stage_day",

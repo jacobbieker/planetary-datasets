@@ -317,6 +317,7 @@ def _rows(entries: Iterable[dict], collection: str) -> list[dict[str, Any]]:
                     "key": entry["name"],
                     "size": int(entry["size"]),
                     "start": pd.Timestamp(found["start"]),
+                    "modified": entry.get("LastModified"),
                 }
             )
     rows.sort(key=lambda r: (r["start"], r["created"], r["key"]))
@@ -375,6 +376,7 @@ def append_days(
                     "size_bytes": row["size"],
                 },
                 granule=granule_groups(url_for(row["key"]), fetch(row["key"])),
+                checksum=stacked_refs.utc(row["modified"]),
             )
 
         with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
@@ -465,7 +467,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - one failed batch must not abort the range
-            logger.error(f"tropomi refs {batch[0]:%Y-%m-%d}.. failed: {exc}")
+            logger.error(
+                f"tropomi refs {batch[0]:%Y-%m-%d}.. failed: "
+                f"{type(exc).__name__}: {stacked_refs.redact(exc)}"
+            )
             failed.extend(batch)
             continue
         logger.info(f"tropomi refs {args.stream} {args.product} {batch[0]:%Y-%m-%d}: {added}")

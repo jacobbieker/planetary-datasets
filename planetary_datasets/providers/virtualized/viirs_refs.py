@@ -46,6 +46,7 @@ AERDT_L2_VIIRS_<PLATFORM>.021 for Dark Target).
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import functools
 import os
 import pathlib
@@ -54,6 +55,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import icechunk
 import pandas as pd
 from loguru import logger
 
@@ -173,6 +175,13 @@ def open_reader(stream: str, token_path: str | os.PathLike | None = None):
     )
 
 
+def laads_last_modified(href: str) -> dt.datetime | None:
+    """The object's ``Last-Modified`` (UTC) at an HTTPS data link, or ``None`` if not sent."""
+    bucket, key, _ = https_to_s3(href)
+    stamp = _store(bucket).head(f"{bucket}/{key}").get("last_modified")
+    return stacked_refs.utc(stamp)
+
+
 def fetch_laads_key(key: str) -> bytes:
     """The granule of a ``prod-lads/<key>`` source key (as stored in ``source_key``)."""
     bucket, _, rest = key.partition("/")
@@ -188,6 +197,7 @@ def append_days(
     entries: Callable[[pd.Timestamp], Iterable[dict]] | None = None,
     workers: int = 4,
     chunk_url: Callable[[str], str] | None = None,
+    checksum: Callable[[str], dt.datetime | None] | None = None,
 ) -> int:
     """Write the granules of ``days`` that the store lacks, as one commit.
 
@@ -202,6 +212,8 @@ def append_days(
         entries: CMR entries of a day (listed from CMR when omitted).
         workers: Concurrent fetches (at most ``MAX_WORKERS``).
         chunk_url: Maps a granule's HTTPS URL to where the references point (tests).
+        checksum: Maps an HTTPS data link to the object's last-modified time, passed to every
+            reference (``None`` writes none).
 
     Returns:
         Granules written.
@@ -259,6 +271,7 @@ def append_days(
                     "version": version,
                 },
                 granule=granule_groups(url, fetch(row["href"])),
+                checksum=checksum(row["href"]) if checksum else None,
             )
 
         with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
@@ -281,6 +294,8 @@ def append_days(
                 "layout": "<year>/<month>/<day>/<shape class>/<every group>, arrays stacked on "
                 "a leading granule dimension",
                 "not_copied_attributes": ", ".join(STRUCTURAL),
+                "checksum": "each reference records the object's last-modified time; not "
+                f"enforced for HTTP containers (icechunk {icechunk.__version__})",
                 "reading": "chunks are HTTPS URLs on LAADS: open the repository with a "
                 "container store carrying your Earthdata bearer token header",
             }
@@ -335,10 +350,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     for batch in stacked_refs.batches(pd.date_range(start, end, freq="D"), args.batch_days):
         try:
             added = stacked_refs.retry(
-                lambda batch=batch: append_days(repo, args.stream, batch, workers=args.workers)
+                lambda batch=batch: append_days(
+                    repo, args.stream, batch, workers=args.workers, checksum=laads_last_modified
+                )
             )
         except Exception as exc:  # noqa: BLE001 - one failed batch must not abort the range
-            logger.error(f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}.. failed: {exc}")
+            logger.error(
+                f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}.. failed: "
+                f"{type(exc).__name__}: {stacked_refs.redact(exc)}"
+            )
             failed.extend(batch)
             continue
         logger.info(f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}: {added}")
