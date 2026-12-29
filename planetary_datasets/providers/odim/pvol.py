@@ -806,8 +806,22 @@ def _problem_keys(repo) -> set[str]:
     return {str(k) for k, p in zip(keys, problems, strict=True) if p} - resolved
 
 
-def retry_problem_rows(repo, rows: pd.DataFrame, store, fetcher: Callable, indexer=None, now=None):
+def retry_problem_rows(
+    repo,
+    rows: pd.DataFrame,
+    store,
+    fetcher: Callable,
+    indexer=None,
+    now=None,
+    problems: bool = True,
+    read_failed: bool = False,
+):
     """Read the listed volumes recorded with an unresolved problem again, in one commit.
+
+    ``problems`` retries volumes recorded with a problem, ``read_failed`` the ones skipped
+    after :data:`READ_TRIES` failed reads (:func:`record_read_failures`), so a key capped by
+    transient errors is recovered rather than lost. A read that fails again is a still
+    failing retry, not an error.
 
     A volume that now indexes cannot join the time axis behind newer volumes: it is written
     to ``/late`` (unless held there already) and logged once in ``/skipped`` as
@@ -820,11 +834,18 @@ def retry_problem_rows(repo, rows: pd.DataFrame, store, fetcher: Callable, index
     """
     import zarr
 
-    keys = _problem_keys(repo)
+    keys = (_problem_keys(repo) if problems else set()) | (
+        _open_read_failed_keys(repo) if read_failed else set()
+    )
     again = rows[rows["key"].isin(keys)]
     if not len(again):
         return {"retried": 0, "still_failing": 0, "now_index": 0}
-    results = [(indexer or index_row)(r, store, fetcher) for r in again.itertuples(index=False)]
+    results = []
+    for row in again.itertuples(index=False):
+        result = _attempt(indexer, row, store, fetcher)
+        if isinstance(result, ReadError):
+            result = Indexed(row=row, index=None, problem=str(result)[:500])
+        results.append(result)
     failing = [r for r in results if r.problem]
     late_held = _late_keys(repo)
     fixed = [r for r in results if not r.problem and r.row.key not in late_held]
@@ -920,6 +941,13 @@ def _read_failed_keys(repo) -> set[str]:
     return set(table[table["kind"] == "read_failed"]["key"])
 
 
+def _open_read_failed_keys(repo) -> set[str]:
+    """Keys skipped as ``read_failed`` that no retry has resolved (none in ``/late``)."""
+    table = skipped(repo)
+    resolved = set(table[table["kind"] == "retried"]["key"]) | _late_keys(repo)
+    return _read_failed_keys(repo) - resolved
+
+
 def record_read_failures(repo, errors: list, read_tries: int = READ_TRIES, now=None) -> set:
     """Log one failed read of each key in ``errors``, and skip keys out of tries.
 
@@ -970,14 +998,15 @@ def ingest_rows(
     writer: Callable | None = None,
     retry_problems: bool = False,
     read_tries: int = READ_TRIES,
+    retry_read_failed: bool = False,
 ) -> dict:
     """Index and reference listed volumes after the store's newest, one commit per batch.
 
     ``indexer(row, store, fetcher)`` and ``writer(repo, batch, source, message, start=)``
     default to :func:`index_row` and :func:`write_batch`; other ODIM objects pass theirs.
     With ``retry_problems`` the listed volumes recorded with a problem are read again
-    (:func:`retry_problem_rows`); without it they stay skipped. Every skip is in
-    ``/skipped``.
+    (:func:`retry_problem_rows`); without it they stay skipped. ``retry_read_failed`` does
+    the same for listed volumes skipped as ``read_failed``. Every skip is in ``/skipped``.
 
     ``rows`` has ``key``, ``time`` (naive UTC), ``size`` and ``last_modified``. Rows before
     ``start`` are left out (``before_start``), rows behind the newest go to ``/late``. A
@@ -1012,9 +1041,18 @@ def ingest_rows(
         _record_before_start(repo, rows[~keep], start, now=now)
         rows = rows[keep]
     rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
+    if retry_problems or retry_read_failed:
+        totals["retry"] = retry_problem_rows(
+            repo,
+            rows,
+            store,
+            fetcher,
+            indexer,
+            now=now,
+            problems=retry_problems,
+            read_failed=retry_read_failed,
+        )
     rows = rows[~rows["key"].isin(_read_failed_keys(repo))].reset_index(drop=True)
-    if retry_problems:
-        totals["retry"] = retry_problem_rows(repo, rows, store, fetcher, indexer, now=now)
     rows, late = split_late(repo, rows)
     totals["late"] = record_late(repo, late, now=now)
     with ThreadPoolExecutor(max_workers=workers) as pool:

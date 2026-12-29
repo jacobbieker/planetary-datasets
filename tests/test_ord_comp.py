@@ -401,3 +401,49 @@ def test_a_file_that_never_reads_whole_is_skipped_after_its_tries(site_repo, mon
     again = ingest(rows)
     assert again["volumes"] == 0
     assert len(pvol.skipped(repo)) == 4
+
+
+def test_a_read_failed_file_is_recovered_by_retry_read_failed(site_repo, monkeypatch):
+    """A file capped by failed reads is read again on request and resolved via ``/late``."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(0): build_composite(0)[0], _key(5): build_composite(5)[0]})
+    short = rows.copy()
+    short.loc[short["key"] == _key(0), "size"] += 7
+
+    def ingest(rows, **kwargs):
+        return pvol.ingest_rows(
+            rows,
+            repo,
+            ord_comp.SOURCE,
+            None,
+            Fetcher(root),
+            batch_volumes=None,
+            indexer=ord_comp.index_row,
+            writer=ord_comp.write_batch,
+            read_tries=1,
+            **kwargs,
+        )
+
+    assert ingest(short)["read_failed"] == 1
+    assert ingest(short, retry_read_failed=True)["retry"]["still_failing"] == 1
+    out = ingest(rows, retry_read_failed=True)
+    assert out["retry"] == {"retried": 1, "still_failing": 0, "now_index": 1}
+    assert pvol.late_volumes(repo)["key"].tolist() == [_key(0)]
+    assert ingest(rows, retry_read_failed=True)["retry"]["retried"] == 0
+    assert ingest(rows, retry_problems=True)["volumes"] == 0
+
+
+def test_listing_leaves_other_products_unread():
+    """Only the six ORD products are listed; another product in the prefix is not read."""
+    from obstore.store import MemoryStore
+
+    store = MemoryStore()
+    for product in ("DBZH", "QIND_RATE", "HGHT", "DBZH_QIND"):
+        store.put(_key(0, product), b"x")
+    store.put(_key(0).replace(".h5", ".tiff"), b"x")
+    rows = ord_comp.list_days([BASE.date()], store)
+    products = sorted(ord_comp.parse_key(k)[1] for k in rows["key"])
+    assert products == ["DBZH", "DBZH_QIND", "QIND_RATE"]

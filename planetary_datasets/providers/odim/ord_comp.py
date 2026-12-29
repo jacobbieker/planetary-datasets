@@ -77,6 +77,9 @@ KEY = re.compile(
     r"^(\d{4})/(\d{2})/(\d{2})/OPERA/COMP/OPERA@(\d{8}T\d{4})@0@([A-Z]+(?:_[A-Z]+)*)\.h5$"
 )
 QUALITY = "QIND"
+#: The composite products ORD publishes (ODIM 2.4 names, then the ODIM 2.0 ones); listing
+#: leaves any other product unread.
+PRODUCTS = frozenset({"DBZH", "RATE", "ACRR", "DBZH_QIND", "QIND_RATE", "ACRR_QIND"})
 #: How the store's checksum refusal was verified, recorded in the store attributes.
 CHECKSUM = (
     "each reference carries the object's last-modified time + 1 s; Icechunk's HTTP reader "
@@ -479,9 +482,13 @@ def list_days(days, store=None) -> pd.DataFrame:
         def once(prefix=prefix):
             return [o for batch in obstore.list(store, prefix=prefix) for o in batch]
 
+        stray = 0
         for obj in ledger.with_retries(once):
             parsed = parse_key(obj["path"])
             if parsed is None:
+                continue
+            if parsed[1] not in PRODUCTS:
+                stray += 1
                 continue
             modified = pd.Timestamp(obj["last_modified"]).tz_convert("UTC").tz_localize(None)
             rows.append(
@@ -492,6 +499,8 @@ def list_days(days, store=None) -> pd.DataFrame:
                     "last_modified": modified.floor("s"),
                 }
             )
+        if stray:
+            logger.info(f"{prefix}: {stray} composites of other products not listed")
     frame = pd.DataFrame(rows, columns=["key", "time", "size", "last_modified"])
     return frame.sort_values(["time", "key"]).reset_index(drop=True)
 
@@ -514,8 +523,22 @@ def _set_attribution(repo) -> None:
     session.commit("ORD attribution")
 
 
-def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: int = 4, now=None):
-    """Index composite rows after the store's newest, one commit per UTC day."""
+def ingest(
+    rows,
+    repo,
+    store,
+    fetcher: Callable = fetch,
+    start=None,
+    workers: int = 4,
+    now=None,
+    retry_problems: bool = False,
+    retry_read_failed: bool = False,
+):
+    """Index composite rows after the store's newest, one commit per UTC day.
+
+    ``retry_problems`` and ``retry_read_failed`` read listed files recorded with a problem,
+    or skipped after repeated failed reads, again (:func:`pvol.retry_problem_rows`).
+    """
     out = pvol.ingest_rows(
         rows,
         repo,
@@ -528,6 +551,8 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         now=now,
         indexer=index_row,
         writer=write_batch,
+        retry_problems=retry_problems,
+        retry_read_failed=retry_read_failed,
     )
     _set_attribution(repo)
     return out
@@ -612,13 +637,29 @@ def main(argv=None) -> None:
     parser.add_argument("--end", required=True, help="end (exclusive), ISO (UTC)")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--readback", type=int, default=0, help="files to compare")
+    parser.add_argument(
+        "--retry-problems", action="store_true", help="read files recorded with a problem again"
+    )
+    parser.add_argument(
+        "--retry-read-failed",
+        action="store_true",
+        help="read files skipped after repeated failed reads again",
+    )
     args = parser.parse_args(argv)
     start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
     store, repo = source_store(), open_repo()
     days = pd.date_range(start.floor("D"), end - pd.Timedelta("1ns"), freq="D").date
     rows = list_days(days, store)
     rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
-    logger.info(f"composites: {ingest(rows, repo, store, workers=args.workers)}")
+    out = ingest(
+        rows,
+        repo,
+        store,
+        workers=args.workers,
+        retry_problems=args.retry_problems,
+        retry_read_failed=args.retry_read_failed,
+    )
+    logger.info(f"composites: {out}")
     if args.readback:
         sample = rows.sample(min(args.readback, len(rows)), random_state=0)
         result = readback(repo, sample, store)
