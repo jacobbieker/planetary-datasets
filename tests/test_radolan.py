@@ -450,3 +450,13 @@ def test_batch_size_is_configurable_and_every_frame_is_still_verified(spec, monk
         store.open_repo(spec).readonly_session("main").store, group="g12x11", consolidated=False
     )
     assert ds.sizes["time"] == 7
+
+
+def test_bin_with_a_transfer_preamble_decodes_and_keeps_it_in_the_header():
+    """Some 2005 composites have a 72-byte preamble before the RADOLAN header."""
+    when = pd.Timestamp("2005-08-09 07:45")
+    blob, words = make_bin(when)
+    pre = b"20050809075000  72   1620210    RADAR_RWdwd_0750".ljust(72)
+    frame = decode.parse(gzip.compress(pre + blob), "old.gz")
+    assert frame.time == when and np.array_equal(frame.raw, words)
+    assert frame.attrs["header"].startswith("2005080907")
