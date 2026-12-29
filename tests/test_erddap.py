@@ -247,6 +247,25 @@ def test_no_matching_results_is_an_empty_answer(no_sleep):
     assert no_sleep == []
 
 
+def test_a_proxied_servers_404_is_an_empty_answer(no_sleep):
+    body = (
+        b'Error {\n    code=500;\n    message="Internal Server Error: HTTP status code=404 '
+        b"java.io.FileNotFoundException: https://erddap.sensors.axds.co/erddap/tabledap/"
+        b'ism-aoos-backyardbuoys-dease-inl.nccsv?&time%3E=2001-01-01T00%3A00%3A00Z";\n}'
+    )
+    session = Session([Response(500, body)])
+    assert erddap.erddap_get(SERVER + "/x", session=session) is None
+    assert session.calls == 1
+    assert no_sleep == []
+
+
+def test_any_other_500_is_still_retried(no_sleep):
+    session = Session([Response(500, b"Internal Server Error: java.lang.OutOfMemoryError")] * 2)
+    with pytest.raises(ErddapRequestError, match="after 2 attempts"):
+        erddap.erddap_get(SERVER + "/x", session=session, attempts=2)
+    assert session.calls == 2
+
+
 def test_rate_limits_and_outages_are_retried_after_retry_after(tmp_path, no_sleep):
     session = Session(
         [

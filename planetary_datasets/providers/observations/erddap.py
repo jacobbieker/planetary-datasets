@@ -15,7 +15,8 @@ Requests. A partition is one calendar month. For every dataset whose ``minTime``
 attributes, so no separate metadata request is needed. Each server gets at most
 :data:`HOST_CONCURRENCY` requests at once from a process, 429 and 5xx answers are retried
 after the server's ``Retry-After`` or an exponential backoff, and ERDDAP's "no matching
-results" (HTTP 404 with that text) is an empty answer, not an error. A request the server
+results" (HTTP 404 with that text) is an empty answer, not an error, as is a 500 that only
+wraps the 404 of the server it proxies (:data:`UPSTREAM_NOT_FOUND_MARKERS`). A request the server
 refuses as too large (HTTP 413) is split into two halves of its window, recursively down
 to :data:`MIN_SPLIT`; the halves are half-open like the month, so a row on a boundary is
 in exactly one piece, and a dataset's pieces are read back as one response. A dataset that
@@ -97,6 +98,11 @@ from planetary_datasets.providers.observations._points import naive_utc
 
 #: ERDDAP answers a query that matched nothing with HTTP 404 and this in the body.
 NO_RESULTS_MARKER = "your query produced no matching results"
+#: A proxying ERDDAP (erddap.sensors.ioos.us, for erddap.sensors.axds.co) answers HTTP 500
+#: with both of these in the body when the server behind it has no file for the window: an
+#: empty answer, not an outage. ism-aoos-backyardbuoys-dease-inl's 2001 months, among
+#: others, got it on every attempt and failed their batch on every pass (2026-12-29).
+UPSTREAM_NOT_FOUND_MARKERS = ("http status code=404", "filenotfoundexception")
 #: Requests in flight to one server from one process.
 HOST_CONCURRENCY = 2
 #: Statuses worth retrying: rate limiting and server-side trouble.
@@ -187,7 +193,8 @@ def erddap_get(
 
     At most :data:`HOST_CONCURRENCY` requests per host are in flight. 429 and 5xx answers
     and transport errors are retried, after ``Retry-After`` when the server sends one.
-    ERDDAP's 404 "no matching results" is an empty answer. Downloads land on a ``.part``
+    ERDDAP's 404 "no matching results" is an empty answer, and so is a 500 wrapping the 404
+    of the server a proxying ERDDAP forwards to. Downloads land on a ``.part``
     file renamed into place once complete.
 
     Args:
@@ -213,6 +220,11 @@ def erddap_get(
         try:
             with host_slots(url), http.get(url, timeout=timeout, stream=True) as response:
                 if response.status_code == 404 and NO_RESULTS_MARKER in response.text.lower():
+                    return None
+                if response.status_code == 500 and all(
+                    marker in response.text.lower() for marker in UPSTREAM_NOT_FOUND_MARKERS
+                ):
+                    logger.debug(f"erddap: {url}: the proxied server has no file; empty")
                     return None
                 if response.status_code in RETRY_STATUSES:
                     last = f"HTTP {response.status_code}: {response.text[:200]!r}"
