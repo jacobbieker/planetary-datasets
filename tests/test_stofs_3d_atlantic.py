@@ -499,3 +499,61 @@ def test_range_file_reads_like_the_file(tmp_path):
     reader.seek(0)
     buffer = bytearray(3000)
     assert reader.readinto(buffer) == 3000 and bytes(buffer) == data[:3000]
+
+
+def test_a_source_changed_after_the_write_fails_to_read(source, local_config):
+    """References carry the listing time as their checksum; a newer source object raises."""
+    import os
+    import time
+
+    src, registry, config, creds = source
+    version = version_of(TEMPERATURE)
+    repo = local_config.icechunk_repo("t/s3d_ck.icechunk", config=config)
+    cycle = cycle_field(src, 0)
+    time.sleep(1.1)
+    listed = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    assert (
+        s3.append_cycles(
+            repo, version, "fields.temperature", [cycle], registry, 1, [], None, listed
+        )
+        == 1
+    )
+    store = _reader(local_config, "t/s3d_ck.icechunk", config, creds)
+    got = xr.open_zarr(store, group="fields_temperature/e1", consolidated=False)
+    assert np.isfinite(got.temperature.values).any()
+    later = time.time() + 120
+    for url in cycle[1]:
+        os.utime(url.removeprefix("file://"), (later, later))
+    store = _reader(local_config, "t/s3d_ck.icechunk", config, creds)
+    got = xr.open_zarr(store, group="fields_temperature/e1", consolidated=False)
+    with pytest.raises(Exception, match="checksum"):
+        got.temperature.values
+
+
+def test_readback_compares_fill_values_raw(source, local_config):
+    """A source fill value reads back as itself, not as NaN against a number."""
+    src, registry, config, creds = source
+    version = version_of(TEMPERATURE)
+    repo = local_config.icechunk_repo("t/s3d_fill.icechunk", config=config)
+    cycle = cycle_field(src, 0)
+    for url in cycle[1]:
+        path = url.removeprefix("file://")
+        ds = xr.load_dataset(path, mask_and_scale=False)
+        ds.temperature.attrs.pop("_FillValue", None)
+        ds.temperature[:, 0, 0] = -99999.0
+        ds.to_netcdf(
+            path,
+            encoding={
+                "temperature": {"_FillValue": -99999.0, "zlib": True, "chunksizes": (1, 6, 2)}
+            },
+        )
+    s3.write_mesh(repo, version, cycle[1][0], registry, kind="fields.temperature")
+    s3.append_cycles(repo, version, "fields.temperature", [cycle], registry, 1)
+    store = _reader(local_config, "t/s3d_fill.icechunk", config, creds)
+    got = xr.open_zarr(store, group="fields_temperature/e1", consolidated=False)
+    assert np.isnan(got.temperature.isel(node=0, layer=0).values).all()
+    records = s3.readback(
+        store, version, samples=1, width=NODES, source_url=lambda key: f"file://{src}/{key}"
+    )
+    assert s3.summarize(records)["differences"] == 0
+    assert "temperature" in {r["var"] for r in records}

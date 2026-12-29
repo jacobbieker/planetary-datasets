@@ -811,8 +811,13 @@ def _key(ds: xr.Dataset, kind: str) -> dict:
     return out
 
 
-def _write_run(session, version: Version, kind: str, path: str, parts: list, new: bool, sig):
-    """Write consecutive cycles of one encoding to group ``path``: create or append."""
+def _write_run(
+    session, version: Version, kind: str, path: str, parts: list, new: bool, sig, listed_at=None
+):
+    """Write consecutive cycles of one encoding to group ``path``: create or append.
+
+    ``listed_at`` becomes the references' checksum (see :func:`append_cycles`).
+    """
     import zarr
 
     with warnings.catch_warnings():
@@ -827,11 +832,13 @@ def _write_run(session, version: Version, kind: str, path: str, parts: list, new
         )
     ds.attrs = _group_attrs(version, kind, {k: v for k, v in sig.items() if k != "stations"})
     if new:
-        ds.vz.to_icechunk(session.store, group=path)
+        ds.vz.to_icechunk(session.store, group=path, last_updated_at=listed_at)
         return
     held_coords = set(str(_open_group(session, path).attrs.get("coordinates", "")).split())
     static = [v for v in ds.variables if "init_time" not in ds[v].dims]
-    ds.drop_vars(static).vz.to_icechunk(session.store, group=path, append_dim="init_time")
+    ds.drop_vars(static).vz.to_icechunk(
+        session.store, group=path, append_dim="init_time", last_updated_at=listed_at
+    )
     written = zarr.open_group(session.store, path=path, mode="a")
     written.attrs["coordinates"] = " ".join(sorted(held_coords | set(ds.coords)))
 
@@ -853,6 +860,7 @@ def append_cycles(
     workers: int = 4,
     skipped: Sequence[dict] = (),
     base: str | None = None,
+    listed_at: datetime.datetime | None = None,
 ) -> int:
     """Append the cycles ``[(init_time, urls), ...]`` of one kind; returns the cycles appended.
 
@@ -864,6 +872,10 @@ def append_cycles(
     A kind group holds one subgroup per encoding (``e1``, ``e2`` ...). A cycle whose structure
     (format, output count, dtypes, chunks, codecs; for points, the station table) differs from
     the latest encoding's starts the next one, recorded in the group's ``encodings`` attribute.
+    ``listed_at`` (when the files were listed, :attr:`Listing.listed_at`) is stored as every
+    reference's checksum: reading a source object modified after it fails, which covers the
+    minutes between listing and writing. Without it the write time is used.
+
     ``skipped`` lists cycles missing a file, recorded (one entry per ``init_time``, with its
     reason) in the kind group's ``skipped_cycles`` attribute.
 
@@ -889,15 +901,21 @@ def append_cycles(
         return 0
     appended = 0
     if todo or skipped:
-        appended += _append_main(session, version, kind, base, todo, registry, workers, skipped)
+        appended += _append_main(
+            session, version, kind, base, todo, registry, workers, skipped, listed_at
+        )
     if late:
         for init, _ in late:
             logger.warning(f"{version.name} {kind}: late cycle {str(init)[:16]} -> {base}/late")
-        appended += append_cycles(repo, version, kind, late, registry, workers, base=f"{base}/late")
+        appended += append_cycles(
+            repo, version, kind, late, registry, workers, base=f"{base}/late", listed_at=listed_at
+        )
     return appended
 
 
-def _append_main(session, version, kind, base, todo, registry, workers, skipped) -> int:
+def _append_main(
+    session, version, kind, base, todo, registry, workers, skipped, listed_at=None
+) -> int:
     import icechunk
     import zarr
 
@@ -914,7 +932,9 @@ def _append_main(session, version, kind, base, todo, registry, workers, skipped)
 
     def flush():
         path = f"{base}/{current['group']}"
-        _write_run(session, version, kind, path, run_parts, run_new, current["structure"])
+        _write_run(
+            session, version, kind, path, run_parts, run_new, current["structure"], listed_at
+        )
 
     for i in range(0, len(todo), OPEN_BATCH):
         with ThreadPoolExecutor(workers) as pool:
@@ -968,12 +988,14 @@ class Listing:
         skipped: ``{kind: [{init_time, reason, missing}, ...]}``, cycles missing a file.
         missing_days: Days in range with no folder in the bucket.
         unknown: Files found that belong to no kind (name -> count).
+        listed_at: When the listing started (UTC, whole seconds); the references' checksum.
     """
 
     complete: dict
     skipped: dict
     missing_days: list
     unknown: dict
+    listed_at: datetime.datetime | None = None
 
 
 def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=None) -> Listing:
@@ -982,6 +1004,7 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
         import s3fs
 
         fs = s3fs.S3FileSystem(anon=True, client_kwargs={"region_name": REGION})
+    listed_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
     pattern = re.compile(rf"^{FILE_PREFIX}\.t(?P<cycle>\d\d)z\.(?P<name>.+)$")
@@ -1029,7 +1052,7 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
             )
     if unknown:
         logger.info(f"{version.name}: unreferenced files {unknown}")
-    return Listing(complete, skipped, missing_days, unknown)
+    return Listing(complete, skipped, missing_days, unknown, listed_at)
 
 
 def resume_day(repo, version: Version) -> datetime.date:
@@ -1098,7 +1121,16 @@ def run(
             upto = None if last or not batch else batch[-1][0]
             mine = [c for c in gaps if upto is None or np.datetime64(c["init_time"]) <= upto]
             gaps = [c for c in gaps if c not in mine]
-            total += append_cycles(repo, version, kind, batch, registry, workers, skipped=mine)
+            total += append_cycles(
+                repo,
+                version,
+                kind,
+                batch,
+                registry,
+                workers,
+                skipped=mine,
+                listed_at=listing.listed_at,
+            )
         totals[kind] = total
         logger.info(f"{version.name} {kind}: {total} cycle(s) appended")
     return totals
@@ -1305,6 +1337,9 @@ def readback(
         files = version.kind(kind).files
         for path, got in open_parts(store, kind):
             logger.info(f"readback {path}")
+            raw = xr.open_zarr(
+                store, group=path, consolidated=False, mask_and_scale=False, decode_times=False
+            )
             for i in rng.choice(
                 got.sizes["init_time"], min(samples, got.sizes["init_time"]), False
             ):
@@ -1321,7 +1356,7 @@ def readback(
                 if is_points(kind):
                     out.append({**where, "var": "stations", **_check_stations(got, i, urls[0])})
                 for var in _dynamic_names(got):
-                    out.append({**where, **_check_var(got, var, i, step, urls, rng, width)})
+                    out.append({**where, **_check_var(raw, var, i, step, urls, rng, width)})
     for group, kind in (("mesh", "fields.out2d"), ("mesh_field2d", "field2d")):
         out += _check_mesh(store, version, group, kind, source_url, rng, width)
     close_sources()
