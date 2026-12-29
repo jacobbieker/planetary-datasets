@@ -513,7 +513,7 @@ def list_days(days, store=None) -> pd.DataFrame:
     return frame.sort_values(["time", "key"]).reset_index(drop=True)
 
 
-def _set_attribution(repo) -> None:
+def _set_attribution(repo, source: str | None = None) -> None:
     import zarr
 
     session = repo.writable_session("main")
@@ -521,7 +521,7 @@ def _set_attribution(repo) -> None:
     wanted = {
         "license": LICENSE,
         "attribution": ATTRIBUTION,
-        "source": SOURCE,
+        "source": source or SOURCE,
         "read_cost": READ_COST,
         "checksum": CHECKSUM,
     }
@@ -541,16 +541,18 @@ def ingest(
     now=None,
     retry_problems: bool = False,
     retry_read_failed: bool = False,
+    source: str | None = None,
 ):
     """Index composite rows after the store's newest, one commit per UTC day.
 
     ``retry_problems`` and ``retry_read_failed`` read listed files recorded with a problem,
     or skipped after repeated failed reads, again (:func:`pvol.retry_problem_rows`).
     """
+    source = source or SOURCE
     out = pvol.ingest_rows(
         rows,
         repo,
-        SOURCE,
+        source,
         store,
         fetcher,
         start=start,
@@ -562,7 +564,7 @@ def ingest(
         retry_problems=retry_problems,
         retry_read_failed=retry_read_failed,
     )
-    _set_attribution(repo)
+    _set_attribution(repo, source)
     return out
 
 

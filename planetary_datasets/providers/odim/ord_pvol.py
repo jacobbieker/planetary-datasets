@@ -297,7 +297,7 @@ def listed_sites(day: dt.date, store=None) -> list[tuple[str, str]]:
     return sorted(sites)
 
 
-def _set_attribution(repo) -> None:
+def _set_attribution(repo, source: str | None = None) -> None:
     import zarr
 
     session = repo.writable_session("main")
@@ -305,7 +305,7 @@ def _set_attribution(repo) -> None:
     wanted = {
         "license": LICENSE,
         "attribution": ATTRIBUTION,
-        "source": SOURCE,
+        "source": source or SOURCE,
         "read_cost": READ_COST,
         "ord_type": "PVOL",
     }
@@ -315,7 +315,16 @@ def _set_attribution(repo) -> None:
     session.commit("ORD attribution")
 
 
-def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: int = 4, **kw):
+def ingest(
+    rows,
+    repo,
+    store,
+    fetcher: Callable = fetch,
+    start=None,
+    workers: int = 4,
+    source: str | None = None,
+    **kw,
+):
     """Index and reference listed PVOL files as volumes (:func:`pvol.ingest_rows`).
 
     Files already in the store (``/volumes`` or ``/late``) are left out first. Of the rest,
@@ -326,6 +335,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
     """
     from functools import partial
 
+    source = source or SOURCE
     pvol.require_series(repo)
     book = ScanBook.load(repo)
     held = pvol._held_keys(repo)
@@ -347,7 +357,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
     out = pvol.ingest_rows(
         rows,
         repo,
-        SOURCE,
+        source,
         store,
         fetcher,
         start=start,
@@ -357,7 +367,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         grouper=lambda r: group_rows(r, book),
         **kw,
     )
-    _set_attribution(repo)
+    _set_attribution(repo, source)
     return out
 
 

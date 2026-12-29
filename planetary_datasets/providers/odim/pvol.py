@@ -1553,6 +1553,20 @@ class WriterError(RuntimeError):
     """Another writer holds the store."""
 
 
+def unique_writer(label: str) -> str:
+    """A writer name no other process shares: ``label@host:pid:token``.
+
+    A second live process with the same label gets its own name, so :func:`claim_writer`
+    refuses it while the first holds the store. A holder that died keeps its claim until
+    :func:`release_writer` is given its exact name (checked dead by the caller).
+    """
+    import os
+    import socket
+    import uuid
+
+    return f"{label}@{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+
 def claim_writer(repo, name: str) -> None:
     """Record ``name`` as the store's one writer (root attribute ``writer``).
 
