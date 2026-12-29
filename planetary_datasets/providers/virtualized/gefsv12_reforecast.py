@@ -310,7 +310,11 @@ def list_run(date: pd.Timestamp, fs=None) -> RunListing:
         if forecast_range not in RANGES:
             listing.outside.append((key, "unknown_range"))
             continue
-        token = name.split(f"_{date:%Y%m%d}00_")[0]
+        suffix = f"_{date:%Y%m%d}00_{member}.grib2"
+        token = name.removesuffix(suffix)
+        if token == name or not token:
+            listing.outside.append((key, "name_not_this_run"))
+            continue
         file = SourceFile(MEMBERS.index(member), forecast_range, token, f"s3://{key}")
         if found[key].get("size") == 0:
             stamp = found[key].get("LastModified")
