@@ -169,6 +169,10 @@ class PartialRunError(RuntimeError):
     """A run's files look half-published; nothing is written for it."""
 
 
+class ListingChangedError(RuntimeError):
+    """A run's files changed between two listings of one batch; rerun the batch."""
+
+
 class ReconciliationError(RuntimeError):
     """Messages of the source files are unaccounted for: nothing is committed."""
 
@@ -354,13 +358,17 @@ def missing_files(date: pd.Timestamp, files: Sequence[SourceFile]) -> List[dict]
     """What a partial run lacks: ``{"member", "range", "file"}`` per absent file.
 
     A member lacks a file of a main range when another member of the run has it there; a
-    member with no files lacks every file of the range.
+    member with no files lacks every file of the range. A range no member has any file of is
+    one entry per member with ``file`` None.
     """
     wanted = 11 if date.weekday() == 2 else 5
     main = ("Days:1-10", "Days:10-35" if date.weekday() == 2 else "Days:10-16")
     out = []
     for forecast_range in main:
         union = {f.token for f in files if f.forecast_range == forecast_range}
+        if not union:
+            out += [{"member": m, "range": forecast_range, "file": None} for m in range(wanted)]
+            continue
         for member in range(wanted):
             have = {
                 f.token for f in files if f.member == member and f.forecast_range == forecast_range
@@ -994,14 +1002,16 @@ class GefsReforecastProvider:
 
         A partial run (see :func:`partial_reason`) is written only when its date is in
         ``accept_partial``, dates a person has checked are permanently partial. It is listed
-        again just before it is read, so a file published since is written and a run that is
-        now whole is written as such; what is still missing (:func:`missing_files`) and why
-        are recorded under the date in the ``partial_runs`` attribute. Missing members read
-        as NaN.
+        again just before it is read; if its files changed in between (a file published
+        since), nothing is written and :class:`ListingChangedError` asks for a rerun, which
+        lists the new file first and so references it under a checksum time before it was
+        listed. What a written partial run lacks (:func:`missing_files`) and why are recorded
+        under the date in the ``partial_runs`` attribute. Missing members read as NaN.
 
         Raises:
             ValueError: ``days`` are not strictly ascending, or leave the archive or the year.
             TypeError: ``accept_partial`` is not a collection of dates.
+            ListingChangedError: an accepted partial run's files changed between listings.
             PartialRunError: a run looks half-published and its date is not accepted.
             ReconciliationError: messages of the files are not all accounted for.
         """
@@ -1026,7 +1036,12 @@ class GefsReforecastProvider:
                     raise PartialRunError(
                         f"{self.name}: {d:%Y-%m-%d} looks half-published: {reason}"
                     )
-                listings[d] = list_run(d, fs)  # again, just before it is read
+                again = list_run(d, fs)  # just before it is read
+                if again.digest != listings[d].digest:
+                    raise ListingChangedError(
+                        f"{self.name}: {d:%Y-%m-%d} changed while being listed "
+                        f"({len(listings[d].files)} then {len(again.files)} files); rerun"
+                    )
         gaps = _Gaps(listed_at=listed_at)
         for d, listing in listings.items():
             gaps.run_files[d.date().isoformat()] = {"n": len(listing.files), "sha": listing.digest}
