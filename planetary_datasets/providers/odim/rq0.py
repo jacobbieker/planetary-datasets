@@ -35,9 +35,11 @@ import email.utils
 import io
 import os
 import re
+import socket
 import struct
 import urllib.error
 import urllib.request
+import uuid
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -623,21 +625,18 @@ def _set_attribution(repo, site: str) -> None:
 WRITER = "rq0"
 
 
+def claim_name() -> str:
+    """A writer claim name ``rq0@host:pid:token``, unique to this run."""
+    return f"{WRITER}@{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+
 def writer_claim(repo):
-    """The store's writer claim for the block (:func:`pvol.writer_claim`)."""
-    if hasattr(pvol, "writer_claim"):
-        return pvol.writer_claim(repo, WRITER)
-    import contextlib
+    """The store's writer claim, under a name no other run shares, for the block.
 
-    @contextlib.contextmanager
-    def claim():
-        pvol.claim_writer(repo, WRITER)
-        try:
-            yield
-        finally:
-            pvol.release_writer(repo, WRITER)
-
-    return claim()
+    A run that dies without releasing leaves its claim, which stays until released with
+    :func:`pvol.release_writer`.
+    """
+    return pvol.writer_claim(repo, claim_name())
 
 
 def check_workers(workers: int) -> int:

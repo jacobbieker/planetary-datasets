@@ -36,6 +36,7 @@ import concurrent.futures as cf
 import datetime as dt
 import io
 import json
+import os
 import random
 import re
 import sys
@@ -61,7 +62,7 @@ ROOT = "bkr/precipradar/radolan"
 ROTATING = "https://opendata.dwd.de/weather/radar/radolan"
 CDC = "https://opendata.dwd.de/climate_environment/CDC/grids_germany/hourly/radolan"
 #: Composites written per commit.
-BATCH = 48
+BATCH = int(os.environ.get("RADOLAN_BATCH", "48"))
 WORKERS = 4
 #: Passes that may fail to read one source file before it is given up on and reported.
 MAX_READ_FAILURES = 5
@@ -182,32 +183,38 @@ def archive_items(source: str, start: pd.Timestamp, end: pd.Timestamp) -> list[t
 def _expand_tar(blob: bytes, name: str = "archive") -> Iterator[list[tuple[str, bytes]]]:
     """Members of a tar (gzipped or not) in name order, as lists of at most ``BATCH`` files.
 
-    Members are read one at a time and handed on in bounded lists, so peak memory is the
-    archive's bytes plus ``BATCH`` members. A nested tar (the monthly 2021-2024 archives
-    hold daily tars) is expanded on its own, again in bounded lists. A member or archive
-    that cannot be read comes out as ``(name, b"")``, which :func:`decode_files` reports as
-    failed, and the rest of the archive is still read where possible.
+    The members are read once in archive order, because seeking backwards in a gzip stream
+    re-inflates it from the start (reading a monthly archive in name order took about 30
+    minutes), then handed on sorted by name. Peak memory is the archive's members, about
+    1.5 GB for a month of hourly binary composites. A nested tar (the monthly 2021-2024
+    archives hold daily tars of gzipped composites) stays compressed until its turn, so a
+    day at a time is inflated. A member or archive that cannot be read comes out as
+    ``(name, b"")``, which :func:`decode_files` reports as failed.
     """
-    plain: list[tuple[str, bytes]] = []
+    members: dict[str, bytes] = {}
     try:
         with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as tar:
-            for member in sorted((m for m in tar if m.isfile()), key=lambda m: m.name):
+            for member in tar:
+                if not member.isfile():
+                    continue
                 try:
-                    data = tar.extractfile(member).read()
+                    members[member.name] = tar.extractfile(member).read()
                 except READ_FAILURES as exc:
                     logger.warning(f"{name}/{member.name}: read failed ({exc})")
-                    plain.append((member.name, b""))
-                    continue
-                if member.name.endswith((".tar.gz", ".tar")):
-                    yield from _expand_tar(data, member.name)
-                    continue
-                plain.append((member.name, data))
-                if len(plain) >= BATCH:
-                    yield plain
-                    plain = []
+                    members[member.name] = b""
     except READ_FAILURES as exc:
         logger.warning(f"{name}: archive read failed ({exc})")
-        plain.append((name, b""))
+        members[name] = b""
+    plain: list[tuple[str, bytes]] = []
+    for member_name in sorted(members):
+        data = members.pop(member_name)
+        if member_name.endswith((".tar.gz", ".tar")) and data:
+            yield from _expand_tar(data, member_name)
+            continue
+        plain.append((member_name, data))
+        if len(plain) >= BATCH:
+            yield plain
+            plain = []
     if plain:
         yield plain
 
@@ -715,7 +722,15 @@ def main(argv=None) -> int:
         p.add_argument("--start", required=True)
         p.add_argument("--end", required=True)
         p.add_argument("-n", type=int, default=5)
+        p.add_argument(
+            "--batch",
+            type=int,
+            help="composites per commit (default 48 or $RADOLAN_BATCH); each is verified",
+        )
     args = parser.parse_args(argv)
+    if getattr(args, "batch", None):
+        global BATCH
+        BATCH = args.batch
     if args.command == "forward":
         names = (
             [s.name for s in SPECS.values() if s.rotating] if args.spec == "all" else [args.spec]

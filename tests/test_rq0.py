@@ -436,8 +436,13 @@ def test_the_writer_claim_excludes_a_second_writer(site_repo):
             pass
     pvol.release_writer(repo, "backfill")
     with rq0.writer_claim(repo):
-        assert _open(repo).attrs["writer"] == rq0.WRITER
+        held = _open(repo).attrs["writer"]
+        assert held.startswith(f"{rq0.WRITER}@")
+        with pytest.raises(pvol.WriterError):
+            with rq0.writer_claim(repo):
+                pass
     assert not _open(repo).attrs.get("writer")
+    assert rq0.claim_name() != rq0.claim_name()
 
 
 def test_main_indexes_only_settled_days_and_records_the_start(site_repo, monkeypatch):

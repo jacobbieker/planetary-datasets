@@ -438,3 +438,15 @@ def test_empty_store_reads_as_empty_not_as_an_error(local_config, tmp_path):
     for spec in (s for s in store.SPECS.values() if s.rotating):
         out = store.forward(spec, str(tmp_path / "m"))
         assert out["listed"] == 0 and out["new"] == 0
+
+
+def test_batch_size_is_configurable_and_every_frame_is_still_verified(spec, monkeypatch):
+    """A larger or smaller batch changes the commit count, not what is verified."""
+    monkeypatch.setattr(store, "BATCH", 3)
+    times = [pd.Timestamp("2026-12-29 10:00") + pd.Timedelta(5 * i, unit="min") for i in range(7)]
+    out = store.write_frames(spec, frames_of(times))
+    assert out["new"] == 7
+    ds = xr.open_zarr(
+        store.open_repo(spec).readonly_session("main").store, group="g12x11", consolidated=False
+    )
+    assert ds.sizes["time"] == 7

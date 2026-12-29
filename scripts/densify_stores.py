@@ -40,6 +40,8 @@ from planetary_datasets.config import StoreMissing, get_config
 CANDIDATE_DIMS = ("init_time", "time", "valid_time")
 #: Most moved rows compared per array, besides the first and the last (chosen at random).
 MOVED_SAMPLE = 200
+#: Rows larger than this (bytes) are compared on their first and last chunk only.
+ROW_BYTES_LIMIT = 256 * 2**20
 
 
 def unsorted_dims(group: zarr.Group) -> list[str]:
@@ -105,16 +107,35 @@ def spot_check(old: zarr.Group, new: zarr.Group, dim: str) -> list[str]:
             moved = rng.choice(moved, MOVED_SAMPLE, replace=False)
         for src in sorted({0, length - 1, *moved.tolist()}):
             dst = int(destination[src])
-            index: list[Any] = [slice(None)] * array.ndim
-            index[position] = src
-            before = np.asarray(array[tuple(index)])
-            index[position] = dst
-            after = np.asarray(new[path][tuple(index)])
-            kind = before.dtype.kind
-            same = np.array_equal(before, after, equal_nan=kind in "fcmM")
-            if not same:
-                problems.append(f"{path}: old row {src} differs from new row {dst}")
+            for block in _blocks(array, position):
+                index = list(block)
+                index[position] = src
+                before = np.asarray(array[tuple(index)])
+                index[position] = dst
+                after = np.asarray(new[path][tuple(index)])
+                kind = before.dtype.kind
+                same = np.array_equal(before, after, equal_nan=kind in "fcmM")
+                if not same:
+                    problems.append(f"{path}: old row {src} differs from new row {dst}")
+                    break
     return problems
+
+
+def _blocks(array: zarr.Array, position: int) -> list[tuple[Any, ...]]:
+    """Index tuples that read a row of ``array`` whole, or only its first and last chunk.
+
+    A row of a large array (a model-level field on an unstructured grid) can be many GB, and
+    the readback reads many rows. Rows over :data:`ROW_BYTES_LIMIT` are compared on the first
+    and last chunk block of the row; the densify moves whole chunks by the same row rule, so a
+    wrong row mapping shows in any chunk of it.
+    """
+    shape = list(array.shape)
+    shape[position] = 1
+    if int(np.prod(shape)) * array.dtype.itemsize <= ROW_BYTES_LIMIT:
+        return [tuple(slice(None) for _ in shape)]
+    first = tuple(slice(0, c) for c in array.chunks)
+    last = tuple(slice(max(n - c, 0), n) for n, c in zip(array.shape, array.chunks, strict=True))
+    return [first, last]
 
 
 def densify_checked(repo: icechunk.Repository, dim: str, *, apply: bool) -> dict[str, Any]:

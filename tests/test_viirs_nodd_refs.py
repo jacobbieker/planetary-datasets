@@ -119,12 +119,145 @@ def test_days_read_back_bit_for_bit_in_order_and_are_not_rewritten(archive, loca
     assert ds["product_version"].values[0] == "v2r2"
 
 
-def test_an_older_day_cannot_be_appended_behind_the_store(archive, local_config):
+def test_an_older_day_goes_to_a_late_group_and_main_stays_ascending(archive, local_config):
+    _, newer = lst_file(archive, "202612210000014", seed=1)
+    _, older = lst_file(archive, "202612200000014", seed=2)
+    v.write_day("n21", "lst", dt.date(2026, 12, 21), local_config)
+    assert v.write_day("n21", "lst", DAY, local_config) == 1
+    repo = v.open_store(local_config, "n21")
+    assert v.written_days(repo, "n21/lst") == ["2026-12-21"]
+    assert v.late_groups(repo, "n21/lst") == ["n21/lst_late1"]
+    assert v.written_days(repo, "n21/lst_late1") == ["2026-12-20"]
+    assert v.all_written_days(repo, "n21/lst") == {"2026-12-20", "2026-12-21"}
+    store = repo.readonly_session("main").store
+    main = xr.open_zarr(store, group="n21/lst", consolidated=False, mask_and_scale=False)
+    late = xr.open_zarr(store, group="n21/lst_late1", consolidated=False, mask_and_scale=False)
+    np.testing.assert_array_equal(main["LST"].values[0], newer["LST"])
+    np.testing.assert_array_equal(late["LST"].values[0], older["LST"])
+    with pytest.raises(RuntimeError, match="already written"):
+        v.write_day("n21", "lst", DAY, local_config)
+
+
+def test_a_second_late_day_before_the_late_tail_opens_another_late_group(archive, local_config):
+    for day in ("20261222", "20261220", "20261221"):
+        lst_file(archive, f"{day}0000014")
+    v.write_day("n21", "lst", dt.date(2026, 12, 22), local_config)
+    v.write_day("n21", "lst", dt.date(2026, 12, 21), local_config)
+    v.write_day("n21", "lst", DAY, local_config)
+    repo = v.open_store(local_config, "n21")
+    assert v.late_groups(repo, "n21/lst") == ["n21/lst_late1", "n21/lst_late2"]
+    assert v.written_days(repo, "n21/lst_late1") == ["2026-12-21"]
+    assert v.written_days(repo, "n21/lst_late2") == ["2026-12-20"]
+
+
+def test_run_includes_late_days_and_does_not_rewrite_them(archive, local_config):
     lst_file(archive, "202612210000014")
     lst_file(archive, "202612200000014")
     v.write_day("n21", "lst", dt.date(2026, 12, 21), local_config)
-    with pytest.raises(RuntimeError, match="not after"):
-        v.write_day("n21", "lst", DAY, local_config)
+    assert v.run("n21", "lst", local_config) == 1
+    assert v.run("n21", "lst", local_config) == 0
+
+
+def test_a_run_claims_the_store_and_releases_it(archive, local_config):
+    import zarr
+
+    lst_file(archive, "202612200000014")
+    seen = []
+    real = v.write_day
+
+    def spy(*args, **kwargs):
+        root = zarr.open_group(
+            v.open_store(local_config, "n21").readonly_session("main").store, mode="r"
+        )
+        seen.append(root.attrs.get("writer"))
+        return real(*args, **kwargs)
+
+    import pytest as _pytest
+
+    with _pytest.MonkeyPatch.context() as patch:
+        patch.setattr(v, "write_day", spy)
+        v.run("n21", "lst", local_config, writer="me")
+    assert len(seen) == 1 and seen[0].startswith("me@")
+    root = zarr.open_group(
+        v.open_store(local_config, "n21").readonly_session("main").store, mode="r"
+    )
+    assert root.attrs["writer"] == ""
+
+
+def test_a_second_writer_is_refused_even_with_the_same_label(archive, local_config):
+    import zarr
+
+    from planetary_datasets.providers.odim.pvol import WriterError
+
+    lst_file(archive, "202612200000014")
+    repo = v.open_store(local_config, "n21")
+    holder = v.writer_name("me")
+    v.claim_writer(repo, holder)
+    with pytest.raises(WriterError, match="me@"):
+        v.run("n21", "lst", local_config, writer="me")
+    assert v.written_days(repo, "n21/lst") == []
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root.attrs["writer"] == holder
+    assert v.writer_name("me") != v.writer_name("me")
+
+
+def test_release_claim_refuses_a_wrong_name_or_a_live_process_and_releases_a_stale_one(
+    archive, local_config, capsys
+):
+    import os
+    import socket
+
+    import zarr
+
+    repo = v.open_store(local_config, "n21")
+    host = socket.gethostname()
+    stale = f"old@{host}:999999999:abcd1234"
+    v.claim_writer(repo, stale)
+    assert v.release_claim(local_config, "n21", "other") == 1
+    assert "not 'other'" in capsys.readouterr().out
+    live = f"live@{host}:{os.getpid()}:abcd1234"
+    v.release_writer(repo, stale)
+    v.claim_writer(repo, live)
+    assert v.release_claim(local_config, "n21", live) == 1
+    assert "alive" in capsys.readouterr().out
+    v.release_writer(repo, live)
+    v.claim_writer(repo, stale)
+    assert v.release_claim(local_config, "n21", stale) == 0
+    assert "advisory" in capsys.readouterr().out
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root.attrs["writer"] == ""
+
+
+def test_a_failed_release_does_not_hide_the_days_exception(archive, local_config, monkeypatch):
+    lst_file(archive, "202612200000014")
+
+    def boom(*args, **kwargs):
+        raise OSError("day failed")
+
+    def bad_release(*args, **kwargs):
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(v, "write_day", boom)
+    monkeypatch.setattr(v, "release_writer", bad_release)
+    with pytest.raises(OSError, match="day failed"):
+        v.run("n21", "lst", local_config)
+
+
+def test_the_claim_is_released_when_a_day_fails(archive, local_config, monkeypatch):
+    import zarr
+
+    lst_file(archive, "202612200000014")
+
+    def boom(*args, **kwargs):
+        raise OSError("boom")
+
+    monkeypatch.setattr(v, "write_day", boom)
+    with pytest.raises(OSError):
+        v.run("n21", "lst", local_config, writer="me")
+    root = zarr.open_group(
+        v.open_store(local_config, "n21").readonly_session("main").store, mode="r"
+    )
+    assert root.attrs["writer"] == ""
 
 
 def test_packing_attributes_are_carried_so_values_decode(archive, local_config):
