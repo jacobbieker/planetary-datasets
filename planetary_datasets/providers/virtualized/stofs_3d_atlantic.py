@@ -759,7 +759,7 @@ def write_mesh(
     if nodes != version.nodes:
         raise ValueError(f"{url}: {nodes} nodes, expected {version.nodes}")
     mesh = ds[[n for n in ds.variables if "time" not in ds[n].dims and n != "time"]]
-    mesh = mesh.drop_vars("time", errors="ignore")
+    mesh = mesh.drop_vars(["time", "SCHISM_hgrid"], errors="ignore")
     mesh = mesh.rename({d: RENAME_DIMS[d] for d in mesh.dims if d in RENAME_DIMS})
     _clean_attrs(mesh, *mesh.variables.values())
     mesh.attrs.update(
