@@ -1057,13 +1057,14 @@ def _write_day_once(
         newer = [g for g in paired if _identity(g[1].rsplit("/", 1)[-1]) in have]
         paired = [g for g in paired if _identity(g[1].rsplit("/", 1)[-1]) not in have]
         for g in newer:
-            if g[1].rsplit("/", 1)[-1] not in names:
-                logger.warning(f"{g[1]}: newer version of a written granule, not applied")
-                rows.append((g[1], "sdr", iso, g[3], "newer_version_unapplied"))
+            for key, label, size in ((g[1], "sdr", g[3]), (g[2], "geo", g[4])):
+                if key.rsplit("/", 1)[-1] not in names:
+                    logger.warning(f"{key}: newer version of a written granule, not applied")
+                    rows.append((key, label, iso, size, "newer_version_unapplied"))
         rows = [r for r in rows if r[0].rsplit("/", 1)[-1] not in names]
     existing = skipped_table(repo)
-    if existing is not None:
-        rows = [r for r in rows if r[0] not in set(existing["key"].values.tolist())]
+    seen = set() if existing is None else set(existing["key"].values.tolist())
+    rows = [r for r in rows if r[0] not in seen]
     late = has_axis and (known or (paired and _stamp(paired[0][0]) <= np.datetime64(tail, "ns")))
     session = repo.writable_session("main")
     snapshot_before = repo.lookup_branch("main")
@@ -1088,11 +1089,11 @@ def _write_day_once(
             None if late else (np.datetime64(tail, "ns") if tail else None),
             processes,
         )
-        if not count:
+        if not count and not unreadable:
             raise RuntimeError(f"jpss_cris_fsr_{satellite} {day}: no granule could be opened")
-        if not late and not has_axis:
+        if count and not late and not has_axis:
             _static().to_zarr(session.store, mode="a", consolidated=False, zarr_format=3)
-    rows += unreadable
+    rows += [r for r in unreadable if r[0] not in seen]
     if rows:
         _append_skips(session, rows, existing is not None)
     root = zarr.open_group(session.store, mode="a")
@@ -1129,7 +1130,7 @@ def _write_day_once(
             "tail_start": (str(last) if (count and not late and last is not None) else tail),
             "placeholders_recorded": True,
             "placeholder_rows": placeholders,
-            "layout_digest": layout,
+            **({"layout_digest": layout} if layout else {}),
             "revisions": revisions,
             "title": f"CrIS full-spectral-resolution SDR radiances and geolocation, {name_}",
             "platform": name_,

@@ -483,3 +483,42 @@ def test_worker_processes_give_the_same_store(archive, local_config, monkeypatch
     _, ds = read(local_config)
     assert ds["sdr_name"].values.tolist() == sorted(ds["sdr_name"].values.tolist())
     assert c.verify("n21", local_config, samples=5)["mismatches"] == []
+
+
+def test_a_reissued_geo_under_the_same_sdr_name_is_ledgered(archive, local_config):
+    granule(archive, "202612200000000", created="20261221000000000000")
+    c.run("n21", local_config, now=dt.datetime(2026, 12, 25))
+    newer = granule(archive, "202612200000000", created="20261222000000000000")
+    (archive / "CrIS-FS-SDR/2026/12/20" / newer["SCRIF"]).unlink()
+    old = c.day_plan(local(archive), DAY).paired[0]
+    assert old[2].endswith(newer["GCRSO"])
+    c.run("n21", local_config, now=dt.datetime(2026, 12, 25))
+    # the SDR is still the first one; the new GEO key must be in the ledger
+    assert skipped(local_config)[newer["GCRSO"]] == "newer_version_unapplied"
+    repo, ds = read(local_config)
+    assert ds.sizes["granule"] == 1
+    assert c.verify("n21", local_config, samples=1)["mismatches"] == []
+
+
+def test_a_day_of_only_unreadable_granules_is_ledgered_not_fatal(archive, local_config):
+    bad = granule(archive, "202612200000000")
+    (archive / "CrIS-FS-SDR/2026/12/20" / bad["SCRIF"]).write_bytes(b"not hdf5")
+    assert c.write_day("n21", DAY, local_config) == 0
+    assert skipped(local_config)[bad["SCRIF"]] == "unreadable"
+    assert c.written_days(c.open_store(local_config, "n21")) == ["2026-12-20"]
+    granule(archive, "202612210000000")
+    assert c.write_day("n21", dt.date(2026, 12, 21), local_config) == 1
+    assert c.verify("n21", local_config, samples=1)["mismatches"] == []
+
+
+def test_a_relisted_day_does_not_duplicate_unreadable_rows(archive, local_config):
+    granule(archive, "202612200000000")
+    bad = granule(archive, "202612200000100")
+    (archive / "CrIS-FS-SDR/2026/12/20" / bad["SCRIF"]).write_bytes(b"not hdf5")
+    now = dt.datetime(2026, 12, 25)
+    c.run("n21", local_config, now=now)
+    granule(archive, "202612200000200")
+    c.run("n21", local_config, now=now)
+    table = c.skipped_table(c.open_store(local_config, "n21"))
+    keys = table["key"].values.tolist()
+    assert len(keys) == len(set(keys)) == 2
