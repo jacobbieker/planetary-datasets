@@ -20,6 +20,7 @@ import time
 import traceback
 
 import pandas as pd
+import zarr
 from loguru import logger
 
 from planetary_datasets.providers.odim import fmi, pvol
@@ -55,8 +56,12 @@ def readback(sites: list[str], day: dt.date, store) -> dict:
             rows = fmi.list_site_days(site, [day], store)
             if rows.empty:
                 continue
-            row = rows.iloc[[rng.randrange(len(rows))]]
             repo = fmi.open_site_repo(site, create=False)
+            held = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
+            rows = rows[rows["key"].isin({str(k) for k in held["key"][:]})]
+            if rows.empty:
+                continue
+            row = rows.iloc[[rng.randrange(len(rows))]]
             got = pvol.readback(repo, row, store, fmi.fetch)
         except Exception as exc:  # noqa: BLE001 - reported, the next radar is tried
             out["errors"][site] = f"{type(exc).__name__}: {exc}"[:200]
@@ -65,6 +70,14 @@ def readback(sites: list[str], day: dt.date, store) -> dict:
         out["quantities"] += got["quantities"]
         out["mismatches"] += got["mismatches"]
     return out
+
+
+def read_back(day: dt.date) -> bool:
+    """Whether readback.jsonl already has a line for ``day``."""
+    path = LOGS / "readback.jsonl"
+    return path.exists() and any(
+        json.loads(line).get("day") == str(day) for line in path.read_text().splitlines()
+    )
 
 
 def one_pass() -> dict:
@@ -100,8 +113,8 @@ def one_pass() -> dict:
     with open(LOGS / "stats.jsonl", "a") as f:
         f.write(json.dumps(stats) + "\n")
     logger.info(f"pass: {stats}")
-    if totals["referenced"]:
-        day = (now - fmi.FORWARD_SETTLE).date() - dt.timedelta(days=1)
+    day = (now - fmi.FORWARD_SETTLE).date() - dt.timedelta(days=1)
+    if not read_back(day):
         check = readback([s for s in sites if s not in failed], day, store)
         with open(LOGS / "readback.jsonl", "a") as f:
             f.write(json.dumps(check) + "\n")
@@ -122,12 +135,16 @@ def main() -> None:
             logger.info(f"waiting for the first settled day, first pass at {FIRST_PASS}")
             time.sleep(wait)
             continue
-        stats = one_pass()
+        try:
+            failed = bool(one_pass()["failed_radars"])
+        except Exception as exc:  # noqa: BLE001 - a network error must not end the service
+            logger.error(f"pass: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-2000:]}")
+            failed = True
         now = pd.Timestamp.now(tz="UTC")
-        next_pass = (now.floor("D") + pd.Timedelta(days=1)) + fmi.FORWARD_SETTLE + pd.Timedelta(
-            minutes=10
-        )
-        if stats["failed_radars"]:
+        next_pass = now.floor("D") + pd.Timedelta(fmi.FORWARD_SETTLE) + pd.Timedelta(minutes=10)
+        if next_pass <= now:
+            next_pass += pd.Timedelta(days=1)
+        if failed:
             next_pass = min(next_pass, now + pd.Timedelta(hours=2))
         logger.info(f"next pass at {next_pass}")
         time.sleep(max(60.0, (next_pass - now).total_seconds()))
