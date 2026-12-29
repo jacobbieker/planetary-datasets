@@ -428,6 +428,7 @@ class DayPlan:
     paired: list[tuple[str, str, str, int, int]]
     skipped: list[tuple[str, str, str, int, str]]
     fingerprint: str
+    listed_at: dt.datetime | None = None
 
 
 def _group(items: list[tuple[str, int]]):
@@ -456,6 +457,8 @@ def day_plan(store, day: dt.date) -> DayPlan:
     ``sdr_without_geo``, ``legacy_no_geo`` (an SDR without geolocation that is a legacy
     8-minute file), ``geo_without_sdr`` and ``unrecognised_name``.
     """
+    # rounded up to the whole second: an object listed now has an older or equal mtime
+    listed_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) + dt.timedelta(seconds=1)
     sdr_items = _list(store, SDR_PREFIX, day)
     geo_items = _list(store, GEO_PREFIX, day)
     sdr, sdr_lost, sdr_odd = _group(sdr_items)
@@ -477,7 +480,7 @@ def day_plan(store, day: dt.date) -> DayPlan:
         if identity not in sdr:
             skipped.append((geo[identity][0], "geo", iso, geo[identity][1], "geo_without_sdr"))
     text = json.dumps(sorted(sdr_items + geo_items))
-    return DayPlan(paired, skipped, hashlib.sha256(text.encode()).hexdigest()[:16])
+    return DayPlan(paired, skipped, hashlib.sha256(text.encode()).hexdigest()[:16], listed_at)
 
 
 # ----------------------------------------------------------------------------- structure
@@ -910,12 +913,17 @@ def _write_granules(
     layout: str | None,
     previous_start: np.datetime64 | None,
     processes: int = 1,
+    listed_at: dt.datetime | None = None,
 ):
     """Append ``granules`` to ``group`` of ``session`` in slices of ``SLICE_GRANULES``.
 
     Only one slice of references is held at a time (plus the session's own pending manifests),
     which bounds memory per day. Times must rise strictly within the day and above
     ``previous_start``.
+
+    ``listed_at`` (:attr:`DayPlan.listed_at`) is stored as every reference's checksum, so a
+    source object modified after the day was listed fails to read; without it the write time
+    is used, which misses a change between listing and writing.
 
     Returns:
         ``(written, unreadable rows, layout, last start, written names)``.
@@ -960,6 +968,7 @@ def _write_granules(
                 raise RuntimeError(f"start times are not strictly increasing at {starts[0]}")
             previous_start = starts[-1]
             kwargs = {"group": group} if group else {}
+            kwargs["last_updated_at"] = listed_at
             if exists:
                 ds.vz.to_icechunk(session.store, append_dim="granule", **kwargs)
             else:
@@ -1088,6 +1097,7 @@ def _write_day_once(
             layout,
             None if late else (np.datetime64(tail, "ns") if tail else None),
             processes,
+            listed_at=plan.listed_at,
         )
         if not count and not unreadable:
             raise RuntimeError(f"jpss_cris_fsr_{satellite} {day}: no granule could be opened")

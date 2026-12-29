@@ -804,6 +804,9 @@ class _Gaps:
     skipped: List[Tuple[str, str]] = field(default_factory=list)
     run_files: Dict[str, dict] = field(default_factory=dict)
     partial: Dict[str, str] = field(default_factory=dict)
+    #: When the batch's runs were listed (UTC, rounded up to the second): stored as every
+    #: reference's checksum, so a source object modified after its listing fails to read.
+    listed_at: dt.datetime | None = None
 
 
 def _note_skipped(root, entries: Sequence[Tuple[str, str]]) -> None:
@@ -974,8 +977,9 @@ class GefsReforecastProvider:
             raise RuntimeError(f"{self.name}: batch starts before the newest stored run")
         fs, registry = listing_fs(), _registry()
         counts: Counter = Counter()
+        listed_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
         listings = {d: list_run(d, fs) for d in days}
-        gaps = _Gaps()
+        gaps = _Gaps(listed_at=listed_at)
         for d, listing in listings.items():
             gaps.run_files[d.date().isoformat()] = {"n": len(listing.files), "sha": listing.digest}
             gaps.skipped.extend(listing.outside)
@@ -1144,9 +1148,14 @@ class GefsReforecastProvider:
             group_new = first or not any(g == group for g, _ in known)
             ds = self._group_dataset(group, schema, present, coords, group_new, stored_times)
             if group_new:
-                ds.vz.to_icechunk(session.store, group=gdir)
+                ds.vz.to_icechunk(session.store, group=gdir, last_updated_at=gaps.listed_at)
             else:
-                ds.vz.to_icechunk(session.store, group=gdir, append_dim="init_time")
+                ds.vz.to_icechunk(
+                    session.store,
+                    group=gdir,
+                    append_dim="init_time",
+                    last_updated_at=gaps.listed_at,
+                )
             for key in [k for k in wanted if k[0] == group]:
                 name = key[1]
                 var = variables.get(key)
@@ -1171,6 +1180,7 @@ class GefsReforecastProvider:
                     history,
                     counts,
                     added,
+                    listed_at=gaps.listed_at,
                 )
         root = zarr.open_group(session.store, mode="a")
         iso = {d.date().isoformat() for d in present}
@@ -1202,7 +1212,19 @@ class GefsReforecastProvider:
         return True
 
     def _write_variable(
-        self, session, group, name, var, meta, schema, exists, present, history, counts, added
+        self,
+        session,
+        group,
+        name,
+        var,
+        meta,
+        schema,
+        exists,
+        present,
+        history,
+        counts,
+        added,
+        listed_at=None,
     ) -> None:
         """Build one variable's manifest, write it, and let go of it."""
         gdir = group.lstrip("/") or None
@@ -1212,7 +1234,7 @@ class GefsReforecastProvider:
         built = _build(name, var, self.product, axes, rows, 0 if exists else history)
         counts["refs_written"] += built.placed
         counts["identical_duplicates"] += built.identical
-        self._put(session, gdir, name, built.array, meta["level_dims"], exists)
+        self._put(session, gdir, name, built.array, meta["level_dims"], exists, listed_at)
         if not exists:
             added.append(f"{group}/{name}")
         if built.conflicts:
@@ -1223,13 +1245,13 @@ class GefsReforecastProvider:
             if alt.conflicts or alt.identical:
                 raise ReconciliationError(f"{group}/{name}: more than two differing copies")
             counts["refs_written"] += alt.placed
-            self._put(session, gdir, alt_name, alt.array, meta["level_dims"], False)
+            self._put(session, gdir, alt_name, alt.array, meta["level_dims"], False, listed_at)
             added.append(f"{group}/{alt_name}")
             schema.arrays[(group, alt_name)] = meta
         del built
 
     @staticmethod
-    def _put(session, gdir, name, array, level_dims, exists) -> None:
+    def _put(session, gdir, name, array, level_dims, exists, listed_at=None) -> None:
         ds = xr.Dataset(
             {
                 name: xr.Variable(
@@ -1240,9 +1262,11 @@ class GefsReforecastProvider:
             }
         )
         if exists:
-            ds.vz.to_icechunk(session.store, group=gdir, append_dim="init_time")
+            ds.vz.to_icechunk(
+                session.store, group=gdir, append_dim="init_time", last_updated_at=listed_at
+            )
         else:
-            ds.vz.to_icechunk(session.store, group=gdir, mode="a")
+            ds.vz.to_icechunk(session.store, group=gdir, mode="a", last_updated_at=listed_at)
 
     @staticmethod
     def _reconcile(root, year: int, counts: Counter) -> None:

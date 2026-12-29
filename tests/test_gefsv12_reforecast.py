@@ -331,6 +331,39 @@ def test_batches_append_and_a_new_variable_is_added_with_missing_history(local_c
         provider.run_batch([pd.Timestamp("2019-01-02")])
 
 
+def test_every_reference_carries_the_batch_listing_time(local_config, monkeypatch):
+    """References get the listing time as checksum, so a change before the write is caught."""
+    import datetime as dt
+
+    import virtualizarr.accessor
+
+    one, two = pd.Timestamp("2019-01-03"), pd.Timestamp("2019-01-04")
+    _fake_source(monkeypatch, {one: ["tmp"], two: ["tmp", "gust"]})
+    listed, stamps = [], []
+    fake_list = gefs.list_run
+
+    def list_run(date, fs=None):
+        listed.append(dt.datetime.now(dt.timezone.utc))
+        return fake_list(date, fs)
+
+    real = virtualizarr.accessor.VirtualiZarrDatasetAccessor.to_icechunk
+
+    def to_icechunk(self, store, **kwargs):
+        stamps.append(kwargs.get("last_updated_at"))
+        return real(self, store, **kwargs)
+
+    monkeypatch.setattr(gefs, "list_run", list_run)
+    monkeypatch.setattr(
+        virtualizarr.accessor.VirtualiZarrDatasetAccessor, "to_icechunk", to_icechunk
+    )
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([one, two])
+    assert stamps and None not in stamps and len(set(stamps)) == 1
+    # taken just before the first listing, rounded up to the whole second
+    second = dt.timedelta(seconds=1)
+    assert listed[0] - second <= stamps[0] <= listed[0] + second
+
+
 def test_a_file_whose_messages_are_not_all_referenced_fails_the_batch(local_config, monkeypatch):
     day = pd.Timestamp("2019-01-03")
     _fake_source(monkeypatch, {day: ["tmp"]})
