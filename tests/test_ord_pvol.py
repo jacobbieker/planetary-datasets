@@ -195,3 +195,33 @@ def test_forward_indexes_settled_days_after_the_start(ingest, monkeypatch):
     )
     assert again["volumes"] == 0
     assert np.all(_open(repo)["volumes/sweeps"][:] == 2)
+
+
+def test_a_read_failed_volume_joins_its_own_scans_axis_on_retry(ingest):
+    """Retried files compare with their scan's newest volume, not the global newest."""
+    repo, root, run = ingest
+    doppler = ("0.7", "1.5")
+    a = [_file(root, m, ("DBZH",), seed=m) for m in (0, 5, 10)]
+    b = [_file(root, m, ("VRAD",), elevations=doppler, seed=m + 1) for m in (0, 5)]
+    rows = _rows(*a, *b)
+
+    class Flaky(Fetcher):
+        broken = True
+
+        def __call__(self, key, store):
+            if self.broken and "@VRAD" in key and "T0005" in key:
+                raise OSError("down")
+            return super().__call__(key, store)
+
+    flaky = Flaky(root)
+    out = ord_pvol.ingest(
+        rows, repo, None, flaky, start=pd.Timestamp(BASE), read_tries=1
+    )
+    assert out["read_failed"] == 1 and out["referenced"] == 4
+    flaky.broken = False
+    again = ord_pvol.ingest(
+        rows, repo, None, flaky, start=pd.Timestamp(BASE), retry_read_failed=True
+    )
+    assert again["referenced"] == 1 and again["late"] == 0
+    assert _open(repo)["sweep_00.70_500m_v2/time"].shape == (2,)
+    assert len(pvol.late_volumes(repo)) == 0

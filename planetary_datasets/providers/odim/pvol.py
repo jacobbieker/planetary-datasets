@@ -1200,13 +1200,23 @@ def ingest_rows(
 
 
 def _newer_read_failed(repo, rows: pd.DataFrame) -> set[str]:
-    """Listed ``read_failed`` keys newer than the store's newest volume."""
+    """Listed ``read_failed`` keys newer than the newest volume (of their series, if any)."""
     keys = _open_read_failed_keys(repo)
     last = last_volume(repo)
+    floors = series_newest(repo)
+    series = rows["series"] if "series" in rows else [None] * len(rows)
     return {
         key
-        for key, time in zip(rows["key"], rows["time"], strict=True)
-        if key in keys and (last is None or (_seconds(time), key) > last)
+        for key, time, sr in zip(rows["key"], rows["time"], series, strict=True)
+        if key in keys
+        and (
+            last is None
+            or (
+                _seconds(time) > floors.get(str(sr), -(2**62))
+                if sr is not None
+                else (_seconds(time), key) > last
+            )
+        )
     }
 
 
