@@ -184,3 +184,55 @@ def test_the_asset_is_defined():
 
     keys = {key.to_user_string() for key in asset.ord_opera_comp.keys}
     assert keys == {"precipradar/ord_opera_comp"}
+
+
+def test_the_store_reads_ord_over_https(local_config):
+    """The store's container is the anonymous HTTPS prefix the references point under."""
+    import icechunk
+
+    repo = ord_comp.open_repo(config=local_config)
+    prefixes = {c.url_prefix for c in repo.config.virtual_chunk_containers.values()}
+    assert prefixes == {ord_comp.SOURCE}
+    assert ord_comp.SOURCE.startswith("https://s3.waw3-1.cloudferro.com/")
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    root.create_array("probe", shape=(1,), chunks=(1,), dtype="uint8")
+    spec = icechunk.VirtualChunkSpec(
+        index=[0], location=f"{ord_comp.SOURCE}2025/06/15/x.h5", offset=0, length=1
+    )
+    assert session.store.set_virtual_refs("probe", [spec], validate_containers=True) is None
+
+
+def test_a_changed_source_file_fails_its_checksum(site_repo, monkeypatch):
+    """A reference refuses a file modified after it was indexed."""
+    import os
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(0): build_composite(0)[0]})
+    rows["last_modified"] = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s")
+    ord_comp.ingest(rows, repo, None, Fetcher(root))
+    assert _open(repo)["DBZH"]["data"][0].shape == (40, 50)
+    later = (pd.Timestamp.now() + pd.Timedelta("1h")).timestamp()
+    os.utime(root / _key(0), (later, later))
+    with pytest.raises(Exception, match="(?i)modified|changed|checksum|etag"):
+        _open(repo)["DBZH"]["data"][0]
+
+
+def test_x_y_match_the_real_corner_coordinates():
+    """Cell centres put the grid corners where the ORD file's where/ corners say."""
+    pyproj = pytest.importorskip("pyproj")
+    projdef = (
+        "+proj=laea +lat_0=55.0 +lon_0=10.0 +x_0=1950000.0 +y_0=-2100000.0 +units=m +ellps=WGS84"
+    )
+    to_grid = pyproj.Transformer.from_crs(
+        "EPSG:4326", pyproj.CRS.from_proj4(projdef), always_xy=True
+    )
+    group = zarr.open_group(zarr.storage.MemoryStore(), mode="w")
+    layout = {"xsize": 3800, "ysize": 4400, "xscale": 1000.0, "yscale": 1000.0, "layers": {}}
+    made = ord_comp._create_group(group, "DBZH", layout)
+    x, y = made["x"][:], made["y"][:]
+    ul = to_grid.transform(-39.5357864125034, 67.0228327624372)
+    lr = to_grid.transform(29.421038635578, 31.987650276733)
+    np.testing.assert_allclose(ul, (x[0] - 500, y[0] + 500), atol=1)
+    np.testing.assert_allclose(lr, (x[-1] + 500, y[-1] - 500), atol=1)

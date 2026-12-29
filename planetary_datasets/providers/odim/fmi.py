@@ -47,6 +47,8 @@ FORWARD_START = pd.Timestamp("2027-01-01T00:00:00")
 #: Volumes are uploaded within minutes; a day is indexed once it has been over this long.
 FORWARD_SETTLE = dt.timedelta(hours=1)
 FORWARD_START_DAYS = 2
+#: Settled days before the newest volume's day listed again, so late uploads reach /late.
+FORWARD_RELIST_DAYS = 2
 KEY = re.compile(r"^(\d{4})/(\d{2})/(\d{2})/([a-z]{5})/(\d{12})_\4_PVOL\.h5$")
 SITE = re.compile(r"^[a-z]{5}$")
 
@@ -176,12 +178,15 @@ def forward(
     fetcher: Callable = fetch,
     start=FORWARD_START,
     workers: int = 4,
+    retry_problems: bool = False,
 ) -> dict:
     """Reference the settled days of ``site`` after its store's newest volume, a commit a day.
 
     Lists from the day of the newest volume (or the last :data:`FORWARD_START_DAYS` days,
     never before ``start``, for a new store) to today, and indexes the UTC days that ended
-    at least :data:`FORWARD_SETTLE` ago, so data lands about 01:00 UTC the next day.
+    at least :data:`FORWARD_SETTLE` ago, so data lands about 01:00 UTC the next day. The
+    :data:`FORWARD_RELIST_DAYS` days before the newest volume's day are listed again, so
+    files uploaded late are recorded in ``/late``.
 
     Raises:
         ValueError: The store records another start, or holds volumes and records none.
@@ -200,7 +205,8 @@ def forward(
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
     else:
-        first = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+        newest = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+        first = max(newest - dt.timedelta(days=FORWARD_RELIST_DAYS), pd.Timestamp(start).date())
     empty = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0}
     if first > today:
         return {**empty, "before_start": 0}
@@ -219,6 +225,7 @@ def forward(
         batch_volumes=None,
         workers=workers,
         now=now,
+        retry_problems=retry_problems,
     )
     _set_attribution(repo)
     return out
@@ -233,6 +240,9 @@ def main(argv=None) -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--readback", type=int, default=0, help="volumes to compare")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--retry-problems", action="store_true", help="read volumes recorded with a problem again"
+    )
     args = parser.parse_args(argv)
     start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
     store = source_store()
@@ -241,7 +251,14 @@ def main(argv=None) -> None:
     rows = list_site_days(args.site, days, store)
     rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
     out = pvol.ingest_rows(
-        rows, repo, SOURCE, store, fetch, batch_volumes=None, workers=args.workers
+        rows,
+        repo,
+        SOURCE,
+        store,
+        fetch,
+        batch_volumes=None,
+        workers=args.workers,
+        retry_problems=args.retry_problems,
     )
     _set_attribution(repo)
     logger.info(f"{args.site}: {out}")

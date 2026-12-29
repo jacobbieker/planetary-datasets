@@ -4,7 +4,8 @@ Source: the OPERA Radar Data hub (ORD) archive, ``openradar-archive`` on CloudFe
 (``https://s3.waw3-1.cloudferro.com``, anonymous), CC BY 4.0. Composites are ODIM_H5
 ``COMP`` objects under ``YYYY/MM/DD/OPERA/COMP/OPERA@YYYYMMDDTHHMM@0@<PRODUCT>.h5``:
 ``DBZH`` (maximum reflectivity, every 5 minutes), ``RATE`` and ``ACRR`` (every 15 minutes),
-on a 3800 x 4400 1 km Lambert azimuthal equal-area grid, float64 in deflated chunks. The GeoTIFF copies next to them are not referenced.
+on a 3800 x 4400 1 km Lambert azimuthal equal-area grid, float64 in deflated chunks. The
+GeoTIFF copies next to them are not referenced.
 
 Store: ``bkr/precipradar/ord/opera_comp.icechunk``, one group per product:
 
@@ -48,6 +49,11 @@ STORE = "bkr/precipradar/ord/opera_comp.icechunk"
 SPLIT = 288
 LICENSE = "CC-BY-4.0"
 ATTRIBUTION = "Contains EUMETNET OPERA radar data (ORD), CC BY 4.0"
+#: How a reader pays for the references, recorded in the store attributes.
+READ_COST = (
+    "one range GET per source chunk: about 30 per DBZH field and about 500 per RATE or "
+    "ACRR field (the source's own HDF5 chunking), over HTTPS from CloudFerro"
+)
 FORWARD_START = pd.Timestamp("2027-01-01T00:00:00")
 FORWARD_SETTLE = dt.timedelta(hours=1)
 FORWARD_START_DAYS = 2
@@ -130,7 +136,11 @@ def index_composite(raw: bytes) -> CompositeIndex:
 
 
 def index_row(row, store, fetcher: Callable) -> pvol.Indexed:
-    """Read and index one listed composite; a failure is its ``problem``."""
+    """Read and index one listed composite; see :func:`pvol.index_row`.
+
+    Raises:
+        pvol.ReadError: The read failed or was short; nothing is recorded for it.
+    """
     return pvol.index_row(row, store, fetcher, index=index_composite)
 
 
@@ -242,6 +252,7 @@ def write_batch(
         group = root[name] if name in root else _create_group(root, name, layout)
         refs += _append(icechunk, session, group, name, items, source)
     pvol._append(pvol._table(root, "volumes", pvol.VOLUME_ARRAYS), rows)
+    pvol._log_skipped(root, rows, now)
     session.commit(message)
     return {
         "volumes": len(batch),
@@ -386,7 +397,12 @@ def _set_attribution(repo) -> None:
 
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="a")
-    wanted = {"license": LICENSE, "attribution": ATTRIBUTION, "source": SOURCE}
+    wanted = {
+        "license": LICENSE,
+        "attribution": ATTRIBUTION,
+        "source": SOURCE,
+        "read_cost": READ_COST,
+    }
     if all(root.attrs.get(k) == v for k, v in wanted.items()):
         return
     root.attrs.update(wanted)

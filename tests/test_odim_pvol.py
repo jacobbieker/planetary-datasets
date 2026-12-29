@@ -21,8 +21,20 @@ SWEEPS = [
 ]
 
 
-def build_volume(minute: int, sweeps=SWEEPS, seed: int = 0, nrays: int = 40, gain=0.01):
-    """An ODIM_H5 PVOL file and the codes written, keyed by ``(dataset, quantity)``."""
+def build_volume(
+    minute: int,
+    sweeps=SWEEPS,
+    seed: int = 0,
+    nrays: int = 40,
+    gain=0.01,
+    layout: str = "chunked",
+    dtype: str = "uint16",
+):
+    """An ODIM_H5 PVOL file and the codes written, keyed by ``(dataset, quantity)``.
+
+    ``layout`` is ``chunked`` (20x20, deflate), ``contiguous`` or ``compact``; a float
+    ``dtype`` writes NaN fill values.
+    """
     rng = np.random.default_rng(seed)
     buffer = io.BytesIO()
     written = {}
@@ -69,13 +81,33 @@ def build_volume(minute: int, sweeps=SWEEPS, seed: int = 0, nrays: int = 40, gai
                         "undetect": 0.0,
                     }
                 )
-                codes = rng.integers(0, 65536, size=(nrays, nbins), dtype="uint16")
+                if np.dtype(dtype).kind == "f":
+                    codes = rng.normal(size=(nrays, nbins)).astype(dtype)
+                else:
+                    codes = rng.integers(0, 65536, size=(nrays, nbins), dtype=dtype)
                 codes[:, -3:] = 0
-                data.create_dataset(
-                    "data", data=codes, chunks=(20, 20), compression="gzip", shuffle=shuffle
-                )
+                _dataset(data, codes, layout, shuffle)
                 written[(f"dataset{n}", quantity)] = codes
     return buffer.getvalue(), written
+
+
+def _dataset(group, codes, layout: str, shuffle: bool):
+    fill = np.nan if codes.dtype.kind == "f" else None
+    if layout == "chunked":
+        group.create_dataset(
+            "data",
+            data=codes,
+            chunks=(20, 20),
+            compression="gzip",
+            shuffle=shuffle,
+            fillvalue=fill,
+        )
+        return
+    plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    plist.set_layout(h5py.h5d.COMPACT if layout == "compact" else h5py.h5d.CONTIGUOUS)
+    space = h5py.h5s.create_simple(codes.shape)
+    created = h5py.h5d.create(group.id, b"data", h5py.h5t.py_create(codes.dtype), space, dcpl=plist)
+    created.write(h5py.h5s.ALL, h5py.h5s.ALL, np.ascontiguousarray(codes))
 
 
 def _key(minute: int) -> str:
@@ -309,3 +341,92 @@ def test_forward_commits_each_settled_day_once(site_repo, monkeypatch):
     assert group["volumes/time"].shape == (4,)
     assert group.attrs["read_cost"] == fmi.READ_COST
     assert group.attrs["license"] == "CC-BY-4.0"
+
+
+def test_a_short_or_failed_read_raises_and_commits_nothing(site_repo):
+    """A read that fails or is short is retried by a rerun, never recorded as a problem."""
+    repo, root = site_repo
+    rows = _write(root, {_key(0): build_volume(0)[0]})
+    rows.loc[0, "size"] += 1
+    before = repo.lookup_branch("main")
+    with pytest.raises(pvol.ReadError, match="listing says"):
+        pvol.ingest_rows(rows, repo, f"file://{root}/", None, Fetcher(root))
+
+    def failing(key, store):
+        raise OSError("connection reset")
+
+    rows.loc[0, "size"] -= 1
+    with pytest.raises(pvol.ReadError, match="connection reset"):
+        pvol.ingest_rows(rows, repo, f"file://{root}/", None, failing)
+    assert repo.lookup_branch("main") == before
+    out = pvol.ingest_rows(rows, repo, f"file://{root}/", None, Fetcher(root))
+    assert out["referenced"] == 1
+
+
+def test_problems_and_before_start_go_to_the_skip_ledger_and_can_be_retried(site_repo):
+    """Skips are logged per key with their reason; retry_problems reads problems again."""
+    repo, root = site_repo
+    objects = {_key(0): build_volume(0)[0], _key(5): b"not hdf5", _key(10): build_volume(10)[0]}
+    rows = _write(root, objects)
+    kwargs = {"source": f"file://{root}/", "store": None, "fetcher": Fetcher(root)}
+    start = "2025-06-15 00:01"
+    out = pvol.ingest_rows(rows, repo, start=start, **kwargs)
+    assert (out["referenced"], out["before_start"]) == (1, 1)
+    pvol.ingest_rows(rows, repo, start=start, **kwargs)
+    table = pvol.skipped(repo)
+    assert pvol.skip_counts(repo) == {"before_start": 1, "problem": 1}
+    assert len(table[table["kind"] == "before_start"]) == 1
+    assert "index failed" in table[table["kind"] == "problem"]["reason"].iloc[0]
+    (root / _key(5)).write_bytes(build_volume(5)[0])
+    rows = _write(root, {**objects, _key(5): build_volume(5)[0]})
+    out = pvol.ingest_rows(rows, repo, start=start, retry_problems=True, **kwargs)
+    assert out["retry"] == {"retried": 1, "still_failing": 0, "now_index": 1}
+    assert list(pvol.late_volumes(repo)["key"]) == [_key(5)]
+    assert pvol.skip_counts(repo)["retried"] == 1
+
+
+def test_contiguous_data_reads_back_bit_for_bit_and_compact_is_refused(site_repo):
+    """Contiguous datasets are one reference each; compact storage cannot be referenced."""
+    repo, root = site_repo
+    raw, written = build_volume(0, sweeps=SWEEPS[:1], layout="contiguous")
+    index = pvol.index_volume(raw)
+    assert index.sweeps[0].quantities["DBZH"].chunks == (40, 50)
+    out, rows = _ingest(repo, root, {_key(0): raw})
+    assert out["refs"] == 2
+    group = _open(repo)["sweep_00.30_500m"]
+    assert np.array_equal(group["DBZH"][0], written[("dataset1", "DBZH")])
+    assert pvol.readback(repo, rows, None, Fetcher(root))["mismatches"] == []
+    with pytest.raises(pvol.VolumeError, match="compact"):
+        pvol.index_volume(build_volume(5, sweeps=SWEEPS[:1], layout="compact")[0])
+
+
+def test_nan_fill_values_keep_one_group(site_repo):
+    """Float data with NaN fill values matches its own layout, so no variant is made."""
+    repo, root = site_repo
+    objects = {_key(m): build_volume(m, sweeps=SWEEPS[:1], dtype="float32")[0] for m in (0, 5)}
+    _ingest(repo, root, objects)
+    group = _open(repo)
+    assert "sweep_00.30_500m_v2" not in group
+    assert group["sweep_00.30_500m"]["DBZH"].shape[0] == 2
+    assert np.isnan(group["sweep_00.30_500m"]["DBZH"].fill_value)
+
+
+def test_forward_relists_recent_days_so_late_files_are_recorded(site_repo, monkeypatch):
+    """A file uploaded for an indexed day after it was indexed reaches /late."""
+    repo, root = site_repo
+    monkeypatch.setattr(fmi, "SOURCE", f"file://{root}/")
+    first = {_key(m): build_volume(m)[0] for m in (0, 24 * 60)}
+    listed = _write(root, first)
+    kwargs = {"repo": repo, "store": object(), "fetcher": Fetcher(root), "start": "2025-06-15"}
+    now = dt.datetime(2025, 6, 17, 1, 30, tzinfo=dt.timezone.utc)
+    fmi.forward("fitst", now=now, lister=lambda site, days, store: listed, **kwargs)
+    late = _write(root, {**first, _key(5): build_volume(5)[0]})
+    seen = []
+
+    def lister(site, days, store):
+        seen.extend(days)
+        return late
+
+    fmi.forward("fitst", now=now + dt.timedelta(days=1), lister=lister, **kwargs)
+    assert min(seen) == dt.date(2025, 6, 15)
+    assert list(pvol.late_volumes(repo)["key"]) == [_key(5)]
