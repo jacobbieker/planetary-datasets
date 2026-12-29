@@ -19,6 +19,11 @@ Two products, each matching an existing store:
     Composite reflectivity every 5 minutes. Only the CIRRUS/NIMBUS era (from July 2024) is
     on the 1 km grid, and earlier hours are on a different one, so they are refused.
 
+Each frame is read from EUMETSAT's monthly archive bucket, falling back to the live
+two-day cache, ECMWF's rolling backup of it and last the original CloudFerro archive for
+a file the first lacks (see :func:`mirror_bases`); an hour is only reported unavailable
+when none of them has any of its frames.
+
 Each hour is written to ``<target>/<product>/YYYY/MM/DD/opera_<product>_<YYYYMMDDhhmm>.nc``
 via a temporary file, so the processing step never sees a partial write.
 
@@ -38,7 +43,7 @@ import datetime as dt
 import os
 import pathlib
 import sys
-from typing import Any, Callable, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 
 from loguru import logger
 
@@ -121,11 +126,90 @@ def staged_path(target: str | os.PathLike, product: str, hour: dt.datetime) -> p
     )
 
 
-def _opera_source():
-    """Build the ``earth2studio`` OPERA source, which only the container has installed."""
-    from earth2studio.data import OPERA
+#: EUMETSAT's object store, which has held the archive since CloudFerro's 2026-11-11 outage.
+EUMETSAT_ENDPOINT = "https://s3.r1.cloud.eumetsat.int"
+#: One anonymous bucket per month (from 2018 at least), with CloudFerro's key layout.
+MONTHLY_ARCHIVE = EUMETSAT_ENDPOINT + "/openradar-archive-{month}"
+#: The last two days or so, same layout; it has hours the monthly bucket lacks.
+LIVE_CACHE = EUMETSAT_ENDPOINT + "/openradar-24h"
+#: ECMWF's rolling copy of the live cache: a few weeks, same layout.
+ECMWF_BACKUP = "https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup"
+#: The original archive, which earth2studio builds its URLs on. It stopped growing on
+#: 2026-11-11 but still serves what it has, so it is asked last.
+CLOUDFERRO_ARCHIVE = "https://s3.waw3-1.cloudferro.com/openradar-archive"
 
-    return OPERA(cache=False, verbose=False)
+
+def mirror_bases(key: str) -> list[str]:
+    """The base URLs to look for archive ``key`` under, in the order they are asked.
+
+    Args:
+        key: Key relative to the archive root, ``YYYY/MM/DD/OPERA/COMP/OPERA@...h5``.
+    """
+    year, month = key.split("/", 2)[:2]
+    return [
+        MONTHLY_ARCHIVE.format(month=f"{year}{month}"),
+        LIVE_CACHE,
+        ECMWF_BACKUP,
+        CLOUDFERRO_ARCHIVE,
+    ]
+
+
+async def read_from_mirrors(
+    key: str,
+    open_store: Callable[[str], Any],
+    read: Callable[[Any, str], Awaitable[bytes]],
+) -> bytes:
+    """Read ``key`` from the first of :func:`mirror_bases` that has it.
+
+    Only a missing file moves on to the next base; any other error is raised as it is,
+    for the caller's retries.
+
+    Args:
+        key: Key relative to the archive root.
+        open_store: Base URL -> store to read it through.
+        read: Coroutine reading a whole key from a store, raising ``FileNotFoundError``
+            for one it does not have.
+
+    Raises:
+        FileNotFoundError: No base has the file.
+    """
+    bases = mirror_bases(key)
+    for base in bases:
+        try:
+            return await read(open_store(base), key)
+        except FileNotFoundError:
+            logger.debug(f"OPERA: no {key} under {base}")
+    raise FileNotFoundError(f"OPERA: {key} is in none of {bases}")
+
+
+def _opera_source():
+    """Build the OPERA source, which only the container has ``earth2studio`` for.
+
+    earth2studio's own source reads CloudFerro only. This one keeps its decoding and
+    builds the same keys, but reads each through :func:`read_from_mirrors`. Files go
+    straight from memory to the decoder: with ``cache=False`` earth2studio would only
+    write them to a scratch directory and delete it.
+    """
+    from earth2studio.data import OPERA
+    from earth2studio.data import opera as e2s_opera
+    from earth2studio.data.utils import obstore_read_range, obstore_store_from_url
+
+    class MirroredOPERA(OPERA):
+        async def _async_init(self) -> None:
+            self._stores: dict[str, Any] = {}
+            self.store = self._open(LIVE_CACHE)
+
+        def _open(self, base: str) -> Any:
+            if base not in self._stores:
+                self._stores[base] = obstore_store_from_url(base)
+            return self._stores[base]
+
+        async def fetch_array(self, task: Any) -> Any:
+            key = task.url.removeprefix(e2s_opera._ARCHIVE_BASE + "/")
+            data = await read_from_mirrors(key, self._open, obstore_read_range)
+            return self._decode_odim_h5(data, task.odim_quantity)
+
+    return MirroredOPERA(cache=False, verbose=False)
 
 
 def _not_found(exc: BaseException) -> bool:

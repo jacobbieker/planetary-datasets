@@ -41,6 +41,7 @@ import argparse
 import os
 import pathlib
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import List, Sequence
@@ -125,6 +126,14 @@ OPERA_CONTAINER_MEMORY_GB = 6
 OPERA_STAGE_TIMEOUT = 1800
 #: Hours staged at once. Each container is capped at OPERA_CONTAINER_MEMORY_GB.
 OPERA_DOWNLOAD_WORKERS = 3
+#: ``docker run``'s own exit status when the daemon, not the container, failed.
+DOCKER_RUN_FAILED = 125
+#: What a daemon that is down or overloaded says (pbox, three containers at once).
+DOCKER_DAEMON_ERRORS = ("Cannot connect to the Docker daemon", "_ping", "EOF", "i/o timeout")
+#: Tries of an hour whose container the daemon failed to start, and the first wait, which
+#: doubles between tries.
+OPERA_DOCKER_ATTEMPTS = 4
+OPERA_DOCKER_BACKOFF = 15.0
 
 
 @dataclass(frozen=True)
@@ -164,6 +173,14 @@ class CatchUp:
     def run(self, times: pd.DatetimeIndex) -> int:
         """Write the partitions of ``times`` the store is missing. Returns how many."""
         return self.provider.run_range(times)
+
+
+def _docker_daemon_failed(result: subprocess.CompletedProcess) -> bool:
+    """Whether ``docker run`` failed to reach the daemon, rather than the container failing."""
+    if result.returncode != DOCKER_RUN_FAILED:
+        return False
+    output = f"{result.stderr or ''}{result.stdout or ''}"
+    return any(marker in output for marker in DOCKER_DAEMON_ERRORS)
 
 
 @dataclass(frozen=True)
@@ -208,18 +225,29 @@ class OperaCatchUp(CatchUp):
             OPERA_CONTAINER_DIR,
             *(["--allow-partial"] if provider.allow_partial else []),
         ]
-        try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, timeout=OPERA_STAGE_TIMEOUT
+        for attempt in range(OPERA_DOCKER_ATTEMPTS):
+            try:
+                result = subprocess.run(
+                    command, capture_output=True, text=True, timeout=OPERA_STAGE_TIMEOUT
+                )
+            except subprocess.TimeoutExpired:
+                # Stopping the docker client leaves the container running; remove it too.
+                subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+                logger.warning(
+                    f"{provider.name}: staging {it} took over {OPERA_STAGE_TIMEOUT}s; gave "
+                    "up, it is retried next pass"
+                )
+                return False
+            if not _docker_daemon_failed(result) or attempt == OPERA_DOCKER_ATTEMPTS - 1:
+                break
+            wait = OPERA_DOCKER_BACKOFF * 2**attempt
+            logger.info(
+                f"{provider.name}: docker failed to start {it} "
+                f"({(result.stderr or '').strip().splitlines()[-1:]}); retrying in {wait:.0f}s"
             )
-        except subprocess.TimeoutExpired:
-            # Stopping the docker client leaves the container running; remove it too.
+            # A container the daemon half-created would hold the name the retry needs.
             subprocess.run(["docker", "rm", "-f", container], capture_output=True)
-            logger.warning(
-                f"{provider.name}: staging {it} took over {OPERA_STAGE_TIMEOUT}s; gave up, "
-                "it is retried next pass"
-            )
-            return False
+            time.sleep(wait)
         if result.returncode == OPERA_EXIT_UNAVAILABLE:
             if pd.Timestamp.now("UTC").tz_localize(None) - pd.Timestamp(it) < OPERA_RECENT:
                 # A recent hour may only be late: OPERA's publishing lags by hours at times
