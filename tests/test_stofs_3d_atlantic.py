@@ -80,7 +80,9 @@ def fake_points(path, offset: int, seed: int, names=("A", "B", "C"), steps: int 
     ds.to_netcdf(path, engine="netcdf4")
 
 
-def fake_profile(path, offset: int, start: int, steps: int, seed: int) -> None:
+def fake_profile(
+    path, offset: int, start: int, steps: int, seed: int, layers: int = LAYERS
+) -> None:
     """A classic-netCDF station profile (``station.profile``)."""
     rng = np.random.default_rng(seed)
     chars = np.array([list(n.ljust(8)) for n in ("A", "B", "C")], dtype="S1")
@@ -88,7 +90,7 @@ def fake_profile(path, offset: int, start: int, steps: int, seed: int) -> None:
         {
             "temperature": (
                 ("time", "station", "siglay"),
-                rng.normal(0, 1, (steps, STATIONS, LAYERS)).astype("f4"),
+                rng.normal(0, 1, (steps, STATIONS, layers)).astype("f4"),
             ),
             "station_name": (("station", "namelen"), chars),
             "lon": (("station",), np.arange(STATIONS, dtype="f4") - 70),
@@ -309,7 +311,9 @@ def test_points_profiles_stations_skips_and_maxima(source, local_config):
     assert list(e1.station_name.values) == ["AAAAAAAA", "B", "C"]
     assert list(e2.station_name.values) == ["AAAAAAAA", "B", "D"]
     root = zarr.open_group(store, path="points_cwl", mode="r")
-    assert json.loads(root.attrs["skipped_cycles"]) == again
+    (entry,) = json.loads(root.attrs["skipped_cycles"])
+    assert entry["reason"] == "file missing again"
+    assert [p["reason"] for p in entry["previous"]] == ["file missing"]
     with pytest.raises(ValueError, match="station tables differ"):
         s3.join_parts([e1, e2], "points.cwl")
     for i, (_, urls) in enumerate(p[:2]):
@@ -557,3 +561,151 @@ def test_readback_compares_fill_values_raw(source, local_config):
     )
     assert s3.summarize(records)["differences"] == 0
     assert "temperature" in {r["var"] for r in records}
+
+
+def test_diff_treats_nan_against_a_number_as_infinite():
+    """A NaN on one side only is a difference; NaN on both sides, and equal numbers, are not."""
+    assert s3._diff([1.0, np.nan], [1.0, 2.0]) == float("inf")
+    assert s3._diff([1.0, 2.0], [1.0, np.nan]) == float("inf")
+    assert s3._diff([1.0, np.nan], [1.0, np.nan]) == 0.0
+    assert s3._diff([1.0, 2.5], [1.0, 2.0]) == 0.5
+    assert s3._diff([1.0], [1.0, 2.0]) == float("inf")
+
+
+def test_readback_flags_a_nan_where_the_source_has_a_number(source, local_config, monkeypatch):
+    """The readback fails when the source read returns NaN against stored numbers."""
+    version, store, src = _populate(source, local_config, "t/s3d_nan.icechunk")
+    real = s3._read_direct
+
+    def nan_source(url, var, index):
+        n, values = real(url, var, index)
+        if values is not None and var == "temperature":
+            values = np.full(np.shape(values), np.nan)
+        return n, values
+
+    monkeypatch.setattr(s3, "_read_direct", nan_source)
+    records = s3.readback(
+        store, version, samples=1, width=8, source_url=lambda k: f"file://{src}/{k}"
+    )
+    assert any(r["var"] == "temperature" and r["max_abs_diff"] == float("inf") for r in records)
+
+
+def test_profile_layer_count_is_guarded(source, local_config):
+    """A station profile with other than the version's layer count is refused."""
+    src, registry, config, creds = source
+    profile = s3.Kind("station.profile", ("ncast.station.profile.nc",))
+    version = version_of(profile)
+    repo = local_config.icechunk_repo("t/s3d_layers.icechunk", config=config)
+    path = put(src, 0, "ncast.station.profile.nc")
+    fake_profile(path, 0, 0, 2, 0, layers=LAYERS + 1)
+    cycle = [(s3.init_time(day_of(0)), (f"file://{path}",))]
+    with pytest.raises(ValueError, match="layers"):
+        s3.append_cycles(repo, version, "station.profile", cycle, registry, 1)
+
+
+def test_a_skipped_cycle_written_later_is_marked_resolved_not_deleted(source, local_config):
+    """The entry stays in ``skipped_cycles`` and gains ``resolved_by`` once the cycle is held."""
+    src, registry, config, creds = source
+    points = s3.Kind("points.cwl", ("points.cwl.nc",))
+    version = version_of(points)
+    repo = local_config.icechunk_repo("t/s3d_res.icechunk", config=config)
+
+    def cycle(offset):
+        path = put(src, offset, "points.cwl.nc")
+        fake_points(path, offset, offset)
+        return s3.init_time(day_of(offset)), (f"file://{path}",)
+
+    gap = [
+        {"init_time": "2026-12-21T12:00", "reason": "file missing", "missing": ["points.cwl.nc"]}
+    ]
+    c0, c1, c2 = cycle(0), cycle(1), cycle(2)
+    s3.append_cycles(repo, version, "points.cwl", [c0, c2], registry, 1, skipped=gap)
+    s3.append_cycles(repo, version, "points.cwl", [c0, c2], registry, 1, skipped=gap)
+    assert s3.append_cycles(repo, version, "points.cwl", [c1], registry, 1) == 1
+    store = _reader(local_config, "t/s3d_res.icechunk", config, creds)
+    root = zarr.open_group(store, path="points_cwl", mode="r")
+    (entry,) = json.loads(root.attrs["skipped_cycles"])
+    assert entry["init_time"] == "2026-12-21T12:00" and entry["reason"] == "file missing"
+    assert entry["resolved_by"]["init_time"] == "2026-12-21T12:00"
+    assert "late" in [p.split("/")[1] for p, _ in s3.open_parts(store, "points.cwl") if "/" in p]
+
+
+def test_resume_goes_back_for_a_kind_that_never_succeeded(source, local_config):
+    """An empty required kind pulls the resume day back; an empty optional kind does not."""
+    src, registry, config, creds = source
+    points = s3.Kind("points.cwl", ("points.cwl.nc",))
+    optional = s3.Kind("points.autoval.cwl", ("points.autoval.cwl.nc",), optional=True)
+    version = version_of(TEMPERATURE, points, optional)
+    repo = local_config.icechunk_repo("t/s3d_resume.icechunk", config=config)
+    cycle = cycle_field(src, 3)
+    s3.append_cycles(repo, version, "fields.temperature", [cycle], registry, 1)
+    assert s3.resume_day(repo, version) == version.first
+    forward = day_of(3)
+    assert s3.resume_day(repo, version, first_start=forward) == forward
+    only = version_of(TEMPERATURE, optional)
+    assert s3.resume_day(repo, only) == day_of(3)
+
+
+def test_compact_datasets_load_with_their_real_values(tmp_path):
+    """VirtualiZarr loads a compact dataset as zeros; ``open_file`` returns the real values."""
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+
+    path = tmp_path / "compact.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("node", data=np.arange(6.0))
+        f["node"].make_scale("node")
+        plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        plist.set_layout(h5py.h5d.COMPACT)
+        space = h5py.h5s.create_simple((6,))
+        did = h5py.h5d.create(f.id, b"depth", h5py.h5t.IEEE_F64LE, space, plist)
+        did.write(h5py.h5s.ALL, h5py.h5s.ALL, np.arange(6.0) + 10)
+        f["depth"].dims[0].attach_scale(f["node"])
+    registry = ObjectStoreRegistry({f"file://{tmp_path}": LocalStore(str(tmp_path))})
+    ds = s3.open_file(f"file://{path}", "fields.x", registry)
+    np.testing.assert_array_equal(ds["depth"].values, np.arange(6.0) + 10)
+
+
+def test_source_clients_have_timeouts_and_listing_retries(monkeypatch):
+    """The s3fs listing and the HTTPS filesystem carry timeouts; a 503 listing is retried."""
+    import fsspec
+    import s3fs
+    from obstore.exceptions import GenericError
+
+    monkeypatch.setattr(s3.time, "sleep", lambda s: None)
+    seen = {}
+    calls = []
+
+    class FakeS3:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def ls(self, path, detail=False):
+            calls.append(path)
+            if len(calls) < 3:
+                raise GenericError("HTTP error: 503 Service Unavailable")
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(s3fs, "S3FileSystem", FakeS3)
+    version = version_of(TEMPERATURE)
+    day = DAY
+    listing = s3.list_cycles(version, day, day)
+    assert (
+        seen["config_kwargs"]["connect_timeout"] > 0 and seen["config_kwargs"]["read_timeout"] > 0
+    )
+    assert seen["config_kwargs"]["retries"]["max_attempts"] > 1
+    assert len(calls) == 3 and listing.missing_days == [day.isoformat()]
+
+    got = {}
+    monkeypatch.setattr(fsspec, "filesystem", lambda *a, **kw: got.update(kw) or object())
+    monkeypatch.setattr(s3, "_FS", None)
+    s3._source_fs()
+    timeout = got["client_kwargs"]["timeout"]
+    assert timeout.connect and timeout.sock_read
+
+
+def test_permanent_errors_are_not_retried():
+    """A truncated file or corrupt header fails at once instead of being retried."""
+    assert not s3._retryable(OSError("truncated file: eof"))
+    assert not s3._retryable(OSError("unexpected EOF while reading"))
+    assert s3._retryable(OSError("connection reset by peer"))

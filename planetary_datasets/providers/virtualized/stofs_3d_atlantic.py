@@ -357,13 +357,17 @@ def _retryable(exc: BaseException) -> bool:
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     text = str(exc).lower()
-    if re.search(r"\b(404|403|401)\b|not ?found|no such key", text):
+    if re.search(
+        r"\b(404|403|401)\b|not ?found|no such key|truncat|unexpected eof|corrupt|"
+        r"not an hdf5|bad (magic|signature)|unable to (open|read)",
+        text,
+    ):
         return False
     if isinstance(exc, (BaseError, icechunk.IcechunkError, OSError)):
         return bool(
             re.search(
                 r"\b(429|5\d\d)\b|timed? ?out|timeout|connect|reset|broken pipe|slow ?down|"
-                r"temporar|unavailable|incomplete|eof",
+                r"temporar|unavailable",
                 text,
             )
         )
@@ -500,6 +504,29 @@ def compact_datasets(url: str, registry) -> dict[str, int]:
     return found
 
 
+def load_compact(ds: xr.Dataset, url: str, registry, names: Sequence[str]) -> xr.Dataset:
+    """``ds`` with the compact datasets ``names`` replaced by their values read with h5py.
+
+    VirtualiZarr's loadable path returns zeros for compact-layout datasets (they have no chunk
+    to read), so their values are read here and decoded as xarray decodes a loaded variable.
+    """
+    import h5py
+
+    present = [n for n in names if n in ds.variables]
+    if not present:
+        return ds
+    with h5py.File(_range_file(url, registry), "r") as src:
+        raw = {
+            n: xr.Variable(ds[n].dims, _with_retries(lambda n=n: src[n][...]), ds[n].attrs)
+            for n in present
+        }
+    decoded = xr.decode_cf(xr.Dataset(raw))
+    out = ds.drop_vars(present)
+    return out.assign_coords(
+        {n: decoded[n] for n in present if n in ds.coords or n in ds.dims}
+    ).assign({n: decoded[n] for n in present if n not in ds.coords and n not in ds.dims})
+
+
 def open_file(url: str, kind: str, registry) -> xr.Dataset:
     """Virtual dataset of one native file, with ``time``, station tables and compact data loaded.
 
@@ -523,6 +550,7 @@ def open_file(url: str, kind: str, registry) -> xr.Dataset:
         ds = open_virtual_dataset(
             url, registry=registry, parser=parser, loadable_variables=list(dict.fromkeys(loadable))
         )
+    ds = load_compact(ds, url, registry, list(compact))
     ds.attrs["source_format"] = "netcdf3" if classic else "hdf5"
     loaded = {name for name in ds.variables if not hasattr(ds[name].data, "manifest")}
     missing = [name for name in compact if name in ds.variables and name not in loaded]
@@ -774,12 +802,36 @@ def write_mesh(
     return True
 
 
+def _same_skip(old: dict, new: dict) -> bool:
+    """Whether skipped entries ``old`` and ``new`` state the same reason and missing files."""
+    return old.get("reason") == new.get("reason") and old.get("missing") == new.get("missing")
+
+
 def _record_skipped(group, entries: Sequence[dict]) -> None:
     """Merge ``entries`` into ``group``'s ``skipped_cycles``: one per ``init_time``."""
     held = {e["init_time"]: e for e in json.loads(group.attrs.get("skipped_cycles", "[]"))}
     for entry in entries:
+        old = held.get(entry["init_time"])
+        if old is not None and _same_skip(old, entry):
+            entry = old
+        elif old is not None:
+            past = [*old.get("previous", []), {k: v for k, v in old.items() if k != "previous"}]
+            entry = {**entry, "previous": past}
         held[entry["init_time"]] = entry
     group.attrs["skipped_cycles"] = json.dumps([held[k] for k in sorted(held)])
+
+
+def _resolve_skipped(group, inits: Sequence[np.datetime64], written_at: str) -> None:
+    """Mark skipped entries of cycles now written with ``resolved_by``; none is deleted."""
+    entries = json.loads(group.attrs.get("skipped_cycles", "[]"))
+    done = {str(t)[:16] for t in inits}
+    changed = False
+    for entry in entries:
+        if entry["init_time"] in done and "resolved_by" not in entry:
+            entry["resolved_by"] = {"init_time": entry["init_time"], "written_at": written_at}
+            changed = True
+    if changed:
+        group.attrs["skipped_cycles"] = json.dumps(entries)
 
 
 def encodings(session, base: str) -> list[dict]:
@@ -847,7 +899,8 @@ def _check_cycle(version: Version, kind: str, init, urls, sig: dict) -> None:
     dims = sig["dims"]
     if "node" in dims and dims["node"] != version.nodes:
         raise ValueError(f"{urls[0]}: {dims['node']} nodes, not {version.nodes}")
-    if "layer" in dims and kind.startswith("fields.") and dims["layer"] != version.layers:
+    layered = kind.startswith("fields.") or kind == "station.profile"
+    if "layer" in dims and layered and dims["layer"] != version.layers:
         raise ValueError(f"{urls[0]}: {dims['layer']} layers, not {version.layers}")
 
 
@@ -861,6 +914,7 @@ def append_cycles(
     skipped: Sequence[dict] = (),
     base: str | None = None,
     listed_at: datetime.datetime | None = None,
+    notes: str | None = None,
 ) -> int:
     """Append the cycles ``[(init_time, urls), ...]`` of one kind; returns the cycles appended.
 
@@ -890,7 +944,11 @@ def append_cycles(
     session = repo.writable_session("main")
     recorded = _open_group(session, base)
     seen = json.loads(recorded.attrs.get("skipped_cycles", "[]")) if recorded else []
-    skipped = [e for e in skipped if e not in seen]
+    skipped = [
+        e
+        for e in skipped
+        if not any(o["init_time"] == e["init_time"] and _same_skip(o, e) for o in seen)
+    ]
     held = set(committed_inits(session, base).tolist())
     todo = sorted((t, tuple(u)) for t, u in cycles if t.astype("datetime64[ns]").item() not in held)
     main = committed_inits(session, base, late=False)
@@ -902,19 +960,27 @@ def append_cycles(
     appended = 0
     if todo or skipped:
         appended += _append_main(
-            session, version, kind, base, todo, registry, workers, skipped, listed_at
+            session, version, kind, base, todo, registry, workers, skipped, listed_at, notes
         )
     if late:
         for init, _ in late:
             logger.warning(f"{version.name} {kind}: late cycle {str(init)[:16]} -> {base}/late")
         appended += append_cycles(
-            repo, version, kind, late, registry, workers, base=f"{base}/late", listed_at=listed_at
+            repo,
+            version,
+            kind,
+            late,
+            registry,
+            workers,
+            base=f"{base}/late",
+            listed_at=listed_at,
+            notes=notes or base,
         )
     return appended
 
 
 def _append_main(
-    session, version, kind, base, todo, registry, workers, skipped, listed_at=None
+    session, version, kind, base, todo, registry, workers, skipped, listed_at=None, notes=None
 ) -> int:
     import icechunk
     import zarr
@@ -967,8 +1033,10 @@ def _append_main(
         flush()
     root.attrs["encodings"] = json.dumps(known)
     root.attrs["source_kind"] = kind
+    notes_group = zarr.open_group(session.store, path=notes or base, mode="a")
+    _resolve_skipped(notes_group, [t for t, _ in todo], datetime.date.today().isoformat())
     if skipped:
-        _record_skipped(root, list(skipped))
+        _record_skipped(notes_group, list(skipped))
         for item in skipped:
             logger.warning(f"{version.name} {kind}: skipped cycle {item}")
     span = [str(t)[:13] for t, _ in todo] or [c["init_time"][:13] for c in skipped]
@@ -1003,7 +1071,16 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
     if fs is None:
         import s3fs
 
-        fs = s3fs.S3FileSystem(anon=True, client_kwargs={"region_name": REGION})
+        fs = s3fs.S3FileSystem(
+            anon=True,
+            client_kwargs={"region_name": REGION},
+            config_kwargs={
+                "connect_timeout": 20,
+                "read_timeout": 120,
+                "retries": {"max_attempts": 5, "mode": "adaptive"},
+                "user_agent_extra": USER_AGENT,
+            },
+        )
     listed_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
@@ -1014,7 +1091,7 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
     for day in pd.date_range(start, end, freq="D").date:
         folder = f"{BUCKET}/{ROOT}/{FILE_PREFIX}.{day.strftime('%Y%m%d')}"
         try:
-            keys = fs.ls(folder, detail=False)
+            keys = _with_retries(lambda f=folder: fs.ls(f, detail=False))
         except FileNotFoundError:
             missing_days.append(day.isoformat())
             logger.warning(f"{version.name}: no folder for {day}")
@@ -1055,21 +1132,24 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
     return Listing(complete, skipped, missing_days, unknown, listed_at)
 
 
-def resume_day(repo, version: Version) -> datetime.date:
-    """Day to resume ``version`` from: the oldest last cycle of its kinds, or its start.
+def resume_day(repo, version: Version, first_start: datetime.date | None = None) -> datetime.date:
+    """Day to resume ``version`` from: the oldest per-kind resume point.
 
-    Kinds with no cycles yet are left out (some start part-way through a version), so a kind
-    that starts late is picked up only by a run that lists its days.
+    Each kind resumes from the day of its own last cycle. A kind with no cycles resumes from
+    ``first_start`` (forward-only runs) or else from its first day (the version's start, or the
+    day the kind starts), so a kind that failed on its first run is never skipped past. Optional
+    kinds (``points.autoval.cwl``) are left out while empty, since NOAA writes them on some days
+    only.
     """
     session = repo.readonly_session("main")
-    lasts = []
-    for kind in version.kind_names:
-        held = committed_inits(session, group_name(kind))
+    days = []
+    for kind in version.kinds:
+        held = committed_inits(session, group_name(kind.name))
         if held.size:
-            lasts.append(held.max())
-    if not lasts:
-        return version.first
-    return min(lasts).astype("datetime64[D]").astype(datetime.date)
+            days.append(held.max().astype("datetime64[D]").astype(datetime.date))
+        elif not kind.optional:
+            days.append(first_start or max(version.first, kind.first or version.first))
+    return min(days) if days else (first_start or version.first)
 
 
 def run(
@@ -1082,12 +1162,15 @@ def run(
     repo=None,
     registry=None,
     fs=None,
+    first_start: datetime.date | None = None,
 ) -> dict[str, int]:
     """Append every kind's cycles of ``[start, end]``; returns cycles appended per kind.
 
-    ``start=None`` resumes from :func:`resume_day`. Run ``end`` at least a day behind the
-    present: a cycle still being uploaded is recorded as skipped (one entry, replaced when it
-    completes on a later run) and not appended.
+    ``start=None`` resumes from :func:`resume_day`; ``first_start`` is where kinds with no cycles
+    begin (forward-only runs pass a recent day; without it they begin at the version's
+    start). Run ``end`` at least a day behind the present: a cycle still being uploaded is
+    recorded as skipped (one entry, marked ``resolved_by`` when it is written later) and not
+    appended.
     """
     if repo is None:
         from planetary_datasets.config import get_config
@@ -1096,7 +1179,7 @@ def run(
     registry = registry or make_registry()
     ensure_root(repo, version)
     if start is None:
-        start = resume_day(repo, version)
+        start = resume_day(repo, version, first_start)
     listing = list_cycles(version, start, end, fs=fs)
     if listing.missing_days:
         import zarr
@@ -1149,9 +1232,18 @@ def _source_fs():
     """One shared anonymous HTTPS filesystem for direct reads of the source."""
     global _FS
     if _FS is None:
+        import aiohttp
         import fsspec
 
-        _FS = fsspec.filesystem("https", headers={"User-Agent": USER_AGENT})
+        _FS = fsspec.filesystem(
+            "https",
+            headers={"User-Agent": USER_AGENT},
+            client_kwargs={
+                "timeout": aiohttp.ClientTimeout(
+                    total=None, connect=20, sock_connect=20, sock_read=120
+                )
+            },
+        )
     return _FS
 
 
@@ -1313,10 +1405,16 @@ def summarize(records: Sequence[dict]) -> dict:
 
 
 def _diff(mine, theirs) -> float:
+    """Largest absolute difference; NaN against a number, or other shapes, is ``inf``."""
     a = np.asarray(mine, dtype="f8")
     b = np.asarray(theirs, dtype="f8")
-    both_nan = np.isnan(a) & np.isnan(b)
-    return float(np.nanmax(np.where(both_nan, 0, np.abs(a - b)), initial=0))
+    if a.shape != b.shape:
+        return float("inf")
+    nan_a, nan_b = np.isnan(a), np.isnan(b)
+    if (nan_a != nan_b).any():
+        return float("inf")
+    both = ~nan_a
+    return float(np.max(np.abs(a[both] - b[both]), initial=0.0))
 
 
 def readback(
@@ -1446,7 +1544,9 @@ def _check_mesh(store, version, group, kind, source_url, rng, width) -> list[dic
     url = str(root.attrs["mesh_source"])
     if url.startswith("s3://"):
         url = source_url(url.removeprefix(CONTAINER))
-    ds = xr.open_zarr(store, group=group, consolidated=False)
+    ds = xr.open_zarr(
+        store, group=group, consolidated=False, mask_and_scale=False, decode_times=False
+    )
     out = []
     for var in ("SCHISM_hgrid_node_x", "SCHISM_hgrid_node_y", "depth", "x", "y"):
         if var not in ds:

@@ -1,10 +1,10 @@
 """Dagster assets for the NOAA STOFS-3D-Atlantic virtual reference stores.
 
-One unpartitioned asset per product version (see
-:data:`planetary_datasets.providers.virtualized.stofs_3d_atlantic.VERSIONS`). A materialisation
-resumes from the oldest last cycle of the version's groups and references every cycle up to two
-days ago (closed versions: up to their last day), one commit per month of cycles, so an
-interrupted run resumes and a rerun with nothing new is a cheap no-op. The data stays in NOAA's
+One unpartitioned asset for the open-ended product version only (forward-only: closed versions
+have no scheduled asset and are not backfilled; their code stays for manual runs). A
+materialisation resumes from the oldest last cycle of each kind and references every cycle up to
+two days ago, one commit per month of cycles. The first run on an empty store starts two days
+back, so an interrupted run resumes and a rerun with nothing new is a cheap no-op. The data stays in NOAA's
 bucket; the stores hold only chunk references.
 
 Tagged manual (opt-in). Each version has its own concurrency key: two writers on one store
@@ -39,7 +39,7 @@ def _build_asset(version: stofs_3d_atlantic.Version) -> dg.AssetsDefinition:
         end = version.last or today - datetime.timedelta(days=2)
         store = get_config().store_path(version.store_prefix)
         context.log.info(f"{version.name}: referencing cycles up to {end} into {store}")
-        totals = stofs_3d_atlantic.run(version, None, end)
+        totals = stofs_3d_atlantic.run(version, None, end, first_start=end)
         return dg.MaterializeResult(
             metadata={
                 "store": dg.MetadataValue.path(store),
@@ -50,6 +50,6 @@ def _build_asset(version: stofs_3d_atlantic.Version) -> dg.AssetsDefinition:
     return _asset
 
 
-STOFS_3D_ATLANTIC_ASSETS = [_build_asset(v) for v in stofs_3d_atlantic.VERSIONS]
+STOFS_3D_ATLANTIC_ASSETS = [_build_asset(v) for v in stofs_3d_atlantic.VERSIONS if v.last is None]
 
 __all__ = ["STOFS_3D_ATLANTIC_ASSETS"]
