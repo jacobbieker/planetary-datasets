@@ -66,7 +66,7 @@ def fake_points(path, offset: int, seed: int, names=("A", "B", "C"), steps: int 
     """A ``points.*`` file: station series with an HDF5 station table."""
     rng = np.random.default_rng(seed)
     chars = np.array([list(n.ljust(8)) for n in names], dtype="S1")
-    chars[0] = list(b"A" * 8)
+    chars[0] = list("A" * 8)
     ds = xr.Dataset(
         {
             "zeta": (("time", "station"), rng.normal(0, 1, (steps, STATIONS))),
