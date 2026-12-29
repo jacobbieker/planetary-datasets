@@ -180,6 +180,7 @@ def test_store_reads_back_the_codes_through_the_zip_codec(site_repo):
         batch_volumes=None,
         workers=2,
         indexer=rq0.index_row,
+        writer=rq0.WRITE,
     )
     assert (out["volumes"], out["referenced"], out["sweeps"]) == (3, 3, 9)
     assert out["refs"] == 3 * 5
@@ -214,7 +215,9 @@ def test_virtual_chunks_point_at_the_zip_not_the_member(site_repo):
     write_zip(root, DAY, (0,))
     source = LocalSource(root)
     rows = rq0.list_site_days(SITE, [DAY], source)
-    pvol.ingest_rows(rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row)
+    pvol.ingest_rows(
+        rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row, writer=rq0.WRITE
+    )
     session = repo.readonly_session("main")
     location = zarr.open_group(session.store, mode="r")["sweep_00.30_500m"]["DBZH"]
     assert location.shape[0] == 1
@@ -265,7 +268,9 @@ def test_readback_can_check_a_subset_of_each_volume(site_repo):
     write_zip(root, DAY, (0, 5))
     source = LocalSource(root)
     rows = rq0.list_site_days(SITE, [DAY], source)
-    pvol.ingest_rows(rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row)
+    pvol.ingest_rows(
+        rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row, writer=rq0.WRITE
+    )
     result = pvol.readback(repo, rows, source, rq0.fetch, per_volume=3)
     assert result["mismatches"] == [] and result["quantities"] == 6
 
@@ -276,7 +281,9 @@ def test_a_damaged_entry_raises_instead_of_reading_as_fill(site_repo):
     write_zip(root, DAY, (0,))
     source = LocalSource(root)
     rows = rq0.list_site_days(SITE, [DAY], source)
-    pvol.ingest_rows(rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row)
+    pvol.ingest_rows(
+        rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row, writer=rq0.WRITE
+    )
     key = rows["key"][0]
     entry = rq0._entry(source, key)
     path = root / "fileServer" / "rq0" / key.partition("#")[0]
@@ -330,7 +337,7 @@ def _ingest(repo, root, **kwargs):
     source = LocalSource(root)
     rows = rq0.list_site_days(SITE, [DAY], source)
     out = pvol.ingest_rows(
-        rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row, **kwargs
+        rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row, writer=rq0.WRITE, **kwargs
     )
     return out, rows, source
 
@@ -462,3 +469,68 @@ def test_main_indexes_only_settled_days_and_records_the_start(site_repo, monkeyp
     group = _open(repo)
     assert group["volumes"]["time"].shape == (2,)
     assert group.attrs["start"] == "2025-06-15T00:00:00Z"
+
+
+def test_a_zip_older_than_the_relist_window_is_not_dropped(site_repo):
+    """A catalogued zip with no volume in the store is listed again whatever its age."""
+    repo, root = site_repo
+    write_zip(root, DAY, (0, 5))
+    write_zip(root, DAY + dt.timedelta(days=20), (20 * 24 * 60,))
+    source = LocalSource(root, modified="2025-06-16T19:45:48Z")
+    now = dt.datetime(2025, 7, 20, tzinfo=dt.timezone.utc)
+    start = pd.Timestamp("2025-06-01")
+    out = rq0.forward(SITE, repo=repo, now=now, source=source, start=start, workers=2)
+    assert out["volumes"] == 3
+    assert rq0.unrecorded_days(repo, source, SITE, start, now.date()) == []
+    write_zip(root, DAY + dt.timedelta(days=3), (3 * 24 * 60,))
+    source.catalogs.clear()
+    assert rq0.unrecorded_days(repo, source, SITE, start, now.date()) == [DAY + dt.timedelta(3)]
+    again = rq0.forward(SITE, repo=repo, now=now, source=source, workers=2)
+    assert again["late"] == 1
+
+
+def test_a_key_with_a_hash_is_refused_without_a_locate_function(site_repo):
+    """Only a source that says how to find the object may use composite keys."""
+    repo, root = site_repo
+    write_zip(root, DAY, (0,))
+    source = LocalSource(root)
+    rows = rq0.list_site_days(SITE, [DAY], source)
+    with pytest.raises(ValueError, match="locate"):
+        pvol.ingest_rows(
+            rows,
+            repo,
+            rq0.SOURCE,
+            source,
+            rq0.fetch,
+            indexer=rq0.index_row,
+            writer=pvol.write_batch,
+        )
+    assert pvol._location("a/b.h5", None) == "a/b.h5"
+
+
+def test_ord_merge_keeps_the_names_it_had(tmp_path):
+    """Repeated elevations in an ORD scan are not numbered: group names stay as on main."""
+    sweeps = [
+        (0.5, 500.0, 50, ("DBZH",), False),
+        (0.501, 500.0, 50, ("DBZH",), False),
+        (0.504, 500.0, 50, ("DBZH",), False),
+        (1.5, 500.0, 50, ("DBZH",), False),
+    ]
+    raw, _ = build_volume(0, sweeps=sweeps)
+    index = pvol.index_volume(raw)
+    merged = pvol.merge_volumes([("k", None, index)], series="0.5_1.5", tolerance=0.01)
+    assert [s.base for s in merged.sweeps] == [
+        "sweep_00.50_500m",
+        "sweep_00.50_500m",
+        "sweep_00.50_500m",
+        "sweep_01.50_500m",
+    ]
+    assert [s.nth for s in merged.sweeps] == [0, 0, 0, 0]
+    assert pvol.occurrence_numbers(merged.sweeps, [0.5, 0.5, 0.5, 1.5], 4) == [0, 1, 2, 0]
+    pvol.number_occurrences(index.sweeps)
+    assert [s.base for s in index.sweeps] == [
+        "sweep_00.50_500m",
+        "sweep_00.50_500m_n1",
+        "sweep_00.50_500m_n2",
+        "sweep_01.50_500m",
+    ]

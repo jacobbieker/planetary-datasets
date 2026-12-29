@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import email.utils
+import functools
 import io
 import os
 import re
@@ -351,6 +352,11 @@ def entry_name(raw: bytes) -> str:
     return raw[LOCAL_HEADER.size : LOCAL_HEADER.size + name_len].decode("utf-8", "replace")
 
 
+def zip_path(key: str) -> str:
+    """The zip a ``<zip path>#<entry>`` key is in, the object its chunks are read from."""
+    return key.partition("#")[0]
+
+
 def _entry_key(site: str, day: str, member: str) -> str:
     return f"{site}/{day[:4]}/vol/{site}_{day}.pvol.zip#{member}"
 
@@ -623,6 +629,7 @@ def _set_attribution(repo, site: str) -> None:
 
 
 WRITER = "rq0"
+WRITE = functools.partial(pvol.write_batch, locate=zip_path)
 
 
 def claim_name() -> str:
@@ -651,6 +658,28 @@ def store_start(repo):
     return root.attrs.get("start") or None
 
 
+def unrecorded_days(repo, source: Source, site: str, start, before: dt.date) -> list[dt.date]:
+    """Days from ``start`` to ``before`` whose catalogued zip has no volume in the store.
+
+    A zip that was not settled, or only appeared (or was refused) after the relist window had
+    passed, is found here, so no zip is dropped without a trace: listing it again either
+    indexes it or, if it is behind the newest volume, records it in ``/late``. A zip with
+    no volume entries stays unrecorded and is listed again on each pass.
+    """
+    held = {zip_path(key) for key in pvol._held_keys(repo)}
+    first = pd.Timestamp(start).date()
+    days = []
+    for year in range(first.year, before.year + 1):
+        for name in _year_catalog(source, site, year):
+            match = ZIP_NAME.fullmatch(name)
+            if not match or match["site"] != site:
+                continue
+            day = dt.datetime.strptime(match["day"], "%Y%m%d").date()
+            if first <= day < before and f"{site}/{year}/vol/{name}" not in held:
+                days.append(day)
+    return sorted(days)
+
+
 def check_workers(workers: int) -> int:
     """``workers`` if it is 1..MAX_WORKERS, else ValueError."""
     if not 1 <= workers <= MAX_WORKERS:
@@ -675,7 +704,9 @@ def forward(
     Lists from the day of the newest volume (the last :data:`FORWARD_START_DAYS` days for a
     new store), never before ``start``, and indexes the zips last modified at least
     :data:`FORWARD_SETTLE` ago; the :data:`FORWARD_RELIST_DAYS` days before the newest
-    volume's day are listed again, so volumes that arrive late reach ``/late``. ``start``
+    volume's day are listed again, so volumes that arrive late reach ``/late``. Older days
+    whose catalogued zip has no volume in the store are listed too (:func:`unrecorded_days`),
+    so an unsettled or late-appearing zip is never dropped silently. ``start``
     defaults to the store's recorded start, else :data:`FORWARD_START`.
 
     Raises:
@@ -705,6 +736,7 @@ def forward(
         return {**empty, "before_start": 0}
     source = source if source is not None else Source()
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
+    days = unrecorded_days(repo, source, site, start, first) + days
     settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     with writer_claim(repo):
         rows = lister(site, days, source)
@@ -720,6 +752,7 @@ def forward(
             workers=workers,
             now=now,
             indexer=index_row,
+            writer=WRITE,
             retry_problems=retry_problems,
             retry_read_failed=retry_read_failed,
         )
@@ -771,6 +804,7 @@ def main(argv=None) -> None:
             batch_volumes=None,
             workers=args.workers,
             indexer=index_row,
+            writer=WRITE,
             retry_problems=args.retry_problems,
             retry_read_failed=args.retry_read_failed,
         )

@@ -581,11 +581,7 @@ def _compatible(layout: dict, wanted: dict) -> bool:
     return all(held.get(q, spec) == spec for q, spec in wanted["quantities"].items())
 
 
-def _codecs(spec: dict, name: str = "", quantity: str = "", layout: dict | None = None):
-    if any(fid == ZIP_MEMBER for fid, _ in spec["filters"]):
-        from planetary_datasets.providers.odim import rq0
-
-        return rq0.member_codec(name, quantity, layout or {}), []
+def _codecs(spec: dict):
     from zarr.codecs import BytesCodec
     from zarr.codecs.numcodecs import Shuffle, Zlib
 
@@ -647,7 +643,12 @@ def _create_group(root, name: str, layout: dict):
 def _add_quantity(group, quantity: str, spec: dict, count: int) -> None:
     layout = dict(group.attrs["layout"])
     nrays, nbins = layout["nrays"], layout["nbins"]
-    serializer, compressors = _codecs(spec, group.basename, quantity, layout)
+    if any(fid == ZIP_MEMBER for fid, _ in spec["filters"]):
+        from planetary_datasets.providers.odim import rq0
+
+        serializer, compressors = rq0.member_codec(group.basename, quantity, layout), []
+    else:
+        serializer, compressors = _codecs(spec)
     codes = group.create_array(
         quantity,
         shape=(count, nrays, nbins),
@@ -705,16 +706,25 @@ def _newest(root, name: str) -> int:
 
 
 def write_batch(
-    repo, batch: Sequence[Indexed], source: str, message: str, start=None, now=None
+    repo,
+    batch: Sequence[Indexed],
+    source: str,
+    message: str,
+    start=None,
+    now=None,
+    locate: Callable[[str], str] | None = None,
 ) -> dict:
     """Append one batch of indexed volumes, after the store's newest, in one commit.
 
     ``source`` is the URL prefix (``s3://bucket/``) the keys are relative to; it must be a
     virtual chunk container of the store. With ``start`` the store records it in its root
     attributes; a store with another start, or with volumes and no start, is refused.
+    ``locate(key)`` gives the object of a composite key (for a source whose files are
+    members of an archive); without it a key containing ``#`` is refused.
 
     Raises:
-        ValueError: ``start`` does not match the store, or a row is not after the newest.
+        ValueError: ``start`` does not match the store, a row is not after the newest, or a
+            key holds ``#`` and there is no ``locate``.
         icechunk.ConflictError: Another writer committed first; nothing is written.
     """
     import icechunk
@@ -798,7 +808,7 @@ def write_batch(
             continue
         group = root[name] if name in root else _create_group(root, name, entry.layout)
         _stamp_version(group, entry.layout)
-        refs_total += _append_sweeps(icechunk, session, group, name, entry, source)
+        refs_total += _append_sweeps(icechunk, session, group, name, entry, source, locate)
     _append(_table(root, "volumes", arrays), rows)
     _log_skipped(root, rows, now)
     session.commit(message)
@@ -818,7 +828,22 @@ def _stamp_version(group, layout: dict) -> None:
         group.attrs["layout"] = {"odim_version": layout["odim_version"], **held}
 
 
-def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source: str) -> int:
+def _location(key: str, locate: Callable[[str], str] | None) -> str:
+    """The object a key's chunks are in: the key itself, or ``locate(key)`` for composite keys.
+
+    Raises:
+        ValueError: The key holds ``#`` and the source gave no ``locate`` for it.
+    """
+    if locate is not None:
+        return locate(key)
+    if "#" in key:
+        raise ValueError(f"{key}: a key with '#' needs the source's locate function")
+    return key
+
+
+def _append_sweeps(
+    icechunk, session, group, name: str, entry: _Pending, source: str, locate=None
+) -> int:
     count = group["time"].shape[0]
     added = len(entry.sweeps)
     sweeps = [s for s, *_ in entry.sweeps]
@@ -863,7 +888,7 @@ def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source:
             specs.extend(
                 icechunk.VirtualChunkSpec(
                     index=[count + i, row, col],
-                    location=f"{source}{(held.key or key).partition('#')[0]}",
+                    location=f"{source}{_location(held.key or key, locate)}",
                     offset=offset,
                     length=length,
                     last_updated_at_checksum=checksum,
@@ -1419,9 +1444,7 @@ def merge_volumes(
         if (index.lat, index.lon, index.height) != (first.lat, first.lon, first.height):
             raise VolumeError(f"{key}: another radar position than {parts[0][0]}")
         nominals = [nominal_elevation(series, s.elangle) if series else None for s in index.sweeps]
-        levels = [
-            round(s.elangle, 4) if n is None else n for s, n in zip(index.sweeps, nominals)
-        ]
+        levels = [round(s.elangle, 4) if n is None else n for s, n in zip(index.sweeps, nominals)]
         counts = occurrence_numbers(index.sweeps, levels, 4)
         for sweep, nominal, level, nth in zip(index.sweeps, nominals, levels, counts):
             if nominal is not None:
@@ -1621,7 +1644,7 @@ def readback(
     return {"volumes": len(rows), "quantities": checked, "mismatches": mismatches}
 
 
-def _readback_file(held, mismatches, key, volume, store, fetcher, options=(None, False)) -> int:
+def _readback_file(held, mismatches, key, volume, store, fetcher, options) -> int:
     import h5py
 
     root, times, vtimes, scans = held
@@ -1631,6 +1654,9 @@ def _readback_file(held, mismatches, key, volume, store, fetcher, options=(None,
     checked = 0
     raw = fetcher(key, store)
     index = index_volume(raw)
+    if series:
+        for sweep in index.sweeps:
+            sweep.nominal = nominal_elevation(series, sweep.elangle)
     if number_sweeps:
         number_occurrences(index.sweeps)
     wanted = [(s.dataset, q) for s in index.sweeps for q in s.quantities]
@@ -1638,8 +1664,6 @@ def _readback_file(held, mismatches, key, volume, store, fetcher, options=(None,
         wanted = [wanted[int(i * len(wanted) / per_volume)] for i in range(per_volume)]
     with h5py.File(io.BytesIO(raw), "r") as h5:
         for sweep in index.sweeps:
-            if series:
-                sweep.nominal = nominal_elevation(series, sweep.elangle)
             found = [
                 (name, i)
                 for name, values in times.items()
