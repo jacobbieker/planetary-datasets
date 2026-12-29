@@ -15,8 +15,8 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-
 from helpers import read_store
+
 from planetary_datasets.providers.observations import _points, eurocontrol, opensky, osmc
 
 # --------------------------------------------------------------------------- helpers
@@ -63,7 +63,11 @@ def write_states_archive(path: pathlib.Path, frame: pd.DataFrame, compress=True)
     payload = gzip.compress(csv) if compress else csv
     inner = "states_inner.csv.gz" if compress else "states_inner.csv"
     with tarfile.open(path, "w") as tar:
-        for name, body in ((inner, payload), ("LICENSE.txt", b"CC BY-SA 4.0\n"), ("README.txt", b"hi\n")):
+        for name, body in (
+            (inner, payload),
+            ("LICENSE.txt", b"CC BY-SA 4.0\n"),
+            ("README.txt", b"hi\n"),
+        ):
             info = tarfile.TarInfo(name)
             info.size = len(body)
             tar.addfile(info, io.BytesIO(body))
@@ -205,7 +209,9 @@ def test_states_to_dataset_emits_every_variable_even_when_absent():
     """The store schema is fixed by the first hour written, so it must not vary."""
     frame = make_states_frame().drop(columns=["alert", "callsign", "geoaltitude"])
     ds = opensky.states_to_dataset(frame)
-    expected = set(opensky.FLOAT_VARIABLES) | set(opensky.BOOL_VARIABLES) | set(opensky.STRING_VARIABLES)
+    expected = (
+        set(opensky.FLOAT_VARIABLES) | set(opensky.BOOL_VARIABLES) | set(opensky.STRING_VARIABLES)
+    )
     assert set(ds.data_vars) == expected
     assert bool(np.isnan(ds["altitude"].values).all())
     assert not ds["alert"].values.any()
@@ -286,7 +292,10 @@ def test_hazards_near_trajectory_on_an_empty_trajectory():
     from shapely.geometry import box
 
     hazards = gpd.GeoDataFrame(
-        {"VALID_FM": pd.to_datetime(["2020-05-11T00:00Z"]), "VALID_TO": pd.to_datetime(["2020-05-11T06:00Z"])},
+        {
+            "VALID_FM": pd.to_datetime(["2020-05-11T00:00Z"]),
+            "VALID_TO": pd.to_datetime(["2020-05-11T06:00Z"]),
+        },
         geometry=[box(-2, 49, 2, 53)],
         crs="EPSG:4326",
     )
@@ -546,7 +555,7 @@ def test_osmc_fetch_treats_no_matching_results_as_an_empty_partition(
     osmc_provider, monkeypatch, tmp_path
 ):
     body = (
-        'Error {\n code=404;\n'
+        "Error {\n code=404;\n"
         ' message="Not Found: Your query produced no matching results. (nRows = 0)";\n}'
     )
     monkeypatch.setattr(osmc.requests, "get", lambda *a, **k: _FakeResponse(404, text=body))
@@ -686,7 +695,9 @@ def test_month_files_on_a_missing_month(tmp_path):
 def test_combine_flight_points_joins_metadata(tmp_path):
     pytest.importorskip("polars")
     _write_eurocontrol_month(tmp_path, "202312")
-    written = eurocontrol.combine_flight_points(["202312", "202401"], base_dir=tmp_path, out_dir=tmp_path)
+    written = eurocontrol.combine_flight_points(
+        ["202312", "202401"], base_dir=tmp_path, out_dir=tmp_path
+    )
     assert len(written) == 2
     import polars as pl
 
@@ -747,3 +758,33 @@ def test_osmc_partitions_reach_the_last_complete_month():
     now = pd.Timestamp.now().normalize().replace(day=1)
     # Only the in-progress month is excluded, not the one before it as well.
     assert last == now - pd.offsets.MonthBegin(1)
+
+
+def _brute_force_scan(stamps: np.ndarray, bounds) -> list[bool]:
+    return [bool(((stamps >= lo) & (stamps < hi)).any()) for lo, hi in bounds]
+
+
+@pytest.mark.parametrize("block", [1, 3, 7, 1000])
+def test_scan_matches_comparing_every_window(block):
+    """The sorted binary-search scan answers exactly as the per-window comparison did."""
+    rng = np.random.default_rng(0)
+    seconds = rng.integers(0, 10 * 86400, size=200)
+    stamps = np.datetime64("2004-01-01", "ns") + seconds.astype("timedelta64[s]")
+    stamps = stamps.astype("datetime64[ns]")
+    stamps[[5, 50]] = np.datetime64("NaT")
+    day = np.timedelta64(1, "D")
+    starts = np.datetime64("2003-12-30", "ns") + np.arange(16) * day
+    bounds = [(lo, lo + day) for lo in starts]
+    bounds += [(starts[3], starts[3]), (starts[5] + day, starts[5])]  # empty windows
+    bounds += [(s, s + np.timedelta64(1, "ns")) for s in stamps[:3]]  # single-instant hits
+    raw = stamps.astype("int64") // 10**9
+    raw = np.where(np.isnat(stamps), np.iinfo("int64").min, raw)
+    attrs = {"units": "seconds since 1970-01-01", "calendar": "standard"}
+    expected = _brute_force_scan(stamps, bounds)
+    got = _points._scan(stamps, {}, bounds, stamps.size, block)
+    assert got == expected
+    assert any(expected) and not all(expected)
+    decoded = _points._decode_block(raw[~np.isnat(stamps)], attrs)
+    assert _points._scan(decoded, {}, bounds, decoded.size, block) == _brute_force_scan(
+        decoded, bounds
+    )
