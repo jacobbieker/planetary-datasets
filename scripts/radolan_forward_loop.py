@@ -38,11 +38,11 @@ def readback(spec: store.Spec, repo) -> dict:
             return out
         name = random.choice(names)
         frame = decode.parse(store.http_get(f"{store.ROTATING}/{spec.rotating}/{name}"), name)
-        group = store.plan_group(repo, frame.layout)
-        for g in (group, f"late/{group}"):
-            if name in {str(n) for n in store.stored(repo, g, "source_file")}:
-                out["mismatches"] += store.check_frames(repo, g, [frame])
-                out["checked"] = 1
+        for group in store._groups(repo):
+            for g in (group, f"late/{group}"):
+                if name in {str(n) for n in store.stored(repo, g, "source_file")}:
+                    out["mismatches"] += store.check_frames(repo, g, [frame])
+                    out["checked"] = 1
     except Exception as exc:  # noqa: BLE001 - reported in the log line
         out["error"] = f"{type(exc).__name__}: {exc}"[:300]
     return out
@@ -66,7 +66,12 @@ def one_pass(logs: pathlib.Path, mirror: str | None) -> bool:
             "wall_s": round(time.time() - started),
             **out,
         }
-        ok &= not (line.get("error") or line.get("failed") or line.get("mismatches"))
+        ok &= not (
+            line.get("error")
+            or line.get("failed")
+            or line.get("mismatches")
+            or line.get("conflicts")
+        )
         with open(logs / "stats.jsonl", "a") as f:
             f.write(json.dumps(line, default=str) + "\n")
         if check is not None:
@@ -89,7 +94,8 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 - a network error must not end the service
             logger.error(f"pass: {type(exc).__name__}: {exc}\n{traceback.format_exc()[-2000:]}")
             ok = False
-        mirror = None
+        if ok:
+            mirror = None
         time.sleep(PASS_EVERY if ok else RETRY_AFTER)
 
 

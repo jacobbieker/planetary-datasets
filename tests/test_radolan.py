@@ -259,3 +259,12 @@ def test_longer_strings_append_to_a_store_made_with_shorter_ones(local_config):
     store.write_frames(spec, [decode.parse(short, "a")])
     out = store.write_frames(spec, [decode.parse(long, "b")])
     assert out["new"] == 1 and out["mismatches"] == []
+
+
+def test_same_time_with_other_words_is_reported_as_conflict(spec):
+    """A re-issued composite with different words is not silently dropped as a duplicate."""
+    t = pd.Timestamp("2026-12-29 10:00")
+    store.write_frames(spec, frames_of([t]))
+    other = [decode.parse(make_hdf5(t, seed=99)[0], "reissue")]
+    out = store.write_frames(spec, other)
+    assert out["duplicate"] == 1 and out["conflicts"] == ["reissue"]

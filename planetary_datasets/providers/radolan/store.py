@@ -339,7 +339,7 @@ def write_frames(spec: Spec, frames: list[decode.Frame], repo=None, verify: int 
     to ``verify`` composites written.
     """
     repo = repo or open_repo(spec)
-    out = {"new": 0, "late": 0, "duplicate": 0, "mismatches": []}
+    out = {"new": 0, "late": 0, "duplicate": 0, "conflicts": [], "mismatches": []}
     by_layout: dict[str, list[decode.Frame]] = {}
     for f in frames:
         if f.product != spec.product:
@@ -354,8 +354,15 @@ def write_frames(spec: Spec, frames: list[decode.Frame], repo=None, verify: int 
         fresh: dict[np.datetime64, decode.Frame] = {}
         for f in sorted(group_frames, key=lambda f: f.time):
             key = np.datetime64(f.time, "ns")
-            if key in known or key in fresh:
+            if key in fresh:
                 out["duplicate"] += 1
+                if not np.array_equal(fresh[key].raw, f.raw):
+                    out["conflicts"].append(f.source_name)
+            elif key in known:
+                out["duplicate"] += 1
+                # Same time already stored: it must hold the same words, else report it.
+                for name in (group, f"late/{group}"):
+                    out["conflicts"] += check_frames(repo, name, [f], missing_ok=True)
             else:
                 fresh[key] = f
         todo = [(group, [f for k, f in fresh.items() if newest is None or k > newest])]
@@ -371,13 +378,26 @@ def write_frames(spec: Spec, frames: list[decode.Frame], repo=None, verify: int 
     return out
 
 
-def check_frames(repo, group: str, frames: list[decode.Frame]) -> list[str]:
-    """Names of ``frames`` whose stored words differ from the decoded source words."""
-    ds = xr.open_zarr(repo.readonly_session("main").store, group=group, consolidated=False)
+def check_frames(
+    repo, group: str, frames: list[decode.Frame], missing_ok: bool = False
+) -> list[str]:
+    """Names of ``frames`` whose stored words differ from the decoded source words.
+
+    With ``missing_ok`` a frame whose time is not in ``group`` (or a missing group) is not
+    reported.
+    """
+    try:
+        ds = xr.open_zarr(repo.readonly_session("main").store, group=group, consolidated=False)
+    except Exception:  # noqa: BLE001 - an absent late group
+        if missing_ok:
+            return []
+        raise
     bad = []
     times = ds["time"].values
     for f in frames:
         at = np.flatnonzero(times == np.datetime64(f.time, "ns"))
+        if at.size == 0 and missing_ok:
+            continue
         if at.size != 1 or not np.array_equal(ds["raw"].isel(time=at[0]).values, f.raw):
             bad.append(f.source_name)
     return bad
@@ -428,6 +448,7 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
         "late": 0,
         "duplicate": 0,
         "failed": {},
+        "conflicts": [],
         "mismatches": [],
     }
     for i in range(0, len(names), BATCH):
@@ -440,13 +461,22 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
         for key in ("new", "late", "duplicate"):
             out[key] += got[key]
         out["mismatches"] += got["mismatches"]
+        out["conflicts"] += got["conflicts"]
     return out
 
 
 def backfill(spec: Spec, source: str, start: pd.Timestamp, end: pd.Timestamp, repo=None) -> dict:
     """Copy the archive ``source`` composites with time in ``[start, end)``, in time order."""
     repo = repo or open_repo(spec)
-    totals = {"files": 0, "new": 0, "late": 0, "duplicate": 0, "failed": {}, "mismatches": []}
+    totals = {
+        "files": 0,
+        "new": 0,
+        "late": 0,
+        "duplicate": 0,
+        "failed": {},
+        "conflicts": [],
+        "mismatches": [],
+    }
     for label, files in fetch_archive(archive_items(source, start, end)):
         files.sort(key=lambda item: item[0].rsplit("/", 1)[-1])
         totals["files"] += len(files)
@@ -458,6 +488,7 @@ def backfill(spec: Spec, source: str, start: pd.Timestamp, end: pd.Timestamp, re
                 counts[key] += got[key]
             totals["failed"].update(failed)
             totals["mismatches"] += got["mismatches"]
+            totals["conflicts"] += got["conflicts"]
         for key, value in counts.items():
             totals[key] += value
         logger.info(f"{spec.name} {source} {label}: {len(files)} files, {counts}")
@@ -508,13 +539,13 @@ def main(argv=None) -> int:
             [s.name for s in SPECS.values() if s.rotating] if args.spec == "all" else [args.spec]
         )
         results = {n: forward(SPECS[n], args.source_dir) for n in names}
-        bad = any(r["failed"] or r.get("mismatches") for r in results.values())
+        bad = any(r["failed"] or r["mismatches"] or r["conflicts"] for r in results.values())
     else:
         start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
         spec = SPECS[args.spec]
         if args.command == "backfill":
             results = backfill(spec, args.source, start, end)
-            bad = bool(results["failed"] or results["mismatches"])
+            bad = bool(results["failed"] or results["mismatches"] or results["conflicts"])
         else:
             results = readback(spec, args.source, start, end, args.n)
             bad = bool(results["mismatches"] or results["missing"])
