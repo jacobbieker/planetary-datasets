@@ -208,14 +208,24 @@ def index_row(row, store, fetcher: Callable = fetch) -> Indexed:
 MAX_VARIANTS = 8
 
 
-def _group_name(root, base: str, layout: dict) -> str | None:
-    """The group of ``base`` holding ``layout`` (may not exist yet), or None past the cap."""
+def _group_name(root, base: str, layout: dict, planned: dict[str, str] | None = None):
+    """The group of ``base`` holding ``layout`` (may not exist yet), or None past the cap.
+
+    ``planned`` maps the names of groups not created yet to their layouts (as JSON), so two
+    sweeps of one volume with the same base and different layouts get different groups.
+    """
     text = json.dumps(layout, sort_keys=True)
+    planned = planned if planned is not None else {}
     for variant in range(1, MAX_VARIANTS + 1):
         name = base if variant == 1 else f"{base}_v{variant}"
-        if name not in root:
+        if name in planned:
+            held = planned[name]
+        elif name in root:
+            held = json.dumps(root[name].attrs.get("layout"), sort_keys=True)
+        else:
+            planned[name] = text
             return name
-        if json.dumps(root[name].attrs.get("layout"), sort_keys=True) == text:
+        if held == text:
             return name
     return None
 
@@ -386,11 +396,11 @@ def _plan(root, item: Indexed, newest: dict[str, int]):
     """``(planned sweeps, newest starts)`` of a volume, or ``(None, problem)``."""
     if not ledger.KEY_RE.match(item.row.key):
         return None, "key is not a Level II volume key"
-    planned, seen = [], {}
+    planned, seen, new_groups = [], {}, {}
     for sweep in item.index.sweeps:
         layout = layout_of(item.index, sweep)
         base = group_base(sweep)
-        name = _group_name(root, base, layout)
+        name = _group_name(root, base, layout, new_groups)
         if name is None:
             return None, f"{base}: more than {MAX_VARIANTS} layouts"
         start = int(sweep.time_ms.min())

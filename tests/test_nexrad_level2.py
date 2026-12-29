@@ -710,3 +710,16 @@ def test_unknown_blocks_are_recorded(site_repo):
     assert out["referenced"] == 1
     group = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert list(group["volumes"]["unknown_blocks"][:]) == ["DXYZ"]
+
+
+def test_two_new_sweeps_of_one_base_with_different_layouts_get_two_groups(site_repo):
+    repo, root = site_repo
+    wide = (1, 0.48, 720, {"REF": REF}, 1)
+    narrow = (2, 0.48, 720, {"REF": (1500, 2125, 250, 8, 2.0, 66.0)}, 1)
+    objects = {_key(0): build_volume([wide, narrow])[0]}
+    out, batch = _store(repo, root, objects)
+    assert batch[0].problem is None and out["sweeps"] == 2
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert group["sweep_00.48_cs"]["DBZH"].shape == (1, 720, 1832)
+    assert group["sweep_00.48_cs_v2"]["DBZH"].shape == (1, 720, 1500)
+    assert group["sweep_00.48_cs_v2"].attrs["layout"]["moments"]["DBZH"][0] == 1500
