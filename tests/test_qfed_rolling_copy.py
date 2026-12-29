@@ -28,9 +28,10 @@ class Reply:
         return False
 
     def raise_for_status(self):
-        pass
+        """Never raises."""
 
     def iter_content(self, size):
+        """The body, or part of it and then a broken connection."""
         if self.break_after is not None:
             yield self.body[: self.break_after]
             raise requests.exceptions.ChunkedEncodingError("IncompleteRead")
