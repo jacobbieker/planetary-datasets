@@ -27,9 +27,9 @@ One store per radar. Sweeps are grouped by nominal elevation and range resolutio
                               odim_version: every volume considered, referenced or not
     /late/                    volumes that arrived behind a newer indexed one
 
-A sweep whose ``nrays``, ``nbins``, ``rstart`` or a quantity's dtype, chunking or filters
-differ from its group's gets the next variant group ``_v2`` .. ``_v{MAX_VARIANTS}``; the
-group's ``layout`` attribute records what it holds. A quantity new to a group is added
+A sweep whose ODIM version (``what/version``), ``nrays``, ``nbins``, ``rstart`` or a
+quantity's dtype, chunking or filters differ from its group's gets the next variant group
+``_v2`` .. ``_v{MAX_VARIANTS}``; the group's ``layout`` attribute records what it holds. A quantity new to a group is added
 with earlier times left unreferenced (fill) and their scale NaN.
 
 The time axis of every group only grows: a volume at or before the store's newest is late
@@ -130,6 +130,7 @@ class SweepIndex:
     startaz: np.ndarray | None
     stopaz: np.ndarray | None
     quantities: dict[str, QuantityIndex]
+    odim_version: str = ""
 
     @property
     def base(self) -> str:
@@ -140,6 +141,7 @@ class SweepIndex:
     def layout(self) -> dict:
         """The group ``layout`` attribute this sweep needs."""
         return {
+            "odim_version": self.odim_version,
             "nrays": self.nrays,
             "nbins": self.nbins,
             "rscale": self.rscale,
@@ -295,6 +297,7 @@ def index_volume(raw: bytes) -> VolumeIndex:
                     startaz=_ray_angles(how, "startazA", nrays),
                     stopaz=_ray_angles(how, "stopazA", nrays),
                     quantities=quantities,
+                    odim_version=_text(what.get("version", b"")),
                 )
             )
         if not sweeps:
@@ -437,7 +440,8 @@ def late_volumes(repo) -> pd.DataFrame:
 
 
 def _compatible(layout: dict, wanted: dict) -> bool:
-    if any(layout[k] != wanted[k] for k in ("nrays", "nbins", "rscale", "rstart")):
+    fields = ("odim_version", "nrays", "nbins", "rscale", "rstart")
+    if any(layout.get(k) != wanted.get(k) for k in fields):
         return False
     held = layout["quantities"]
     return all(held.get(q, spec) == spec for q, spec in wanted["quantities"].items())

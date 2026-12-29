@@ -29,6 +29,7 @@ def build_volume(
     gain=0.01,
     layout: str = "chunked",
     dtype: str = "uint16",
+    version: bytes = b"H5rad 2.3",
 ):
     """An ODIM_H5 PVOL file and the codes written, keyed by ``(dataset, quantity)``.
 
@@ -41,7 +42,7 @@ def build_volume(
     start = BASE + dt.timedelta(minutes=minute)
     with h5py.File(buffer, "w") as h5:
         h5.create_group("what").attrs.update(
-            {"object": b"PVOL", "version": b"H5rad 2.3", "source": b"NOD:fitst"}
+            {"object": b"PVOL", "version": version, "source": b"NOD:fitst"}
         )
         h5.create_group("where").attrs.update({"lat": 60.9, "lon": 27.1, "height": 139.0})
         for n, (elangle, rscale, nbins, quantities, shuffle) in enumerate(sweeps, 1):
@@ -230,6 +231,17 @@ def test_a_layout_change_gets_a_variant_group(site_repo):
     assert group["sweep_00.30_500m"]["time"].shape == (2,)
     assert group["sweep_00.30_500m_v2"].attrs["layout"]["nbins"] == 60
     assert group["sweep_00.30_500m_v3"]["DBZH"].shape == (1, 40, 50)
+
+
+def test_an_odim_version_change_gets_a_variant_group(site_repo):
+    """A sweep from a new ODIM version is filed in ``_v2``; one axis never mixes versions."""
+    repo, root = site_repo
+    _ingest(repo, root, {_key(0): build_volume(0, sweeps=SWEEPS[:1])[0]})
+    _ingest(repo, root, {_key(5): build_volume(5, sweeps=SWEEPS[:1], version=b"H5rad 2.4")[0]})
+    group = _open(repo)
+    assert group["sweep_00.30_500m"].attrs["layout"]["odim_version"] == "H5rad 2.3"
+    assert group["sweep_00.30_500m_v2"].attrs["layout"]["odim_version"] == "H5rad 2.4"
+    assert group["sweep_00.30_500m"]["time"].shape == group["sweep_00.30_500m_v2"]["time"].shape
 
 
 def test_late_and_unstarted_volumes(site_repo):
