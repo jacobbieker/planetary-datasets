@@ -1537,6 +1537,10 @@ def readback(
     if mesh is not None:
         out.extend(_mesh_against_cycles(mesh, groups, version, root_url, rng, width))
     for kind, path, got in groups:
+        # Data are compared raw on both sides: fill values stay values, not NaN.
+        raw = xr.open_zarr(
+            store, group=path, consolidated=False, mask_and_scale=False, decode_times=False
+        )
         for i in rng.choice(got.sizes["init_time"], min(samples, got.sizes["init_time"]), False):
             init = got.init_time.values[i]
             day = init.astype("datetime64[D]").astype(datetime.date)
@@ -1568,7 +1572,7 @@ def readback(
                     sel = {"init_time": i, along: slice(lo, lo + width)}
                     if step is not None:
                         sel["step"] = step
-                    mine = _with_retries(lambda: got[var].isel(sel).values)
+                    mine = _with_retries(lambda: raw[var].isel(sel).values)
                     offset, theirs, seg_url = step or 0, None, urls[0]
                     for src in sources:
                         if step is None:

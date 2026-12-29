@@ -699,3 +699,24 @@ def test_a_source_changed_between_listing_and_writing_fails_to_read(source, loca
     got = xr.open_zarr(store, group="fields_cwl/e1", consolidated=False)
     with pytest.raises(Exception, match="checksum"):
         got.zeta.values
+
+
+def test_verify_compares_fill_values_raw(source, local_config):
+    """Fill values read back as the source's raw values, not as NaN against a value."""
+    src, registry, config, creds = source
+    version = _version()
+
+    def filled(path, init, seed):
+        fake_fields(path, init, seed)
+        ds = xr.load_dataset(path)
+        ds.to_netcdf(path, encoding={"zeta": {"_FillValue": -99999.0}})
+
+    repo = local_config.icechunk_repo("test/stofs_fill.icechunk", config=config)
+    fields = _cycle_files(src, (0, 6), maker=filled)
+    assert s2.write_mesh(repo, version, fields[0][1][0], registry)
+    s2.append_cycles(repo, version, "fields.cwl", fields, registry, workers=1)
+    store = _reader(local_config, "test/stofs_fill.icechunk", config, creds)
+    got = xr.open_zarr(store, group="fields_cwl/e1", consolidated=False)
+    assert np.isnan(got.zeta.isel(node=0).values).all()
+    rows = s2.verify(store, version, samples=2, width=NODES, source_root=f"file://{src}/")
+    assert "zeta" in {r["var"] for r in rows}
