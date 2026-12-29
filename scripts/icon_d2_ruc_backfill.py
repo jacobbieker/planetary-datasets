@@ -11,8 +11,8 @@ process is the only writer: it appends each parked hour to its store in time ord
 the provider's own ``write_to_icechunk``, so commits never race, and deletes it.
 
 A store is only ever created from a complete hour, since the first write fixes the
-variable set and every later hour must match it exactly. Stores this creates use the zstd
-level in :data:`CREATE_CLEVEL`; existing stores keep the level they were created with.
+variable set and every later hour must match it exactly. Stores this creates use the
+provider's zstd level (:attr:`ICOND2RUCProvider.zstd_level`), which its appends keep.
 
 The script resumes where it left off: hours already in a store are skipped. Hours that
 sort before a store's last one (filling gaps) are appended out of order, so once it
@@ -56,12 +56,6 @@ CADENCES = ("60min", "15min", "5min")
 
 #: Variables a complete hour has, per cadence.
 FULL_VARS = {"60min": 59, "15min": 41, "5min": 4}
-
-#: zstd level for stores this script creates. zstd 9 with bitshuffle runs at ~7 MB/s on
-#: these fields against ~500 MB/s at 5, for a ~6% smaller store; at 9 the hourly store's
-#: 2.5 GB per hour made writing, not GRIB decoding, the bottleneck. The level is fixed in
-#: the array metadata, so every later append, Dagster's included, uses it.
-CREATE_CLEVEL = {"60min": 5}
 
 #: Hours decoded ahead of the writer, beyond one per worker. Bounds the parked backlog.
 MAX_IN_FLIGHT = 3
@@ -152,7 +146,7 @@ def write_parked(p: ICOND2RUCProvider, path: pathlib.Path, nvars: int, threads: 
         return False
     with dask.config.set(scheduler="threads", num_workers=threads):
         if empty:
-            return create_store(p, ds, CREATE_CLEVEL.get(cadence, 9))
+            return create_store(p, ds, p.zstd_level)
         return p.write_to_icechunk(p.get_icechunk_repo(), ds)
 
 

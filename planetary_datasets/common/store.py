@@ -146,6 +146,31 @@ def match_string_dtypes(ds: xr.Dataset, existing: xr.Dataset) -> xr.Dataset:
     return ds.assign(cast) if cast else ds
 
 
+def split_manifests_along(dim: str, chunks: int) -> icechunk.RepositoryConfig:
+    """Repository settings that split every array's manifest along ``dim``.
+
+    Unsplit, an array's manifest lists all of its chunks and every commit that touches the
+    array writes it again whole, so the bytes a commit writes, and the history keeps,
+    grow with the store. Split, each manifest covers ``chunks`` chunks along ``dim`` and
+    an append rewrites only the piece it lands in. A reader of one step fetches one piece.
+
+    Args:
+        dim: Dimension name to split along, usually the append dimension. Arrays without
+            it are not split.
+        chunks: Chunks along ``dim`` per manifest piece.
+    """
+    if chunks < 1:
+        raise ValueError(f"manifest split size must be at least 1 chunk, not {chunks}")
+    splitting = icechunk.ManifestSplittingConfig.from_dict(
+        {
+            icechunk.ManifestSplitCondition.AnyArray(): {
+                icechunk.ManifestSplitDimCondition.DimensionName(dim): chunks
+            }
+        }
+    )
+    return icechunk.RepositoryConfig(manifest=icechunk.ManifestConfig(splitting=splitting))
+
+
 def build_encoding(
     ds: xr.Dataset,
     append_dim: str = "time",
@@ -1442,6 +1467,7 @@ def write_to_icechunk(
     encoding_overrides: Mapping[str, Mapping] | None = None,
     group: str | None = None,
     before_commit: Callable[[icechunk.Session], None] | None = None,
+    clevel: int | None = None,
 ) -> bool:
     """Write ``ds`` to ``repo``, creating the store or adding to it along ``append_dim``.
 
@@ -1487,9 +1513,17 @@ def write_to_icechunk(
             other instead of conflicting.
         before_commit: Called with the writable session after the data is staged and before
             the commit. Raising from it abandons the write, so nothing is committed.
+        clevel: Blosc zstd level to create the store at and, before an append, to record
+            in the metadata of the arrays appended to (see
+            :mod:`~planetary_datasets.common.codec_level`). Overrides
+            ``PLANETARY_DATASETS_ZSTD_CLEVEL``, for stores that keep a level of their own.
+            None: that variable's level if it is set, else the store's own (9 when
+            creating).
     """
     if append_dim not in ds.coords:
         raise ValueError(f"dataset has no {append_dim!r} coordinate to append along")
+    if clevel is not None:
+        check_clevel(clevel)
 
     for attempt in range(attempts):
         try:
@@ -1505,6 +1539,7 @@ def write_to_icechunk(
                 encoding_overrides=encoding_overrides,
                 group=group,
                 before_commit=before_commit,
+                clevel=clevel,
             )
         except RACE_ERRORS as exc:
             # Another writer committed under us. Everything the decision rested on - what
@@ -1531,6 +1566,7 @@ def _write_once(
     encoding_overrides: Mapping[str, Mapping] | None = None,
     group: str | None = None,
     before_commit: Callable[[icechunk.Session], None] | None = None,
+    clevel: int | None = None,
 ) -> bool:
     """One attempt at :func:`write_to_icechunk`; raises on a raced commit."""
     session = repo.writable_session("main")
@@ -1555,7 +1591,7 @@ def _write_once(
     incoming = np.atleast_1d(ds[append_dim].values)
 
     if first_write:
-        encoding = build_encoding(ds, append_dim=append_dim)
+        encoding = build_encoding(ds, append_dim=append_dim, clevel=clevel)
         for name, extra in (encoding_overrides or {}).items():
             if name in ds.variables:
                 encoding[name] = {**encoding.get(name, {}), **extra}
@@ -1647,10 +1683,10 @@ def _write_once(
 
     ds = match_string_dtypes(ds, existing)
 
-    clevel = write_clevel()
-    if clevel is not None:
+    level = clevel if clevel is not None else write_clevel()
+    if level is not None:
         appended = [name for name, var in ds.variables.items() if append_dim in var.dims]
-        set_blosc_level(session.store, appended, clevel, group=group)
+        set_blosc_level(session.store, appended, level, group=group)
 
     # "a-" appends only the variables that have append_dim. Everything else - static
     # 2-D latitude/longitude, say - was written with the store and was just checked

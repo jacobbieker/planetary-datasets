@@ -20,6 +20,7 @@ import pytest
 import xarray as xr
 
 from planetary_datasets.common.lazy_fields import bounded_compute as real_bounded_compute
+from planetary_datasets.common.store import split_manifests_along
 from planetary_datasets.memory import MemoryLimitExceeded
 from planetary_datasets.providers import icon_v1
 from planetary_datasets.providers import icon_v1_catalog as cat
@@ -1191,6 +1192,14 @@ def test_stores_upload_chunks_as_parallel_multipart(source, local_config):
     assert (
         repo.config.storage.minimum_size_for_multipart_upload == icon_v1.MULTIPART_UPLOAD_MIN_BYTES
     )
+
+
+def test_writes_split_manifests_along_init_time(source, local_config):
+    provider = ICONV1Provider("eu_art")
+    assert provider.run_partition(RUN_00) is True
+    expected = split_manifests_along("init_time", icon_v1.MANIFEST_SPLIT_RUNS)
+    splitting = provider.get_icechunk_repo().config.manifest.splitting
+    assert repr(splitting.split_sizes) == repr(expected.manifest.splitting.split_sizes)
 
 
 def load_gc_script():

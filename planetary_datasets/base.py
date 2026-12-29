@@ -216,6 +216,11 @@ class BaseProvider(ABC):
     #: the floats it decodes to. Has no effect on a store that already exists.
     encoding_overrides: dict[str, dict] = {}
 
+    #: Blosc zstd level (1-9) this provider's store keeps: a new store is created at it
+    #: and every append records it first, whatever ``PLANETARY_DATASETS_ZSTD_CLEVEL``
+    #: says. None follows that variable (see :mod:`~planetary_datasets.common.codec_level`).
+    zstd_level: int | None = None
+
     def keepbits_for(self, variable: str) -> int | None:
         """Mantissa bits to keep for one variable, or None to store it exactly."""
         if variable in self.keepbits_by_variable:
@@ -258,6 +263,7 @@ class BaseProvider(ABC):
             coord_atol=self.coord_atol,
             encoding_overrides=self.encoding_overrides,
             group=self.group,
+            clevel=self.zstd_level,
         )
 
     @staticmethod

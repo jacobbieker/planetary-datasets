@@ -53,7 +53,11 @@ from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import naming
 from planetary_datasets.common.download import download_one
 from planetary_datasets.common.lazy_fields import bounded_compute
-from planetary_datasets.common.store import STORE_READ_ERRORS, has_committed_data
+from planetary_datasets.common.store import (
+    STORE_READ_ERRORS,
+    has_committed_data,
+    split_manifests_along,
+)
 from planetary_datasets.config import Config
 
 DWD_OPENDATA = "https://opendata.dwd.de/weather/nwp"
@@ -888,6 +892,10 @@ class ICONProvider(BaseProvider):
 
     append_dim = "init_time"
 
+    #: zstd level 3, as :mod:`~planetary_datasets.providers.icon_v1` writes; it encodes
+    #: twice as fast as 5 for chunks 1-2% larger.
+    zstd_level = 3
+
     #: How long after its initialisation time a run is assumed to be fully published. Used
     #: only when the store does not exist yet, where there is no schema to check against.
     #: DWD publishes a global run over roughly two hours; six is generous but the cost of
@@ -1157,6 +1165,17 @@ class ICOND2RUCProvider(BaseProvider):
 
     append_dim = "time"
 
+    #: zstd level the stores keep, whatever ``PLANETARY_DATASETS_ZSTD_CLEVEL`` says: the
+    #: fields are written every hour, and level 3 encodes about twice as fast as 5 for
+    #: chunks 1-2% larger. Appends record it in the metadata first, so a store created at
+    #: another level moves to it on its next write.
+    zstd_level = 3
+
+    #: Hours per manifest piece along ``time`` (:meth:`repository_config`): 30 days. Unsplit,
+    #: every hourly commit rewrote each array's whole manifest, 16 MB a commit and 21-24 GB
+    #: kept by the history of each store.
+    MANIFEST_SPLIT_HOURS = 720
+
     #: Number of valid times a variable carries in each cadence.
     TIMESTEPS = {"60min": 1, "15min": 4, "5min": 12}
 
@@ -1231,6 +1250,16 @@ class ICOND2RUCProvider(BaseProvider):
         self.store_prefix = f"bkr/icon/icon_d2_ruc_{timescale}{store_suffix}.icechunk"
         self._grib_dir = pathlib.Path(grib_dir) if grib_dir is not None else None
         self._run_parent_cache: dict[str, list[pathlib.Path]] = {}
+
+    def repository_config(self) -> icechunk.RepositoryConfig:
+        """Manifests split along ``time`` every :attr:`MANIFEST_SPLIT_HOURS` hours.
+
+        Each valid time is one chunk along ``time``, so a piece holds that many hours'
+        worth of them.
+        """
+        return split_manifests_along(
+            self.append_dim, self.MANIFEST_SPLIT_HOURS * self.TIMESTEPS[self.timescale]
+        )
 
     @property
     def grib_dir(self) -> pathlib.Path:

@@ -80,7 +80,12 @@ A store this provider creates is compressed with zstd at level
 :data:`CREATE_CLEVEL` rather than the project's default of 9. On these fields level 9
 compresses at about 17 MB/s per thread against about 220 MB/s at level 5, for a store
 about 2% larger; at level 9 a single ICON-Global run would spend most of a day in the
-compressor.
+compressor. Level 3 halves level 5's encode time again (42 to 21 ms a field) for chunks
+1-2% larger. Appends here do not read ``PLANETARY_DATASETS_ZSTD_CLEVEL``: they encode
+at the level each array's metadata records.
+
+Every write goes through a handle whose manifests are split along ``init_time``, every
+:data:`MANIFEST_SPLIT_RUNS` runs (:func:`repository_config`).
 
 Stores
 ------
@@ -198,6 +203,7 @@ from planetary_datasets.common.store import (
     build_encoding,
     has_committed_data,
     quiet_timedelta_decoding,
+    split_manifests_along,
 )
 from planetary_datasets.config import Config
 from planetary_datasets.memory import (
@@ -239,6 +245,7 @@ from planetary_datasets.providers.icon_v1_catalog import (
 __all__ = [
     "ARCHIVE_STARTS",
     "CREATE_CLEVEL",
+    "MANIFEST_SPLIT_RUNS",
     "DEFAULT_CEILING_GB",
     "STORE_PREFIXES",
     "VARIANT_MODELS",
@@ -301,7 +308,14 @@ HEADROOM_GB = 0.5
 READER_BYTES_PER_CELL = 10
 
 #: zstd level of stores this provider creates; see the module docstring.
-CREATE_CLEVEL = 5
+CREATE_CLEVEL = 3
+
+#: Runs per manifest piece along ``init_time``. Unsplit, each commit wrote every array's
+#: whole manifest again: 145 MB a run for ICON-Global, 110 MB for ICON-ART-EPS, growing
+#: with the store, and the history kept every copy (31 and 50 GB of manifests). Split, a
+#: run rewrites only the last piece of each array, and a reader of one run fetches one
+#: piece. 56 runs is two weeks at four runs a day.
+MANIFEST_SPLIT_RUNS = 56
 
 #: Chunk objects larger than this are uploaded as a multipart upload, its parts in parallel.
 #:
@@ -320,14 +334,16 @@ MULTIPART_PART_BYTES = 8 * 2**20
 
 
 def repository_config() -> icechunk.RepositoryConfig:
-    """Repository settings for writing these stores: chunks uploaded in parallel parts.
+    """Repository settings for writing these stores: split manifests, parallel uploads.
 
-    Only the storage settings are given, so everything else comes from the repository's
-    own saved configuration. They apply to the handle :meth:`ICONV1Provider.get_icechunk_repo`
-    opens, which is the one every write goes through; a store is usually created first,
-    by the generation lookup, without them, so they are not saved with it.
+    Manifests are split along ``init_time`` every :data:`MANIFEST_SPLIT_RUNS` runs, and
+    chunks are uploaded in parallel parts. Everything else comes from the repository's
+    own saved configuration. These apply to the handle
+    :meth:`ICONV1Provider.get_icechunk_repo` opens, which is the one every write goes
+    through; a store is usually created first, by the generation lookup, without them, so
+    they are not saved with it.
     """
-    config = icechunk.RepositoryConfig()
+    config = split_manifests_along("init_time", MANIFEST_SPLIT_RUNS)
     config.storage = icechunk.StorageSettings(
         minimum_size_for_multipart_upload=MULTIPART_UPLOAD_MIN_BYTES,
         concurrency=icechunk.StorageConcurrencySettings(
