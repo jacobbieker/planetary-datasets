@@ -12,8 +12,11 @@ are not read here.
 One store per radar, ``bkr/precipradar/ord/pvol/<CC>/<site>.icechunk``, in the layout of
 :mod:`planetary_datasets.providers.odim.pvol`. The files of one nominal time and elevation
 set are merged into one volume (:func:`pvol.group_partial_rows`, :func:`pvol.merge_volumes`);
-its sweeps go to groups that take only that exact quantity set, so volumes with different
-quantities, or a different elevation set at the same time, never share a time axis.
+its sweeps go to groups that take only that exact quantity set and elevation set (recorded
+in the group's ``layout`` and ``elevations``). A radar that sends two scans at one nominal
+time (BE ``bejab``: a reflectivity and a Doppler scan) gets a group, with its own time
+axis, per scan in the same store; nothing of it goes to ``/late``, which holds only files
+that arrive after their volume was written.
 
 Forward stores start at :data:`FORWARD_START`; the archive before it is not indexed here.
 One writer per store: a forward run claims it as :data:`WRITER`.
@@ -97,7 +100,7 @@ def key_elevations(key: str) -> str:
     return parsed[1]
 
 
-def group_rows(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def group_rows(rows: pd.DataFrame) -> pd.DataFrame:
     """Group listed files into volumes (:func:`pvol.group_partial_rows`)."""
     return pvol.group_partial_rows(rows, key_elevations)
 
@@ -262,7 +265,7 @@ def survey(day: dt.date, store=None, fetcher: Callable = fetch) -> pd.DataFrame:
         rows = list_site_days(country, site, [day], store)
         if rows.empty:
             continue
-        volumes, extras = group_rows(rows)
+        volumes = group_rows(rows)
         sample = volumes.iloc[len(volumes) // 2]
         got = pvol.index_partial(sample, store, fetcher)
         refs = (
@@ -276,7 +279,7 @@ def survey(day: dt.date, store=None, fetcher: Callable = fetch) -> pd.DataFrame:
                 "site": site,
                 "files": len(rows),
                 "volumes": len(volumes),
-                "extra_files": len(extras),
+                "scans": volumes["series"].nunique(),
                 "gb": round(rows["size"].sum() / 1e9, 2),
                 "sweeps": len(got.index.sweeps) if got.index else None,
                 "refs_per_volume": refs,
@@ -327,7 +330,7 @@ def main(argv=None) -> None:
     )
     logger.info(f"{args.site}: {out}")
     if args.readback:
-        volumes, _ = group_rows(rows)
+        volumes = group_rows(rows)
         sample = volumes.sample(min(args.readback, len(volumes)), random_state=args.seed)
         result = pvol.readback(repo, sample, store, fetch)
         logger.info(

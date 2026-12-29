@@ -54,7 +54,7 @@ def readback(sites: list[tuple[str, str]], day: dt.date, store) -> dict:
             break
         name = f"{country}/{site}"
         try:
-            rows, _ = ord_pvol.group_rows(ord_pvol.list_site_days(country, site, [day], store))
+            rows = ord_pvol.group_rows(ord_pvol.list_site_days(country, site, [day], store))
             if rows.empty:
                 continue
             repo = ord_pvol.open_site_repo(country, site, create=False)

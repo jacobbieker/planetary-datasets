@@ -37,9 +37,10 @@ Partial volumes (ORD): a radar may send one volume as several files, one per gro
 quantities. :func:`group_partial_rows` groups files by nominal time and elevation set,
 :func:`merge_volumes` merges their sweeps (each quantity references its own file) and the
 merged sweeps go only to groups with exactly that quantity set (``exact_quantities`` in the
-layout). The volume's ``/volumes`` key is its file keys joined by ``|``; a file that
-arrives after its volume was written, or a file of another elevation set at the same time,
-is recorded in ``/late`` and never referenced.
+layout). The volume's ``/volumes`` key is its file keys joined by ``|``. Two scans (elevation
+sets) at one nominal time are two volumes with separate groups (``series`` in the layout, the
+elevations in the group's ``elevations`` attribute) and separate time axes; a file that
+arrives after its volume was written is recorded in ``/late`` and never referenced.
 
 The time axis of every group only grows: a volume at or before the store's newest is late
 (``/late``, never referenced) and a volume whose sweep would not be after its group's
@@ -148,6 +149,8 @@ class SweepIndex:
     odim_version: str = ""
     #: Whether the group takes only sweeps with exactly this quantity set.
     exact_quantities: bool = False
+    #: The elevation set of the volume's scan (text); a group takes one scan's sweeps only.
+    series: str = ""
 
     @property
     def base(self) -> str:
@@ -167,6 +170,8 @@ class SweepIndex:
         }
         if self.exact_quantities:
             layout["exact_quantities"] = True
+        if self.series:
+            layout["series"] = self.series
         return layout
 
 
@@ -434,6 +439,26 @@ def last_volume(repo) -> tuple[int, str] | None:
     return int(group["time"][count - 1]), str(group["key"][count - 1])
 
 
+def series_newest(repo) -> dict[str, int]:
+    """Newest volume time per series (elevation set); ``""`` for stores without series."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
+    except (GroupNotFoundError, KeyError):
+        return {}
+    times = group["time"][:]
+    if not len(times):
+        return {}
+    if "series" not in group:
+        return {"": int(times.max())}
+    out: dict[str, int] = {}
+    for series in np.unique(group["series"][:]):
+        out[str(series)] = int(times[group["series"][:] == series].max())
+    return out
+
+
 def _held_keys(repo) -> set[str]:
     import zarr
     from zarr.errors import GroupNotFoundError
@@ -470,6 +495,8 @@ def _compatible(layout: dict, wanted: dict) -> bool:
     if "odim_version" in layout and layout["odim_version"] != wanted.get("odim_version"):
         return False
     if layout.get("exact_quantities", False) != wanted.get("exact_quantities", False):
+        return False
+    if layout.get("series", "") != wanted.get("series", ""):
         return False
     held = layout["quantities"]
     if wanted.get("exact_quantities") and set(held) != set(wanted["quantities"]):
@@ -531,6 +558,8 @@ def _create_group(root, name: str, layout: dict):
     gates[:] = layout["rstart"] * 1000.0 + (np.arange(nbins) + 0.5) * layout["rscale"]
     gates.attrs["units"] = "metres"
     group.attrs["layout"] = json.loads(json.dumps({**layout, "quantities": {}}))
+    if layout.get("series"):
+        group.attrs["elevations"] = [float(e) for e in layout["series"].split("_")]
     return group
 
 
@@ -610,18 +639,22 @@ def write_batch(
     root = zarr.open_group(session.store, mode="a")
     if start is not None:
         root.attrs["start"] = refuse_start(root, start)
-    last = last_volume(repo)
-    floor = last[0] if last else -(2**62)
+    floors = series_newest(repo)
     planned: dict[str, _Pending] = {}
     newest: dict[str, int] = {}
-    rows: dict[str, list] = {c: [] for c in VOLUME_ARRAYS}
+    partial = bool(batch) and hasattr(batch[0].row, "series")
+    arrays = {**VOLUME_ARRAYS, "series": str} if partial else VOLUME_ARRAYS
+    rows: dict[str, list] = {c: [] for c in arrays}
     referenced = refs_total = 0
     for item in batch:
         row = item.row
         volume_time = _seconds(row.time)
-        if volume_time <= floor:
+        series = getattr(row, "series", "")
+        if volume_time <= floors.get(series, -(2**62)):
             raise ValueError(f"{row.key} is not after the store's newest volume")
-        floor = volume_time
+        floors[series] = volume_time
+        if partial:
+            rows["series"].append(series)
         problem, placed = item.problem, []
         if item.index is not None:
             trial = {k: _Pending(v.layout) for k, v in planned.items()}
@@ -667,7 +700,7 @@ def write_batch(
         group = root[name] if name in root else _create_group(root, name, entry.layout)
         _stamp_version(group, entry.layout)
         refs_total += _append_sweeps(icechunk, session, group, name, entry, source)
-    _append(_table(root, "volumes", VOLUME_ARRAYS), rows)
+    _append(_table(root, "volumes", arrays), rows)
     _log_skipped(root, rows, now)
     session.commit(message)
     return {
@@ -943,17 +976,19 @@ def split_late(
     """Rows after the store's newest volume, and the late ones it does not hold yet.
 
     A row is after the newest volume by ``(time, key)``, or with ``by_time`` (partial
-    volumes, whose files share a time) by time alone: a file at the time of a volume
-    already written is late.
+    volumes, whose files share a time) by time alone within the row's ``series``: a file
+    at or before the newest volume of its series is late.
     """
     last = last_volume(repo)
     if last is None or not len(rows):
         return rows, rows.iloc[:0]
     seconds = np.array([_seconds(t) for t in rows["time"]], dtype="int64")
+    floors = series_newest(repo)
+    series = rows["series"] if "series" in rows else [""] * len(rows)
     newer = np.array(
         [
-            int(t) > last[0] if by_time else (int(t), k) > last
-            for t, k in zip(seconds, rows["key"], strict=True)
+            int(t) > floors.get(str(sr), -(2**62)) if by_time else (int(t), k) > last
+            for t, k, sr in zip(seconds, rows["key"], series, strict=True)
         ],
         dtype=bool,
     )
@@ -992,8 +1027,6 @@ def record_late(
     return len(late)
 
 
-#: Why a file of a partial volume goes to ``/late`` without a time axis position.
-EXTRA_REASON = "another elevation set at the volume's nominal time; never on its time axis"
 #: Runs in which a key may fail to read whole before it is skipped as ``read_failed``.
 READ_TRIES = 5
 
@@ -1065,10 +1098,10 @@ def ingest_rows(
 ) -> dict:
     """Index and reference listed volumes after the store's newest, one commit per batch.
 
-    With ``grouper(rows) -> (groups, extras)`` the rows are files and a volume can be
-    several of them (:func:`group_partial_rows`): ``groups`` has one row per volume (its
-    files in ``files``), ``extras`` the files left out of a volume (recorded in ``/late``).
-    Files at or before the newest volume's time are late, whatever their key.
+    With ``grouper(rows) -> volumes`` the rows are files and a volume can be several of
+    them (:func:`group_partial_rows`): one row per volume with its files in ``files`` and
+    its scan in ``series``. Files at or before the newest volume of their series are late,
+    whatever their key.
 
     ``indexer(row, store, fetcher)`` and ``writer(repo, batch, source, message, start=)``
     default to :func:`index_row` and :func:`write_batch`; other ODIM objects pass theirs.
@@ -1109,7 +1142,7 @@ def ingest_rows(
         _record_before_start(repo, rows[~keep], start, now=now)
         rows = rows[keep]
     rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
-    volumes = grouper(rows)[0] if grouper is not None else rows
+    volumes = grouper(rows) if grouper is not None else rows
     fresh = _newer_read_failed(repo, volumes) if retry_read_failed else set()
     if retry_problems or retry_read_failed:
         totals["retry"] = retry_problem_rows(
@@ -1124,11 +1157,11 @@ def ingest_rows(
             exclude=fresh,
         )
     if grouper is not None:
+        rows = grouper(rows)
         rows, late = split_late(repo, rows, by_time=True)
+        late = _explode_files(late)
+        late = late[~late["key"].isin(_held_keys(repo))]
         totals["late"] = record_late(repo, late, now=now)
-        rows, extras = grouper(rows)
-        extras = extras[~extras["key"].isin(_held_keys(repo))]
-        totals["late"] += record_late(repo, extras, now=now, reason=EXTRA_REASON)
         skip = _read_failed_keys(repo) - fresh
         rows = rows[~rows["key"].isin(skip)].reset_index(drop=True)
     else:
@@ -1198,65 +1231,60 @@ def _resolve_read_failed(repo, rows: list, now=None) -> None:
     session.commit(f"{len(rows)} read_failed volumes read on retry")
 
 
-PARTIAL_COLUMNS = ["key", "time", "size", "last_modified", "files"]
+PARTIAL_COLUMNS = ["key", "time", "size", "last_modified", "files", "series"]
 
 
-def group_partial_rows(
-    rows: pd.DataFrame, elevations: Callable[[str], str]
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+def group_partial_rows(rows: pd.DataFrame, elevations: Callable[[str], str]) -> pd.DataFrame:
     """Group listed files into partial volumes by nominal time and elevation set.
 
     A radar can publish one volume as several files (one per group of quantities), all with
     the volume's nominal time and elevation set (``elevations(key)``, text). Files of one
     time and elevation set are one volume; its ``/volumes`` key is their keys joined by
-    :data:`KEY_SEP`, and ``files`` holds ``(key, size, last_modified)`` of each. A time
-    with files of several elevation sets (different scans) goes to the volume with the
-    most elevations (then the smaller text); the files of the others are returned apart,
-    so two scans never share a time axis position.
+    :data:`KEY_SEP`, ``files`` holds ``(key, size, last_modified)`` of each and ``series``
+    is the elevation set. Scans of different elevation sets at one time (a reflectivity
+    and a Doppler scan) are separate volumes, each with its own time axis.
 
     Returns:
-        ``(volumes, extras)``: one row per volume (``key``, ``time``, ``size`` summed,
-        ``last_modified`` newest, ``files``), and the other files as listed.
+        One row per volume: ``key``, ``time``, ``size`` summed, ``last_modified`` newest,
+        ``files``, ``series``.
     """
-    if not len(rows):
-        empty = pd.DataFrame(
-            {
-                "key": pd.Series(dtype=object),
-                "time": pd.Series(dtype="datetime64[ns]"),
-                "size": pd.Series(dtype="int64"),
-                "last_modified": pd.Series(dtype="datetime64[ns]"),
-                "files": pd.Series(dtype=object),
-            }
-        )
-        return empty, rows.iloc[:0]
-    rows = rows.assign(_set=[elevations(k) for k in rows["key"]])
-    volumes, extras = [], []
-    for time, at in rows.groupby("time", sort=True):
-        sets = {name: part for name, part in at.groupby("_set")}
-        best = min(sets, key=lambda name: (-len(name.split("_")), name))
-        for name, part in sets.items():
-            if name != best:
-                extras.append(part.drop(columns="_set"))
-        part = sets[best].sort_values("key")
-        volumes.append(
-            {
-                "key": KEY_SEP.join(part["key"]),
-                "time": time,
-                "size": int(part["size"].sum()),
-                "last_modified": part["last_modified"].max(),
-                "files": [
-                    (k, int(n), m)
-                    for k, n, m in zip(
-                        part["key"], part["size"], part["last_modified"], strict=True
-                    )
-                ],
-            }
-        )
-    other = pd.concat(extras) if extras else rows.iloc[:0].drop(columns="_set")
-    return pd.DataFrame(volumes, columns=PARTIAL_COLUMNS), other.reset_index(drop=True)
+    volumes = []
+    if len(rows):
+        rows = rows.assign(_set=[elevations(k) for k in rows["key"]])
+        for (time, series), part in rows.groupby(["time", "_set"], sort=True):
+            part = part.sort_values("key")
+            volumes.append(
+                {
+                    "key": KEY_SEP.join(part["key"]),
+                    "time": time,
+                    "size": int(part["size"].sum()),
+                    "last_modified": part["last_modified"].max(),
+                    "files": [
+                        (k, int(n), m)
+                        for k, n, m in zip(
+                            part["key"], part["size"], part["last_modified"], strict=True
+                        )
+                    ],
+                    "series": series,
+                }
+            )
+    return pd.DataFrame(
+        {
+            "key": pd.Series([v["key"] for v in volumes], dtype=object),
+            "time": pd.Series([v["time"] for v in volumes], dtype="datetime64[ns]"),
+            "size": pd.Series([v["size"] for v in volumes], dtype="int64"),
+            "last_modified": pd.Series(
+                [v["last_modified"] for v in volumes], dtype="datetime64[ns]"
+            ),
+            "files": pd.Series([v["files"] for v in volumes], dtype=object),
+            "series": pd.Series([v["series"] for v in volumes], dtype=object),
+        }
+    )
 
 
-def merge_volumes(parts: Sequence[tuple[str, Any, VolumeIndex]]) -> VolumeIndex:
+def merge_volumes(
+    parts: Sequence[tuple[str, Any, VolumeIndex]], series: str = ""
+) -> VolumeIndex:
     """Merge the indexes of the files of one partial volume into one volume.
 
     Sweeps of different files that agree on elevation, range grid, ray count and times are
@@ -1266,6 +1294,7 @@ def merge_volumes(parts: Sequence[tuple[str, Any, VolumeIndex]]) -> VolumeIndex:
 
     Args:
         parts: ``(key, last_modified, index)`` per file.
+        series: The volume's elevation set; its sweeps go only to groups of that set.
 
     Raises:
         VolumeError: The files disagree on the radar, or hold one quantity of a sweep twice.
@@ -1302,6 +1331,7 @@ def merge_volumes(parts: Sequence[tuple[str, Any, VolumeIndex]]) -> VolumeIndex:
     sweeps = sorted(merged.values(), key=lambda s: (s.start, s.elangle))
     for sweep in sweeps:
         sweep.exact_quantities = True
+        sweep.series = series
     return VolumeIndex(first.version, first.source, first.lat, first.lon, first.height, sweeps)
 
 
@@ -1326,9 +1356,19 @@ def index_partial(row, store, fetcher: Callable) -> Indexed:
             return Indexed(row, None, f"{key}: {got.problem}"[:500])
         parts.append((key, modified, got.index))
     try:
-        return Indexed(row, merge_volumes(parts))
+        return Indexed(row, merge_volumes(parts, getattr(row, "series", "")))
     except VolumeError as exc:
         return Indexed(row, None, f"merge failed: {exc}"[:500])
+
+
+def _explode_files(volumes: pd.DataFrame) -> pd.DataFrame:
+    """One row per file of the ``files`` of volume rows."""
+    rows = [
+        {"key": k, "time": v.time, "size": n, "last_modified": m}
+        for v in volumes.itertuples(index=False)
+        for k, n, m in v.files
+    ]
+    return pd.DataFrame(rows, columns=["key", "time", "size", "last_modified"])
 
 
 class WriterError(RuntimeError):

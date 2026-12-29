@@ -82,8 +82,8 @@ def test_two_files_of_a_volume_are_one_time_axis_position(ingest):
             elangle = float(ELEVATIONS[int(dataset[7:]) - 1])
             stored = group[f"sweep_{elangle:05.2f}_500m"][q][m // 5]
             assert stored.tobytes() == codes.tobytes()
-    volumes, extras = ord_pvol.group_rows(rows)
-    assert len(extras) == 0 and list(volumes["key"].str.count(r"\|")) == [1, 1]
+    volumes = ord_pvol.group_rows(rows)
+    assert list(volumes["key"].str.count(r"\|")) == [1, 1]
     result = pvol.readback(repo, volumes, None, Fetcher(root))
     assert result["mismatches"] == [] and result["volumes"] == 2 and result["quantities"] == 8
     assert pvol._held_keys(repo) == set(rows["key"])
@@ -110,23 +110,30 @@ def test_a_volume_with_another_quantity_set_gets_a_variant_group(ingest):
     assert set(group["sweep_00.30_500m_v2"].attrs["layout"]["quantities"]) == {"DBZH"}
 
 
-def test_another_elevation_set_at_one_time_goes_to_late(ingest):
-    """Files of a second elevation set at the same nominal time are never on the axis."""
+def test_two_scans_at_one_time_get_their_own_groups(ingest):
+    """A reflectivity and a Doppler scan at one nominal time never share a time axis."""
     repo, root, run = ingest
+    doppler = ("0.7", "1.5")
     files = [
-        _file(root, 0, ("DBZH",)),
-        _file(root, 0, ("DBZH",), elevations=("0.3",)),
-        _file(root, 5, ("DBZH",)),
-    ]
-    out = run(_rows(*files))
-    assert (out["volumes"], out["referenced"], out["late"]) == (2, 2, 1)
-    late = pvol.late_volumes(repo)
-    assert list(late["key"]) == [files[1]["row"]["key"]] or list(late["key"]) == [
-        f["row"]["key"] for f in files if "@0.3@" in f["row"]["key"]
-    ]
-    assert pvol.EXTRA_REASON in list(late["reason"])
-    again = run(_rows(*files))
-    assert again["volumes"] == 0 and len(pvol.late_volumes(repo)) == 1
+        _file(root, m, ("DBZH",), seed=m) for m in (0, 5)
+    ] + [_file(root, m, ("VRAD",), elevations=doppler, seed=m + 1) for m in (0, 5)]
+    rows = _rows(*files)
+    out = run(rows)
+    assert (out["volumes"], out["referenced"], out["late"]) == (4, 4, 0)
+    group = _open(repo)
+    assert group["sweep_00.30_500m/time"].shape == (2,)
+    assert group["sweep_00.70_500m/time"].shape == (2,)
+    assert group["sweep_00.70_500m_v2/time"].shape == (2,)
+    assert group["sweep_00.70_500m"].attrs["layout"]["series"] == "0.3_0.7"
+    assert group["sweep_00.70_500m_v2"].attrs["layout"]["series"] == "0.7_1.5"
+    assert list(group["sweep_00.70_500m_v2"].attrs["elevations"]) == [0.7, 1.5]
+    assert len(pvol.late_volumes(repo)) == 0
+    volumes = ord_pvol.group_rows(rows)
+    result = pvol.readback(repo, volumes, None, Fetcher(root))
+    assert result["mismatches"] == [] and result["volumes"] == 4
+    assert run(rows)["volumes"] == 0
+    later = _file(root, 10, ("VRAD",), elevations=doppler)
+    assert run(_rows(*files, later))["referenced"] == 1
 
 
 def test_a_file_after_its_volume_was_written_is_late_once(ingest):
