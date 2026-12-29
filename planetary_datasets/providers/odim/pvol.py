@@ -135,11 +135,15 @@ class SweepIndex:
     stopaz: np.ndarray | None
     quantities: dict[str, QuantityIndex]
     odim_version: str = ""
+    #: Which of the volume's sweeps at this elevation and range resolution this is (0 for
+    #: the first); a later one goes to its own ``_n<nth>`` group.
+    nth: int = 0
 
     @property
     def base(self) -> str:
         """The group name before any variant suffix."""
-        return f"sweep_{self.elangle:05.2f}_{self.rscale:g}m"
+        suffix = f"_n{self.nth}" if self.nth else ""
+        return f"sweep_{self.elangle:05.2f}_{self.rscale:g}m{suffix}"
 
     @property
     def layout(self) -> dict:
@@ -164,6 +168,18 @@ class VolumeIndex:
     lon: float
     height: float
     sweeps: list[SweepIndex]
+
+
+def number_occurrences(sweeps: Sequence[SweepIndex]) -> None:
+    """Set ``nth`` on sweeps that repeat an elevation (``%05.2f``) and range resolution.
+
+    The count follows the file's dataset order, so a reader finds the same sweep again.
+    """
+    seen: dict[tuple[str, float], int] = {}
+    for sweep in sweeps:
+        key = (f"{sweep.elangle:05.2f}", sweep.rscale)
+        sweep.nth = seen.get(key, 0)
+        seen[key] = sweep.nth + 1
 
 
 def _fill_text(value):

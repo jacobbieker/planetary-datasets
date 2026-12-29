@@ -117,13 +117,33 @@ class Source:
                     urllib.request.Request(url, headers=headers, method=method),
                     timeout=self.timeout,
                 ) as response:
-                    if byte_range and method == "GET" and response.status != 206:
-                        raise RuntimeError(f"{url}: status {response.status} for a range")
-                    return response.read(), dict(response.headers)
+                    body = response.read()
+                    answer = dict(response.headers)
+                    if byte_range and method == "GET":
+                        if response.status != 206:
+                            raise RuntimeError(f"{url}: status {response.status} for a range")
+                        check_range(url, byte_range, answer, len(body))
+                    return body, answer
             except urllib.error.HTTPError as exc:
                 raise RuntimeError(f"{url}: status {exc.code}") from exc
 
         return ledger.with_retries(once, tries=10, cap=60.0)
+
+
+def check_range(url: str, byte_range: str, headers: dict, length: int) -> None:
+    """Raise unless the answer covers exactly the requested ``first-last`` bytes.
+
+    Raises:
+        RuntimeError: ``Content-Range`` is missing or another range, or the body is not as
+            long as the range.
+    """
+    first, _, last = byte_range.partition("-")
+    answer = {k.lower(): v for k, v in headers.items()}.get("content-range", "")
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", answer)
+    if not match or (int(match[1]), int(match[2])) != (int(first), int(last)):
+        raise RuntimeError(f"{url}: status 206 with Content-Range {answer!r} for {byte_range}")
+    if length != int(last) - int(first) + 1:
+        raise RuntimeError(f"{url}: {length} bytes for {byte_range}")
 
 
 def store_prefix(site: str) -> str:
@@ -180,26 +200,58 @@ def _year_catalog(source: Source, site: str, year: int) -> dict[str, pd.Timestam
     return source.catalogs[(site, year)]
 
 
-def read_directory(source: Source, url: str) -> dict[str, Entry]:
+def _end_of_directory(tail: bytes) -> int:
+    """Where the end-of-central-directory record starts in ``tail``, a zip comment allowed.
+
+    A candidate counts only if its comment length runs exactly to the end of the file, so a
+    comment that contains the signature cannot be taken for the record.
+    """
+    at = len(tail)
+    while (at := tail.rfind(b"PK\x05\x06", 0, at)) >= 0:
+        if at + 22 <= len(tail) and at + 22 + struct.unpack("<H", tail[at + 20 : at + 22])[
+            0
+        ] == len(tail):
+            return at
+    raise ZipError("no end of central directory")
+
+
+def read_directory(
+    source: Source, url: str, modified: pd.Timestamp | None = None
+) -> dict[str, Entry]:
     """The entries of a remote zip from its central directory (two range GETs at most).
 
+    With ``modified`` (the catalogue's date) the zip's own ``Last-Modified`` has to be the
+    same second, so a zip rewritten after it was listed is refused.
+
     Raises:
-        ZipError: The archive is zip64, encrypted, or its directory is not where it says.
+        ZipError: The archive is zip64 or encrypted, its directory is not where it says,
+            an entry lies outside the file, or its Last-Modified differs from ``modified``.
     """
     _, headers = source.request(url, method="HEAD")
-    total = int({k.lower(): v for k, v in headers.items()}["content-length"])
-    tail, _ = source.request(url, f"{max(total - TAIL, 0)}-{total - 1}")
-    at = tail.rfind(b"PK\x05\x06")
-    if at < 0:
-        raise ZipError(f"{url}: no end of central directory")
+    headers = {k.lower(): v for k, v in headers.items()}
+    total = int(headers["content-length"])
+    if modified is not None:
+        stamp = headers.get("last-modified")
+        served = pd.Timestamp(stamp).tz_convert("UTC").tz_localize(None) if stamp else None
+        if served is None or served.floor("s") != pd.Timestamp(modified).floor("s"):
+            raise ZipError(f"{url}: Last-Modified {stamp} is not the catalogue's {modified}")
+    first_byte = max(total - TAIL, 0)
+    tail, _ = source.request(url, f"{first_byte}-{total - 1}")
+    try:
+        at = _end_of_directory(tail)
+    except ZipError as exc:
+        raise ZipError(f"{url}: {exc}") from exc
     count, cd_size, cd_offset = struct.unpack("<HII", tail[at + 10 : at + 20])
     if 0xFFFFFFFF in (cd_size, cd_offset) or count == 0xFFFF:
         raise ZipError(f"{url}: zip64 is not referenced")
-    start = total - len(tail)
-    if cd_offset >= start:
-        directory = tail[cd_offset - start : cd_offset - start + cd_size]
+    if cd_offset + cd_size > first_byte + at:
+        raise ZipError(f"{url}: the central directory does not end before its end record")
+    if cd_offset >= first_byte:
+        directory = tail[cd_offset - first_byte : cd_offset - first_byte + cd_size]
     else:
         directory, _ = source.request(url, f"{cd_offset}-{cd_offset + cd_size - 1}")
+    if len(directory) != cd_size:
+        raise ZipError(f"{url}: short central directory")
     entries = []
     at = 0
     while at < len(directory):
@@ -215,6 +267,8 @@ def read_directory(source: Source, url: str) -> dict[str, Entry]:
         if 0xFFFFFFFF in (compressed, size, offset):
             raise ZipError(f"{url}: zip64 entry")
         name = directory[at + 46 : at + 46 + name_len].decode("utf-8", "replace")
+        if offset + 30 + name_len > cd_offset:
+            raise ZipError(f"{url}: entry {name} starts outside the file data")
         entries.append((offset, name, size, method))
         at += 46 + name_len + extra_len + comment_len
     if len(entries) != count:
@@ -279,6 +333,18 @@ def inflate_entry(raw: bytes, name: str | None = None) -> bytes:
     return out
 
 
+def entry_name(raw: bytes) -> str:
+    """The name in the local header at the start of ``raw``.
+
+    Raises:
+        ZipError: The bytes do not start with a local header.
+    """
+    if len(raw) < LOCAL_HEADER.size or raw[:4] != b"PK\x03\x04":
+        raise ZipError("not a zip local header")
+    name_len = LOCAL_HEADER.unpack(raw[: LOCAL_HEADER.size])[6]
+    return raw[LOCAL_HEADER.size : LOCAL_HEADER.size + name_len].decode("utf-8", "replace")
+
+
 def _entry_key(site: str, day: str, member: str) -> str:
     return f"{site}/{day[:4]}/vol/{site}_{day}.pvol.zip#{member}"
 
@@ -300,7 +366,7 @@ def list_site_days(site: str, days, source: Source | None = None) -> pd.DataFram
         url = f"{SOURCE}{site}/{day.year}/vol/{name}"
         held = source.zips.setdefault(site, {}).get(name)
         if held is None or held[0] != modified:
-            held = (modified, read_directory(source, url))
+            held = (modified, read_directory(source, url, modified))
             source.zips[site][name] = held
         for member, entry in held[1].items():
             match = MEMBER.fullmatch(member)
@@ -347,6 +413,7 @@ def index_row(row, source: Source, fetcher: Callable = fetch) -> pvol.Indexed:
 
     def index(raw: bytes) -> pvol.VolumeIndex:
         volume = pvol.index_volume(raw)
+        pvol.number_occurrences(volume.sweeps)
         for sweep in volume.sweeps:
             for name, held in sweep.quantities.items():
                 sweep.quantities[name] = pvol.QuantityIndex(
@@ -363,35 +430,61 @@ def index_row(row, source: Source, fetcher: Callable = fetch) -> pvol.Indexed:
 
 
 def read_quantity(
-    raw: bytes, quantity: str, elangle: str, rscale: float, nrays: int = 0, nbins: int = 0
+    raw: bytes,
+    quantity: str,
+    elangle: str,
+    rscale: float,
+    nrays: int = 0,
+    nbins: int = 0,
+    nth: int = 0,
+    member: str | None = None,
 ) -> np.ndarray:
-    """The codes of one quantity of the sweep at ``elangle`` (``%05.2f`` text) and ``rscale``.
+    """The codes of one quantity of a sweep of the volume in ``raw``.
 
-    ``nrays`` and ``nbins``, when not 0, also have to match (the sweep group variant).
+    The sweep is the ``nth`` (0 first, in dataset order) at ``elangle`` (``%05.2f`` text) and
+    ``rscale``. ``nrays`` and ``nbins``, when not 0, have to match its shape. With ``member``
+    (the zip entry name) the file's own date and time must be within ten minutes of the one
+    in the name, so an entry swapped for another volume's is refused.
 
     Raises:
-        ZipError: No sweep, or more than one, matches, or the sweep lacks the quantity.
+        ZipError: No such sweep, the sweep lacks the quantity (or holds it twice), its shape
+            differs, or the entry is not the volume its name says.
     """
     import h5py
 
     with h5py.File(io.BytesIO(raw), "r") as h5:
-        found = []
-        for name in h5:
-            if not re.fullmatch(r"dataset\d+", name):
-                continue
+        if member is not None:
+            match = MEMBER.fullmatch(member)
+            what = h5["what"].attrs
+            stamp = pvol._text(what["date"]) + pvol._text(what["time"])
+            if not match:
+                raise ZipError(f"{member} is not a volume entry name")
+            named = dt.datetime.strptime(match["day"] + match["time"], "%Y%m%d%H%M%S")
+            held = dt.datetime.strptime(stamp, "%Y%m%d%H%M%S")
+            if abs(named - held) > dt.timedelta(minutes=10):
+                raise ZipError(f"{member} holds the volume of {held}")
+        sweeps = []
+        for name in sorted(
+            (k for k in h5 if re.fullmatch(r"dataset\d+", k)), key=lambda k: int(k[7:])
+        ):
             where = h5[name]["where"].attrs
-            if f"{float(where['elangle']):05.2f}" != elangle or float(where["rscale"]) != rscale:
-                continue
-            if (nrays and int(where["nrays"]) != nrays) or (nbins and int(where["nbins"]) != nbins):
-                continue
-            for data_name in h5[name]:
-                if not data_name.startswith("data"):
-                    continue
-                label = h5[name][data_name]["what"].attrs["quantity"]
-                if pvol._text(label) == quantity:
-                    found.append(h5[name][data_name]["data"][:])
+            if f"{float(where['elangle']):05.2f}" == elangle and float(where["rscale"]) == rscale:
+                sweeps.append(name)
+        if nth >= len(sweeps):
+            raise ZipError(f"sweep {nth} of {elangle} deg {rscale} m: the volume has {len(sweeps)}")
+        group = h5[sweeps[nth]]
+        where = group["where"].attrs
+        if (nrays and int(where["nrays"]) != nrays) or (nbins and int(where["nbins"]) != nbins):
+            raise ZipError(
+                f"{sweeps[nth]} is {where['nrays']}x{where['nbins']}, not {nrays}x{nbins}"
+            )
+        found = [
+            group[k]["data"][:]
+            for k in group
+            if k.startswith("data") and pvol._text(group[k]["what"].attrs["quantity"]) == quantity
+        ]
         if len(found) != 1:
-            raise ZipError(f"{len(found)} sweeps of {elangle} deg {rscale} m hold {quantity}")
+            raise ZipError(f"{len(found)} arrays of {quantity} in {sweeps[nth]}")
         return found[0]
 
 
@@ -410,6 +503,7 @@ def _codec_class():
         rscale: float = 250.0
         nrays: int = 0
         nbins: int = 0
+        nth: int = 0
         is_fixed_size = False
 
         @classmethod
@@ -421,6 +515,7 @@ def _codec_class():
                 rscale=float(config["rscale"]),
                 nrays=int(config.get("nrays", 0)),
                 nbins=int(config.get("nbins", 0)),
+                nth=int(config.get("nth", 0)),
             )
 
         def to_dict(self) -> dict:
@@ -432,6 +527,7 @@ def _codec_class():
                     "rscale": self.rscale,
                     "nrays": self.nrays,
                     "nbins": self.nbins,
+                    "nth": self.nth,
                 },
             }
 
@@ -440,13 +536,16 @@ def _codec_class():
 
         async def _decode_single(self, chunk_bytes, chunk_spec) -> NDBuffer:
             shape = tuple(chunk_spec.shape)
+            entry = chunk_bytes.to_bytes()
             codes = read_quantity(
-                inflate_entry(chunk_bytes.to_bytes()),
+                inflate_entry(entry),
                 self.quantity,
                 self.elangle,
                 self.rscale,
                 self.nrays,
                 self.nbins,
+                self.nth,
+                entry_name(entry),
             )
             dtype = chunk_spec.dtype.to_native_dtype()
             if codes.shape != shape[-2:] or codes.dtype != dtype:
@@ -482,7 +581,7 @@ def register_codec():
 
 def member_codec(group_name: str, quantity: str, layout: dict):
     """The codec of ``quantity`` in the sweep group ``sweep_<elangle>_<rscale>m[_vN]``."""
-    match = re.fullmatch(r"sweep_(-?\d+\.\d\d)_([0-9.e+-]+)m(?:_v\d+)?", group_name)
+    match = re.fullmatch(r"sweep_(-?\d+\.\d\d)_([0-9.e+-]+)m(?:_n(\d+))?(?:_v\d+)?", group_name)
     if not match:
         raise ValueError(f"not a sweep group name: {group_name!r}")
     return register_codec()(
@@ -491,6 +590,7 @@ def member_codec(group_name: str, quantity: str, layout: dict):
         rscale=float(layout.get("rscale", match[2])),
         nrays=int(layout.get("nrays", 0)),
         nbins=int(layout.get("nbins", 0)),
+        nth=int(match[3] or 0),
     )
 
 
@@ -512,6 +612,14 @@ def _set_attribution(repo, site: str) -> None:
         return
     root.attrs.update(wanted)
     session.commit("rq0 attribution")
+
+
+WRITER = "rq0"
+
+
+def writer_claim(repo):
+    """The store's writer claim for the block (:func:`pvol.writer_claim`)."""
+    return pvol.writer_claim(repo, WRITER)
 
 
 def check_workers(workers: int) -> int:
@@ -566,23 +674,24 @@ def forward(
     source = source if source is not None else Source()
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
     settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
-    rows = lister(site, days, source)
-    rows = rows[rows["last_modified"] <= settled]
-    out = pvol.ingest_rows(
-        rows,
-        repo,
-        SOURCE,
-        source,
-        fetcher,
-        start=start,
-        batch_volumes=None,
-        workers=workers,
-        now=now,
-        indexer=index_row,
-        retry_problems=retry_problems,
-        retry_read_failed=retry_read_failed,
-    )
-    _set_attribution(repo, site)
+    with writer_claim(repo):
+        rows = lister(site, days, source)
+        rows = rows[(rows["last_modified"] <= settled) & (rows["time"].dt.date < today)]
+        out = pvol.ingest_rows(
+            rows,
+            repo,
+            SOURCE,
+            source,
+            fetcher,
+            start=start,
+            batch_volumes=None,
+            workers=workers,
+            now=now,
+            indexer=index_row,
+            retry_problems=retry_problems,
+            retry_read_failed=retry_read_failed,
+        )
+        _set_attribution(repo, site)
     return out
 
 
@@ -613,22 +722,27 @@ def main(argv=None) -> None:
         )
     source = Source()
     repo = open_site_repo(args.site)
+    now = dt.datetime.now(dt.timezone.utc)
+    settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     days = pd.date_range(start.floor("D"), end - pd.Timedelta("1ns"), freq="D").date
-    rows = list_site_days(args.site, days, source)
-    rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
-    out = pvol.ingest_rows(
-        rows,
-        repo,
-        SOURCE,
-        source,
-        fetch,
-        batch_volumes=None,
-        workers=args.workers,
-        indexer=index_row,
-        retry_problems=args.retry_problems,
-        retry_read_failed=args.retry_read_failed,
-    )
-    _set_attribution(repo, args.site)
+    with writer_claim(repo):
+        rows = list_site_days(args.site, days, source)
+        rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
+        rows = rows[(rows["last_modified"] <= settled) & (rows["time"].dt.date < now.date())]
+        out = pvol.ingest_rows(
+            rows,
+            repo,
+            SOURCE,
+            source,
+            fetch,
+            start=min(start, FORWARD_START),
+            batch_volumes=None,
+            workers=args.workers,
+            indexer=index_row,
+            retry_problems=args.retry_problems,
+            retry_read_failed=args.retry_read_failed,
+        )
+        _set_attribution(repo, args.site)
     logger.info(f"{args.site}: {out}")
     if args.readback:
         sample = rows.sample(min(args.readback, len(rows)), random_state=args.seed)
