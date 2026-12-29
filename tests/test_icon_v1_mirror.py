@@ -65,7 +65,7 @@ def mirror(monkeypatch):
     #: What the server lists under a run directory; every step unless set per directory.
     m.listings = {}
     m.list_dir = lambda relative: m.listings.get(relative.strip("/"), list(STEPS))
-    m.now = lambda: RUN + pd.Timedelta(2, "D")
+    m.now = lambda: RUN + pd.Timedelta(14, "h")
     return m
 
 
@@ -207,6 +207,7 @@ def test_one_failing_run_does_not_stop_the_others(mirror):
 def test_runs_at_risk_and_lost_are_reported(mirror):
     messages = []
     sink = mod.logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    mirror.now = lambda: RUN + mod.AT_RISK_AGE
     try:
         mirror.unpublished.add(mirror.url(mirror.fields[0], RUN, STEPS[-1]))
         mirror.runs = lambda: [RUN]
@@ -234,3 +235,18 @@ def test_the_archive_filesystem_has_a_connection_per_worker(monkeypatch):
     monkeypatch.setattr(mod.fsspec, "filesystem", lambda proto, **kw: seen.update(kw))
     mod.archive_filesystem_rw(32)
     assert seen["config_kwargs"]["max_pool_connections"] == 64
+
+
+def test_a_step_the_server_has_deleted_still_counts_once_archived(mirror):
+    have = mirror.key(mirror.fields[0], RUN, STEPS[-1])
+    mirror.fs.objects[have] = grib(b"copied earlier")
+    mirror.listings["T_2M/r/2026-10-22T06%3A00/s"] = list(STEPS[:2])
+    fields = {field.path: steps for field, steps, _ in mirror.lacking(RUN)}
+    assert fields["T_2M"] == STEPS
+
+
+def test_a_run_dwd_may_be_deleting_gets_no_manifest(mirror):
+    mirror.now = lambda: RUN + mod.MANIFEST_BEFORE
+    mirror.listings["T_2M/r/2026-10-22T06%3A00/s"] = list(STEPS[:1])
+    mirror.mirror_run(RUN)
+    assert MANIFEST not in mirror.fs.objects

@@ -27,7 +27,8 @@ Every file is checked to be whole GRIB2 before it is written, and is written wit
 so the archive never holds a truncated or appended copy. Runs are visited oldest first, the
 order DWD deletes them in; a run still missing files when it is :data:`AT_RISK_AGE` old is
 logged as at risk, and one that leaves the server unfinished as lost. Once a run has settled
-a small manifest, ``<model>/manifests/<YYYY-MM-DDTHH:MM>.json``, records what it should have
+(and before DWD starts deleting it) a small manifest,
+``<model>/manifests/<YYYY-MM-DDTHH:MM>.json``, records what it should have
 and what the archive lacks, so a restarted mirror (or a store writer) need not list it again.
 The discovered fields are cached locally, so a restart does not walk the tree again either.
 
@@ -70,6 +71,10 @@ _RUN_FORMAT = "%Y-%m-%dT%H:%M"
 SETTLED_AFTER = pd.Timedelta(12, "h")
 #: A run this old that still lacks files is close to being deleted: DWD keeps about a day.
 AT_RISK_AGE = pd.Timedelta(18, "h")
+#: From this age DWD may be deleting a run (on 2026-12-29 a 27 h old ICON-ART-EU run had
+#: 4,006 of its 15,049 files left), so its listing no longer says what it published and no
+#: manifest is written for it.
+MANIFEST_BEFORE = pd.Timedelta(22, "h")
 #: Directory beside ``p/`` holding one manifest per settled run.
 MANIFEST_DIR = "manifests"
 #: Times a file that is not whole GRIB2 is fetched again before it is left for a later pass.
@@ -157,11 +162,14 @@ class ArchiveMirror(Mirror):
         except FileNotFoundError:
             return set()
 
-    def expected(self, field: Field, run: pd.Timestamp) -> Tuple[str, ...]:
+    def expected(
+        self, field: Field, run: pd.Timestamp, have: set[str] | None = None
+    ) -> Tuple[str, ...]:
         """Steps of ``field`` that ``run`` should have.
 
         Until the run has settled these are the field's discovered steps, as some may not
-        be published yet. Once it has, only those the server lists for the run count.
+        be published yet. Once it has, those the server lists for the run count, and those
+        the archive already ``have``, which the server may since have deleted.
         """
         if not self.settled(run):
             return field.steps
@@ -172,7 +180,12 @@ class ArchiveMirror(Mirror):
             # the field for a pass that may come after DWD has deleted the run.
             logger.debug(f"{self.model}: {exc}; trying every discovered step")
             return field.steps
+        listed |= have or set()
         return tuple(step for step in field.steps if step in listed)
+
+    def manifest_due(self, run: pd.Timestamp) -> bool:
+        """Whether ``run`` has settled and DWD is not yet deleting it."""
+        return SETTLED_AFTER <= self.now() - run < MANIFEST_BEFORE
 
     def settled(self, run: pd.Timestamp) -> bool:
         """Whether DWD has finished publishing ``run``."""
@@ -183,7 +196,7 @@ class ArchiveMirror(Mirror):
 
         def one(field: Field) -> Tuple[Field, Tuple[str, ...], List[str]]:
             have = self.present(field, run)
-            expected = self.expected(field, run)
+            expected = self.expected(field, run, have)
             return field, expected, [step for step in expected if step not in have]
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
@@ -290,7 +303,7 @@ class ArchiveMirror(Mirror):
         ]
         if not todo:
             self.complete.add(run)
-            if self.settled(run):
+            if self.manifest_due(run):
                 self.write_manifest(run, fields)
             return 0, 0
 
@@ -314,7 +327,7 @@ class ArchiveMirror(Mirror):
         left = len(todo) - copied
         if not left:
             self.complete.add(run)
-        if self.settled(run):
+        if self.manifest_due(run):
             failed = {key for (_, key), ok in zip(todo, outcomes) if not ok}
             self.write_manifest(
                 run,
