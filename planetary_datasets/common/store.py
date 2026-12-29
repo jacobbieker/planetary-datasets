@@ -25,6 +25,7 @@ import zarr.errors
 from icechunk.xarray import to_icechunk
 from loguru import logger
 
+from planetary_datasets.common.codec_level import create_clevel, set_blosc_level, write_clevel
 from planetary_datasets.common.dataset import coords_match, snap_coords_to
 
 # Coordinates that must line up with the existing store or an append will corrupt it.
@@ -142,9 +143,15 @@ def match_string_dtypes(ds: xr.Dataset, existing: xr.Dataset) -> xr.Dataset:
 def build_encoding(
     ds: xr.Dataset,
     append_dim: str = "time",
-    clevel: int = 9,
+    clevel: int | None = None,
 ) -> dict:
-    """Build the zstd/bitshuffle encoding dict used for initial writes."""
+    """Build the zstd/bitshuffle encoding dict used for initial writes.
+
+    ``clevel`` defaults to :func:`~planetary_datasets.common.codec_level.create_clevel`:
+    9, unless ``PLANETARY_DATASETS_ZSTD_CLEVEL`` asks for another level.
+    """
+    if clevel is None:
+        clevel = create_clevel()
     encoding: dict = {}
     for var in ds.data_vars:
         encoding[var] = {
@@ -1576,6 +1583,11 @@ def _write_once(
             )
 
     ds = match_string_dtypes(ds, existing)
+
+    clevel = write_clevel()
+    if clevel is not None:
+        appended = [name for name, var in ds.data_vars.items() if append_dim in var.dims]
+        set_blosc_level(session.store, appended, clevel, group=group)
 
     # "a-" appends only the variables that have append_dim. Everything else - static
     # 2-D latitude/longitude, say - was written with the store and was just checked

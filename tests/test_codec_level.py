@@ -1,0 +1,117 @@
+"""The opt-in Blosc level for writes (``PLANETARY_DATASETS_ZSTD_CLEVEL``)."""
+
+from __future__ import annotations
+
+import icechunk
+import numpy as np
+import pytest
+import xarray as xr
+import zarr
+
+from planetary_datasets.common.codec_level import WRITE_CLEVEL_ENV, set_blosc_level, write_clevel
+from planetary_datasets.common.store import build_encoding, write_to_icechunk
+
+LAT = np.linspace(-80.0, 80.0, 32)
+LON = np.linspace(-170.0, 170.0, 48)
+
+
+def step(t: int) -> xr.Dataset:
+    rng = np.random.default_rng(t)
+    values = rng.normal(size=(1, LAT.size, LON.size)).astype("float32")
+    values[0, :4, :4] = np.nan
+    return xr.Dataset(
+        {
+            "t2m": (("time", "latitude", "longitude"), values),
+            "wind": (("time", "latitude", "longitude"), values.astype("float16")),
+            "orography": (("latitude", "longitude"), values[0] * 0 + 1),
+        },
+        coords={
+            "time": [np.datetime64("2026-12-01T00:00") + np.timedelta64(t, "h")],
+            "latitude": LAT,
+            "longitude": LON,
+        },
+    )
+
+
+def repo_at(path) -> icechunk.Repository:
+    return icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+
+
+def blosc_level(repo: icechunk.Repository, name: str) -> int:
+    array = zarr.open_array(repo.readonly_session("main").store, path=name, mode="r")
+    (blosc,) = [c for c in array.metadata.to_dict()["codecs"] if c["name"] == "blosc"]
+    return blosc["configuration"]["clevel"]
+
+
+def read(repo: icechunk.Repository) -> xr.Dataset:
+    return xr.open_zarr(repo.readonly_session("main").store, consolidated=False).load()
+
+
+def test_unset_keeps_level_nine_everywhere(tmp_path, monkeypatch):
+    monkeypatch.delenv(WRITE_CLEVEL_ENV, raising=False)
+    repo = repo_at(tmp_path)
+    assert write_to_icechunk(repo, step(0))
+    assert write_to_icechunk(repo, step(1))
+    assert blosc_level(repo, "t2m") == 9
+    assert blosc_level(repo, "wind") == 9
+    assert build_encoding(step(0))["t2m"]["compressors"].clevel == 9
+
+
+def test_append_at_a_lower_level_stores_identical_values(tmp_path, monkeypatch):
+    monkeypatch.delenv(WRITE_CLEVEL_ENV, raising=False)
+    reference = repo_at(tmp_path / "reference")
+    for t in range(3):
+        assert write_to_icechunk(reference, step(t))
+
+    relevelled = repo_at(tmp_path / "relevelled")
+    assert write_to_icechunk(relevelled, step(0))
+    monkeypatch.setenv(WRITE_CLEVEL_ENV, "6")
+    assert write_to_icechunk(relevelled, step(1))
+    # A writer without the variable set keeps appending at the store's new level.
+    monkeypatch.delenv(WRITE_CLEVEL_ENV)
+    assert write_to_icechunk(relevelled, step(2))
+
+    assert blosc_level(relevelled, "t2m") == 6
+    assert blosc_level(relevelled, "wind") == 6
+    # Not appended to, so not touched.
+    assert blosc_level(relevelled, "orography") == 9
+    xr.testing.assert_identical(read(relevelled), read(reference))
+    for name in ("t2m", "wind"):
+        assert read(relevelled)[name].dtype == read(reference)[name].dtype
+
+
+def test_new_store_is_created_at_the_requested_level(tmp_path, monkeypatch):
+    monkeypatch.delenv(WRITE_CLEVEL_ENV, raising=False)
+    reference = repo_at(tmp_path / "reference")
+    assert write_to_icechunk(reference, step(0))
+    monkeypatch.setenv(WRITE_CLEVEL_ENV, "8")
+    repo = repo_at(tmp_path / "level8")
+    assert write_to_icechunk(repo, step(0))
+    assert blosc_level(repo, "t2m") == 8
+    xr.testing.assert_identical(read(repo), read(reference))
+
+
+def test_explicit_clevel_still_wins(monkeypatch):
+    monkeypatch.setenv(WRITE_CLEVEL_ENV, "6")
+    assert build_encoding(step(0), clevel=5)["t2m"]["compressors"].clevel == 5
+
+
+def test_set_blosc_level_skips_absent_and_unchanged_arrays(tmp_path, monkeypatch):
+    monkeypatch.delenv(WRITE_CLEVEL_ENV, raising=False)
+    repo = repo_at(tmp_path)
+    assert write_to_icechunk(repo, step(0))
+    session = repo.writable_session("main")
+    assert set_blosc_level(session.store, ["t2m", "nope"], 9) == []
+    assert set_blosc_level(session.store, ["t2m", "nope"], 7) == ["t2m"]
+
+
+@pytest.mark.parametrize("raw", ["0", "10", "fast", "6.5"])
+def test_bad_levels_are_refused(raw, monkeypatch):
+    monkeypatch.setenv(WRITE_CLEVEL_ENV, raw)
+    with pytest.raises(ValueError, match=WRITE_CLEVEL_ENV):
+        write_clevel()
+
+
+def test_empty_means_unset(monkeypatch):
+    monkeypatch.setenv(WRITE_CLEVEL_ENV, " ")
+    assert write_clevel() is None
