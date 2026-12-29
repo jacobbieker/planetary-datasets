@@ -66,7 +66,8 @@ TOLERANCE = 0.2
 REFUSED = {
     ("HU", "hubud"): (
         "its files hold 1 to 3 elevations at 1.09-1.1 degrees at irregular times (00:00, "
-        "00:03, 00:05, ...), so they neither form scans nor join into volumes"
+        "00:03, 00:05, ...), so they neither form scans nor join into volumes "
+        "(stored per file by ord_pvol_files)"
     ),
 }
 KEY = re.compile(

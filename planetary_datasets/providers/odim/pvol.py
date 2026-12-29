@@ -172,10 +172,14 @@ class SweepIndex:
     #: Which of the volume's sweeps at this elevation and range resolution this is (0 for
     #: the first); a later one goes to its own ``_n<nth>`` group (:func:`number_occurrences`).
     nth: int = 0
+    #: The group name before any variant suffix, when set (:func:`name_by_shape`).
+    name: str = ""
 
     @property
     def base(self) -> str:
         """The group name before any variant suffix."""
+        if self.name:
+            return self.name
         elevation = self.elangle if self.nominal is None else self.nominal
         suffix = f"_n{self.nth}" if self.nth else ""
         return f"sweep_{elevation:05.2f}_{self.rscale:g}m{suffix}"
@@ -241,6 +245,29 @@ def number_occurrences(sweeps: Sequence[SweepIndex]) -> None:
     levels = [s.elangle if s.nominal is None else s.nominal for s in sweeps]
     for sweep, number in zip(sweeps, occurrence_numbers(sweeps, levels, 2)):
         sweep.nth = number
+
+
+def name_by_shape(sweeps: Sequence[SweepIndex]) -> None:
+    """Name each sweep's group by its ray count, bins and range resolution only.
+
+    For files whose elevations and sweep sets are not stable enough to form scans: every
+    sweep keeps its measured elevation in the group's ``elangle`` array, in file order on
+    the group's own time axis. The nth sweep of a file with the same shape goes to the
+    group ``_n<nth>``, so sweeps of one file never share a time axis position.
+    """
+    seen: dict[str, int] = {}
+    for sweep in sweeps:
+        base = f"sweep_shape_{sweep.nrays}x{sweep.nbins}_{sweep.rscale:g}m"
+        nth = seen.get(base, 0)
+        seen[base] = nth + 1
+        sweep.name = f"{base}_n{nth}" if nth else base
+
+
+def index_per_file(raw: bytes) -> VolumeIndex:
+    """:func:`index_volume` with every sweep named by its shape (:func:`name_by_shape`)."""
+    index = index_volume(raw)
+    name_by_shape(index.sweeps)
+    return index
 
 
 def _fill_text(value):
@@ -1319,6 +1346,7 @@ def ingest_rows(
             out = (writer or write_batch)(repo, indexed, source, message, start=start)
             for key in ("volumes", "referenced", "sweeps", "refs"):
                 totals[key] += out[key]
+            totals["late"] += out.get("late", 0)
             _resolve_read_failed(repo, [r for r in chunk if r.key in fresh], now=now)
             logger.info(f"{chunk[-1].time}: {out}")
     totals["before_start"] = before
@@ -1605,13 +1633,15 @@ def readback(
     fetcher: Callable,
     per_volume: int | None = None,
     number_sweeps: bool = False,
+    by_shape: bool = False,
 ) -> dict:
     """Compare the store's codes and scales of ``rows`` with h5py reads of the source files.
 
     Rows from :func:`group_partial_rows` are read file by file (their ``files``).
     ``per_volume`` limits the check to that many evenly spaced quantity-sweeps of each
     file (all of them by default), for stores where every read costs a whole volume.
-    ``number_sweeps`` numbers repeated elevations as :func:`number_occurrences` does.
+    ``number_sweeps`` numbers repeated elevations as :func:`number_occurrences` does;
+    ``by_shape`` names the groups as :func:`name_by_shape` does.
 
     Returns:
         ``{"volumes", "quantities", "mismatches": [...]}``.
@@ -1639,7 +1669,7 @@ def readback(
                 (_seconds(row.time), getattr(row, "series", "")),
                 store,
                 fetcher,
-                (per_volume, number_sweeps),
+                (per_volume, number_sweeps, by_shape),
             )
     return {"volumes": len(rows), "quantities": checked, "mismatches": mismatches}
 
@@ -1650,7 +1680,7 @@ def _readback_file(held, mismatches, key, volume, store, fetcher, options) -> in
     root, times, vtimes, scans = held
     volume_time, series = volume
 
-    per_volume, number_sweeps = options
+    per_volume, number_sweeps, by_shape = options
     checked = 0
     raw = fetcher(key, store)
     index = index_volume(raw)
@@ -1659,6 +1689,8 @@ def _readback_file(held, mismatches, key, volume, store, fetcher, options) -> in
             sweep.nominal = nominal_elevation(series, sweep.elangle)
     if number_sweeps:
         number_occurrences(index.sweeps)
+    if by_shape:
+        name_by_shape(index.sweeps)
     wanted = [(s.dataset, q) for s in index.sweeps for q in s.quantities]
     if per_volume is not None and len(wanted) > per_volume:
         wanted = [wanted[int(i * len(wanted) / per_volume)] for i in range(per_volume)]
