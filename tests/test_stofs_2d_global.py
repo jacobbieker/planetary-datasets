@@ -177,6 +177,7 @@ def test_changed_cycles_start_new_encodings_and_gaps_are_recorded(source, local_
     src, registry, config, creds = source
     version = s2.Version("t", "stofs_2d_glo", DAY, None, NODES, s2.single("fields.cwl"), "test")
     repo = local_config.icechunk_repo("test/stofs_s.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     first, short, other, again = (src / f"{n}.nc" for n in "abcd")
     fake_fields(first, s2.init_time(DAY, "00"), 0)
     fake_fields(short, s2.init_time(DAY, "06"), 1, steps=3)
@@ -226,6 +227,7 @@ def test_nowcast_and_forecast_files_make_one_cycle(source, local_config):
     kinds = (("fields.cwl.vel", ("fields.cwl.vel.nowcast", "fields.cwl.vel.forecast")),)
     version = s2.Version("t", "estofs", DAY, None, NODES, kinds, "test")
     repo = local_config.icechunk_repo("test/stofs_v.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     init = s2.init_time(DAY, "00")
     now, fore = src / "now.nc", src / "fore.nc"
     fake_fields(now, init, 0, steps=2)
@@ -245,6 +247,7 @@ def test_maxima_have_no_step_axis(source, local_config):
     kinds = s2.single("fields.cwl.maxele")
     version = s2.Version("t", "stofs_2d_glo", DAY, None, NODES, kinds, "test")
     repo = local_config.icechunk_repo("test/stofs_m.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     path = src / "m.nc"
     fake_max(path, 0)
     cycles = [(s2.init_time(DAY, "00"), (f"file://{path}",))]
@@ -322,6 +325,13 @@ def _version(kinds=("fields.cwl",), nodes=NODES):
     return s2.Version("t", "stofs_2d_glo", DAY, None, nodes, s2.single(*kinds), "test")
 
 
+def _store_mesh(repo, version, src, registry) -> None:
+    """Write the fakes' shared mesh, which ``fields`` appends compare every cycle against."""
+    path = src / "mesh_source.nc"
+    fake_fields(path, s2.init_time(DAY, "00"), 0)
+    assert s2.write_mesh(repo, version, f"file://{path}", registry)
+
+
 def _cycle_files(src, hours, kind="fields.cwl", maker=None):
     """Source files named as the bucket's keys, one per hour of ``DAY``."""
     version = _version((kind,))
@@ -340,6 +350,7 @@ def test_late_cycles_go_to_a_late_group_and_the_axis_is_never_reordered(source, 
     src, registry, config, creds = source
     version = _version()
     repo = local_config.icechunk_repo("test/stofs_l.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     c00, c06, c12, c18 = _cycle_files(src, (0, 6, 12, 18))
     assert s2.append_cycles(repo, version, "fields.cwl", [c12, c18], registry, workers=1) == 2
     assert s2.append_cycles(repo, version, "fields.cwl", [c06, c12, c18], registry, 1) == 1
@@ -365,6 +376,7 @@ def test_lost_race_raises_conflict_and_keeps_nothing(source, local_config, monke
     src, registry, config, creds = source
     version = _version()
     repo = local_config.icechunk_repo("test/stofs_r.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     c00, c06 = _cycle_files(src, (0, 6))
     assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
     real = s2._append_runs
@@ -618,6 +630,7 @@ def test_a_compact_dataset_mid_encoding_is_caught_per_cycle(source, local_config
     src, registry, config, creds = source
     version = _version()
     repo = local_config.icechunk_repo("test/stofs_cc.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     c00, c06 = _cycle_files(src, (0, 6))
     assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
     _compact_any(c06[1][0].removeprefix("file://"), "zeta")
@@ -664,6 +677,7 @@ def test_a_source_changed_after_the_write_fails_to_read(source, local_config):
     src, registry, config, creds = source
     version = _version()
     repo = local_config.icechunk_repo("test/stofs_ck.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     (c00,) = _cycle_files(src, (0,))
     assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
     store = _reader(local_config, "test/stofs_ck.icechunk", config, creds)
@@ -686,6 +700,7 @@ def test_a_source_changed_between_listing_and_writing_fails_to_read(source, loca
     src, registry, config, creds = source
     version = _version()
     repo = local_config.icechunk_repo("test/stofs_ck2.icechunk", config=config)
+    _store_mesh(repo, version, src, registry)
     (c00,) = _cycle_files(src, (0,))
     now = time.time()
     listed_at = datetime.datetime.fromtimestamp(int(now) - 60, datetime.timezone.utc)
@@ -720,3 +735,53 @@ def test_verify_compares_fill_values_raw(source, local_config):
     assert np.isnan(got.zeta.isel(node=0).values).all()
     rows = s2.verify(store, version, samples=2, width=NODES, source_root=f"file://{src}/")
     assert "zeta" in {r["var"] for r in rows}
+
+
+def test_station_positions_turning_compact_in_a_later_cycle_are_refused(source, local_config):
+    """The compact check runs on every cycle, so loaded x/y gone compact later is caught."""
+    src, registry, config, creds = source
+    version = _version(("points.cwl",))
+    cycles = []
+    for i, hour in enumerate((0, 6)):
+        classic, hdf5 = src / f"p{hour}.nc", src / f"p{hour}_4.nc"
+        fake_points(classic, s2.init_time(DAY, f"{hour:02d}"), i)
+        ds = xr.open_dataset(classic).load()
+        # stations on the meridian: compact x read as zeros would not even change the
+        # station digest, so only the per-cycle compact check can catch it
+        ds["x"][:] = 0.0
+        ds.to_netcdf(hdf5)
+        cycles.append((s2.init_time(DAY, f"{hour:02d}"), (f"file://{hdf5}",)))
+    repo = local_config.icechunk_repo("test/stofs_cl.icechunk", config=config)
+    assert s2.append_cycles(repo, version, "points.cwl", cycles[:1], registry, workers=1) == 1
+    _compact_any(cycles[1][1][0].removeprefix("file://"), "x")
+    with pytest.raises(s2.CompactDataset, match="x"):
+        s2.append_cycles(repo, version, "points.cwl", cycles, registry, workers=1)
+
+
+def test_a_moved_middle_of_the_mesh_is_refused(source, local_config, monkeypatch):
+    """The per-cycle mesh sample reaches past the ends of the node axis."""
+    import h5py
+
+    monkeypatch.setattr(s2, "MESH_SAMPLE", 1)
+    monkeypatch.setattr(s2, "MESH_WINDOWS", 1)
+    monkeypatch.setattr(s2, "MESH_WINDOW", NODES - 2)  # always covers nodes 2 .. NODES - 3
+    src, registry, config, creds = source
+    version = _version()
+    repo = local_config.icechunk_repo("test/stofs_mm.icechunk", config=config)
+    c00, c06 = _cycle_files(src, (0, 6))
+    assert s2.write_mesh(repo, version, c00[1][0], registry)
+    assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
+    with h5py.File(c06[1][0].removeprefix("file://"), "r+") as f:
+        f["x"][NODES // 2] = f["x"][NODES // 2] + 1.0
+    with pytest.raises(s2.StructureMismatch, match="node positions"):
+        s2.append_cycles(repo, version, "fields.cwl", [c06], registry, workers=1)
+
+
+def test_fields_without_a_stored_mesh_are_refused(source, local_config):
+    """Without a stored mesh there is nothing to check node positions against."""
+    src, registry, config, creds = source
+    version = _version()
+    repo = local_config.icechunk_repo("test/stofs_nm.icechunk", config=config)
+    (c00,) = _cycle_files(src, (0,))
+    with pytest.raises(s2.StructureMismatch, match="no stored mesh"):
+        s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1)
