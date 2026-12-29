@@ -526,6 +526,8 @@ def test_do_radar_reads_back_only_stored_volumes_and_a_radar_with_none_gets_a_re
     )
     assert (receipt["volumes"], receipt["referenced"], receipt["problems"]) == (2, 2, 0)
     assert receipt["readback"]["quantities"] > 0 and receipt["readback"]["mismatches"] == []
+    first = receipt["first_day_readback"]
+    assert first["day"] == "2025-06-15" and first["quantities"] > 0 and first["mismatches"] == []
     assert receipt["manifest_bytes"] == 123
 
     # a radar whose files are all before the store's start writes no volume: a receipt, not an error
@@ -556,3 +558,47 @@ def _fresh_repo(tmp_path):
     )
     credentials = icechunk.containers_credentials({f"file://{tmp_path}/objects/": None})
     return icechunk.Repository.create(storage, config, authorize_virtual_chunk_access=credentials)
+
+
+def test_backfill_end_is_clamped_to_the_last_settled_day(tmp_path, monkeypatch):
+    script = _backfill_script()
+    ends = []
+    monkeypatch.setattr(script, "radars", lambda s, e, store: [("BE", "behel")])
+    monkeypatch.setattr(ord_pvol, "source_store", object)
+    monkeypatch.setattr(ord_pvol, "list_site_days", lambda *a: pd.DataFrame({"size": [1]}))
+    monkeypatch.setattr(
+        script, "do_radar", lambda c, s, start, end, *a: ends.append(end) or {"radar": "x"}
+    )
+    monkeypatch.setattr("sys.argv", ["x", "0", "1", str(tmp_path), "2025-06-15", "2099-01-01"])
+    script.main()
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    assert ends[0] in {(now - ord_pvol.FORWARD_SETTLE).floor("D"), (now - ord_pvol.FORWARD_SETTLE - pd.Timedelta("1min")).floor("D")}
+
+
+def test_a_failed_first_day_readback_stops_the_radar_and_marks_it_failed(ingest, monkeypatch):
+    repo, root, run = ingest
+    script = _backfill_script()
+    files = [_file(root, m, ("DBZH",), seed=m) for m in (0, 5)]
+    later = [_file(root, m + 1440, ("DBZH",), seed=m) for m in (0, 5)]
+    rows = _rows(*files, *later)
+    monkeypatch.setattr(ord_pvol, "open_site_repo", lambda c, s: repo)
+    monkeypatch.setattr(ord_pvol, "list_site_days", lambda *a: rows)
+    monkeypatch.setattr(script, "manifest_bytes", lambda c, s: 0)
+    calls = []
+    real = ord_pvol.ingest
+
+    def ingest_days(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ord_pvol, "ingest", ingest_days)
+    monkeypatch.setattr(
+        script, "sample_readback",
+        lambda *a: {"volumes": 1, "quantities": 1, "mismatches": ["x"]},
+    )
+    receipt = script.do_radar(
+        "BE", "behel", pd.Timestamp(BASE), pd.Timestamp(BASE) + pd.Timedelta("3D"), None,
+        Fetcher(root),
+    )
+    assert "failed" in receipt and len(calls) == 1
+    assert zarr.open_group(repo.readonly_session("main").store, mode="r").attrs["writer"] == ""
