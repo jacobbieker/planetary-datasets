@@ -54,10 +54,12 @@ def readback(sites: list[tuple[str, str]], day: dt.date, store) -> dict:
             break
         name = f"{country}/{site}"
         try:
-            rows = ord_pvol.group_rows(ord_pvol.list_site_days(country, site, [day], store))
+            repo = ord_pvol.open_site_repo(country, site, create=False)
+            rows = ord_pvol.group_rows(
+                ord_pvol.list_site_days(country, site, [day], store), ord_pvol.ScanBook.load(repo)
+            )
             if rows.empty:
                 continue
-            repo = ord_pvol.open_site_repo(country, site, create=False)
             held = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
             rows = rows[rows["key"].isin({str(k) for k in held["key"][:]})]
             if rows.empty:

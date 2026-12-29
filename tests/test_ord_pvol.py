@@ -267,3 +267,69 @@ def test_a_store_without_a_series_column_is_refused(ingest):
     )
     with pytest.raises(ValueError, match="no series column"):
         run(_rows(_file(root, 5, ("DBZH",))))
+
+
+def test_jittering_elevations_are_one_nominal_scan(ingest):
+    """Measured elevations that wobble within the tolerance share one series and groups."""
+    repo, root, run = ingest
+    wobble = [("0.46", "1.5"), ("0.49", "1.47"), ("0.45", "1.6"), ("0.5", "1.52")]
+    files = [
+        _file(root, m, ("DBZH",), elevations=wobble[i], seed=m) for i, m in enumerate((0, 5, 10, 15))
+    ]
+    rows = _rows(*files)
+    out = run(rows)
+    assert (out["volumes"], out["referenced"]) == (4, 4)
+    book = ord_pvol.ScanBook.load(repo)
+    assert book.sets == [[0.5, 1.5]]
+    group = _open(repo)
+    assert group["sweep_00.50_500m/time"].shape == (4,)
+    assert group["sweep_01.50_500m/time"].shape == (4,)
+    assert sorted(float(x) for x in group["sweep_00.50_500m/elangle"][:]) == [0.45, 0.46, 0.49, 0.5]
+    volumes = ord_pvol.group_rows(rows, book)
+    assert set(volumes["series"]) == {"0.5_1.5"}
+    result = pvol.readback(repo, volumes, None, Fetcher(root))
+    assert result["mismatches"] == [] and result["quantities"] > 0
+
+
+def test_distinct_scans_stay_distinct_and_a_new_scan_is_recorded(ingest):
+    """Scans that differ beyond the tolerance, or in count, are never merged."""
+    repo, root, run = ingest
+    a, b, c = ("0.5", "1.0"), ("0.5", "2.0"), ("0.5", "1.0", "2.0")
+    files = [
+        _file(root, 0, ("DBZH",), elevations=a),
+        _file(root, 5, ("DBZH",), elevations=b),
+        _file(root, 10, ("DBZH",), elevations=c),
+        _file(root, 15, ("DBZH",), elevations=("0.55", "1.1")),
+    ]
+    run(_rows(*files))
+    book = ord_pvol.ScanBook.load(repo)
+    assert book.sets == [[0.5, 1.0], [0.5, 2.0], [0.5, 1.0, 2.0]]
+    volumes = ord_pvol.group_rows(_rows(*files), book)
+    assert list(volumes["series"]) == ["0.5_1", "0.5_2", "0.5_1_2", "0.5_1"]
+    new = _file(root, 20, ("DBZH",), elevations=("0.5", "3.0"))
+    run(_rows(*files, new))
+    assert ord_pvol.ScanBook.load(repo).sets[-1] == [0.5, 3.0]
+    assert len(ord_pvol.ScanBook.load(repo).sets) == 4
+    assert _open(repo).attrs["scan_tolerance"] == ord_pvol.TOLERANCE
+
+
+def test_a_radar_in_the_refused_list_is_not_indexed():
+    with pytest.raises(ord_pvol.UnsupportedSite, match="hubud"):
+        ord_pvol.forward("HU", "hubud", repo=object(), store=object())
+
+
+def test_forward_continues_a_backfilled_store_with_an_earlier_start(ingest):
+    """A store backfilled from before the forward start is continued, not refused."""
+    repo, root, run = ingest
+    rows = _rows(*[_file(root, m, ("DBZH",)) for m in (0, 5, 24 * 60, 24 * 60 + 5)])
+    run(rows[rows["time"] < pd.Timestamp(BASE) + pd.Timedelta("1D")])
+
+    def lister(country, site, days, store):
+        return rows[rows["time"].dt.date.isin(days)]
+
+    now = dt.datetime(2025, 6, 17, 12, tzinfo=dt.timezone.utc)
+    out = ord_pvol.forward(
+        "BE", "behel", repo=repo, now=now, store=object(), lister=lister, fetcher=Fetcher(root)
+    )
+    assert out["referenced"] == 2
+    assert _open(repo).attrs["start"].startswith("2025-06-15")

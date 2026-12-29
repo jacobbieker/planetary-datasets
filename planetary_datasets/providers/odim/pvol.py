@@ -162,11 +162,15 @@ class SweepIndex:
     exact_quantities: bool = False
     #: The elevation set of the volume's scan (text); a group takes one scan's sweeps only.
     series: str = ""
+    #: The scan's nominal elevation this sweep belongs to (the group name uses it, the
+    #: measured ``elangle`` stays in the group's ``elangle`` array); None: ``elangle``.
+    nominal: float | None = None
 
     @property
     def base(self) -> str:
         """The group name before any variant suffix."""
-        return f"sweep_{self.elangle:05.2f}_{self.rscale:g}m"
+        elevation = self.elangle if self.nominal is None else self.nominal
+        return f"sweep_{elevation:05.2f}_{self.rscale:g}m"
 
     @property
     def layout(self) -> dict:
@@ -196,6 +200,11 @@ class VolumeIndex:
     lon: float
     height: float
     sweeps: list[SweepIndex]
+
+
+def nominal_elevation(series: str, elangle: float) -> float:
+    """The elevation of the scan ``series`` (``0.5_1_1.6``) nearest to ``elangle``."""
+    return min((float(e) for e in series.split("_")), key=lambda e: abs(e - elangle))
 
 
 def _fill_text(value):
@@ -1333,7 +1342,7 @@ def group_partial_rows(rows: pd.DataFrame, elevations: Callable[[str], str]) -> 
 
 
 def merge_volumes(
-    parts: Sequence[tuple[str, Any, VolumeIndex]], series: str = ""
+    parts: Sequence[tuple[str, Any, VolumeIndex]], series: str = "", tolerance: float | None = None
 ) -> VolumeIndex:
     """Merge the indexes of the files of one partial volume into one volume.
 
@@ -1344,7 +1353,10 @@ def merge_volumes(
 
     Args:
         parts: ``(key, last_modified, index)`` per file.
-        series: The volume's elevation set; its sweeps go only to groups of that set.
+        series: The volume's elevation set; its sweeps go only to groups of that set, named
+            by the set's nominal elevation nearest to each sweep's measured one.
+        tolerance: With ``series``, the farthest a sweep's elevation may be from its
+            nominal one, in degrees.
 
     Raises:
         VolumeError: The files disagree on the radar, or hold one quantity of a sweep twice.
@@ -1382,10 +1394,17 @@ def merge_volumes(
     for sweep in sweeps:
         sweep.exact_quantities = True
         sweep.series = series
+        if series:
+            sweep.nominal = nominal_elevation(series, sweep.elangle)
+            if tolerance is not None and abs(sweep.nominal - sweep.elangle) > tolerance:
+                raise VolumeError(
+                    f"{sweep.dataset}: elevation {sweep.elangle} is not within {tolerance} "
+                    f"degrees of the scan's {sweep.nominal}"
+                )
     return VolumeIndex(first.version, first.source, first.lat, first.lon, first.height, sweeps)
 
 
-def index_partial(row, store, fetcher: Callable) -> Indexed:
+def index_partial(row, store, fetcher: Callable, tolerance: float | None = None) -> Indexed:
     """Read and index every file of a partial volume row, merged (:func:`merge_volumes`).
 
     A file that does not index, or files that do not merge, are the volume's ``problem``.
@@ -1406,7 +1425,7 @@ def index_partial(row, store, fetcher: Callable) -> Indexed:
             return Indexed(row, None, f"{key}: {got.problem}"[:500])
         parts.append((key, modified, got.index))
     try:
-        return Indexed(row, merge_volumes(parts, getattr(row, "series", "")))
+        return Indexed(row, merge_volumes(parts, getattr(row, "series", ""), tolerance))
     except VolumeError as exc:
         return Indexed(row, None, f"merge failed: {exc}"[:500])
 
@@ -1526,6 +1545,8 @@ def _readback_file(held, mismatches, key, volume, store, fetcher) -> int:
     index = index_volume(raw)
     with h5py.File(io.BytesIO(raw), "r") as h5:
         for sweep in index.sweeps:
+            if series:
+                sweep.nominal = nominal_elevation(series, sweep.elangle)
             found = [
                 (name, i)
                 for name, values in times.items()
