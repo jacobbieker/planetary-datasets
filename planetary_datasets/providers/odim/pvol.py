@@ -1,0 +1,827 @@
+"""Virtual Icechunk stores of ODIM_H5 polar volumes (PVOL), sweep by sweep, read in place.
+
+An ODIM_H5 polar volume is one HDF5 file per radar and volume time: ``/datasetN`` is one
+sweep (``where``: ``elangle``, ``nrays``, ``nbins``, ``rscale``, ``rstart``, ``a1gate``;
+``what``: start and end date/time; ``how``: per-ray ``startazA``/``stopazA``) and
+``/datasetN/dataM`` one quantity of it (``what``: ``quantity``, ``gain``, ``offset``,
+``nodata``, ``undetect``; ``data``: the ``(nrays, nbins)`` codes, chunked and deflated).
+
+The codes stay in the source files. Every HDF5 chunk of every quantity becomes one virtual
+chunk reference, so the store holds only references and small per-sweep metadata, and
+reads fetch the source bytes with range GETs and decode them with the same filters HDF5
+used (deflate, optionally after byte shuffle). Nothing is quantized, cropped or re-encoded.
+
+One store per radar. Sweeps are grouped by nominal elevation and range resolution:
+
+    /sweep_<elangle>_<rscale>m[_vN]/
+        <QUANTITY>            (time, azimuth, range) source dtype, HDF5 chunking, codes
+        <QUANTITY>_scale      (time, 4) float64: gain, offset, nodata, undetect; NaN where
+                              the volume has no such quantity (its codes then read as fill)
+        time, end_time        (time,) int64 seconds since 1970, sweep start and end
+        volume_time           (time,) int64 seconds, the volume's nominal time
+        elangle               (time,) float64 degrees
+        a1gate                (time,) int32 index of the first ray recorded
+        startazA, stopazA     (time, azimuth) float64 degrees, NaN if the file has none
+        azimuth, range        coordinates: ray centres (degrees), gate centres (metres)
+    /volumes/                 (volume,) time, key, size, last_modified, sweeps, problem,
+                              odim_version: every volume considered, referenced or not
+    /late/                    volumes that arrived behind a newer indexed one
+
+A sweep whose ``nrays``, ``nbins``, ``rstart`` or a quantity's dtype, chunking or filters
+differ from its group's gets the next variant group ``_v2`` .. ``_v{MAX_VARIANTS}``; the
+group's ``layout`` attribute records what it holds. A quantity new to a group is added
+with earlier times left unreferenced (fill) and their scale NaN.
+
+The time axis of every group only grows: a volume at or before the store's newest is late
+(``/late``, never referenced) and a volume whose sweep would not be after its group's
+newest is recorded with the problem and not referenced. Each batch is one commit; a lost
+commit race raises ``icechunk.ConflictError`` with nothing written, and a rerun of the
+same rows writes them once.
+
+Costs (FMI, 13 sweeps x 16 quantities, 20x20 chunks): about 70k references and 0.55 MB of
+manifests per volume; a volume is downloaded once (about 25 MB) to read its chunk table.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from loguru import logger
+
+SCALE_FIELDS = ("gain", "offset", "nodata", "undetect")
+MAX_VARIANTS = 8
+TIME_CHUNK = 512
+#: HDF5 filter ids this reader turns into zarr codecs: deflate and shuffle.
+DEFLATE, SHUFFLE = 1, 2
+VOLUME_ARRAYS = {
+    "time": "int64",
+    "key": str,
+    "size": "int64",
+    "last_modified": "int64",
+    "sweeps": "int32",
+    "problem": str,
+    "odim_version": str,
+}
+LATE_ARRAYS = {
+    "time": "int64",
+    "key": str,
+    "size": "int64",
+    "last_modified": "int64",
+    "reason": str,
+    "arrival": "int64",
+}
+
+
+class VolumeError(ValueError):
+    """The file is not an ODIM_H5 polar volume this module can reference."""
+
+
+@dataclass
+class QuantityIndex:
+    """Where the codes of one quantity of one sweep live in the file."""
+
+    dtype: str
+    chunks: tuple[int, int]
+    filters: tuple[tuple[int, tuple[int, ...]], ...]
+    fill_value: Any
+    scale: tuple[float, float, float, float]
+    refs: list[tuple[int, int, int, int]] = field(default_factory=list)
+
+    @property
+    def spec(self) -> dict:
+        """What an array must share with this quantity to take its references."""
+        return {
+            "dtype": self.dtype,
+            "chunks": list(self.chunks),
+            "filters": [[fid, list(values)] for fid, values in self.filters],
+            "fill_value": _json_scalar(self.fill_value),
+        }
+
+
+@dataclass
+class SweepIndex:
+    """One ``/datasetN`` of a polar volume."""
+
+    dataset: str
+    elangle: float
+    rscale: float
+    rstart: float
+    nrays: int
+    nbins: int
+    a1gate: int
+    start: int
+    end: int
+    startaz: np.ndarray | None
+    stopaz: np.ndarray | None
+    quantities: dict[str, QuantityIndex]
+
+    @property
+    def base(self) -> str:
+        """The group name before any variant suffix."""
+        return f"sweep_{self.elangle:05.2f}_{self.rscale:g}m"
+
+    @property
+    def layout(self) -> dict:
+        """The group ``layout`` attribute this sweep needs."""
+        return {
+            "nrays": self.nrays,
+            "nbins": self.nbins,
+            "rscale": self.rscale,
+            "rstart": self.rstart,
+            "quantities": {name: q.spec for name, q in self.quantities.items()},
+        }
+
+
+@dataclass
+class VolumeIndex:
+    """The sweeps of one polar volume file."""
+
+    version: str
+    source: str
+    lat: float
+    lon: float
+    height: float
+    sweeps: list[SweepIndex]
+
+
+def _json_scalar(value):
+    value = value.item() if hasattr(value, "item") else value
+    return float(value) if isinstance(value, float) else int(value)
+
+
+def _text(value) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _odim_seconds(date, time) -> int:
+    stamp = dt.datetime.strptime(_text(date) + _text(time), "%Y%m%d%H%M%S")
+    return int(stamp.replace(tzinfo=dt.timezone.utc).timestamp())
+
+
+def _filters(dataset) -> tuple[tuple[int, tuple[int, ...]], ...]:
+    plist = dataset.id.get_create_plist()
+    out = []
+    for i in range(plist.get_nfilters()):
+        fid, _flags, values = plist.get_filter(i)[:3]
+        if fid not in (DEFLATE, SHUFFLE):
+            raise VolumeError(f"{dataset.name}: HDF5 filter {fid} is not supported")
+        out.append((int(fid), tuple(int(v) for v in values)))
+    return tuple(out)
+
+
+def _quantity(data, scale: tuple[float, ...], file_size: int) -> QuantityIndex:
+    if data.ndim != 2:
+        raise VolumeError(f"{data.name}: {data.ndim}-d data")
+    dtype = data.dtype
+    if data.chunks is None:
+        offset = data.id.get_offset()
+        if offset is None:
+            raise VolumeError(f"{data.name}: contiguous data with no storage")
+        chunks = tuple(int(n) for n in data.shape)
+        refs = [(0, 0, int(offset), int(data.id.get_storage_size()))]
+        filters: tuple = ()
+    else:
+        chunks = tuple(int(n) for n in data.chunks)
+        filters = _filters(data)
+        refs = []
+        for i in range(data.id.get_num_chunks()):
+            info = data.id.get_chunk_info(i)
+            if info.filter_mask:
+                raise VolumeError(f"{data.name}: a chunk skips a filter")
+            refs.append(
+                (
+                    info.chunk_offset[0] // chunks[0],
+                    info.chunk_offset[1] // chunks[1],
+                    int(info.byte_offset),
+                    int(info.size),
+                )
+            )
+    for _, _, offset, length in refs:
+        if offset + length > file_size:
+            raise VolumeError(f"{data.name}: a chunk runs past the end of the file")
+    return QuantityIndex(
+        dtype=dtype.str,
+        chunks=chunks,
+        filters=filters,
+        fill_value=data.fillvalue,
+        scale=scale,
+        refs=refs,
+    )
+
+
+def _ray_angles(how, name: str, nrays: int) -> np.ndarray | None:
+    if how is None or name not in how.attrs:
+        return None
+    values = np.asarray(how.attrs[name], dtype="float64")
+    return values if values.shape == (nrays,) else None
+
+
+def index_volume(raw: bytes) -> VolumeIndex:
+    """Index an ODIM_H5 polar volume held in memory.
+
+    Raises:
+        VolumeError: The file is not a polar volume, or uses storage this module cannot
+            reference (a filter other than deflate/shuffle, a chunk with a skipped filter).
+        OSError: The bytes are not an HDF5 file.
+    """
+    import h5py
+
+    with h5py.File(io.BytesIO(raw), "r") as h5:
+        what, where = h5["what"].attrs, h5["where"].attrs
+        if _text(what.get("object", b"")) not in ("PVOL", "SCAN"):
+            raise VolumeError(f"object {_text(what.get('object', b''))!r} is not PVOL")
+        names = sorted((k for k in h5 if re.fullmatch(r"dataset\d+", k)), key=lambda k: int(k[7:]))
+        sweeps = []
+        for name in names:
+            group = h5[name]
+            gwhere, gwhat = group["where"].attrs, group["what"].attrs
+            nrays, nbins = int(gwhere["nrays"]), int(gwhere["nbins"])
+            how = group.get("how")
+            quantities = {}
+            for data_name in sorted(k for k in group if re.fullmatch(r"data\d+", k)):
+                attrs = group[data_name]["what"].attrs
+                quantity = _text(attrs["quantity"])
+                if quantity in quantities:
+                    raise VolumeError(f"{name}: quantity {quantity} twice")
+                data = group[data_name]["data"]
+                if data.shape != (nrays, nbins):
+                    raise VolumeError(f"{name}/{data_name}: shape {data.shape}")
+                scale = tuple(float(attrs.get(f, np.nan)) for f in SCALE_FIELDS)
+                quantities[quantity] = _quantity(data, scale, len(raw))
+            sweeps.append(
+                SweepIndex(
+                    dataset=name,
+                    elangle=float(gwhere["elangle"]),
+                    rscale=float(gwhere["rscale"]),
+                    rstart=float(gwhere.get("rstart", 0.0)),
+                    nrays=nrays,
+                    nbins=nbins,
+                    a1gate=int(gwhere.get("a1gate", 0)),
+                    start=_odim_seconds(gwhat["startdate"], gwhat["starttime"]),
+                    end=_odim_seconds(gwhat["enddate"], gwhat["endtime"]),
+                    startaz=_ray_angles(how, "startazA", nrays),
+                    stopaz=_ray_angles(how, "stopazA", nrays),
+                    quantities=quantities,
+                )
+            )
+        if not sweeps:
+            raise VolumeError("no datasets")
+        return VolumeIndex(
+            version=_text(what.get("version", b"")),
+            source=_text(what.get("source", b"")),
+            lat=float(where["lat"]),
+            lon=float(where["lon"]),
+            height=float(where["height"]),
+            sweeps=sweeps,
+        )
+
+
+@dataclass
+class Indexed:
+    """A listed volume and its index, or why it is not referenced."""
+
+    row: Any
+    index: VolumeIndex | None
+    problem: str | None = None
+
+
+def index_row(row, store, fetcher: Callable) -> Indexed:
+    """Read and index one listed volume; a failure is the volume's ``problem``, not raised."""
+    try:
+        raw = fetcher(row.key, store)
+    except Exception as exc:  # noqa: BLE001 - recorded on the volume row
+        return Indexed(row, None, f"read failed: {type(exc).__name__}: {exc}"[:500])
+    if len(raw) != int(row.size):
+        return Indexed(row, None, f"read {len(raw)} bytes, listing says {row.size}")
+    try:
+        return Indexed(row, index_volume(raw))
+    except Exception as exc:  # noqa: BLE001 - recorded on the volume row
+        return Indexed(row, None, f"index failed: {type(exc).__name__}: {exc}"[:500])
+
+
+def _seconds(value) -> int:
+    return int(pd.Timestamp(value).value // 10**9)
+
+
+def start_text(start) -> str:
+    """``start`` as the ``start`` root attribute writes it."""
+    return pd.Timestamp(start).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def refuse_start(root, start) -> str:
+    """The text of ``start``; ValueError unless ``root`` records it or holds no volumes."""
+    text = start_text(start)
+    held = root.attrs.get("start")
+    if held is None:
+        volumes = root.get("volumes")
+        if volumes is not None and "time" in volumes and volumes["time"].shape[0]:
+            raise ValueError(f"the store holds volumes but records no start, not {text}")
+    elif held != text:
+        raise ValueError(f"the store starts at {held}, not {text}")
+    return text
+
+
+def _table(root, name: str, arrays: dict):
+    if name in root:
+        return root[name]
+    group = root.create_group(name)
+    for column, dtype in arrays.items():
+        group.create_array(
+            column,
+            shape=(0,),
+            chunks=(4096,),
+            dtype=dtype,
+            dimension_names=(name.rstrip("s") if name == "volumes" else name,),
+            fill_value="" if dtype is str else 0,
+        )
+    return group
+
+
+def _append(group, columns: dict) -> None:
+    count = len(next(iter(columns.values())))
+    if not count:
+        return
+    start = group["time"].shape[0]
+    for column, values in columns.items():
+        array = group[column]
+        array.resize((start + count,))
+        data = np.asarray(values)
+        array[start:] = data if data.dtype.kind in "OTU" else data.astype(array.dtype)
+
+
+def last_volume(repo) -> tuple[int, str] | None:
+    """``(time, key)`` of the newest volume the store considered, or None."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
+    except (GroupNotFoundError, KeyError):
+        return None
+    count = group["time"].shape[0]
+    if not count:
+        return None
+    return int(group["time"][count - 1]), str(group["key"][count - 1])
+
+
+def _held_keys(repo) -> set[str]:
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return set()
+    keys: set[str] = set()
+    for name in ("volumes", "late"):
+        if name in root and root[name]["key"].shape[0]:
+            keys.update(str(k) for k in root[name]["key"][:])
+    return keys
+
+
+def late_volumes(repo) -> pd.DataFrame:
+    """The ``/late`` table."""
+    import zarr
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    if "late" not in root:
+        return pd.DataFrame(columns=list(LATE_ARRAYS))
+    return pd.DataFrame({c: root["late"][c][:] for c in LATE_ARRAYS})
+
+
+def _compatible(layout: dict, wanted: dict) -> bool:
+    if any(layout[k] != wanted[k] for k in ("nrays", "nbins", "rscale", "rstart")):
+        return False
+    held = layout["quantities"]
+    return all(held.get(q, spec) == spec for q, spec in wanted["quantities"].items())
+
+
+def _codecs(spec: dict):
+    from zarr.codecs import BytesCodec
+    from zarr.codecs.numcodecs import Shuffle, Zlib
+
+    itemsize = np.dtype(spec["dtype"]).itemsize
+    endian = None if itemsize == 1 else ("big" if spec["dtype"][0] == ">" else "little")
+    compressors = []
+    for fid, values in spec["filters"]:
+        if fid == SHUFFLE:
+            compressors.append(Shuffle(elementsize=itemsize))
+        else:
+            compressors.append(Zlib(level=values[0] if values else 6))
+    return BytesCodec(endian=endian), compressors
+
+
+class _Pending:
+    """The sweeps a batch appends to one group."""
+
+    def __init__(self, layout: dict):
+        self.layout = layout
+        self.sweeps: list[tuple[SweepIndex, int, str, Any]] = []
+
+    def newest(self, held: int) -> int:
+        return max([held, *(s.start for s, *_ in self.sweeps)])
+
+
+def _create_group(root, name: str, layout: dict):
+    group = root.create_group(name)
+    nrays, nbins = layout["nrays"], layout["nbins"]
+    for array, dtype, dims, unit in (
+        ("time", "int64", ("time",), "seconds since 1970-01-01"),
+        ("end_time", "int64", ("time",), "seconds since 1970-01-01"),
+        ("volume_time", "int64", ("time",), "seconds since 1970-01-01"),
+        ("elangle", "float64", ("time",), "degrees"),
+        ("a1gate", "int32", ("time",), "1"),
+        ("startazA", "float64", ("time", "azimuth"), "degrees"),
+        ("stopazA", "float64", ("time", "azimuth"), "degrees"),
+    ):
+        shape = (0,) if len(dims) == 1 else (0, nrays)
+        chunks = (TIME_CHUNK,) if len(dims) == 1 else (TIME_CHUNK, nrays)
+        fill = np.nan if dtype == "float64" else 0
+        created = group.create_array(
+            array, shape=shape, chunks=chunks, dtype=dtype, dimension_names=dims, fill_value=fill
+        )
+        created.attrs["units"] = unit
+    azimuth = group.create_array(
+        "azimuth", shape=(nrays,), dtype="float64", dimension_names=("azimuth",)
+    )
+    azimuth[:] = (np.arange(nrays) + 0.5) * 360.0 / nrays
+    azimuth.attrs["units"] = "degrees"
+    gates = group.create_array("range", shape=(nbins,), dtype="float64", dimension_names=("range",))
+    gates[:] = layout["rstart"] * 1000.0 + (np.arange(nbins) + 0.5) * layout["rscale"]
+    gates.attrs["units"] = "metres"
+    group.attrs["layout"] = json.loads(json.dumps({**layout, "quantities": {}}))
+    return group
+
+
+def _add_quantity(group, quantity: str, spec: dict, count: int) -> None:
+    layout = dict(group.attrs["layout"])
+    nrays, nbins = layout["nrays"], layout["nbins"]
+    serializer, compressors = _codecs(spec)
+    codes = group.create_array(
+        quantity,
+        shape=(count, nrays, nbins),
+        chunks=(1, *spec["chunks"]),
+        dtype=spec["dtype"],
+        serializer=serializer,
+        compressors=compressors,
+        fill_value=spec["fill_value"],
+        dimension_names=("time", "azimuth", "range"),
+    )
+    codes.attrs["coordinates"] = "time azimuth range"
+    scale = group.create_array(
+        f"{quantity}_scale",
+        shape=(count, len(SCALE_FIELDS)),
+        chunks=(TIME_CHUNK, len(SCALE_FIELDS)),
+        dtype="float64",
+        fill_value=np.nan,
+        dimension_names=("time", "scale"),
+    )
+    scale.attrs["fields"] = list(SCALE_FIELDS)
+    layout["quantities"] = {**layout["quantities"], quantity: spec}
+    group.attrs["layout"] = layout
+
+
+def _place(root, sweep: SweepIndex, newest: dict, planned: dict):
+    """The group name a sweep goes to, or ``(None, problem)``; plans a new group if needed."""
+    wanted = sweep.layout
+    for n in range(1, MAX_VARIANTS + 1):
+        name = sweep.base if n == 1 else f"{sweep.base}_v{n}"
+        if name in planned:
+            layout = planned[name].layout
+        elif name in root:
+            layout = dict(root[name].attrs["layout"])
+        else:
+            planned[name] = _Pending(wanted)
+            return name, None
+        if _compatible(layout, wanted):
+            if name not in planned:
+                planned[name] = _Pending(layout)
+            held = newest.setdefault(name, _newest(root, name))
+            if sweep.start <= planned[name].newest(held):
+                return None, f"{sweep.dataset} ({name}) is not after the group's newest sweep"
+            return name, None
+    return None, f"{sweep.dataset}: more than {MAX_VARIANTS} layouts of {sweep.base}"
+
+
+def _newest(root, name: str) -> int:
+    if name not in root or not root[name]["time"].shape[0]:
+        return -(2**62)
+    return int(root[name]["time"][-1])
+
+
+def write_batch(
+    repo, batch: Sequence[Indexed], source: str, message: str, start=None, now=None
+) -> dict:
+    """Append one batch of indexed volumes, after the store's newest, in one commit.
+
+    ``source`` is the URL prefix (``s3://bucket/``) the keys are relative to; it must be a
+    virtual chunk container of the store. With ``start`` the store records it in its root
+    attributes; a store with another start, or with volumes and no start, is refused.
+
+    Raises:
+        ValueError: ``start`` does not match the store, or a row is not after the newest.
+        icechunk.ConflictError: Another writer committed first; nothing is written.
+    """
+    import icechunk
+    import zarr
+
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    if start is not None:
+        root.attrs["start"] = refuse_start(root, start)
+    last = last_volume(repo)
+    floor = last[0] if last else -(2**62)
+    planned: dict[str, _Pending] = {}
+    newest: dict[str, int] = {}
+    rows: dict[str, list] = {c: [] for c in VOLUME_ARRAYS}
+    referenced = refs_total = 0
+    for item in batch:
+        row = item.row
+        volume_time = _seconds(row.time)
+        if volume_time <= floor:
+            raise ValueError(f"{row.key} is not after the store's newest volume")
+        floor = volume_time
+        problem, placed = item.problem, []
+        if item.index is not None:
+            trial = {k: _Pending(v.layout) for k, v in planned.items()}
+            for k, v in planned.items():
+                trial[k].sweeps = list(v.sweeps)
+            for sweep in item.index.sweeps:
+                name, problem = _place(root, sweep, newest, trial)
+                if problem:
+                    break
+                entry = trial[name]
+                specs = {**entry.layout["quantities"], **sweep.layout["quantities"]}
+                entry.layout = {**entry.layout, "quantities": specs}
+                entry.sweeps.append((sweep, volume_time, row.key, row.last_modified))
+                placed.append(name)
+            if problem:
+                placed = []
+            else:
+                planned = trial
+                referenced += 1
+            if not root.attrs.get("lat"):
+                root.attrs.update(
+                    {
+                        "lat": item.index.lat,
+                        "lon": item.index.lon,
+                        "height": item.index.height,
+                        "odim_source": item.index.source,
+                    }
+                )
+        rows["time"].append(volume_time)
+        rows["key"].append(row.key)
+        rows["size"].append(int(row.size))
+        rows["last_modified"].append(_seconds(row.last_modified))
+        rows["sweeps"].append(len(placed))
+        rows["problem"].append(problem or "")
+        rows["odim_version"].append(item.index.version if item.index else "")
+    for name, entry in planned.items():
+        if not entry.sweeps:
+            continue
+        group = root[name] if name in root else _create_group(root, name, entry.layout)
+        refs_total += _append_sweeps(icechunk, session, group, name, entry, source)
+    _append(_table(root, "volumes", VOLUME_ARRAYS), rows)
+    session.commit(message)
+    return {
+        "volumes": len(batch),
+        "referenced": referenced,
+        "sweeps": sum(rows["sweeps"]),
+        "refs": refs_total,
+        "groups": sum(1 for e in planned.values() if e.sweeps),
+    }
+
+
+def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source: str) -> int:
+    count = group["time"].shape[0]
+    added = len(entry.sweeps)
+    sweeps = [s for s, *_ in entry.sweeps]
+    columns = {
+        "time": [s.start for s in sweeps],
+        "end_time": [s.end for s in sweeps],
+        "volume_time": [vt for _, vt, _, _ in entry.sweeps],
+        "elangle": [s.elangle for s in sweeps],
+        "a1gate": [s.a1gate for s in sweeps],
+    }
+    for column, values in columns.items():
+        group[column].resize((count + added,))
+        group[column][count:] = np.asarray(values, dtype=group[column].dtype)
+    nrays = group.attrs["layout"]["nrays"]
+    for column, attr in (("startazA", "startaz"), ("stopazA", "stopaz")):
+        values = np.full((added, nrays), np.nan)
+        for i, s in enumerate(sweeps):
+            if getattr(s, attr) is not None:
+                values[i] = getattr(s, attr)
+        group[column].resize((count + added, nrays))
+        group[column][count:] = values
+    quantities = sorted({q for s in sweeps for q in s.quantities})
+    for quantity in quantities:
+        if quantity not in group:
+            spec = next(s.quantities[quantity].spec for s in sweeps if quantity in s.quantities)
+            _add_quantity(group, quantity, spec, count)
+    total = 0
+    for quantity in [q for q in group.attrs["layout"]["quantities"]]:
+        codes, scale = group[quantity], group[f"{quantity}_scale"]
+        codes.resize((count + added, *codes.shape[1:]))
+        scale.resize((count + added, len(SCALE_FIELDS)))
+        scales = np.full((added, len(SCALE_FIELDS)), np.nan)
+        specs = []
+        for i, (sweep, _, key, modified) in enumerate(entry.sweeps):
+            held = sweep.quantities.get(quantity)
+            if held is None:
+                continue
+            scales[i] = held.scale
+            checksum = pd.Timestamp(modified).tz_localize("UTC").to_pydatetime() + dt.timedelta(
+                seconds=1
+            )
+            specs.extend(
+                icechunk.VirtualChunkSpec(
+                    index=[count + i, row, col],
+                    location=f"{source}{key}",
+                    offset=offset,
+                    length=length,
+                    last_updated_at_checksum=checksum,
+                )
+                for row, col, offset, length in held.refs
+            )
+        scale[count:] = scales
+        if specs:
+            failed = session.store.set_virtual_refs(
+                f"{name}/{quantity}", specs, validate_containers=True
+            )
+            if failed:
+                raise RuntimeError(f"{name}/{quantity}: {source} is not a container of the store")
+        total += len(specs)
+    return total
+
+
+def split_late(repo, rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Rows after the store's newest volume, and the late ones it does not hold yet."""
+    last = last_volume(repo)
+    if last is None or not len(rows):
+        return rows, rows.iloc[:0]
+    seconds = np.array([_seconds(t) for t in rows["time"]], dtype="int64")
+    newer = np.array(
+        [(int(t), k) > last for t, k in zip(seconds, rows["key"], strict=True)], dtype=bool
+    )
+    behind = rows[~newer]
+    held = _held_keys(repo)
+    return rows[newer], behind[~behind["key"].isin(held)]
+
+
+def record_late(repo, late: pd.DataFrame, now=None) -> int:
+    """Append late rows to ``/late`` in one commit; the number written."""
+    import zarr
+
+    if not len(late):
+        return 0
+    now = now or dt.datetime.now(dt.timezone.utc)
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    late = late.sort_values(["time", "key"])
+    _append(
+        _table(root, "late", LATE_ARRAYS),
+        {
+            "time": [_seconds(t) for t in late["time"]],
+            "key": list(late["key"]),
+            "size": [int(s) for s in late["size"]],
+            "last_modified": [_seconds(t) for t in late["last_modified"]],
+            "reason": ["arrived after the newer volume was indexed"] * len(late),
+            "arrival": [_seconds(now.astimezone(dt.timezone.utc).replace(tzinfo=None))] * len(late),
+        },
+    )
+    session.commit(f"{len(late)} late volumes")
+    return len(late)
+
+
+def ingest_rows(
+    rows: pd.DataFrame,
+    repo,
+    source: str,
+    store,
+    fetcher: Callable,
+    start=None,
+    batch_volumes: int | None = 288,
+    workers: int = 4,
+    now=None,
+) -> dict:
+    """Index and reference listed volumes after the store's newest, one commit per batch.
+
+    ``rows`` has ``key``, ``time`` (naive UTC), ``size`` and ``last_modified``. Rows before
+    ``start`` are left out (``before_start``), rows behind the newest go to ``/late``. A
+    batch is ``batch_volumes`` volumes, or with ``batch_volumes=None`` one UTC day of
+    volumes, so each commit adds a day to the manifests instead of rewriting them.
+
+    Raises:
+        ValueError: ``start`` does not match the store.
+        icechunk.ConflictError: A commit lost a race; a rerun picks up after the newest.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0}
+    before = 0
+    if start is not None:
+        try:
+            refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
+        except GroupNotFoundError:
+            pass
+        keep = rows["time"] >= pd.Timestamp(start)
+        before, rows = int((~keep).sum()), rows[keep]
+    rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
+    rows, late = split_late(repo, rows)
+    totals["late"] = record_late(repo, late, now=now)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        if batch_volumes is None:
+            days = rows["time"].dt.floor("D")
+            batches = [rows[days == day] for day in days.unique()]
+        else:
+            batches = [rows.iloc[i : i + batch_volumes] for i in range(0, len(rows), batch_volumes)]
+        for batch in batches:
+            chunk = list(batch.itertuples(index=False))
+            indexed = list(pool.map(lambda r: index_row(r, store, fetcher), chunk))
+            message = f"{len(chunk)} volumes {chunk[0].time}..{chunk[-1].time}"
+            out = write_batch(repo, indexed, source, message, start=start)
+            for key in ("volumes", "referenced", "sweeps", "refs"):
+                totals[key] += out[key]
+            logger.info(f"{chunk[-1].time}: {out}")
+    totals["before_start"] = before
+    return totals
+
+
+def physical(group, quantity: str, index: int) -> np.ndarray:
+    """Sweep ``index`` of a quantity as float64 physical values.
+
+    Codes equal to ``nodata`` or ``undetect`` and times without the quantity read as NaN.
+    """
+    gain, offset, nodata, undetect = group[f"{quantity}_scale"][index]
+    if np.isnan(gain):
+        return np.full(group[quantity].shape[1:], np.nan)
+    codes = np.asarray(group[quantity][index])
+    values = codes.astype("float64") * gain + offset
+    values[(codes == nodata) | (codes == undetect)] = np.nan
+    return values
+
+
+def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
+    """Compare the store's codes and scales of ``rows`` with h5py reads of the source files.
+
+    Returns:
+        ``{"volumes", "quantities", "mismatches": [...]}``.
+    """
+    import h5py
+    import zarr
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    keys = list(root["volumes"]["key"][:])
+    groups = [name for name in root.group_keys() if name.startswith("sweep_")]
+    times = {name: list(root[name]["time"][:]) for name in groups}
+    vtimes = {name: list(root[name]["volume_time"][:]) for name in groups}
+    mismatches: list[str] = []
+    checked = 0
+    for row in rows.itertuples(index=False):
+        if row.key not in keys:
+            mismatches.append(f"{row.key}: not in /volumes")
+            continue
+        raw = fetcher(row.key, store)
+        index = index_volume(raw)
+        with h5py.File(io.BytesIO(raw), "r") as h5:
+            for sweep in index.sweeps:
+                found = [
+                    (name, i)
+                    for name, values in times.items()
+                    if name.split("_v")[0] == sweep.base
+                    for i, t in enumerate(values)
+                    if t == sweep.start and vtimes[name][i] == _seconds(row.time)
+                ]
+                if len(found) != 1:
+                    mismatches.append(f"{row.key} {sweep.dataset}: {len(found)} store sweeps")
+                    continue
+                name, i = found[0]
+                group = root[name]
+                for quantity, held in sweep.quantities.items():
+                    data_name = next(
+                        k
+                        for k in h5[sweep.dataset]
+                        if k.startswith("data")
+                        and _text(h5[sweep.dataset][k]["what"].attrs["quantity"]) == quantity
+                    )
+                    expected = h5[sweep.dataset][data_name]["data"][:]
+                    got = group[quantity][i]
+                    checked += 1
+                    if got.dtype != expected.dtype or not np.array_equal(got, expected):
+                        mismatches.append(f"{row.key} {sweep.dataset} {quantity}: codes differ")
+                    scale = group[f"{quantity}_scale"][i]
+                    if not np.array_equal(scale, np.asarray(held.scale), equal_nan=True):
+                        mismatches.append(f"{row.key} {sweep.dataset} {quantity}: scale differs")
+    return {"volumes": len(rows), "quantities": checked, "mismatches": mismatches}
