@@ -538,3 +538,19 @@ def test_retry_repeats_transient_errors_with_full_jitter_and_stops_at_refusals()
     assert calls == [2]
     assert stacked_refs.is_transient(RuntimeError("HTTP status 503 from server"))
     assert not stacked_refs.is_transient(ValueError("bad value"))
+
+
+def test_manifests_are_split_along_granule_for_a_new_and_a_reopened_store(local_config):
+    """The splitting config is applied at every open: granule, 64 chunks per split."""
+
+    def split_sizes(repo):
+        return [
+            (str(dim), size)
+            for _, dims in repo.config.manifest.splitting.split_sizes
+            for dim, size in dims
+        ]
+
+    for _ in range(2):
+        repo = refs.open_repo("OFFL", "AER_LH", "03", create=True)
+        ((dim, size),) = split_sizes(repo)
+        assert "granule" in dim and size == 64

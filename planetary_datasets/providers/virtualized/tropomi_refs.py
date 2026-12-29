@@ -103,7 +103,7 @@ class Granule:
 
 
 def store_prefix(stream: str, product: str, collection: str) -> str:
-    """Store prefix of one stream, product and collection (the day-stacked layout)."""
+    """Store prefix of one stream, product and collection (store-wide shape classes)."""
     name = f"{stream.lower()}_{product.strip('_').lower()}_c{collection}"
     return f"bkr/polar/tropomi_{name}_stacked.icechunk"
 

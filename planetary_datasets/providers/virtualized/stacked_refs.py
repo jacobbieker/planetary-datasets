@@ -107,12 +107,20 @@ def _virtual_arrays(granule: Granule) -> dict[tuple[str, str], Any]:
     }
 
 
-def signature(granule: Granule, processor: str | int | None = None) -> dict[str, Any]:
+def _class_attrs(attrs: dict[str, Any], split: bool) -> dict[str, Any]:
+    """Attributes that enter the class hash: all of them, bar the per-granule ones if ``split``."""
+    return {k: v for k, v in attrs.items() if not (split and k in PER_GRANULE_ATTRS)}
+
+
+def signature(
+    granule: Granule, processor: str | int | None = None, split: bool = False
+) -> dict[str, Any]:
     """What must be equal for two files to stack: every array's layout and attributes.
 
     Args:
         granule: The parsed file.
         processor: The processor version of the file, so versions never share a granule axis.
+        split: Per-granule statistics are kept outside the class (the global scope).
     """
     parts: dict[str, Any] = {"processor": str(processor)}
     for group, vds in granule.refs.items():
@@ -126,7 +134,7 @@ def signature(granule: Granule, processor: str | int | None = None) -> dict[str,
                 repr(meta.codecs),
                 repr(meta.fill_value),
                 [str(d) for d in var.dims],
-                stored_attrs(granule.array_attrs.get((group, name), {})),
+                _class_attrs(granule.array_attrs.get((group, name), {}), split),
             ]
     for (group, name), (values, dims, attrs) in granule.inline.items():
         parts[f"{group}/{name}"] = [
@@ -134,14 +142,16 @@ def signature(granule: Granule, processor: str | int | None = None) -> dict[str,
             list(values.shape),
             str(values.dtype),
             dims,
-            stored_attrs(attrs),
+            _class_attrs(attrs, split),
         ]
     return parts
 
 
-def class_name(granule: Granule, processor: str | int | None = None) -> tuple[str, dict[str, Any]]:
+def class_name(
+    granule: Granule, processor: str | int | None = None, split: bool = False
+) -> tuple[str, dict[str, Any]]:
     """``(name, signature)`` of the shape class of a file."""
-    sig = signature(granule, processor)
+    sig = signature(granule, processor, split)
     digest = hashlib.sha1(json.dumps(sig, sort_keys=True, default=str).encode()).hexdigest()
     return f"c{digest[:10]}", sig
 
@@ -151,16 +161,17 @@ def _json_width(longest: int) -> int:
     return 1 << max(12, math.ceil(math.log2(max(longest, 1) * 2)))
 
 
-def stored_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+def stored_attrs(attrs: dict[str, Any], split: bool = False) -> dict[str, Any]:
     """Array attributes as stored.
 
-    The source ``_FillValue`` goes under :data:`FILL_ATTR`; the per-granule statistics
-    (:data:`PER_GRANULE_ATTRS`) are left out.
+    The source ``_FillValue`` goes under :data:`FILL_ATTR`. With ``split`` (the global scope)
+    the per-granule statistics (:data:`PER_GRANULE_ATTRS`) are left out, to live in
+    ``granule_array_attrs``.
     """
     return {
         (FILL_ATTR if k == "_FillValue" else k): v
         for k, v in attrs.items()
-        if k not in PER_GRANULE_ATTRS
+        if not (split and k in PER_GRANULE_ATTRS)
     }
 
 
@@ -259,16 +270,14 @@ def day_keys(root, day: pd.Timestamp, scope: str = "day") -> set[str]:
     """Source keys already stored for ``day``.
 
     In the ``"day"`` scope this reads only that day's own classes; in the ``"global"`` scope the
-    month of the store-wide :data:`INDEX` holding the day (about 450 rows).
+    month of the store-wide :data:`INDEX` holding the day (every key of that month, about 450).
     """
     if scope == "global":
         try:
             month = root[_index_path(day)]
         except KeyError:
             return set()
-        listed = month["listing_day"][...]
-        keys = month["key"][...]
-        return {str(k) for k, d in zip(keys, listed, strict=True) if d == np.datetime64(day, "ns")}
+        return {str(k) for k in month["key"][...]}
     try:
         node = root[f"{day:%Y/%m/%d}"]
     except KeyError:
@@ -300,7 +309,7 @@ def stage_day(root, day: pd.Timestamp, items: Sequence[Item], scope: str = "day"
     classes: dict[str, list[Item]] = {}
     signatures: dict[str, dict[str, Any]] = {}
     for item in sorted(fresh, key=lambda i: (i.start, i.key)):
-        name, sig = class_name(item.granule, item.meta.get("processor"))
+        name, sig = class_name(item.granule, item.meta.get("processor"), scope == "global")
         classes.setdefault(name, []).append(item)
         signatures[name] = sig
     for name, members in classes.items():
@@ -319,7 +328,7 @@ def stage_day(root, day: pd.Timestamp, items: Sequence[Item], scope: str = "day"
                 f"{base}: {len(members)} late granule(s) from {members[0].start} precede the "
                 f"stored tail {tail}; writing {target}"
             )
-        first = _write_class(root, target, members, signatures[name])
+        first = _write_class(root, target, members, signatures[name], split=scope == "global")
         if scope == "global":
             _index_rows(root, day, target, first, members)
     return len(fresh)
@@ -347,7 +356,9 @@ def _index_rows(root, day: pd.Timestamp, path: str, first: int, members: Sequenc
         _put(root, f"{month}/{name}", values, start)
 
 
-def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) -> int:
+def _write_class(
+    root, path: str, members: Sequence[Item], sig: dict[str, Any], split: bool = False
+) -> int:
     """Append ``members`` (one signature) to the class group at ``path``; the first position."""
     try:
         group = root[path]
@@ -375,7 +386,7 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
                 name,
                 var,
                 first + len(members),
-                stored_attrs(template.array_attrs.get((gname, name), {})),
+                stored_attrs(template.array_attrs.get((gname, name), {}), split),
             )
     store = root.store
     for offset, item in enumerate(members):
@@ -391,7 +402,7 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
     for (gname, name), (values, dims, attrs) in template.inline.items():
         array_path = "/".join(p for p in (path, gname, name) if p)
         stacked = np.stack([m.granule.inline[(gname, name)][0] for m in members])
-        _put(root, array_path, stacked, first, dims, stored_attrs(attrs))
+        _put(root, array_path, stacked, first, dims, stored_attrs(attrs, split))
     # Per-granule index and attributes.
     _put(root, f"{path}/granule_start_time", _times([m.start for m in members]), first)
     _put(root, f"{path}/granule_end_time", _times([m.end for m in members]), first)
@@ -413,14 +424,10 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
             )
         )
         _put(root, f"{path}/granule_{field}", column, first)
-    for label, texts in (
+    columns = [
         (
             "granule_file_attrs",
             [json.dumps(m.granule.group_attrs[""], sort_keys=True) for m in members],
-        ),
-        (
-            "granule_array_attrs",
-            [json.dumps(granule_array_attrs(m.granule), sort_keys=True) for m in members],
         ),
         (
             "granule_group_attrs",
@@ -429,7 +436,15 @@ def _write_class(root, path: str, members: Sequence[Item], sig: dict[str, Any]) 
                 for m in members
             ],
         ),
-    ):
+    ]
+    if split:
+        columns.append(
+            (
+                "granule_array_attrs",
+                [json.dumps(granule_array_attrs(m.granule), sort_keys=True) for m in members],
+            )
+        )
+    for label, texts in columns:
         longest = max(len(t) for t in texts)
         if longest > MAX_ATTRS_CHARS:
             raise Unreferenceable(f"{path}: {label} of {longest} characters exceeds the cap")
@@ -495,6 +510,7 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
     import h5py
 
     picks = sample_granules(root, per_month)
+    split = INDEX in root
     mismatches: list[str] = []
     for path, index in picks:
         klass = root[path]
@@ -505,7 +521,11 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
             if not _equal_attrs(file_attrs, attrs_of(handle)):
                 mismatches.append(f"{label}: file attrs")
             stored_groups = json.loads(str(klass["granule_group_attrs"][index]))
-            stored_varying = json.loads(str(klass["granule_array_attrs"][index]))
+            stored_varying = (
+                json.loads(str(klass["granule_array_attrs"][index]) or "{}")
+                if "granule_array_attrs" in klass
+                else {}
+            )
             seen_varying: set[str] = set()
             found: list[tuple[str, Any]] = []
             handle.visititems(lambda n, o, found=found: found.append((n, o)))
@@ -535,11 +555,13 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
                     ok = stored.dtype.newbyteorder("=") == direct.dtype.newbyteorder(
                         "="
                     ) and np.array_equal(stored, direct, equal_nan=stored.dtype.kind == "f")
-                varying = {k: v for k, v in attrs_of(obj).items() if k in PER_GRANULE_ATTRS}
+                varying = {
+                    k: v for k, v in attrs_of(obj).items() if split and k in PER_GRANULE_ATTRS
+                }
                 if varying:
                     seen_varying.add(name)
                 attrs_ok = _equal_attrs(
-                    array.attrs.asdict(), stored_attrs(attrs_of(obj))
+                    array.attrs.asdict(), stored_attrs(attrs_of(obj), split)
                 ) and _equal_attrs(stored_varying.get(name, {}), varying)
                 if not (ok and stored.shape == direct.shape and attrs_ok):
                     mismatches.append(f"{label}: {name}")
