@@ -387,15 +387,27 @@ def test_a_layout_change_gets_its_own_group(site_repo):
     assert group["sweep_00.48_cs_v2"]["DBZH"].shape == (1, 720, 1840)
 
 
-def test_a_short_read_is_recorded_not_referenced(site_repo):
+def test_a_short_or_failed_read_raises_and_writes_nothing(site_repo):
+    """A read that is short or fails is retried by a rerun, never recorded as a problem."""
     repo, root = site_repo
     raw, _ = build_volume(CUTS[:1])
-    objects = {"2025/06/15/KTLX/KTLX20250615_000000_V06": raw}
-    rows = _rows(objects)
-    rows[0].size = len(raw) + 1
-    item = sweeps.index_row(rows[0], None, Fetcher(objects))
-    assert item.problem.startswith("read ")
-    assert sweeps.write_batch(repo, "KTLX", [item], "test")["referenced"] == 0
+    objects = {_key(0): raw}
+    _write_objects(root, objects)
+    rows = pd.DataFrame([vars(row) for row in _rows(objects)])
+    rows.loc[0, "size"] = len(raw) + 1
+    before = repo.lookup_branch("main")
+    with pytest.raises(sweeps.ReadError, match="listing says"):
+        sweeps.ingest_rows("KTLX", rows, repo=repo, fetcher=Fetcher(objects))
+
+    def failing(key, store):
+        raise OSError("connection reset")
+
+    with pytest.raises(sweeps.ReadError, match="connection reset"):
+        sweeps.index_row(_rows(objects)[0], None, failing)
+    assert repo.lookup_branch("main") == before
+    rows.loc[0, "size"] = len(raw)
+    out = sweeps.ingest_rows("KTLX", rows, repo=repo, fetcher=Fetcher(objects))
+    assert out["referenced"] == 1
 
 
 def test_store_prefix_refuses_odd_sites():
@@ -470,7 +482,7 @@ def test_forward_indexes_settled_volumes_and_records_late_ones(site_repo):
                 for k in listed
             ]
         )
-        frame["size"] = len(raw)
+        frame["size"] = [len(listed[k]) for k in frame["key"]]
         frame["last_modified"] = _rows(listed)[0].last_modified
         assert days[-1] == dt.date(2025, 6, 15)
         return frame.sort_values("time").reset_index(drop=True)

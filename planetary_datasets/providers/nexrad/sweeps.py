@@ -183,20 +183,31 @@ def fetch(key: str, store) -> bytes:
     return ledger.with_retries(lambda: bytes(obstore.get(store, key).bytes()))
 
 
+class ReadError(RuntimeError):
+    """A volume could not be read whole (retries exhausted, or a short or changed object).
+
+    Raised, never recorded: the batch writes nothing and a rerun reads the volume again.
+    """
+
+
 def index_row(row, store, fetcher: Callable = fetch) -> Indexed:
     """Read and index one ledger row (or skip it by its suffix).
 
-    Nothing is raised: a read or index failure is the volume's ``problem``.
+    A volume that does not index (malformed, unknown layout) is the volume's ``problem``.
+
+    Raises:
+        ReadError: The read failed after its retries, or returned other than the listed
+            size (a half-uploaded or replaced object), so nothing is recorded for it.
     """
     reason = skip_reason(row.suffix)
     if reason:
         return Indexed(row, None, reason)
     try:
         raw = fetcher(row.key, store)
-    except Exception as exc:  # noqa: BLE001 - recorded on the volume row
-        return Indexed(row, None, f"read failed: {type(exc).__name__}: {exc}"[:500])
+    except Exception as exc:
+        raise ReadError(f"{row.key}: read failed: {type(exc).__name__}: {exc}"[:500]) from exc
     if len(raw) != int(row.size):
-        return Indexed(row, None, f"read {len(raw)} bytes, ledger lists {row.size}", len(raw))
+        raise ReadError(f"{row.key}: read {len(raw)} bytes, listing says {row.size}")
     try:
         index = l2.index_volume(raw)
     except Exception as exc:  # noqa: BLE001 - one malformed volume must not stop a batch
