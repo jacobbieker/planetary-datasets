@@ -478,14 +478,20 @@ def test_forward_indexes_settled_volumes_and_records_late_ones(site_repo):
     now = dt.datetime(2025, 6, 15, 3, 30, tzinfo=dt.timezone.utc)
     fetcher = Fetcher(objects)
     out = sweeps.forward(
-        "KTLX", repo=repo, now=now, lister=lister, fetcher=fetcher, start="2025-06-15"
+        "KTLX", repo=repo, now=now, lister=lister, fetcher=fetcher, start="2025-06-15", daily=False
     )
     assert (out["volumes"], out["late"]) == (2, 0)
     late_key = "2025/06/15/KTLX/KTLX20250615_003000_V06"
     listed[late_key] = objects[late_key] = raw
     later = now + dt.timedelta(hours=2)
     out = sweeps.forward(
-        "KTLX", repo=repo, now=later, lister=lister, fetcher=fetcher, start="2025-06-15"
+        "KTLX",
+        repo=repo,
+        now=later,
+        lister=lister,
+        fetcher=fetcher,
+        start="2025-06-15",
+        daily=False,
     )
     assert (out["volumes"], out["late"]) == (1, 1)
     assert sweeps.last_volume(repo)[1] == keys[2]
@@ -493,7 +499,13 @@ def test_forward_indexes_settled_volumes_and_records_late_ones(site_repo):
     assert list(late["key"]) == [late_key]
     assert "arrived after the newer volume" in late["reason"][0]
     out = sweeps.forward(
-        "KTLX", repo=repo, now=later, lister=lister, fetcher=fetcher, start="2025-06-15"
+        "KTLX",
+        repo=repo,
+        now=later,
+        lister=lister,
+        fetcher=fetcher,
+        start="2025-06-15",
+        daily=False,
     )
     assert (out["volumes"], out["late"]) == (0, 0)
     assert len(sweeps.late_volumes(repo)) == 1
@@ -891,3 +903,65 @@ def test_appending_keeps_the_group_codecs_and_ray_encoding(site_repo):
     assert (again, second, appended) == (encoding, first, count + 1)
     assert encoding == sweeps.RAY_ENCODING
     assert first["ray_time"][0] == ["Delta"]
+
+
+def test_daily_forward_commits_each_settled_day_once(site_repo):
+    """By default only days that ended FORWARD_SETTLE ago are indexed, a commit a day."""
+    repo, root = site_repo
+    keys = [
+        "2025/06/15/KTLX/KTLX20250615_000000_V06",
+        "2025/06/15/KTLX/KTLX20250615_010000_V06",
+        "2025/06/16/KTLX/KTLX20250616_000000_V06",
+        "2025/06/16/KTLX/KTLX20250616_010000_V06",
+        "2025/06/17/KTLX/KTLX20250617_000000_V06",
+    ]
+    objects = {
+        k: build_volume(CUTS[:1], start_ms=_five_minutes(12 * i))[0] for i, k in enumerate(keys)
+    }
+    _write_objects(root, objects)
+    rows = pd.DataFrame([vars(row) for row in _rows(objects)])
+
+    def commits():
+        return [c.message for c in repo.ancestry(branch="main") if "volumes" in c.message]
+
+    fetcher = Fetcher(objects)
+    kwargs = {"repo": repo, "lister": lambda *_: rows, "fetcher": fetcher, "start": "2025-06-15"}
+    before = len(commits())
+    now = dt.datetime(2025, 6, 17, 1, 30, tzinfo=dt.timezone.utc)
+    assert sweeps.forward("KTLX", now=now, **kwargs)["volumes"] == 2
+    assert len(commits()) - before == 1
+    now = dt.datetime(2025, 6, 17, 2, 30, tzinfo=dt.timezone.utc)
+    assert sweeps.forward("KTLX", now=now, **kwargs)["volumes"] == 2
+    assert len(commits()) - before == 2
+    assert sweeps.last_volume(repo)[1] == keys[3]
+
+
+def test_readback_retries_storage_errors_and_reports_them(site_repo, monkeypatch):
+    """A transient StorageError is retried, counted and listed; a persistent one raises."""
+    import icechunk
+
+    pytest.importorskip("xradar")
+    repo, root = site_repo
+    objects = {_key(0): build_volume(ONE_CUT)[0]}
+    _store(repo, root, objects)
+    rows = _rows(objects)
+    real = sweeps._readback_volume
+    calls = []
+
+    def flaky(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise icechunk.StorageError("connect timeout")
+        return real(*args)
+
+    monkeypatch.setattr(sweeps, "_readback_volume", flaky)
+    out = sweeps.readback(repo, rows, None, Fetcher(objects), backoff=0)
+    assert (out["volumes"], out["retries"], out["mismatches"]) == (1, 1, [])
+    assert "connect timeout" in out["retried"][0]
+
+    def broken(*args):
+        raise icechunk.StorageError("down")
+
+    monkeypatch.setattr(sweeps, "_readback_volume", broken)
+    with pytest.raises(icechunk.StorageError):
+        sweeps.readback(repo, rows, None, Fetcher(objects), retries=2, backoff=0)

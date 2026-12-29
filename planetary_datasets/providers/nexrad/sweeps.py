@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -774,7 +775,7 @@ def ingest_rows(
     site: str,
     rows: pd.DataFrame,
     repo,
-    batch_volumes: int = 288,
+    batch_volumes: int | None = 288,
     workers: int = 8,
     store=None,
     fetcher: Callable = fetch,
@@ -786,8 +787,9 @@ def ingest_rows(
     ``rows`` has ``key``, ``time``, ``suffix``, ``size`` and ``last_modified``, time ascending.
     Rows at or before the store's newest that it does not hold are written to ``/late`` (one
     commit); the rest are read with ``workers`` threads and committed ``batch_volumes`` at a
-    time. A commit that loses a race raises ``icechunk.ConflictError`` with nothing written
-    for that batch; a rerun picks up from the store's newest volume.
+    time, or one UTC day at a time with ``batch_volumes=None``. A commit that loses a race
+    raises ``icechunk.ConflictError`` with nothing written for that batch; a rerun picks up
+    from the store's newest volume.
 
     With ``start`` (naive UTC) rows before it are left out (counted in ``before_start``)
     and the store records it; see :func:`write_batch`.
@@ -809,8 +811,14 @@ def ingest_rows(
     totals["late"] = record_late(repo, late, now=now)
     store = store if store is not None else ledger.source_store()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for first in range(0, len(rows), batch_volumes):
-            chunk = list(rows.iloc[first : first + batch_volumes].itertuples(index=False))
+        if batch_volumes is None:
+            days = pd.to_datetime(rows["time"]).dt.floor("D")
+            batches = [rows[days == day] for day in days.unique()]
+        else:
+            step = batch_volumes
+            batches = [rows.iloc[i : i + step] for i in range(0, len(rows), step)]
+        for batch in batches:
+            chunk = list(batch.itertuples(index=False))
             indexed = list(pool.map(lambda r: index_row(r, store, fetcher), chunk))
             out = write_batch(
                 repo,
@@ -894,9 +902,16 @@ def forward(
     store=None,
     lister: Callable = list_site_days,
     start=FORWARD_START,
+    daily: bool = True,
     **kwargs,
 ) -> dict:
     """Reference the volumes of ``site`` newer than its store's newest, up to settled ones.
+
+    With ``daily`` (the default) only whole UTC days that ended at least
+    :data:`FORWARD_SETTLE` ago are indexed, one commit per day, so each commit adds a day to
+    the ray chunks and manifest splits instead of rewriting them (data lands about 02:00 UTC
+    the next day). Without it every volume at least :data:`FORWARD_SETTLE` old is indexed,
+    ``batch_volumes`` a commit.
 
     Lists the site's day prefixes from the day of the store's newest volume (or the last
     :data:`FORWARD_START_DAYS` days for a new store, never before ``start``) to today,
@@ -924,7 +939,11 @@ def forward(
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
     rows = lister(site, days, store)
     cutoff = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
-    rows = rows[rows["time"] <= cutoff]
+    if daily:
+        rows = rows[rows["time"] < cutoff.floor("D")]
+        kwargs = {**kwargs, "batch_volumes": None}
+    else:
+        rows = rows[rows["time"] <= cutoff]
     return ingest_rows(site, rows, repo=repo, store=store, start=start, **kwargs)
 
 
@@ -990,6 +1009,8 @@ def readback(
     fetcher: Callable = fetch,
     atol: float = 1e-4,
     reference: Callable[[bytes], list[dict[str, np.ndarray]]] = xradar_sweeps,
+    retries: int = 3,
+    backoff: float = 10.0,
 ) -> dict:
     """Compare referenced volumes, read through the store, with an independent reader.
 
@@ -998,41 +1019,74 @@ def readback(
     ``reference`` (xradar's reader by default) on the downloaded object, as are the sorted ray
     azimuths and the sweep count. A moment held by one side only is a mismatch.
 
+    A volume whose store read fails with ``icechunk.StorageError`` (a transient network
+    error) is read again, up to ``retries`` times ``backoff * attempt`` seconds apart; every
+    retry is counted in ``retries`` and listed in ``retried``, and a volume that still fails
+    raises.
+
     Returns:
-        ``{"volumes", "sweeps", "moments", "mismatches"}``, ``mismatches`` a list of strings.
+        ``{"volumes", "sweeps", "moments", "mismatches", "retries", "retried"}``,
+        ``mismatches`` and ``retried`` lists of strings.
     """
+    import icechunk
     import zarr
 
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
-    out: dict[str, Any] = {"volumes": 0, "sweeps": 0, "moments": 0, "mismatches": []}
+    out: dict[str, Any] = {
+        "volumes": 0,
+        "sweeps": 0,
+        "moments": 0,
+        "mismatches": [],
+        "retries": 0,
+        "retried": [],
+    }
     for row in rows:
-        found = _volume_sweeps(root, _seconds(row.time))
-        theirs = reference(fetcher(row.key, store))
-        out["volumes"] += 1
-        if len(theirs) != len(found):
-            out["mismatches"].append(f"{row.key}: {len(found)} sweeps, reference {len(theirs)}")
-            continue
-        for sweep, (_, path, index) in zip(theirs, found, strict=True):
-            group = root[path]
-            out["sweeps"] += 1
-            if not np.allclose(group["ray_azimuth"][index], sweep["azimuth"], atol=1e-3):
-                out["mismatches"].append(f"{row.key} {path}: azimuths differ")
-            ours = set(group.attrs["layout"]["moments"])
-            other = set(sweep) - {"azimuth"}
-            for moment in sorted(ours ^ other):
-                side = "store" if moment in ours else "reference"
-                out["mismatches"].append(f"{row.key} {path}/{moment}: only in the {side}")
-            for moment in sorted(ours & other):
-                mine, ref = physical(group, moment, index), sweep[moment]
-                gates = min(mine.shape[1], ref.shape[1])
-                extra = np.concatenate([mine[:, gates:].ravel(), ref[:, gates:].ravel()])
-                same = np.isnan(extra).all() and np.allclose(
-                    mine[:, :gates], ref[:, :gates], atol=atol, equal_nan=True
-                )
-                if not same:
-                    out["mismatches"].append(f"{row.key} {path}/{moment}: values differ")
-                out["moments"] += 1
+        for attempt in range(retries + 1):
+            one: dict[str, Any] = {"volumes": 0, "sweeps": 0, "moments": 0, "mismatches": []}
+            try:
+                _readback_volume(root, row, store, fetcher, atol, reference, one)
+                break
+            except icechunk.StorageError as exc:
+                if attempt == retries:
+                    raise
+                out["retries"] += 1
+                out["retried"].append(f"{row.key}: {type(exc).__name__}: {str(exc)[:200]}")
+                logger.warning(f"readback retry {attempt + 1} of {row.key}: {str(exc)[:200]}")
+                time.sleep(backoff * (attempt + 1))
+        for key in ("volumes", "sweeps", "moments"):
+            out[key] += one[key]
+        out["mismatches"] += one["mismatches"]
     return out
+
+
+def _readback_volume(root, row, store, fetcher, atol, reference, out: dict) -> None:
+    """Compare one volume, adding to ``out``; see :func:`readback`."""
+    found = _volume_sweeps(root, _seconds(row.time))
+    theirs = reference(fetcher(row.key, store))
+    out["volumes"] += 1
+    if len(theirs) != len(found):
+        out["mismatches"].append(f"{row.key}: {len(found)} sweeps, reference {len(theirs)}")
+        return
+    for sweep, (_, path, index) in zip(theirs, found, strict=True):
+        group = root[path]
+        out["sweeps"] += 1
+        if not np.allclose(group["ray_azimuth"][index], sweep["azimuth"], atol=1e-3):
+            out["mismatches"].append(f"{row.key} {path}: azimuths differ")
+        ours = set(group.attrs["layout"]["moments"])
+        other = set(sweep) - {"azimuth"}
+        for moment in sorted(ours ^ other):
+            side = "store" if moment in ours else "reference"
+            out["mismatches"].append(f"{row.key} {path}/{moment}: only in the {side}")
+        for moment in sorted(ours & other):
+            mine, ref = physical(group, moment, index), sweep[moment]
+            gates = min(mine.shape[1], ref.shape[1])
+            extra = np.concatenate([mine[:, gates:].ravel(), ref[:, gates:].ravel()])
+            same = np.isnan(extra).all() and np.allclose(
+                mine[:, :gates], ref[:, :gates], atol=atol, equal_nan=True
+            )
+            if not same:
+                out["mismatches"].append(f"{row.key} {path}/{moment}: values differ")
+            out["moments"] += 1
 
 
 def main(argv: Sequence[str] | None = None) -> None:
