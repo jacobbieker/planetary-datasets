@@ -63,7 +63,7 @@ def open_site_repo(country: str, site: str, config=None, create: bool = True):
     )
 
 
-def _set_attribution(repo, source: str = ord_pvol.SOURCE) -> None:
+def _set_attribution(repo, source: str | None = None) -> None:
     import zarr
 
     session = repo.writable_session("main")
@@ -71,7 +71,7 @@ def _set_attribution(repo, source: str = ord_pvol.SOURCE) -> None:
     wanted = {
         "license": ord_pvol.LICENSE,
         "attribution": ord_pvol.ATTRIBUTION,
-        "source": source,
+        "source": source or ord_pvol.SOURCE,
         "read_cost": ord_pvol.READ_COST,
         "ord_type": "PVOL",
         "layout": "one entry per file; groups by sweep shape",
@@ -148,7 +148,7 @@ def ingest(
     fetcher: Callable = fetch,
     start=None,
     workers: int = 4,
-    source: str = ord_pvol.SOURCE,
+    source: str | None = None,
     **kw,
 ):
     """Index and reference listed files, one commit per UTC day (:func:`pvol.ingest_rows`).
@@ -156,6 +156,7 @@ def ingest(
     Files already in the store are left out; of those sharing a time, the first by key is
     kept and the rest are recorded in ``/late`` (:data:`SAME_TIME`).
     """
+    source = source or ord_pvol.SOURCE
     held = pvol._held_keys(repo) | pvol._late_keys(repo)
     rows = rows[~rows["key"].isin(held)].sort_values(["time", "key"])
     last = pvol.last_volume(repo)

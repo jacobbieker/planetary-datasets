@@ -297,7 +297,7 @@ def listed_sites(day: dt.date, store=None) -> list[tuple[str, str]]:
     return sorted(sites)
 
 
-def _set_attribution(repo, source: str = SOURCE) -> None:
+def _set_attribution(repo, source: str | None = None) -> None:
     import zarr
 
     session = repo.writable_session("main")
@@ -305,7 +305,7 @@ def _set_attribution(repo, source: str = SOURCE) -> None:
     wanted = {
         "license": LICENSE,
         "attribution": ATTRIBUTION,
-        "source": source,
+        "source": source or SOURCE,
         "read_cost": READ_COST,
         "ord_type": "PVOL",
     }
@@ -322,7 +322,7 @@ def ingest(
     fetcher: Callable = fetch,
     start=None,
     workers: int = 4,
-    source: str = SOURCE,
+    source: str | None = None,
     **kw,
 ):
     """Index and reference listed PVOL files as volumes (:func:`pvol.ingest_rows`).
@@ -335,6 +335,7 @@ def ingest(
     """
     from functools import partial
 
+    source = source or SOURCE
     pvol.require_series(repo)
     book = ScanBook.load(repo)
     held = pvol._held_keys(repo)
