@@ -383,6 +383,27 @@ def test_problems_and_before_start_go_to_the_skip_ledger_and_can_be_retried(site
     assert out["retry"] == {"retried": 1, "still_failing": 0, "now_index": 1}
     assert list(pvol.late_volumes(repo)["key"]) == [_key(5)]
     assert pvol.skip_counts(repo)["retried"] == 1
+    counts = (len(pvol.late_volumes(repo)), len(pvol.skipped(repo)))
+    before = repo.lookup_branch("main")
+    out = pvol.ingest_rows(rows, repo, start=start, retry_problems=True, **kwargs)
+    assert out["retry"] == {"retried": 0, "still_failing": 0, "now_index": 0}
+    assert (len(pvol.late_volumes(repo)), len(pvol.skipped(repo))) == counts
+    assert repo.lookup_branch("main") == before
+
+
+def test_a_problem_that_still_fails_is_logged_once_per_reason(site_repo):
+    """Retrying a still-broken volume logs one retry_failed row and never writes /late."""
+    repo, root = site_repo
+    objects = {_key(0): build_volume(0)[0], _key(5): b"not hdf5", _key(10): build_volume(10)[0]}
+    rows = _write(root, objects)
+    kwargs = {"source": f"file://{root}/", "store": None, "fetcher": Fetcher(root)}
+    pvol.ingest_rows(rows, repo, **kwargs)
+    for _ in range(3):
+        out = pvol.ingest_rows(rows, repo, retry_problems=True, **kwargs)
+        assert out["retry"]["still_failing"] == 1
+    table = pvol.skipped(repo)
+    assert len(table[table["kind"] == "retry_failed"]) == 1
+    assert pvol.late_volumes(repo).empty
 
 
 def test_contiguous_data_reads_back_bit_for_bit_and_compact_is_refused(site_repo):
