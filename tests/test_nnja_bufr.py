@@ -507,7 +507,7 @@ def test_vanished_is_logged_once(local_config, source):
         nb.index_feed(repo, MemoryStore(), FEED)
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     kinds = [e["kind"] for e in json.loads(root.attrs["revisions"])]
-    assert kinds == ["created", "vanished"] or kinds.count("vanished") == 1
+    assert kinds.count("vanished") == 1
 
 
 def test_skipped_names_go_to_the_ledger_once(local_config, source):
