@@ -29,8 +29,9 @@ One store per radar. Sweeps are grouped by nominal elevation and range resolutio
 
 A sweep whose ODIM version (``what/version``), ``nrays``, ``nbins``, ``rstart`` or a
 quantity's dtype, chunking or filters differ from its group's gets the next variant group
-``_v2`` .. ``_v{MAX_VARIANTS}``; the group's ``layout`` attribute records what it holds. A quantity new to a group is added
-with earlier times left unreferenced (fill) and their scale NaN.
+``_v2`` .. ``_v{MAX_VARIANTS}``; the group's ``layout`` attribute records what it holds.
+A quantity new to a group is added with earlier times left unreferenced (fill) and their
+scale NaN.
 
 The time axis of every group only grows: a volume at or before the store's newest is late
 (``/late``, never referenced) and a volume whose sweep would not be after its group's
