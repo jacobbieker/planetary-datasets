@@ -350,6 +350,35 @@ def partial_reason(date: pd.Timestamp, files: Sequence[SourceFile]) -> str | Non
     return None
 
 
+def missing_files(date: pd.Timestamp, files: Sequence[SourceFile]) -> List[dict]:
+    """What a partial run lacks: ``{"member", "range", "file"}`` per absent file.
+
+    A member lacks a file of a main range when another member of the run has it there; a
+    member with no files lacks every file of the range.
+    """
+    wanted = 11 if date.weekday() == 2 else 5
+    main = ("Days:1-10", "Days:10-35" if date.weekday() == 2 else "Days:10-16")
+    out = []
+    for forecast_range in main:
+        union = {f.token for f in files if f.forecast_range == forecast_range}
+        for member in range(wanted):
+            have = {
+                f.token for f in files if f.member == member and f.forecast_range == forecast_range
+            }
+            out += [
+                {"member": member, "range": forecast_range, "file": token}
+                for token in sorted(union - have)
+            ]
+    return out
+
+
+def _accepted(accept_partial: Iterable) -> set:
+    """The ISO dates of ``accept_partial``: partial runs may be written only on these."""
+    if isinstance(accept_partial, (bool, str)):
+        raise TypeError("accept_partial takes the dates whose partial runs may be written")
+    return {pd.Timestamp(d).date().isoformat() for d in accept_partial}
+
+
 # ---------------------------------------------------------------------------- parsing
 
 _WINDOW = re.compile(r"(\d+)-(\d+) hour")
@@ -907,9 +936,13 @@ class GefsReforecastProvider:
         self,
         days: Sequence[pd.Timestamp],
         batch_days: int | None = None,
-        accept_partial: bool = False,
+        accept_partial: Iterable = (),
     ) -> int:
-        """Reference ``days`` (ascending) in commits of ``batch_days`` runs; returns commits."""
+        """Reference ``days`` (ascending) in commits of ``batch_days`` runs; returns commits.
+
+        ``accept_partial`` lists the dates whose partial runs may be written (see
+        :meth:`run_batch`).
+        """
         pending = self.missing_days(days)
         commits = 0
         for batch in _year_batches(pending, batch_days or self.product.split_size):
@@ -936,7 +969,7 @@ class GefsReforecastProvider:
             raise LateFilesError(f"{self.name}: runs changed since they were written: {late[:20]}")
 
     def run_year(
-        self, year: int, verify: bool = True, samples: int = 4, accept_partial: bool = False
+        self, year: int, verify: bool = True, samples: int = 4, accept_partial: Iterable = ()
     ) -> int:
         """Reference one year and, unless ``verify`` is off, check it back.
 
@@ -956,13 +989,20 @@ class GefsReforecastProvider:
             verify_year(self.repo(), year, samples=samples)
         return commits
 
-    def run_batch(self, days: Sequence[pd.Timestamp], accept_partial: bool = False) -> bool:
+    def run_batch(self, days: Sequence[pd.Timestamp], accept_partial: Iterable = ()) -> bool:
         """One commit for ascending ``days`` of one year. False when nothing was referenced.
+
+        A partial run (see :func:`partial_reason`) is written only when its date is in
+        ``accept_partial``, dates a person has checked are permanently partial. It is listed
+        again just before it is read, so a file published since is written and a run that is
+        now whole is written as such; what is still missing (:func:`missing_files`) and why
+        are recorded under the date in the ``partial_runs`` attribute. Missing members read
+        as NaN.
 
         Raises:
             ValueError: ``days`` are not strictly ascending, or leave the archive or the year.
-            PartialRunError: a run looks half-published (unless ``accept_partial``, which
-                writes it and lists it in the ``partial_runs`` attribute).
+            TypeError: ``accept_partial`` is not a collection of dates.
+            PartialRunError: a run looks half-published and its date is not accepted.
             ReconciliationError: messages of the files are not all accounted for.
         """
         days = [pd.Timestamp(d).normalize() for d in days]
@@ -978,17 +1018,27 @@ class GefsReforecastProvider:
         fs, registry = listing_fs(), _registry()
         counts: Counter = Counter()
         listed_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+        accepted = _accepted(accept_partial)
         listings = {d: list_run(d, fs) for d in days}
+        for d in days:
+            if listings[d].files and (reason := partial_reason(d, listings[d].files)):
+                if d.date().isoformat() not in accepted:
+                    raise PartialRunError(
+                        f"{self.name}: {d:%Y-%m-%d} looks half-published: {reason}"
+                    )
+                listings[d] = list_run(d, fs)  # again, just before it is read
         gaps = _Gaps(listed_at=listed_at)
         for d, listing in listings.items():
             gaps.run_files[d.date().isoformat()] = {"n": len(listing.files), "sha": listing.digest}
             gaps.skipped.extend(listing.outside)
             if listing.files and (reason := partial_reason(d, listing.files)):
-                if not accept_partial:
-                    raise PartialRunError(
-                        f"{self.name}: {d:%Y-%m-%d} looks half-published: {reason}"
-                    )
-                gaps.partial[d.date().isoformat()] = reason
+                missing = missing_files(d, listing.files)
+                logger.warning(f"{self.name}: {d:%Y-%m-%d} written partial: {reason}")
+                gaps.partial[d.date().isoformat()] = {
+                    "reason": reason,
+                    "missing": missing,
+                    "accepted": "date listed in accept_partial",
+                }
         counts["files_outside_layout"] = len(gaps.skipped)
         gaps.absent = [d for d, listing in listings.items() if not listing.files]
         jobs = []
@@ -1304,10 +1354,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=4, help="files parsed at once")
     parser.add_argument("--samples", type=int, default=4, help="messages read back per array")
     parser.add_argument("--no-verify", action="store_true")
+    parser.add_argument(
+        "--accept-partial",
+        nargs="+",
+        default=(),
+        metavar="DATE",
+        type=lambda text: dt.date.fromisoformat(text).isoformat(),
+        help="dates (YYYY-MM-DD) checked to be permanently partial; their runs are written "
+        "with what exists, the rest recorded in partial_runs; any other partial run stops",
+    )
     args = parser.parse_args(argv)
     provider = GefsReforecastProvider(args.product, parse_workers=args.workers)
     for year in range(args.start_year, args.end_year + 1):
-        commits = provider.run_year(year, verify=not args.no_verify, samples=args.samples)
+        commits = provider.run_year(
+            year,
+            verify=not args.no_verify,
+            samples=args.samples,
+            accept_partial=args.accept_partial,
+        )
         logger.info(f"{provider.name}: {year}: {commits} commit(s) into {provider.store_path}")
     return 0
 
