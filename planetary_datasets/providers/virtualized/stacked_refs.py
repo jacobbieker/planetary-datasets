@@ -70,10 +70,28 @@ KEY_ARRAY = "granule_source_key"
 #: The source ``_FillValue`` attribute is kept under this name: xarray reads a Zarr v3
 #: ``_FillValue`` attribute in its own encoding and fails on the HDF5 value.
 FILL_ATTR = "source_FillValue"
+#: Attributes the writer adds to an array whose per-granule attributes moved out of it.
+MOVED_ATTR = "per_granule_attrs"
+NOTE_ATTR = "per_granule_attrs_note"
 #: Array attributes that hold a per-file statistic (histogram overflow counts), not a property
 #: of the array: they differ between granules of one layout. They are not on the stacked array
 #: and not part of the class; each granule's values are in ``granule_array_attrs`` (JSON).
-PER_GRANULE_ATTRS = frozenset({"number_of_overflow_values", "number_of_underflow_values"})
+PER_GRANULE_ATTRS = frozenset(
+    {
+        "number_of_overflow_values",
+        "number_of_underflow_values",
+        "geolocation_sampling_total",
+        # TROPOMI ``delta_time`` counts from the granule's own reference date.
+        "delta_time:units",
+    }
+)
+
+
+def per_granule(name: str, key: str) -> bool:
+    """True when attribute ``key`` of array ``name`` is a per-granule value."""
+    return key in PER_GRANULE_ATTRS or f"{name.rsplit('/', 1)[-1]}:{key}" in PER_GRANULE_ATTRS
+
+
 Fetch = Callable[[str], bytes]
 
 
@@ -107,9 +125,9 @@ def _virtual_arrays(granule: Granule) -> dict[tuple[str, str], Any]:
     }
 
 
-def _class_attrs(attrs: dict[str, Any], split: bool) -> dict[str, Any]:
+def _class_attrs(name: str, attrs: dict[str, Any], split: bool) -> dict[str, Any]:
     """Attributes that enter the class hash: all of them, bar the per-granule ones if ``split``."""
-    return {k: v for k, v in attrs.items() if not (split and k in PER_GRANULE_ATTRS)}
+    return {k: v for k, v in attrs.items() if not (split and per_granule(name, k))}
 
 
 def signature(
@@ -134,7 +152,7 @@ def signature(
                 repr(meta.codecs),
                 repr(meta.fill_value),
                 [str(d) for d in var.dims],
-                _class_attrs(granule.array_attrs.get((group, name), {}), split),
+                _class_attrs(name, granule.array_attrs.get((group, name), {}), split),
             ]
     for (group, name), (values, dims, attrs) in granule.inline.items():
         parts[f"{group}/{name}"] = [
@@ -142,7 +160,7 @@ def signature(
             list(values.shape),
             str(values.dtype),
             dims,
-            _class_attrs(attrs, split),
+            _class_attrs(name, attrs, split),
         ]
     return parts
 
@@ -161,25 +179,37 @@ def _json_width(longest: int) -> int:
     return 1 << max(12, math.ceil(math.log2(max(longest, 1) * 2)))
 
 
-def stored_attrs(attrs: dict[str, Any], split: bool = False) -> dict[str, Any]:
+def stored_attrs(attrs: dict[str, Any], split: bool = False, name: str = "") -> dict[str, Any]:
     """Array attributes as stored.
 
     The source ``_FillValue`` goes under :data:`FILL_ATTR`. With ``split`` (the global scope)
-    the per-granule statistics (:data:`PER_GRANULE_ATTRS`) are left out, to live in
-    ``granule_array_attrs``.
+    the per-granule attributes (:data:`PER_GRANULE_ATTRS`) are left out, to live in
+    ``granule_array_attrs``, and the array says so in ``per_granule_attrs`` and
+    ``per_granule_attrs_note``. A source attribute of either name is refused.
     """
-    return {
+    out = {
         (FILL_ATTR if k == "_FillValue" else k): v
         for k, v in attrs.items()
-        if not (split and k in PER_GRANULE_ATTRS)
+        if not (split and per_granule(name, k))
     }
+    moved = sorted(k for k in attrs if split and per_granule(name, k))
+    if moved:
+        clash = {NOTE_ATTR, MOVED_ATTR} & set(attrs)
+        if clash:
+            raise Unreferenceable(f"{name}: the source already has the attribute {sorted(clash)}")
+        out[MOVED_ATTR] = moved
+        out[NOTE_ATTR] = (
+            "these attributes differ between granules and are in the class's "
+            "granule_array_attrs (JSON, by granule), not here"
+        )
+    return out
 
 
 def granule_array_attrs(granule: Granule) -> dict[str, dict[str, Any]]:
     """``{array path: per-granule attributes}`` of a file (only arrays that have any)."""
     out: dict[str, dict[str, Any]] = {}
     for (group, name), attrs in granule.array_attrs.items():
-        mine = {k: v for k, v in attrs.items() if k in PER_GRANULE_ATTRS}
+        mine = {k: v for k, v in attrs.items() if per_granule(name, k)}
         if mine:
             out["/".join(p for p in (group, name) if p)] = mine
     return out
@@ -386,7 +416,7 @@ def _write_class(
                 name,
                 var,
                 first + len(members),
-                stored_attrs(template.array_attrs.get((gname, name), {}), split),
+                stored_attrs(template.array_attrs.get((gname, name), {}), split, name),
             )
     store = root.store
     for offset, item in enumerate(members):
@@ -402,7 +432,7 @@ def _write_class(
     for (gname, name), (values, dims, attrs) in template.inline.items():
         array_path = "/".join(p for p in (path, gname, name) if p)
         stacked = np.stack([m.granule.inline[(gname, name)][0] for m in members])
-        _put(root, array_path, stacked, first, dims, stored_attrs(attrs, split))
+        _put(root, array_path, stacked, first, dims, stored_attrs(attrs, split, name))
     # Per-granule index and attributes.
     _put(root, f"{path}/granule_start_time", _times([m.start for m in members]), first)
     _put(root, f"{path}/granule_end_time", _times([m.end for m in members]), first)
@@ -555,13 +585,11 @@ def verify(root, per_month: int, fetch: Fetch) -> dict[str, Any]:
                     ok = stored.dtype.newbyteorder("=") == direct.dtype.newbyteorder(
                         "="
                     ) and np.array_equal(stored, direct, equal_nan=stored.dtype.kind == "f")
-                varying = {
-                    k: v for k, v in attrs_of(obj).items() if split and k in PER_GRANULE_ATTRS
-                }
+                varying = {k: v for k, v in attrs_of(obj).items() if split and per_granule(name, k)}
                 if varying:
                     seen_varying.add(name)
                 attrs_ok = _equal_attrs(
-                    array.attrs.asdict(), stored_attrs(attrs_of(obj), split)
+                    array.attrs.asdict(), stored_attrs(attrs_of(obj), split, name)
                 ) and _equal_attrs(stored_varying.get(name, {}), varying)
                 if not (ok and stored.shape == direct.shape and attrs_ok):
                     mismatches.append(f"{label}: {name}")
