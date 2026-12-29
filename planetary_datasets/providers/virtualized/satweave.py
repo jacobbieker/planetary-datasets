@@ -35,6 +35,11 @@ Readers must authorise the virtual chunk container, an anonymous HTTPS one::
             {"https://storage.googleapis.com/satweave_1/": icechunk.Credentials.HttpAccess()}))
     ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
 
+Every reference carries its source object's last-modified time from the listing as a
+checksum, so a chunk object rewritten after it was listed fails to read instead of returning
+new bytes under the old reference. Icechunk enforces these checksums only for S3 (and local)
+containers, not HTTP ones like the one above, so for now they are recorded for when it does.
+
 Usage::
 
     python -m planetary_datasets.providers.virtualized.satweave historical
@@ -131,8 +136,11 @@ class Source(Protocol):
 
     def list(
         self, prefix: str, glob: str | None = None, start: str | None = None
-    ) -> Iterator[tuple[str, int]]:
-        """Yield ``(key, size)`` of non-empty objects under ``prefix``, key-sorted.
+    ) -> Iterator[tuple[str, int, datetime.datetime]]:
+        """Yield ``(key, size, modified)`` of non-empty objects under ``prefix``, key-sorted.
+
+        ``modified`` is the object's last-modified time (UTC), which references carry as
+        their checksum.
 
         Args:
             prefix: Key prefix.
@@ -157,7 +165,7 @@ class GcsSource:
         params = {
             "prefix": prefix,
             "maxResults": 1000,
-            "fields": "nextPageToken,items(name,size)",
+            "fields": "nextPageToken,items(name,size,updated)",
         }
         if glob:
             params["matchGlob"] = glob
@@ -175,7 +183,8 @@ class GcsSource:
             body = r.json()
             for item in body.get("items", []):
                 if int(item["size"]) > 0:
-                    yield item["name"], int(item["size"])
+                    updated = item["updated"].replace("Z", "+00:00")
+                    yield item["name"], int(item["size"]), datetime.datetime.fromisoformat(updated)
             token = body.get("nextPageToken")
             if not token:
                 return
@@ -204,37 +213,42 @@ class LocalSource:
                 continue
             if glob and not fnmatch.fnmatchcase(key, glob.replace("**", "*")):
                 continue
-            yield key, p.stat().st_size
+            stat = p.stat()
+            modified = datetime.datetime.fromtimestamp(stat.st_mtime, datetime.timezone.utc)
+            yield key, stat.st_size, modified
 
     def read(self, key):
         return (self.root / key).read_bytes()
 
 
-def _chunk_listing(source: Source, store: str, var: str) -> dict[int, int]:
-    """``{source time index: size}`` of the ``(1, ny, nx)`` chunks of one band."""
+def _chunk_listing(
+    source: Source, store: str, var: str
+) -> dict[int, tuple[int, datetime.datetime]]:
+    """``{source time index: (size, modified)}`` of the ``(1, ny, nx)`` chunks of one band."""
     prefix = f"{store}/{var}/c/"
-    out: dict[int, int] = {}
-    for key, size in source.list(prefix, glob=f"{prefix}*/0/0"):
-        out[int(key[len(prefix) :].split("/")[0])] = size
+    out: dict[int, tuple[int, datetime.datetime]] = {}
+    for key, size, modified in source.list(prefix, glob=f"{prefix}*/0/0"):
+        out[int(key[len(prefix) :].split("/")[0])] = (size, modified)
     return out
 
 
 def list_historical(source: Source, store: str = HISTORICAL_STORE, workers: int = 2):
-    """``{band: {slot: size}}`` of the historical store's chunk objects."""
+    """``{band: {slot: (size, modified)}}`` of the historical store's chunk objects."""
     with ThreadPoolExecutor(workers) as pool:
         listed = list(pool.map(lambda v: _chunk_listing(source, store, v), VARIABLES))
     return dict(zip(VARIABLES, listed))
 
 
 def list_nrt(source: Source, start: np.datetime64 | None = None, root: str = NRT_ROOT):
-    """``{slot: {band: (key, size)}}`` of NRT frames from ``start`` on, in one listing."""
+    """``{slot: {band: (key, size, modified)}}`` of NRT frames from ``start`` on, in one listing."""
     first = (
         f"{root}/{np.datetime_as_string(start, unit='s').replace('-', '').replace(':', '')}/"
         if start
         else None
     )
-    frames: dict[int, dict[str, tuple[str, int]]] = {}
-    for key, size in source.list(f"{root}/", glob=f"{root}/*/mosaic.zarr/*/c/0/0/0", start=first):
+    frames: dict[int, dict[str, tuple[str, int, datetime.datetime]]] = {}
+    listed = source.list(f"{root}/", glob=f"{root}/*/mosaic.zarr/*/c/0/0/0", start=first)
+    for key, size, modified in listed:
         stamp, _, var = key[len(root) + 1 :].split("/")[:3]
         if var not in VARIABLES:
             continue
@@ -243,7 +257,7 @@ def list_nrt(source: Source, start: np.datetime64 | None = None, root: str = NRT
         except ValueError as exc:
             logger.warning(f"skipping {key}: {exc}")
             continue
-        frames.setdefault(slot, {})[var] = (key, size)
+        frames.setdefault(slot, {})[var] = (key, size, modified)
     return frames
 
 
@@ -366,16 +380,29 @@ def _present(root) -> np.ndarray:
     return np.asarray(root["bands_present"][:])
 
 
-def _reference(session, slots: dict[int, dict[str, tuple[str, int]]], source_url: str) -> None:
-    """Set the virtual refs of ``{slot: {band: (key, size)}}``."""
+def _checksum_time(modified: datetime.datetime) -> datetime.datetime:
+    """``modified`` rounded up to the whole second, as Icechunk compares it."""
+    whole = modified.replace(microsecond=0)
+    return whole if whole == modified else whole + datetime.timedelta(seconds=1)
+
+
+def _reference(session, slots: dict[int, dict[str, tuple]], source_url: str) -> None:
+    """Set the virtual refs of ``{slot: {band: (key, size, modified)}}``.
+
+    Each reference carries its object's listed last-modified time as checksum.
+    """
     import icechunk
 
     by_band: dict[str, list] = {}
     for slot, bands in slots.items():
-        for var, (key, size) in bands.items():
+        for var, (key, size, modified) in bands.items():
             by_band.setdefault(var, []).append(
                 icechunk.VirtualChunkSpec(
-                    index=[slot, 0, 0], location=f"{source_url}/{key}", offset=0, length=size
+                    index=[slot, 0, 0],
+                    location=f"{source_url}/{key}",
+                    offset=0,
+                    length=size,
+                    last_updated_at_checksum=_checksum_time(modified),
                 )
             )
     for var, specs in by_band.items():
@@ -386,7 +413,7 @@ def _reference(session, slots: dict[int, dict[str, tuple[str, int]]], source_url
 
 def _commit_frames(
     repo,
-    frames: dict[int, dict[str, tuple[str, int]]],
+    frames: dict[int, dict[str, tuple[str, int, datetime.datetime]]],
     meta: tuple[Source, str],
     source_url: str,
     message: str,
@@ -435,13 +462,13 @@ def ingest_historical(
     session = None
     for b0 in range(lo, hi, batch):
         b1 = min(hi, b0 + batch)
-        frames: dict[int, dict[str, tuple[str, int]]] = {}
+        frames: dict[int, dict[str, tuple[str, int, datetime.datetime]]] = {}
         for slot in range(b0, b1):
             if slot < len(have) and have[slot]:
                 report.already_present += 1
                 continue
             bands = {
-                v: (f"{store}/{v}/c/{slot}/0/0", listing[v][slot])
+                v: (f"{store}/{v}/c/{slot}/0/0", *listing[v][slot])
                 for v in VARIABLES
                 if slot in listing[v]
             }
@@ -498,7 +525,7 @@ def ingest_nrt(
         start = time_of(int(full[-1]) - 48) if len(full) > 48 else NRT_START
     frames = list_nrt(source, start, root_prefix)
     report = Report()
-    todo: dict[int, dict[str, tuple[str, int]]] = {}
+    todo: dict[int, dict[str, tuple[str, int, datetime.datetime]]] = {}
     for slot in sorted(frames):
         if slot < len(have) and have[slot] >= len(frames[slot]):
             report.already_present += 1

@@ -36,6 +36,12 @@ is not referenced and reads as fill. ``<p>_rows`` gives every granule's own leng
 Variables that do not run along the track (view angles, band tables) are small, and are
 copied rather than referenced, as are any arrays not stored contiguously.
 
+Checksums. Every reference carries its granule object's ETag and last-modified time, read
+from the bucket just before the granule is opened, so a granule rewritten in place after it
+was described fails to read instead of returning new bytes through old offsets. A granule
+without a last-modified time, or one that cannot be read, is not referenced: it is recorded
+in the root ``refused_granules`` attribute with its reason, and the rest of its batch goes on.
+
 Environment: ``EARTHDATA_USERNAME``, ``EARTHDATA_PASSWORD``.
 
 Source: https://pace.oceansciences.org/data_table.htm
@@ -43,6 +49,7 @@ Source: https://pace.oceansciences.org/data_table.htm
 
 from __future__ import annotations
 
+import datetime
 import posixpath
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -71,6 +78,9 @@ MANIFEST_GRANULES = 144
 BATCH_GRANULES = 48
 #: Attribute of ``<p>_granule_name`` listing the product's complete days.
 DAYS_ATTR = "days_complete"
+#: Root attribute: ``{product prefix: [refusal, ...]}`` of granules not referenced, each
+#: ``{"granule", "url", "reason", "detail"}`` once per granule and reason.
+REFUSED_ATTR = "refused_granules"
 #: Days after a day ends before it is recorded complete and no longer listed.
 SETTLE_DAYS = 120
 #: HDF5/netCDF bookkeeping attributes not carried into the store.
@@ -139,6 +149,22 @@ class Granule:
     rows: int
     variables: dict[str, Variable] = field(default_factory=dict)
     coverage: tuple[str, str] = ("", "")
+    #: The object's last-modified time (UTC) and ETag, as listed: the references' checksums.
+    modified: datetime.datetime | None = None
+    etag: str | None = None
+
+
+def _refusal(name: str, url: str, reason: str, detail: str) -> dict:
+    """One entry of :data:`REFUSED_ATTR`."""
+    return {"granule": name, "url": url, "reason": reason, "detail": detail}
+
+
+def checksum_time(modified: datetime.datetime) -> datetime.datetime:
+    """``modified`` as a UTC time rounded up to the whole second, as Icechunk compares it."""
+    if modified.tzinfo is None:
+        modified = modified.replace(tzinfo=datetime.timezone.utc)
+    whole = modified.replace(microsecond=0)
+    return whole if whole == modified else whole + datetime.timedelta(seconds=1)
 
 
 def _dim_names(dataset: h5py.Dataset) -> tuple[str, ...]:
@@ -360,15 +386,61 @@ class PaceVirtualProvider(BaseProvider):
 
     # ------------------------------------------------------------------ writing
 
-    def _describe(self, url: str, product: VirtualProduct) -> Granule | None:
+    def _describe(self, url: str, product: VirtualProduct) -> Granule | dict:
+        """The granule at ``url``, or a refusal record (see :data:`REFUSED_ATTR`).
+
+        Read errors are retried; a missing last-modified time is not, as it will not appear.
+        """
+        name = url.rsplit("/", 1)[-1]
+        error = None
         for attempt in range(1, 4):
             try:
                 fs = self.s3.filesystem()
+                info = fs.info(url)
+                if info.get("LastModified") is None:
+                    return _refusal(name, url, "no_last_modified", "object metadata has none")
                 with fs.open(url, "rb", block_size=4 << 20) as handle, h5py.File(handle, "r") as f:
-                    return describe_granule(f, url, product)
+                    granule = describe_granule(f, url, product)
+                granule.modified = info["LastModified"]
+                granule.etag = info.get("ETag")
+                return granule
             except Exception as exc:  # noqa: BLE001 - any read error is worth retrying
+                error = exc
                 logger.warning(f"{self.name}: {url} attempt {attempt} failed: {exc}")
-        return None
+        return _refusal(name, url, "unreadable", f"{type(error).__name__}: {error}"[:300])
+
+    def _record_refused(self, product: VirtualProduct, refusals: list[dict]) -> int:
+        """Add ``refusals`` to the product's entry of :data:`REFUSED_ATTR`; returns how many.
+
+        A granule refused again for the same reason is not added twice, and nothing is
+        committed when every refusal is already recorded.
+        """
+        if not refusals:
+            return 0
+        p = product.prefix
+        for attempt in range(1, 6):
+            session = self.get_icechunk_repo().writable_session("main")
+            group = zarr.open_group(session.store, mode="a")
+            ledger = dict(group.attrs.get(REFUSED_ATTR, {}))
+            held = list(ledger.get(p, []))
+            seen = {(r["granule"], r["reason"]) for r in held}
+            new = [r for r in refusals if (r["granule"], r["reason"]) not in seen]
+            if not new:
+                return 0
+            for record in new:
+                logger.warning(f"{self.name}: {p} refused {record['granule']}: {record['reason']}")
+            ledger[p] = held + new
+            group.attrs[REFUSED_ATTR] = ledger
+            try:
+                session.commit(
+                    f"{self.name} {p}: {len(new)} granule(s) refused",
+                    rebase_with=icechunk.ConflictDetector(),
+                )
+                return len(new)
+            except (icechunk.ConflictError, icechunk.RebaseFailedError):
+                if attempt == 5:
+                    raise
+        raise AssertionError("unreachable")
 
     def _create(self, group: zarr.Group, product: VirtualProduct, first: Granule) -> None:
         """The product's arrays, empty along the granule dimension, shaped from ``first``."""
@@ -431,8 +503,24 @@ class PaceVirtualProvider(BaseProvider):
         )
 
     def _write(self, product: VirtualProduct, batch: list[Granule]) -> int:
-        """Append ``batch`` to the product's arrays and commit."""
+        """Append ``batch`` to the product's arrays and commit; returns the granules written.
+
+        A granule without a last-modified time cannot be checked on read, so it is refused
+        (:meth:`_record_refused`) and the rest are written.
+        """
         p = product.prefix
+        unchecked = [g for g in batch if g.modified is None]
+        if unchecked:
+            self._record_refused(
+                product,
+                [
+                    _refusal(g.name, g.url, "no_last_modified", "no listing time to check it by")
+                    for g in unchecked
+                ],
+            )
+            batch = [g for g in batch if g.modified is not None]
+        if not batch:
+            return 0
         for attempt in range(1, 6):
             session = self.get_icechunk_repo().writable_session("main")
             store = session.store
@@ -459,6 +547,9 @@ class PaceVirtualProvider(BaseProvider):
             group[f"{p}_rows"][start:stop] = np.array([g.rows for g in batch], dtype="int32")
             refs: dict[str, list[icechunk.VirtualChunkSpec]] = {}
             for index, granule in enumerate(batch, start=start):
+                checks = {"last_updated_at_checksum": checksum_time(granule.modified)}
+                if granule.etag:
+                    checks["etag_checksum"] = granule.etag
                 for variable in granule.variables.values():
                     key = self._stored(f"{p}_{variable.name}")
                     if key not in arrays:
@@ -483,6 +574,7 @@ class PaceVirtualProvider(BaseProvider):
                                     location=granule.url,
                                     offset=variable.offset + lead * slab,
                                     length=product.length * inner,
+                                    **checks,
                                 )
                             )
                     elif variable.values is not None and array.shape[1:] == variable.values.shape:
@@ -518,9 +610,11 @@ class PaceVirtualProvider(BaseProvider):
         written = 0
         for offset in range(0, len(todo), BATCH_GRANULES):
             urls = todo[offset : offset + BATCH_GRANULES]
-            described = [g for g in pool.map(lambda u: self._describe(u, product), urls) if g]
-            if described:
-                written += self._write(product, described)
+            described = list(pool.map(lambda u: self._describe(u, product), urls))
+            self._record_refused(product, [d for d in described if isinstance(d, dict)])
+            found = [d for d in described if isinstance(d, Granule)]
+            if found:
+                written += self._write(product, found)
         stored = set(self.stored_granules(product))
         self._settle(product, day, set(listed), stored)
         return written

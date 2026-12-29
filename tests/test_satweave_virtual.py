@@ -160,3 +160,30 @@ def test_nrt_out_of_order_idempotent_and_late_band(local_config, tmp_path, sourc
     )
     rep3 = satweave.ingest_nrt(repo, src, start=np.datetime64("2026-01-01T00:00"), source_url=url)
     assert rep3.written == [] and rep3.commits == 0
+
+
+def test_a_chunk_object_changed_after_listing_fails_to_read(local_config, tmp_path, source_dir):
+    """References carry each object's listed last-modified time as checksum."""
+    import os
+
+    store = satweave.HISTORICAL_STORE
+    repo = _repo(tmp_path, source_dir)
+    src = satweave.LocalSource(source_dir)
+    satweave.ingest_historical(repo, src, batch=6, source_url=f"file://{source_dir}")
+    chunk = source_dir / store / BANDS[0] / "c" / "1" / "0" / "0"
+    later = chunk.stat().st_mtime + 120
+    os.utime(chunk, (later, later))
+    ds = _open(repo)
+    band = ds[BANDS[0]]
+    np.testing.assert_array_equal(band.isel(time=0).values, _src(source_dir, store, BANDS[0])[0])
+    with pytest.raises(Exception, match="checksum"):
+        band.isel(time=1).values
+
+
+def test_checksum_times_round_up_to_the_second():
+    """A sub-second modification time is never above the stored checksum."""
+    import datetime as dt
+
+    exact = dt.datetime(2026, 1, 1, 0, 0, 5, tzinfo=dt.timezone.utc)
+    assert satweave._checksum_time(exact) == exact
+    assert satweave._checksum_time(exact.replace(microsecond=1)) == exact + dt.timedelta(seconds=1)
