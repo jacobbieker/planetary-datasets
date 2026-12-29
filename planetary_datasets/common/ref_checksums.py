@@ -12,7 +12,6 @@ Icechunk enforces the checksum for S3 and local containers only, not for HTTP on
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterable
 
 
 def checksum_time(t: dt.datetime) -> dt.datetime:
@@ -30,20 +29,15 @@ def checksum_time(t: dt.datetime) -> dt.datetime:
     return t.replace(microsecond=0) + dt.timedelta(seconds=1 if t.microsecond else 0)
 
 
-def listing_time(objects_modified: Iterable[dt.datetime] = ()) -> dt.datetime:
-    """The checksum time for a listing: no earlier than now or any listed object's mtime.
+def listing_time() -> dt.datetime:
+    """The checksum time for a listing: now, rounded up to the whole second.
 
-    Call it just before listing. An object published between that moment and the listing has a
-    later mtime than the stamp, so where the listing reports each object's last-modified time
-    pass them all here.
-
-    Args:
-        objects_modified: The listed objects' last-modified times (naive ones are UTC).
+    Call it just before listing, so that an object changed after the listing started is newer
+    than the stamp. Where the listing reports each object's last-modified time, take
+    ``checksum_time(max([stamp, *mtimes]))`` afterwards: an object published between the stamp
+    and its own listing has a later mtime than the stamp.
 
     Returns:
-        :func:`checksum_time` of the latest of now and ``objects_modified``.
+        :func:`checksum_time` of the current UTC time.
     """
-    times = [dt.datetime.now(dt.timezone.utc)]
-    for t in objects_modified:
-        times.append(t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc))
-    return checksum_time(max(times))
+    return checksum_time(dt.datetime.now(dt.timezone.utc))

@@ -371,6 +371,22 @@ def test_verify_counts_agree_and_a_changed_source_is_detected(archive, local_con
     assert any("ES_RealLW" in m for m in report["mismatches"])
 
 
+def test_a_source_object_changed_after_the_write_fails_the_read(archive, local_config):
+    """A source object modified after the write fails to read; untouched ones still read."""
+    names = granule(archive, "202612200000000", seed=1)
+    c.write_day("n21", DAY, local_config)
+    _, ds = read(local_config)
+    assert float(ds["ES_RealLW"].isel(granule=0).values.max()) > 0
+    path = archive / "CrIS-FS-SDR/2026/12/20" / names["SCRIF"]
+    later = path.stat().st_mtime + 120
+    os.utime(path, (later, later))
+    _, ds = read(local_config)
+    with pytest.raises(Exception, match="checksum"):
+        ds["ES_RealLW"].isel(granule=0).values
+    # the geolocation file is untouched, so its arrays still read
+    assert ds["Latitude"].isel(granule=0).values.shape
+
+
 def test_an_object_published_after_the_stamp_but_in_the_listing_still_reads(archive, local_config):
     """The checksum is no earlier than the newest listed mtime, even one after the stamp."""
     import time
@@ -380,7 +396,9 @@ def test_an_object_published_after_the_stamp_but_in_the_listing_still_reads(arch
     for sub in (c.SDR_PREFIX, c.GEO_PREFIX):
         for path in (archive / f"{sub}/2026/12/20").iterdir():
             os.utime(path, (future, future))
-    assert names
+    assert (
+        os.stat(archive / c.SDR_PREFIX / "2026/12/20" / names["SCRIF"]).st_mtime > time.time() + 10
+    )
     c.write_day("n21", DAY, local_config)
     _, ds = read(local_config)
     assert float(ds["ES_RealLW"].isel(granule=0).values.max()) > 0

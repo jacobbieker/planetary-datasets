@@ -41,12 +41,3 @@ def test_listing_time_is_at_least_now_and_whole_seconds():
     before = dt.datetime.now(UTC)
     stamp = listing_time()
     assert stamp >= before and stamp.microsecond == 0
-
-
-def test_listing_time_is_at_least_the_newest_object_mtime():
-    """The stamp is never below a listed mtime."""
-    later = dt.datetime.now(UTC) + dt.timedelta(seconds=30, microseconds=5)
-    earlier = dt.datetime.now(UTC) - dt.timedelta(days=1)
-    stamp = listing_time([earlier, later])
-    assert stamp >= later and stamp == checksum_time(later)
-    assert listing_time([earlier]) >= earlier

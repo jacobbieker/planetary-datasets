@@ -312,3 +312,19 @@ def test_a_multipart_etag_is_passed_through_unchanged(provider, monkeypatch):
     granule.etag = etag
     provider._write(PRODUCT, [granule])
     assert seen and set(seen) == {etag}
+
+
+def test_redaction_covers_quoted_keys_key_ids_and_url_safe_runs():
+    """Dict or JSON keys, AWS key ids and URL-safe base64 runs are all removed."""
+    from planetary_datasets.providers.polar.pace_virtual import redact
+
+    url_safe = "abc-DEF_" * 6
+    message = (
+        "{'token': 'abc123', \"AccessKeyId\": \"ASIAABCDEFGHIJKLMNOP\","
+        " 'x': 'AKIAABCDEFGHIJKLMNOP'}"
+        f" run {url_safe} end"
+    )
+    cleaned = redact(message)
+    for secret in ("abc123", "ASIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP", url_safe):
+        assert secret not in cleaned
+    assert cleaned.endswith("end") and "run" in cleaned

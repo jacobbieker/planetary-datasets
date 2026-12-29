@@ -162,12 +162,13 @@ _URL_QUERY = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s'\"<>?]*)\?[^\s'\"<>]*", re
 _AUTHORIZATION = re.compile(r"\bAuthorization\b\s*[:=]\s*[^\n'\"]*", re.IGNORECASE)
 _AMZ_FIELD = re.compile(r"\bX-Amz-[A-Za-z0-9-]*\s*[:=]\s*[^\s&,'\"]*", re.IGNORECASE)
 _SECRET_FIELD = re.compile(
-    r"\b(?:[\w-]*(?:signature|token|secret|password|passwd|api[_-]?key|access[_-]?key[_-]?id|"
-    r"credential)[\w-]*)\s*[:=]\s*[^\s&,'\"]*",
+    r"""\b[\w-]*(?:signature|token|secret|password|passwd|api[_-]?key|access[_-]?key[_-]?id|"""
+    r"""credential)[\w-]*["']?\s*[:=]\s*["']?[^\s&,'"]*""",
     re.IGNORECASE,
 )
+_AWS_KEY_ID = re.compile(r"\bA(?:KIA|SIA)[A-Z0-9]{16}\b")
 _AWS4 = re.compile(r"\bAWS4-HMAC-SHA256\S*", re.IGNORECASE)
-_LONG_RUN = re.compile(r"[A-Za-z0-9+/=]{32,}")
+_LONG_RUN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 _REDACTED = "<redacted>"
 
 
@@ -175,8 +176,9 @@ def redact(message: str) -> str:
     """``message`` without URL query strings or anything that looks like a credential.
 
     Removes everything after ``?`` in a URL, ``Authorization:`` values, ``AWS4-HMAC`` strings,
-    ``X-Amz-*``, ``Signature=``, ``token=`` and similar fields, and runs of 32 or more base64 or
-    hex characters (session tokens, signatures, keys).
+    ``X-Amz-*``, ``Signature=``, ``token=`` and similar fields (also as quoted dict or JSON keys),
+    AWS access key ids, and runs of 32 or more base64, URL-safe base64 or hex characters
+    (session tokens, signatures, keys).
 
     Args:
         message: Free text, such as an exception message.
@@ -185,7 +187,7 @@ def redact(message: str) -> str:
         The text with those parts replaced by ``<redacted>`` (a URL keeps its path).
     """
     message = _URL_QUERY.sub(r"\1", message)
-    for pattern in (_AUTHORIZATION, _AMZ_FIELD, _AWS4, _SECRET_FIELD, _LONG_RUN):
+    for pattern in (_AUTHORIZATION, _AMZ_FIELD, _AWS4, _SECRET_FIELD, _AWS_KEY_ID, _LONG_RUN):
         message = pattern.sub(_REDACTED, message)
     return message
 
