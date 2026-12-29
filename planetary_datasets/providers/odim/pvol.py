@@ -1346,6 +1346,7 @@ def ingest_rows(
             out = (writer or write_batch)(repo, indexed, source, message, start=start)
             for key in ("volumes", "referenced", "sweeps", "refs"):
                 totals[key] += out[key]
+            totals["late"] += out.get("late", 0)
             _resolve_read_failed(repo, [r for r in chunk if r.key in fresh], now=now)
             logger.info(f"{chunk[-1].time}: {out}")
     totals["before_start"] = before

@@ -82,6 +82,54 @@ def _set_attribution(repo) -> None:
     session.commit("ORD attribution")
 
 
+OVERLAP = "a sweep starts at or before the newest sweep of its shape group"
+
+
+def split_overlapping(repo, batch):
+    """``(kept, late)`` of a batch: late files have a sweep not after its group's newest.
+
+    The time of a group only grows, so such a file cannot join it; it is recorded in
+    ``/late`` (:data:`OVERLAP`) instead of as a problem. Kept files advance the newest
+    start of their groups for the files after them in the batch.
+    """
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        root = None
+    newest: dict[str, int] = {}
+
+    def last(name):
+        if name not in newest:
+            newest[name] = pvol._newest(root, name) if root is not None else -(2**62)
+        return newest[name]
+
+    kept, late = [], []
+    for item in batch:
+        sweeps = item.index.sweeps if item.index is not None else []
+        if any(sweep.start <= last(sweep.base) for sweep in sweeps):
+            late.append(item)
+            continue
+        for sweep in sweeps:
+            newest[sweep.base] = max(last(sweep.base), sweep.start)
+        kept.append(item)
+    return kept, late
+
+
+def write_batch(repo, batch, source, message, start=None):
+    """:func:`pvol.write_batch` after sending files that overlap their group to ``/late``."""
+    kept, late = split_overlapping(repo, batch)
+    out = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "groups": 0}
+    if kept:
+        out = pvol.write_batch(repo, kept, source, message, start=start)
+    if late:
+        frame = pd.DataFrame([i.row._asdict() for i in late])
+        pvol.record_late(repo, frame, reason=OVERLAP)
+    return {**out, "late": len(late)}
+
+
 def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: int = 4, **kw):
     """Index and reference listed files, one commit per UTC day (:func:`pvol.ingest_rows`).
 
@@ -107,6 +155,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         batch_volumes=None,
         workers=workers,
         indexer=partial(pvol.index_row, index=pvol.index_per_file),
+        writer=write_batch,
         **kw,
     )
     _set_attribution(repo)

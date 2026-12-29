@@ -5,7 +5,7 @@ import datetime as dt
 import pandas as pd
 import pytest
 import zarr
-from test_ord_pvol import _file, _open, _rows
+from test_ord_pvol import _file, _key, _open, _rows
 from test_odim_pvol import BASE, Fetcher, site_repo  # noqa: F401
 
 from planetary_datasets.providers.odim import ord_pvol, ord_pvol_files, pvol
@@ -117,3 +117,20 @@ def test_two_sweeps_of_one_shape_in_a_file_go_to_numbered_groups(ingest):
     group = _open(repo)
     assert group["sweep_shape_40x40_500m/time"].shape == (2,)
     assert group["sweep_shape_40x40_500m_n1/time"].shape == (2,)
+
+
+def test_a_file_with_a_sweep_not_after_its_group_goes_to_late_with_the_reason(ingest):
+    """A later key whose sweeps start before the group's newest is late, not a problem."""
+    repo, root, run = ingest
+    first = _file(root, 5, ("DBZH",), seed=1)
+    stale = _file(root, 0, ("DBZH",), seed=2)
+    key = _key(8, ("DBZH",))
+    (root / key).parent.mkdir(parents=True, exist_ok=True)
+    (root / key).write_bytes((root / stale["row"]["key"]).read_bytes())
+    row = {**stale["row"], "key": key, "time": ord_pvol.parse_key(key)[0]}
+    out = run(_rows(first, {"row": row}))
+    assert (out["referenced"], out["late"], out["problems"]) == (1, 1, 0)
+    late = pvol.late_volumes(repo)
+    assert list(late["key"]) == [key] and list(late["reason"]) == [ord_pvol_files.OVERLAP]
+    assert run(_rows(first, {"row": row}))["volumes"] == 0
+    assert len(pvol.late_volumes(repo)) == 1
