@@ -54,6 +54,7 @@ manifests per volume; a volume is downloaded once (about 25 MB) to read its chun
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
 import json
@@ -162,11 +163,15 @@ class SweepIndex:
     exact_quantities: bool = False
     #: The elevation set of the volume's scan (text); a group takes one scan's sweeps only.
     series: str = ""
+    #: The scan's nominal elevation this sweep belongs to (the group name uses it, the
+    #: measured ``elangle`` stays in the group's ``elangle`` array); None: ``elangle``.
+    nominal: float | None = None
 
     @property
     def base(self) -> str:
         """The group name before any variant suffix."""
-        return f"sweep_{self.elangle:05.2f}_{self.rscale:g}m"
+        elevation = self.elangle if self.nominal is None else self.nominal
+        return f"sweep_{elevation:05.2f}_{self.rscale:g}m"
 
     @property
     def layout(self) -> dict:
@@ -196,6 +201,11 @@ class VolumeIndex:
     lon: float
     height: float
     sweeps: list[SweepIndex]
+
+
+def nominal_elevation(series: str, elangle: float) -> float:
+    """The elevation of the scan ``series`` (``0.5_1_1.6``) nearest to ``elangle``."""
+    return min((float(e) for e in series.split("_")), key=lambda e: abs(e - elangle))
 
 
 def _fill_text(value):
@@ -679,11 +689,23 @@ def write_batch(
     if partial:
         require_series(repo)
     floors = series_newest(repo)
+    held_files = _held_keys(repo) if partial else set()
     planned: dict[str, _Pending] = {}
     newest: dict[str, int] = {}
     arrays = {**VOLUME_ARRAYS, "series": str} if partial else VOLUME_ARRAYS
     rows: dict[str, list] = {c: [] for c in arrays}
     referenced = refs_total = 0
+    kept = []
+    for item in batch:
+        files = set(item.row.key.split(KEY_SEP)) if partial else set()
+        if files and files <= held_files:
+            continue
+        if files & held_files:
+            raise ValueError(f"{item.row.key}: some of its files are already in the store")
+        kept.append(item)
+    batch = kept
+    if not batch:
+        return {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "groups": 0}
     for item in batch:
         row = item.row
         volume_time = _seconds(row.time)
@@ -1333,7 +1355,7 @@ def group_partial_rows(rows: pd.DataFrame, elevations: Callable[[str], str]) -> 
 
 
 def merge_volumes(
-    parts: Sequence[tuple[str, Any, VolumeIndex]], series: str = ""
+    parts: Sequence[tuple[str, Any, VolumeIndex]], series: str = "", tolerance: float | None = None
 ) -> VolumeIndex:
     """Merge the indexes of the files of one partial volume into one volume.
 
@@ -1344,19 +1366,37 @@ def merge_volumes(
 
     Args:
         parts: ``(key, last_modified, index)`` per file.
-        series: The volume's elevation set; its sweeps go only to groups of that set.
+        series: The volume's elevation set; its sweeps go only to groups of that set, named
+            by the set's nominal elevation nearest to each sweep's measured one.
+        tolerance: With ``series``, the farthest a sweep's elevation may be from its
+            nominal one, in degrees; None requires an exact match.
 
     Raises:
         VolumeError: The files disagree on the radar, or hold one quantity of a sweep twice.
     """
+    from collections import Counter
+
     first = parts[0][2]
     merged: dict[tuple, SweepIndex] = {}
     for key, modified, index in parts:
         if (index.lat, index.lon, index.height) != (first.lat, first.lon, first.height):
             raise VolumeError(f"{key}: another radar position than {parts[0][0]}")
+        seen: Counter = Counter()
         for sweep in index.sweeps:
+            nominal = nominal_elevation(series, sweep.elangle) if series else None
+            if nominal is not None:
+                allowed = 1e-9 if tolerance is None else tolerance
+                if abs(nominal - sweep.elangle) > allowed:
+                    raise VolumeError(
+                        f"{key} {sweep.dataset}: elevation {sweep.elangle} is not within "
+                        f"{allowed} degrees of the scan's {nominal}"
+                    )
+            level = round(sweep.elangle, 4) if nominal is None else nominal
+            nth = seen[level, sweep.rscale]
+            seen[level, sweep.rscale] += 1
             sig = (
-                round(sweep.elangle, 4),
+                level,
+                nth,
                 sweep.rscale,
                 sweep.rstart,
                 sweep.nrays,
@@ -1366,11 +1406,11 @@ def merge_volumes(
                 sweep.a1gate,
                 sweep.odim_version,
             )
-            for name, quantity in sweep.quantities.items():
+            for quantity in sweep.quantities.values():
                 quantity.key, quantity.modified = key, modified
             if sig not in merged:
                 merged[sig] = SweepIndex(
-                    **{**sweep.__dict__, "quantities": dict(sweep.quantities)}
+                    **{**sweep.__dict__, "quantities": dict(sweep.quantities), "nominal": nominal}
                 )
                 continue
             held = merged[sig]
@@ -1385,7 +1425,7 @@ def merge_volumes(
     return VolumeIndex(first.version, first.source, first.lat, first.lon, first.height, sweeps)
 
 
-def index_partial(row, store, fetcher: Callable) -> Indexed:
+def index_partial(row, store, fetcher: Callable, tolerance: float | None = None) -> Indexed:
     """Read and index every file of a partial volume row, merged (:func:`merge_volumes`).
 
     A file that does not index, or files that do not merge, are the volume's ``problem``.
@@ -1406,7 +1446,7 @@ def index_partial(row, store, fetcher: Callable) -> Indexed:
             return Indexed(row, None, f"{key}: {got.problem}"[:500])
         parts.append((key, modified, got.index))
     try:
-        return Indexed(row, merge_volumes(parts, getattr(row, "series", "")))
+        return Indexed(row, merge_volumes(parts, getattr(row, "series", ""), tolerance))
     except VolumeError as exc:
         return Indexed(row, None, f"merge failed: {exc}"[:500])
 
@@ -1457,6 +1497,24 @@ def release_writer(repo, name: str) -> None:
     if root.attrs.get("writer") == name:
         root.attrs["writer"] = ""
         session.commit(f"writer {name} released")
+
+
+@contextlib.contextmanager
+def writer_claim(repo, name: str):
+    """Hold the store's writer claim as ``name`` for the block, then release it.
+
+    A failure to release is logged and never hides an exception from the block.
+    """
+    claim_writer(repo, name)
+    try:
+        yield
+    except BaseException:
+        try:
+            release_writer(repo, name)
+        except Exception as exc:  # noqa: BLE001 - the block's exception is the one to raise
+            logger.error(f"releasing writer {name}: {type(exc).__name__}: {exc}")
+        raise
+    release_writer(repo, name)
 
 
 def _attempt(indexer, row, store, fetcher):
@@ -1526,6 +1584,8 @@ def _readback_file(held, mismatches, key, volume, store, fetcher) -> int:
     index = index_volume(raw)
     with h5py.File(io.BytesIO(raw), "r") as h5:
         for sweep in index.sweeps:
+            if series:
+                sweep.nominal = nominal_elevation(series, sweep.elangle)
             found = [
                 (name, i)
                 for name, values in times.items()
