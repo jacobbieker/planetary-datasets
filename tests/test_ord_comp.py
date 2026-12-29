@@ -2,6 +2,7 @@
 
 import datetime as dt
 import io
+import json
 
 import h5py
 import numpy as np
@@ -401,3 +402,265 @@ def test_a_file_that_never_reads_whole_is_skipped_after_its_tries(site_repo, mon
     again = ingest(rows)
     assert again["volumes"] == 0
     assert len(pvol.skipped(repo)) == 4
+
+
+def test_a_read_failed_file_is_recovered_by_retry_read_failed(site_repo, monkeypatch):
+    """A file capped by failed reads is read again on request and resolved via ``/late``."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(0): build_composite(0)[0], _key(5): build_composite(5)[0]})
+    short = rows.copy()
+    short.loc[short["key"] == _key(0), "size"] += 7
+
+    def ingest(rows, **kwargs):
+        return pvol.ingest_rows(
+            rows,
+            repo,
+            ord_comp.SOURCE,
+            None,
+            Fetcher(root),
+            batch_volumes=None,
+            indexer=ord_comp.index_row,
+            writer=ord_comp.write_batch,
+            read_tries=1,
+            **kwargs,
+        )
+
+    assert ingest(short)["read_failed"] == 1
+    assert ingest(short, retry_read_failed=True)["retry"]["still_failing"] == 1
+    out = ingest(rows, retry_read_failed=True)
+    assert out["retry"] == {"retried": 1, "still_failing": 0, "now_index": 1}
+    assert pvol.late_volumes(repo)["key"].tolist() == [_key(0)]
+    assert ingest(rows, retry_read_failed=True)["retry"]["retried"] == 0
+    assert ingest(rows, retry_problems=True)["volumes"] == 0
+
+
+def test_listing_leaves_other_products_unread():
+    """Only the six ORD products are listed; another product in the prefix is not read."""
+    from obstore.store import MemoryStore
+
+    store = MemoryStore()
+    for product in ("DBZH", "QIND_RATE", "HGHT", "DBZH_QIND"):
+        store.put(_key(0, product), b"x")
+    store.put(_key(0).replace(".h5", ".tiff"), b"x")
+    rows = ord_comp.list_days([BASE.date()], store)
+    products = sorted(ord_comp.parse_key(k)[1] for k in rows["key"])
+    assert products == ["DBZH", "DBZH_QIND", "QIND_RATE"]
+
+
+class _Lister:
+    """Serves listed rows by day and records the days asked for."""
+
+    def __init__(self, rows):
+        self.rows, self.days = rows, []
+
+    def __call__(self, days, store):
+        self.days.extend(days)
+        return self.rows[self.rows["time"].dt.date.isin(list(days))]
+
+
+def _clock(when):
+    return lambda: when.replace(tzinfo=dt.timezone.utc)
+
+
+def _no_sleep(seconds):
+    raise AssertionError("slept")
+
+
+def test_backfill_resumes_on_the_newest_day_and_logs_a_readback_line(
+    site_repo, monkeypatch, tmp_path
+):
+    """A rerun lists from the newest composite's day, adds only newer files, logs a line."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    minutes = (0, 5, 10, 24 * 60)
+    rows = _write(root, {_key(m): build_composite(m, seed=m)[0] for m in minutes})
+    ord_comp.ingest(rows.iloc[:2], repo, None, Fetcher(root), start="2025-06-01")
+    lister, log = _Lister(rows), tmp_path / "backfill.jsonl"
+    lines = ord_comp.backfill(
+        repo,
+        object(),
+        log,
+        lister=lister,
+        fetcher=Fetcher(root),
+        start="2025-06-01",
+        end="2025-06-17",
+        clock=_clock(dt.datetime(2025, 6, 20)),
+        sleep=_no_sleep,
+    )
+    assert min(lister.days) == dt.date(2025, 6, 15)
+    assert _open(repo)["DBZH"]["time"].shape == (4,)
+    assert pvol.late_volumes(repo).empty
+    assert sum(line.get("referenced", 0) for line in lines) == 2
+    logged = [json.loads(text) for text in log.read_text().splitlines()]
+    assert logged == lines and logged[0]["readback_files"] > 0
+    assert all(line["mismatches"] == [] for line in logged)
+
+
+def test_backfill_stops_at_the_cutoff(site_repo, monkeypatch):
+    """Files from the forward start on are left to forward; the backfill returns there."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(m): build_composite(m)[0] for m in (0, 24 * 60, 48 * 60)})
+    lister = _Lister(rows)
+    ord_comp.backfill(
+        repo,
+        object(),
+        lister=lister,
+        fetcher=Fetcher(root),
+        start="2025-06-01",
+        end="2025-06-16",
+        clock=_clock(dt.datetime(2025, 7, 1)),
+        sleep=_no_sleep,
+    )
+    assert _open(repo)["DBZH"]["time"].shape == (1,)
+    assert max(lister.days) == dt.date(2025, 6, 15)
+    assert _open(repo).attrs["start"] == "2025-06-01T00:00:00Z"
+
+
+def test_backfill_waits_for_a_settled_day_before_the_cutoff(site_repo, monkeypatch):
+    """Caught up before the cutoff, it waits rather than index an unfinished day."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(m): build_composite(m)[0] for m in (0, 24 * 60)})
+
+    class Woken(Exception):
+        pass
+
+    def sleep(seconds):
+        raise Woken
+
+    with pytest.raises(Woken):
+        ord_comp.backfill(
+            repo,
+            object(),
+            lister=_Lister(rows),
+            fetcher=Fetcher(root),
+            start="2025-06-01",
+            end="2025-06-30",
+            clock=_clock(dt.datetime(2025, 6, 16, 1, 30)),
+            sleep=sleep,
+        )
+    assert _open(repo)["DBZH"]["time"].shape == (1,)
+
+
+def test_forward_takes_over_from_the_backfill_with_its_defaults(site_repo, monkeypatch):
+    """Forward accepts the backfilled store's start; the handover day has no gap or repeat."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    monkeypatch.setattr(ord_comp, "FORWARD_START", pd.Timestamp("2025-06-16"))
+    minutes = (0, 5, 24 * 60, 24 * 60 + 5, 48 * 60)
+    rows = _write(root, {_key(m): build_composite(m, seed=m)[0] for m in minutes})
+    ord_comp.backfill(
+        repo,
+        object(),
+        lister=_Lister(rows),
+        fetcher=Fetcher(root),
+        start="2025-06-01",
+        end=ord_comp.FORWARD_START,
+        clock=_clock(dt.datetime(2025, 6, 20)),
+        sleep=_no_sleep,
+    )
+    assert _open(repo)["DBZH"]["time"].shape == (2,)
+    out = ord_comp.forward(
+        repo=repo,
+        now=dt.datetime(2025, 6, 17, 12, tzinfo=dt.timezone.utc),
+        store=object(),
+        lister=_Lister(rows),
+        fetcher=Fetcher(root),
+    )
+    assert (out["referenced"], out["late"], out["before_start"]) == (2, 0, 0)
+    times = _open(repo)["DBZH"]["time"][:]
+    expected = [pd.Timestamp(_key_time(m)).value // 10**9 for m in minutes[:4]]
+    assert list(times) == expected
+    assert pvol.late_volumes(repo).empty
+    assert _open(repo).attrs["start"] == "2025-06-01T00:00:00Z"
+    assert _open(repo).attrs["writer"] == "forward"
+
+
+def test_a_forward_run_with_nothing_new_makes_no_commit(site_repo, monkeypatch):
+    """Rerunning forward over files it already holds leaves the branch where it was."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(m): build_composite(m)[0] for m in (0, 5)})
+    now = dt.datetime(2025, 6, 16, 12, tzinfo=dt.timezone.utc)
+
+    def run():
+        return ord_comp.forward(
+            repo=repo,
+            now=now,
+            store=object(),
+            lister=_Lister(rows),
+            fetcher=Fetcher(root),
+            start="2025-06-15",
+        )
+
+    assert run()["referenced"] == 2
+    before = repo.lookup_branch("main")
+    assert run()["volumes"] == 0
+    assert repo.lookup_branch("main") == before
+
+
+def _key_time(minute):
+    return BASE + dt.timedelta(minutes=minute)
+
+
+def test_backfill_refuses_while_forward_writes(site_repo):
+    """The backfill will not start on a store whose writer is forward."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, _ = site_repo
+    pvol.claim_writer(repo, "forward")
+    with pytest.raises(pvol.WriterError, match="forward"):
+        ord_comp.backfill(repo, object(), lister=_Lister(None), sleep=_no_sleep)
+    with pytest.raises(pvol.WriterError, match="forward"):
+        pvol.claim_writer(repo, "backfill")
+
+
+def test_a_read_failed_file_newer_than_the_axis_joins_it_on_retry(site_repo, monkeypatch):
+    """A recovered file after the newest composite is referenced, not sent to /late."""
+    from planetary_datasets.providers.odim import pvol
+
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(0): build_composite(0)[0], _key(5): build_composite(5)[0]})
+    short = rows.copy()
+    short.loc[short["key"] == _key(5), "size"] += 7
+
+    def ingest(rows, **kwargs):
+        return pvol.ingest_rows(
+            rows,
+            repo,
+            ord_comp.SOURCE,
+            None,
+            Fetcher(root),
+            batch_volumes=None,
+            indexer=ord_comp.index_row,
+            writer=ord_comp.write_batch,
+            read_tries=1,
+            **kwargs,
+        )
+
+    assert ingest(short)["read_failed"] == 1
+    assert ingest(rows)["volumes"] == 0
+    out = ingest(rows, retry_read_failed=True)
+    assert (out["referenced"], out["late"]) == (1, 0)
+    assert _open(repo)["DBZH"]["time"].shape == (2,)
+    assert pvol.late_volumes(repo).empty
+    assert pvol._open_read_failed_keys(repo) == set()
+    table = pvol.skipped(repo)
+    retried = table[table["kind"] == "retried"]
+    assert retried["key"].tolist() == [_key(5)]
+    assert retried["reason"].tolist() == ["read on retry; on the time axis"]
+    assert ingest(rows, retry_read_failed=True)["volumes"] == 0
+
+
+def test_peak_memory_is_in_megabytes():
+    """The backfill line's peak RSS is in MB on both macOS and Linux."""
+    assert 10 < ord_comp._max_rss_mb() < 100_000

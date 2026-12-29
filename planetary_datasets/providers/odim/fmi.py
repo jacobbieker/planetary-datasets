@@ -179,6 +179,7 @@ def forward(
     start=FORWARD_START,
     workers: int = 4,
     retry_problems: bool = False,
+    retry_read_failed: bool = False,
 ) -> dict:
     """Reference the settled days of ``site`` after its store's newest volume, a commit a day.
 
@@ -226,6 +227,7 @@ def forward(
         workers=workers,
         now=now,
         retry_problems=retry_problems,
+        retry_read_failed=retry_read_failed,
     )
     _set_attribution(repo)
     return out
@@ -243,6 +245,11 @@ def main(argv=None) -> None:
     parser.add_argument(
         "--retry-problems", action="store_true", help="read volumes recorded with a problem again"
     )
+    parser.add_argument(
+        "--retry-read-failed",
+        action="store_true",
+        help="read volumes skipped after repeated failed reads again",
+    )
     args = parser.parse_args(argv)
     start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
     store = source_store()
@@ -259,6 +266,7 @@ def main(argv=None) -> None:
         batch_volumes=None,
         workers=args.workers,
         retry_problems=args.retry_problems,
+        retry_read_failed=args.retry_read_failed,
     )
     _set_attribution(repo)
     logger.info(f"{args.site}: {out}")

@@ -47,7 +47,11 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import io
+import json
 import re
+import resource
+import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -73,10 +77,17 @@ READ_COST = (
 FORWARD_START = pd.Timestamp("2027-01-01T00:00:00")
 FORWARD_SETTLE = dt.timedelta(hours=1)
 FORWARD_START_DAYS = 2
+#: The backfill's recorded start: the archive's first composites are from 2012-09-04.
+BACKFILL_START = pd.Timestamp("2012-09-01T00:00:00")
+#: Referenced files read back after each backfilled month.
+BACKFILL_SAMPLE = 5
 KEY = re.compile(
     r"^(\d{4})/(\d{2})/(\d{2})/OPERA/COMP/OPERA@(\d{8}T\d{4})@0@([A-Z]+(?:_[A-Z]+)*)\.h5$"
 )
 QUALITY = "QIND"
+#: The composite products ORD publishes (ODIM 2.4 names, then the ODIM 2.0 ones); listing
+#: leaves any other product unread.
+PRODUCTS = frozenset({"DBZH", "RATE", "ACRR", "DBZH_QIND", "QIND_RATE", "ACRR_QIND"})
 #: How the store's checksum refusal was verified, recorded in the store attributes.
 CHECKSUM = (
     "each reference carries the object's last-modified time + 1 s; Icechunk's HTTP reader "
@@ -479,9 +490,13 @@ def list_days(days, store=None) -> pd.DataFrame:
         def once(prefix=prefix):
             return [o for batch in obstore.list(store, prefix=prefix) for o in batch]
 
+        stray = 0
         for obj in ledger.with_retries(once):
             parsed = parse_key(obj["path"])
             if parsed is None:
+                continue
+            if parsed[1] not in PRODUCTS:
+                stray += 1
                 continue
             modified = pd.Timestamp(obj["last_modified"]).tz_convert("UTC").tz_localize(None)
             rows.append(
@@ -492,6 +507,8 @@ def list_days(days, store=None) -> pd.DataFrame:
                     "last_modified": modified.floor("s"),
                 }
             )
+        if stray:
+            logger.info(f"{prefix}: {stray} composites of other products not listed")
     frame = pd.DataFrame(rows, columns=["key", "time", "size", "last_modified"])
     return frame.sort_values(["time", "key"]).reset_index(drop=True)
 
@@ -514,8 +531,22 @@ def _set_attribution(repo) -> None:
     session.commit("ORD attribution")
 
 
-def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: int = 4, now=None):
-    """Index composite rows after the store's newest, one commit per UTC day."""
+def ingest(
+    rows,
+    repo,
+    store,
+    fetcher: Callable = fetch,
+    start=None,
+    workers: int = 4,
+    now=None,
+    retry_problems: bool = False,
+    retry_read_failed: bool = False,
+):
+    """Index composite rows after the store's newest, one commit per UTC day.
+
+    ``retry_problems`` and ``retry_read_failed`` read listed files recorded with a problem,
+    or skipped after repeated failed reads, again (:func:`pvol.retry_problem_rows`).
+    """
     out = pvol.ingest_rows(
         rows,
         repo,
@@ -528,6 +559,8 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         now=now,
         indexer=index_row,
         writer=write_batch,
+        retry_problems=retry_problems,
+        retry_read_failed=retry_read_failed,
     )
     _set_attribution(repo)
     return out
@@ -539,13 +572,20 @@ def forward(
     store=None,
     lister: Callable = list_days,
     fetcher: Callable = fetch,
-    start=FORWARD_START,
+    start=None,
     workers: int = 4,
 ) -> dict:
     """Reference the settled UTC days after the store's newest composite, a commit a day.
 
+    ``start`` defaults to the store's recorded start (the backfill's
+    :data:`BACKFILL_START`), or :data:`FORWARD_START` for a new store. A run with nothing
+    new to ingest returns before any commit. Otherwise the store's writer is claimed as
+    ``forward`` (:func:`pvol.claim_writer`) and kept between runs, so only the first run
+    commits the claim and the backfill cannot start while forward owns the store.
+
     Raises:
         ValueError: The store records another start, or holds files and records none.
+        pvol.WriterError: Another writer (the backfill) holds the store.
     """
     import zarr
     from zarr.errors import GroupNotFoundError
@@ -553,23 +593,147 @@ def forward(
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
     repo = repo or open_repo()
+    if start is None:
+        start = store_start(repo) or FORWARD_START
+    start = pd.Timestamp(start)
+    start = start.tz_convert(None) if start.tz is not None else start
     try:
         pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
     except GroupNotFoundError:
         pass
+    empty = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0}
+    store = store if store is not None else source_store()
+    rows = _forward_rows(repo, now, today, store, lister, start)
+    if not len(rows):
+        return {**empty, "before_start": 0}
+    pvol.claim_writer(repo, "forward")
+    return ingest(rows, repo, store, fetcher, start=start, workers=workers, now=now)
+
+
+def _forward_rows(repo, now, today, store, lister, start) -> pd.DataFrame:
+    """The settled listed rows a forward run has to consider: none if nothing is new."""
     last = pvol.last_volume(repo)
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
     else:
         first = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
     if first > today:
-        return {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0, "before_start": 0}
-    store = store if store is not None else source_store()
+        return pd.DataFrame(columns=["key", "time", "size", "last_modified"])
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
     rows = lister(days, store)
     settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     rows = rows[rows["time"] < settled.floor("D")]
-    return ingest(rows, repo, store, fetcher, start=start, workers=workers, now=now)
+    table = pvol.skipped(repo)
+    done = pvol._held_keys(repo) | set(
+        table[table["kind"].isin(["read_failed", "before_start"])]["key"]
+    )
+    return rows if (~rows["key"].isin(done)).any() else rows.iloc[:0]
+
+
+def _max_rss_mb() -> int:
+    """Peak resident memory in MB: ``ru_maxrss`` is bytes on macOS, KB on Linux."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(peak // 2**20 if sys.platform == "darwin" else peak // 2**10)
+
+
+def store_start(repo):
+    """The start a store records, or None for a new store or one without a start."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return None
+    return root.attrs.get("start") or None
+
+
+def _backfill_month(repo, store, first, month_end, start, lister, fetcher, workers) -> dict:
+    began, cpu = time.time(), time.process_time()
+    days = pd.date_range(first, month_end - pd.Timedelta("1ns"), freq="D").date
+    rows = lister(days, store)
+    rows = rows[(rows["time"] >= start) & (rows["time"] < month_end)]
+    out, back, skips = {}, {}, {}
+    if len(rows):
+        out = ingest(rows, repo, store, fetcher, start=start, workers=workers)
+        left_out = set(pvol.skipped(repo)["key"]) | set(pvol.late_volumes(repo)["key"])
+        held = rows[~rows["key"].isin(left_out)]
+        sample = held.sample(min(BACKFILL_SAMPLE, len(held)), random_state=len(held))
+        back = readback(repo, sample, store, fetcher) if len(sample) else {}
+        skips = pvol.skip_counts(repo)
+    return {
+        "first": str(first.date()),
+        "end": str(month_end.date()),
+        "listed": len(rows),
+        **{k: v for k, v in out.items() if not isinstance(v, dict)},
+        "skips": skips,
+        "readback_files": back.get("files", 0),
+        "readback_layers": back.get("layers", 0),
+        "mismatches": back.get("mismatches", [])[:20],
+        "wall_s": round(time.time() - began, 1),
+        "cpu_s": round(time.process_time() - cpu, 1),
+        "maxrss_mb": _max_rss_mb(),
+    }
+
+
+def backfill(
+    repo=None,
+    store=None,
+    log_path=None,
+    lister: Callable = list_days,
+    fetcher: Callable = fetch,
+    start=BACKFILL_START,
+    end=FORWARD_START,
+    clock: Callable | None = None,
+    sleep: Callable = time.sleep,
+    workers: int = 4,
+) -> list[dict]:
+    """Reference the archive from ``start`` up to ``end``, a month listed at a time.
+
+    One writer, a commit per UTC day. Resumes on the day of the store's newest composite.
+    After each month :data:`BACKFILL_SAMPLE` referenced files are read back and a line is
+    appended to ``log_path`` (JSON lines). Only days that ended :data:`FORWARD_SETTLE` ago
+    are indexed; once caught up it waits an hour at a time, and it returns when it reaches
+    ``end``, where :func:`forward` (which defaults to the store's recorded start) takes
+    over. The store's writer is claimed as ``backfill`` (kept across restarts, so a crashed
+    backfill still holds it) and released only when the backfill reaches ``end``.
+
+    Raises:
+        ValueError: The store records another start.
+        pvol.WriterError: Another writer (forward) holds the store.
+    """
+    repo = repo or open_repo()
+    pvol.claim_writer(repo, "backfill")
+    lines = _backfill(repo, store, log_path, lister, fetcher, start, end, clock, sleep, workers)
+    pvol.release_writer(repo, "backfill")
+    return lines
+
+
+def _backfill(repo, store, log_path, lister, fetcher, start, end, clock, sleep, workers):
+    store = store if store is not None else source_store()
+    clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    cursor, lines = start.floor("D"), []
+    while True:
+        settled = pd.Timestamp(clock() - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
+        limit = min(settled.floor("D"), end)
+        last = pvol.last_volume(repo)
+        newest = start.floor("D") if last is None else pd.Timestamp(last[0], unit="s").floor("D")
+        first = max(newest, cursor)
+        if first >= end:
+            logger.info(f"backfill reached {end}")
+            return lines
+        if first >= limit:
+            sleep(3600)
+            continue
+        month_end = min((first + pd.offsets.MonthBegin(1)).floor("D"), limit)
+        line = _backfill_month(repo, store, first, month_end, start, lister, fetcher, workers)
+        cursor = month_end
+        lines.append(line)
+        if log_path is not None:
+            with open(log_path, "a") as f:
+                f.write(json.dumps(line) + "\n")
+        logger.info(f"backfill {line}")
 
 
 def readback(repo, rows: pd.DataFrame, store, fetcher: Callable = fetch) -> dict:
@@ -608,17 +772,43 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable = fetch) -> dict
 def main(argv=None) -> None:
     """Index a time range of composites, then optionally read some back."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--start", required=True, help="first time, ISO (UTC)")
-    parser.add_argument("--end", required=True, help="end (exclusive), ISO (UTC)")
+    parser.add_argument("--start", help="first time, ISO (UTC)")
+    parser.add_argument("--end", help="end (exclusive), ISO (UTC)")
+    parser.add_argument(
+        "--backfill",
+        metavar="LOG",
+        help="run :func:`backfill` from BACKFILL_START to FORWARD_START, logging to LOG",
+    )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--readback", type=int, default=0, help="files to compare")
+    parser.add_argument(
+        "--retry-problems", action="store_true", help="read files recorded with a problem again"
+    )
+    parser.add_argument(
+        "--retry-read-failed",
+        action="store_true",
+        help="read files skipped after repeated failed reads again",
+    )
     args = parser.parse_args(argv)
+    if args.backfill:
+        backfill(log_path=args.backfill, workers=args.workers)
+        return
+    if not (args.start and args.end):
+        parser.error("--start and --end are required without --backfill")
     start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
     store, repo = source_store(), open_repo()
     days = pd.date_range(start.floor("D"), end - pd.Timedelta("1ns"), freq="D").date
     rows = list_days(days, store)
     rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
-    logger.info(f"composites: {ingest(rows, repo, store, workers=args.workers)}")
+    out = ingest(
+        rows,
+        repo,
+        store,
+        workers=args.workers,
+        retry_problems=args.retry_problems,
+        retry_read_failed=args.retry_read_failed,
+    )
+    logger.info(f"composites: {out}")
     if args.readback:
         sample = rows.sample(min(args.readback, len(rows)), random_state=0)
         result = readback(repo, sample, store)
