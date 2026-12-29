@@ -79,7 +79,7 @@ def main() -> None:
         return
     for target in mine:
         path = logs / "receipts" / f"{receipt_name(target)}.json"
-        if path.exists() and json.loads(path.read_text())[-1:][0].get("month", "") >= last:
+        if path.exists() and (json.loads(path.read_text()) or [{}])[-1].get("month", "") >= last:
             continue
         try:
             months = ord_eumetsat.backfill(target, first, last, manifest, workers=WORKERS)

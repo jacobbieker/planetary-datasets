@@ -363,7 +363,8 @@ def backfill_month(
     store = store if store is not None else month_store(month)
     rows = lister(target, month_days(month), store)
     if rows.empty:
-        set_through(repo, month)
+        if manifest.accepted(target, month):
+            manifest.resolve(target, month)
         return {"state": "empty", "month": month, "files": 0}
     group = rows["key"].str.rsplit("@", n=1).str[-1] if target.kind == "comp" else None
     check = month_complete(rows, month, group)
@@ -502,8 +503,8 @@ def forward(
         try:
             rows = lister(target, [d for d in days if month_of(d) == month], store)
         except Exception as exc:  # noqa: BLE001 - a month bucket not there yet; the next pass lists it
-            logger.warning(f"{target.label} {month}: listing failed ({type(exc).__name__}), skipped")
-            continue
+            logger.warning(f"{target.label} {month}: listing failed ({type(exc).__name__}), stopping")
+            break
         rows = rows[rows["time"] < settled]
         if (~rows["key"].isin(done)).any():
             batches.append((month, store, rows))

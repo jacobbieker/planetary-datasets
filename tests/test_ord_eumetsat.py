@@ -252,7 +252,7 @@ def test_an_accepted_month_is_written_by_the_next_recheck(lake, tmp_path, monkey
     assert manifest.load() == {}
 
 
-def test_a_forward_listing_that_fails_for_one_month_is_skipped(lake, tmp_path):
+def test_a_forward_listing_that_fails_for_one_month_stops_the_pass(lake, tmp_path):
     repo, root, files = lake
     manifest = ord_eumetsat.Manifest(tmp_path / "m.json")
     ord_eumetsat.backfill_month(
@@ -279,3 +279,16 @@ def test_release_clears_only_the_exact_claim(lake):
     assert root_group.attrs["writer"] == name
     ord_eumetsat.release(TARGET, name, repo=repo)
     assert zarr.open_group(repo.readonly_session("main").store, mode="r").attrs["writer"] == ""
+
+
+def test_an_empty_month_does_not_move_the_backfill_marker_and_clears_an_accept(lake, tmp_path):
+    repo, root, files = lake
+    manifest = ord_eumetsat.Manifest(tmp_path / "m.json")
+    manifest.accept(TARGET, "202507")
+    nothing = _rows(files[0]).iloc[:0]
+    out = ord_eumetsat.backfill_month(
+        TARGET, "202507", repo, manifest, store=object(), lister=lambda t, d, s: nothing,
+    )
+    assert out["state"] == "empty" and manifest.load() == {}
+    with pytest.raises(Exception):
+        zarr.open_group(repo.readonly_session("main").store, mode="r")
