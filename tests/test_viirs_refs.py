@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 import zarr
 
-from planetary_datasets.providers.virtualized import viirs_refs
+from planetary_datasets.providers.virtualized import tropomi_refs, viirs_refs
 from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
 HOST = "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads"
@@ -414,3 +414,51 @@ def test_a_missing_end_defaults_to_yesterday_utc(monkeypatch):
         ["--stream", "aerdb_noaa20", "--start", f"{yesterday - pd.Timedelta(days=1):%Y-%m-%d}"]
     )
     assert days == [yesterday - pd.Timedelta(days=1), yesterday]
+
+
+def old_class_name(granule):
+    """The class name the day-stacked code (#715) gave: attributes unfiltered, no split."""
+    import hashlib
+    import json
+
+    parts = {"processor": "None"}
+    for group, vds in granule.refs.items():
+        for name, var in vds.variables.items():
+            meta = var.data.metadata
+            parts[f"{group}/{name}"] = [
+                "ref",
+                list(var.shape),
+                str(var.dtype),
+                list(meta.chunk_grid.chunk_shape),
+                repr(meta.codecs),
+                repr(meta.fill_value),
+                [str(d) for d in var.dims],
+                granule.array_attrs.get((group, name), {}),
+            ]
+    for (group, name), (values, dims, attrs) in granule.inline.items():
+        parts[f"{group}/{name}"] = ["copy", list(values.shape), str(values.dtype), dims, attrs]
+    digest = hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+    return f"c{digest[:10]}"
+
+
+def test_day_scope_class_names_and_attributes_are_unchanged(local_config, source):
+    """VIIRS keeps its class hashes and array attributes, histogram statistics included."""
+    from planetary_datasets.providers.virtualized import stacked_refs
+
+    base, entries, files = source
+    path = base / "prod-lads" / "AERDB_L2_VIIRS_NOAA20" / name("0030", "2026181154749")
+    with h5py.File(path, "r+") as handle:
+        handle["Latitude"].attrs["number_of_overflow_values"] = np.int32(5)
+    files = {
+        k: path.read_bytes() if k.endswith("2026181154749.nc") else v for k, v in files.items()
+    }
+    granule = tropomi_refs.granule_groups(f"file://{path}", path.read_bytes())
+    assert stacked_refs.class_name(granule)[0] == old_class_name(granule)
+    repo = open_repo(local_config, base)
+    assert run(repo, base, entries, files) == 3
+    root = stored(repo)
+    assert old_class_name(granule) in classes(repo)
+    klass = root[f"2018/01/05/{old_class_name(granule)}"]
+    assert klass["Latitude"].attrs["number_of_overflow_values"] == 5
+    assert "granule_array_attrs" not in klass
+    assert viirs_refs.verify(repo, 50, fetch=by_key(files))["mismatches"] == []
