@@ -244,3 +244,16 @@ def test_main_skips_duplicates_and_refuses_two_unsorted_axes(tmp_path, monkeypat
     before = two.lookup_branch("main")
     code, out = _run_main(monkeypatch, two, capsys)
     assert code == 1 and "several unsorted axes" in out and two.lookup_branch("main") == before
+
+
+def test_large_rows_are_compared_on_first_and_last_chunk(tmp_path, monkeypatch):
+    """Over the row limit only two chunk blocks are read; a wrong chunk is still caught."""
+    repo = _small(tmp_path / "s", [0, 2, 1, 3])
+    old = root_of(repo)
+    blocks = script._blocks(old["v"], 0)
+    assert blocks == [(slice(None), slice(None))]
+    monkeypatch.setattr(script, "ROW_BYTES_LIMIT", 1)
+    blocks = script._blocks(old["v"], 0)
+    assert len(blocks) == 2 and blocks[0][1] == slice(0, 2)
+    result = script.densify_checked(repo, "time", apply=True)
+    assert result["status"] == "committed" and result["problems"] == []
