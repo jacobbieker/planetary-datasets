@@ -3,7 +3,8 @@
 Runs from a merged-main export of planetary-datasets. Before the first settled day after
 FORWARD_START nothing is opened or written. Each pass: forward every radar listed today or
 yesterday, then the monthly ledger catch-up from FORWARD_FIRST_MONTH, then one JSON stats
-line in stats.jsonl. Sleeps until the next day's settle time (or 2 h after a failed pass).
+line in stats.jsonl (store bytes and objects once a week, else null). Sleeps until the next
+day's settle time (or 2 h after a failed pass).
 
 Usage: ``python scripts/nexrad_forward_loop.py <logs dir>`` (AWS profile with write access
 to the bkr bucket in ``AWS_PROFILE``).
@@ -25,6 +26,8 @@ from planetary_datasets.providers.nexrad import ledger, sweeps
 
 LOGS = pathlib.Path(".")
 WORKERS = 4
+#: How often the stores are sized: a recursive listing grows with every object written.
+SIZE_EVERY = pd.Timedelta(days=7)
 FIRST_PASS = (
     pd.Timestamp(sweeps.FORWARD_START, tz="UTC")
     + pd.Timedelta(days=1)
@@ -58,6 +61,24 @@ def store_bytes() -> tuple[int, int]:
             elif line.startswith("Total Size:"):
                 total += int(line.split(":")[1])
     return total, count
+
+
+def last_sized(stats_path: pathlib.Path) -> pd.Timestamp | None:
+    """When the stores were last sized, from the stats lines, or None if never."""
+    if not stats_path.exists():
+        return None
+    when = None
+    for text in stats_path.read_text().splitlines():
+        line = json.loads(text)
+        if line.get("store_bytes") is not None and line["store_bytes"] >= 0:
+            when = pd.Timestamp(line["pass_start"])
+    return when
+
+
+def size_due(now: pd.Timestamp, stats_path: pathlib.Path) -> bool:
+    """Whether this pass should size the stores (weekly)."""
+    last = last_sized(stats_path)
+    return last is None or now - last >= SIZE_EVERY
 
 
 def one_pass() -> dict:
@@ -95,11 +116,13 @@ def one_pass() -> dict:
     except Exception as exc:  # noqa: BLE001 - reported in the stats line
         led = {"error": f"{type(exc).__name__}: {exc}"[:300]}
         logger.error(f"ledger: {led['error']}")
-    try:
-        size, objects = store_bytes()
-    except Exception as exc:  # noqa: BLE001
-        size, objects = -1, -1
-        logger.error(f"store size: {exc}")
+    size = objects = None
+    if size_due(pd.Timestamp(now), LOGS / "stats.jsonl"):
+        try:
+            size, objects = store_bytes()
+        except Exception as exc:  # noqa: BLE001
+            size, objects = -1, -1
+            logger.error(f"store size: {exc}")
     stats = {
         "pass_start": now.isoformat(timespec="seconds"),
         "radars": len(sites),
