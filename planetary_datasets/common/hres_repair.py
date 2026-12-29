@@ -17,11 +17,15 @@ repair runs first; the sort then moves the corrected chunks. Both functions take
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
-from typing import Any, Callable, Iterable
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Iterable, Iterator
 
 import icechunk
+import numcodecs.blosc
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -160,26 +164,96 @@ def _tip(repo: icechunk.Repository) -> str:
     return repo.lookup_branch("main")
 
 
+@contextlib.contextmanager
+def threaded_blosc(threads: int | None = None) -> Iterator[None]:
+    """Let blosc use its own threads for one chunk, as the store's one chunk per slab needs.
+
+    zarr runs codecs off the main thread, where numcodecs keeps blosc single-threaded; a slab is
+    one chunk per variable, so a level-9 zstd encode then takes minutes on one core. The
+    previous settings are restored on exit.
+
+    Args:
+        threads: Blosc thread count, or None to keep numcodecs's current count.
+    """
+    previous = numcodecs.blosc.use_threads, numcodecs.blosc.get_nthreads()
+    numcodecs.blosc.use_threads = True
+    if threads is not None:
+        numcodecs.blosc.set_nthreads(threads)
+    try:
+        yield
+    finally:
+        numcodecs.blosc.use_threads = previous[0]
+        numcodecs.blosc.set_nthreads(previous[1])
+
+
+def _run_bounded(jobs: list[tuple[int, Callable[[], None]]], workers: int, budget: int) -> None:
+    """Run ``(bytes_needed, job)`` pairs on threads, keeping the bytes in flight under a budget.
+
+    A job larger than the whole budget still runs, alone. The first failure is raised once the
+    running jobs end; jobs not yet started are skipped.
+    """
+    condition = threading.Condition()
+    in_flight = 0
+    failed: list[BaseException] = []
+
+    def run(cost: int, job: Callable[[], None]) -> None:
+        nonlocal in_flight
+        with condition:
+            condition.wait_for(lambda: failed or in_flight == 0 or in_flight + cost <= budget)
+            if failed:
+                return
+            in_flight += cost
+        try:
+            job()
+        except BaseException as error:  # noqa: BLE001 - re-raised by the caller
+            failed.append(error)
+        finally:
+            with condition:
+                in_flight -= cost
+                condition.notify_all()
+
+    with ThreadPoolExecutor(max_workers=max(workers, 1)) as pool:
+        for future in [pool.submit(run, cost, job) for cost, job in jobs]:
+            future.result()
+    if failed:
+        raise failed[0]
+
+
+def _slab_bytes(array: zarr.Array, time_axis: int) -> int:
+    """Uncompressed bytes of one time step of ``array``."""
+    return int(np.prod(array.shape) // array.shape[time_axis]) * array.dtype.itemsize
+
+
 def flip_slabs(
     repo: icechunk.Repository,
     positions: Iterable[int],
     *,
     commit: bool = True,
     on_slab: Callable[[int, list[str]], None] | None = None,
+    workers: int = 3,
+    blosc_threads: int | None = None,
+    memory_budget: int = 4 * 2**30,
 ) -> list[int]:
     """Reverse the level axis of each listed slab, in every pressure-level variable.
 
     One commit per slab, so an interruption leaves whole slabs corrected. Each slab is read
     back from the committed snapshot and compared with the reversed values of the snapshot it
-    started from, one variable at a time (peak memory is a few copies of one variable's slab,
-    about 5 GB for the float32 ones); geopotential must no longer be flipped. Slabs that are
-    not flipped are skipped, which makes a re-run safe.
+    started from, one variable per worker; geopotential must no longer be flipped. Slabs that
+    are not flipped are skipped, which makes a re-run safe.
+
+    Blosc runs on its own threads (:func:`threaded_blosc`) and up to ``workers`` variables are
+    read, written and checked at once, while the uncompressed slab data in flight stays near
+    ``memory_budget`` (a written slab counts three times: read, reversed copy and encoded
+    form; a checked one twice).
 
     Args:
         repo: The store.
         positions: Write positions of the slabs.
         commit: Commit each slab; False validates and reads the plan without writing.
         on_slab: Called with each corrected position and its variables.
+        workers: Variables handled at the same time.
+        blosc_threads: Blosc thread count, or None to keep numcodecs's current count.
+        memory_budget: Bytes of uncompressed slab data in flight.
 
     Returns:
         The positions corrected.
@@ -188,54 +262,89 @@ def flip_slabs(
         RepairError: A readback does not match.
     """
     done = []
-    for position in positions:
-        session = repo.writable_session("main")
-        started = session.snapshot_id
-        group = zarr.open_group(session.store, mode="r+", zarr_format=3)
-        if not is_flipped(group, position):
-            logger.info(f"slab {position} is already in order, skipping")
-            continue
-        names = []
-        for path, array, time_axis, level_axis in level_arrays(group):
-            names.append(path)
-            if commit:
-                inner = level_axis - (1 if level_axis > time_axis else 0)
-                index = [slice(None)] * array.ndim
-                index[time_axis] = position
-                array[tuple(index)] = np.flip(_slab(array, position, time_axis), axis=inner)
-        if not commit:
+    with threaded_blosc(blosc_threads):
+        for position in positions:
+            session = repo.writable_session("main")
+            started = session.snapshot_id
+            group = zarr.open_group(session.store, mode="r+", zarr_format=3)
+            if not is_flipped(group, position):
+                logger.info(f"slab {position} is already in order, skipping")
+                continue
+            variables = level_arrays(group)
+            names = [path for path, *_ in variables]
+            if not commit:
+                done.append(position)
+                continue
+            _run_bounded(
+                [
+                    (
+                        3 * _slab_bytes(array, time_axis),
+                        _writer(array, position, time_axis, level_axis),
+                    )
+                    for _, array, time_axis, level_axis in variables
+                ],
+                workers,
+                memory_budget,
+            )
+            _append_revision(
+                group,
+                {
+                    "action": f"reversed the pressure-level axis of slab {position} "
+                    f"({len(names)} variables) to match the ascending labels",
+                    "corrects_snapshot": session.snapshot_id,
+                },
+            )
+            if _tip(repo) != started:
+                raise RepairError(
+                    f"main moved while slab {position} was rewritten; stop other writers"
+                )
+            snapshot = session.commit(f"Reverse the level axis of slab {position}")
+            check = zarr.open_group(
+                repo.readonly_session(snapshot_id=snapshot).store, mode="r", zarr_format=3
+            )
+            before = zarr.open_group(
+                repo.readonly_session(snapshot_id=started).store, mode="r", zarr_format=3
+            )
+            _run_bounded(
+                [
+                    (2 * _slab_bytes(array, time_axis), _checker(before, check, path, position))
+                    for path, array, time_axis, _ in level_arrays(check)
+                ],
+                workers,
+                memory_budget,
+            )
+            if is_flipped(check, position):
+                raise RepairError(f"slab {position} is still flipped after the rewrite")
             done.append(position)
-            continue
-        _append_revision(
-            group,
-            {
-                "action": f"reversed the pressure-level axis of slab {position} "
-                f"({len(names)} variables) to match the ascending labels",
-                "corrects_snapshot": session.snapshot_id,
-            },
-        )
-        if _tip(repo) != started:
-            raise RepairError(f"main moved while slab {position} was rewritten; stop other writers")
-        snapshot = session.commit(f"Reverse the level axis of slab {position}")
-        check = zarr.open_group(
-            repo.readonly_session(snapshot_id=snapshot).store, mode="r", zarr_format=3
-        )
-        before = zarr.open_group(
-            repo.readonly_session(snapshot_id=started).store, mode="r", zarr_format=3
-        )
-        # One variable at a time, so memory is a few slabs of one variable, not all seven.
-        for path, array, time_axis, level_axis in level_arrays(check):
-            inner = level_axis - (1 if level_axis > time_axis else 0)
-            original = np.flip(_slab(before[path], position, time_axis), axis=inner)
-            if not np.array_equal(_slab(array, position, time_axis), original, equal_nan=True):
-                raise RepairError(f"slab {position}: {path} does not read back as written")
-            del original
-        if is_flipped(check, position):
-            raise RepairError(f"slab {position} is still flipped after the rewrite")
-        done.append(position)
-        if on_slab is not None:
-            on_slab(position, names)
+            if on_slab is not None:
+                on_slab(position, names)
     return done
+
+
+def _writer(array: zarr.Array, position: int, time_axis: int, level_axis: int):
+    """A job that reverses the levels of one variable's slab in place."""
+    inner = level_axis - (1 if level_axis > time_axis else 0)
+    index = tuple(position if axis == time_axis else slice(None) for axis in range(array.ndim))
+
+    def write() -> None:
+        array[index] = np.flip(array[index], axis=inner)
+
+    return write
+
+
+def _checker(before: zarr.Group, check: zarr.Group, path: str, position: int):
+    """A job that compares one variable's written slab with the reversed original."""
+    array = check[path]
+    dims = tuple(array.metadata.dimension_names)
+    time_axis, level_axis = dims.index("time"), dims.index(LEVEL_DIM)
+    inner = level_axis - (1 if level_axis > time_axis else 0)
+
+    def verify() -> None:
+        original = np.flip(_slab(before[path], position, time_axis), axis=inner)
+        if not np.array_equal(_slab(array, position, time_axis), original, equal_nan=True):
+            raise RepairError(f"slab {position}: {path} does not read back as written")
+
+    return verify
 
 
 def plan_time_axis(old: pd.Index, grid: pd.DatetimeIndex) -> dict[str, Any]:
