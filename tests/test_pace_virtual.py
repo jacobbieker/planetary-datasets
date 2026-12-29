@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import pathlib
 
 import icechunk
@@ -75,7 +76,9 @@ def reference(provider, name: str, lines: int):
 
     path = write_granule(provider.source, name, lines)
     with h5py.File(path, "r") as f:
-        return describe_granule(f, provider.prefix + name, PRODUCT)
+        granule = describe_granule(f, provider.prefix + name, PRODUCT)
+    granule.modified = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+    return granule
 
 
 def open_store(provider, **kwargs) -> xr.Dataset:
@@ -132,3 +135,50 @@ def test_the_store_holds_no_credentials(provider):
     )
     containers = config.virtual_chunk_containers
     assert list(containers) == [provider.prefix]
+
+
+def test_a_granule_changed_after_it_was_described_fails_to_read(provider):
+    """References carry the granule's last-modified time as checksum."""
+    import os
+
+    provider._write(PRODUCT, [reference(provider, "a.nc", 4), reference(provider, "b.nc", 4)])
+    path = provider.source / "a.nc"
+    later = path.stat().st_mtime + 120
+    os.utime(path, (later, later))
+    i = open_store(provider, mask_and_scale=False)["harp2_l1b_i"]
+    assert i.isel(harp2_l1b_granule=1).values.shape == (2, 4, 3)
+    with pytest.raises(Exception, match="checksum"):
+        i.isel(harp2_l1b_granule=0).values
+
+
+def test_a_granule_without_a_modification_time_is_refused(provider):
+    """Every reference must be checkable, so a granule with no listing time is not written."""
+    granule = reference(provider, "a.nc", 4)
+    granule.modified = None
+    with pytest.raises(ValueError, match="last-modified"):
+        provider._write(PRODUCT, [granule])
+
+
+def test_describe_takes_the_checksums_from_the_bucket(provider, monkeypatch):
+    """The ETag and last-modified time come from the object's own metadata."""
+    path = write_granule(provider.source, "a.nc", 4)
+    modified = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    class Bucket:
+        """The S3 calls ``_describe`` makes, served from the local file."""
+
+        def info(self, url):
+            return {"LastModified": modified, "ETag": '"abc"', "size": path.stat().st_size}
+
+        def open(self, url, mode, block_size=None):
+            return open(path, mode)
+
+    class Earthdata:
+        """Stands in for ``EarthdataS3``: hands out the bucket above."""
+
+        def filesystem(self):
+            return Bucket()
+
+    monkeypatch.setattr(type(provider), "s3", property(lambda self: Earthdata()))
+    granule = provider._describe("s3://ob-cumulus-prod-public/a.nc", PRODUCT)
+    assert granule.modified == modified and granule.etag == '"abc"'

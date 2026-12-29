@@ -36,6 +36,10 @@ is not referenced and reads as fill. ``<p>_rows`` gives every granule's own leng
 Variables that do not run along the track (view angles, band tables) are small, and are
 copied rather than referenced, as are any arrays not stored contiguously.
 
+Checksums. Every reference carries its granule object's ETag and last-modified time, read
+from the bucket just before the granule is opened, so a granule rewritten in place after it
+was described fails to read instead of returning new bytes through old offsets.
+
 Environment: ``EARTHDATA_USERNAME``, ``EARTHDATA_PASSWORD``.
 
 Source: https://pace.oceansciences.org/data_table.htm
@@ -43,6 +47,7 @@ Source: https://pace.oceansciences.org/data_table.htm
 
 from __future__ import annotations
 
+import datetime
 import posixpath
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -139,6 +144,17 @@ class Granule:
     rows: int
     variables: dict[str, Variable] = field(default_factory=dict)
     coverage: tuple[str, str] = ("", "")
+    #: The object's last-modified time (UTC) and ETag, as listed: the references' checksums.
+    modified: datetime.datetime | None = None
+    etag: str | None = None
+
+
+def checksum_time(modified: datetime.datetime) -> datetime.datetime:
+    """``modified`` as a UTC time rounded up to the whole second, as Icechunk compares it."""
+    if modified.tzinfo is None:
+        modified = modified.replace(tzinfo=datetime.timezone.utc)
+    whole = modified.replace(microsecond=0)
+    return whole if whole == modified else whole + datetime.timedelta(seconds=1)
 
 
 def _dim_names(dataset: h5py.Dataset) -> tuple[str, ...]:
@@ -364,8 +380,12 @@ class PaceVirtualProvider(BaseProvider):
         for attempt in range(1, 4):
             try:
                 fs = self.s3.filesystem()
+                info = fs.info(url)
                 with fs.open(url, "rb", block_size=4 << 20) as handle, h5py.File(handle, "r") as f:
-                    return describe_granule(f, url, product)
+                    granule = describe_granule(f, url, product)
+                granule.modified = info["LastModified"]
+                granule.etag = info.get("ETag")
+                return granule
             except Exception as exc:  # noqa: BLE001 - any read error is worth retrying
                 logger.warning(f"{self.name}: {url} attempt {attempt} failed: {exc}")
         return None
@@ -459,6 +479,11 @@ class PaceVirtualProvider(BaseProvider):
             group[f"{p}_rows"][start:stop] = np.array([g.rows for g in batch], dtype="int32")
             refs: dict[str, list[icechunk.VirtualChunkSpec]] = {}
             for index, granule in enumerate(batch, start=start):
+                if granule.modified is None:
+                    raise ValueError(f"{granule.url}: no last-modified time to check it by")
+                checks = {"last_updated_at_checksum": checksum_time(granule.modified)}
+                if granule.etag:
+                    checks["etag_checksum"] = granule.etag
                 for variable in granule.variables.values():
                     key = self._stored(f"{p}_{variable.name}")
                     if key not in arrays:
@@ -483,6 +508,7 @@ class PaceVirtualProvider(BaseProvider):
                                     location=granule.url,
                                     offset=variable.offset + lead * slab,
                                     length=product.length * inner,
+                                    **checks,
                                 )
                             )
                     elif variable.values is not None and array.shape[1:] == variable.values.shape:
