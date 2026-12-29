@@ -77,6 +77,9 @@ MAX_SERIES_VARIANTS = 64
 TIME_CHUNK = 512
 #: HDF5 filter ids this reader turns into zarr codecs: deflate and shuffle.
 DEFLATE, SHUFFLE = 1, 2
+#: Pseudo filter id of a quantity whose chunk is a whole zip archive entry holding the file
+#: (:mod:`planetary_datasets.providers.odim.rq0`); its codec reads the quantity out of it.
+ZIP_MEMBER = 32100
 VOLUME_ARRAYS = {
     "time": "int64",
     "key": str,
@@ -166,12 +169,16 @@ class SweepIndex:
     #: The scan's nominal elevation this sweep belongs to (the group name uses it, the
     #: measured ``elangle`` stays in the group's ``elangle`` array); None: ``elangle``.
     nominal: float | None = None
+    #: Which of the volume's sweeps at this elevation and range resolution this is (0 for
+    #: the first); a later one goes to its own ``_n<nth>`` group (:func:`number_occurrences`).
+    nth: int = 0
 
     @property
     def base(self) -> str:
         """The group name before any variant suffix."""
         elevation = self.elangle if self.nominal is None else self.nominal
-        return f"sweep_{elevation:05.2f}_{self.rscale:g}m"
+        suffix = f"_n{self.nth}" if self.nth else ""
+        return f"sweep_{elevation:05.2f}_{self.rscale:g}m{suffix}"
 
     @property
     def layout(self) -> dict:
@@ -206,6 +213,34 @@ class VolumeIndex:
 def nominal_elevation(series: str, elangle: float) -> float:
     """The elevation of the scan ``series`` (``0.5_1_1.6``) nearest to ``elangle``."""
     return min((float(e) for e in series.split("_")), key=lambda e: abs(e - elangle))
+
+
+def occurrence_numbers(sweeps: Sequence[SweepIndex], levels: Sequence[float], digits: int) -> list:
+    """How many sweeps before each one, in file order, share its level and range resolution.
+
+    ``levels`` is each sweep's elevation (the nominal one if it has one); two sweeps share a
+    level when they agree to ``digits`` decimals. The one count behind both the sweep groups
+    of :func:`number_occurrences` and the files merged by :func:`merge_volumes`.
+    """
+    seen: dict[tuple[float, float], int] = {}
+    numbers = []
+    for sweep, level in zip(sweeps, levels):
+        key = (round(level, digits), sweep.rscale)
+        numbers.append(seen.get(key, 0))
+        seen[key] = numbers[-1] + 1
+    return numbers
+
+
+def number_occurrences(sweeps: Sequence[SweepIndex]) -> None:
+    """Set ``nth`` on sweeps that repeat an elevation (group name, 2 decimals) and rscale.
+
+    The count follows the file's dataset order, so a reader finds the same sweep again. A
+    repeat goes to its own ``_n<nth>`` group; without this a volume that repeats an elevation
+    is recorded with a problem (a group's times only grow).
+    """
+    levels = [s.elangle if s.nominal is None else s.nominal for s in sweeps]
+    for sweep, number in zip(sweeps, occurrence_numbers(sweeps, levels, 2)):
+        sweep.nth = number
 
 
 def _fill_text(value):
@@ -608,7 +643,12 @@ def _create_group(root, name: str, layout: dict):
 def _add_quantity(group, quantity: str, spec: dict, count: int) -> None:
     layout = dict(group.attrs["layout"])
     nrays, nbins = layout["nrays"], layout["nbins"]
-    serializer, compressors = _codecs(spec)
+    if any(fid == ZIP_MEMBER for fid, _ in spec["filters"]):
+        from planetary_datasets.providers.odim import rq0
+
+        serializer, compressors = rq0.member_codec(group.basename, quantity, layout), []
+    else:
+        serializer, compressors = _codecs(spec)
     codes = group.create_array(
         quantity,
         shape=(count, nrays, nbins),
@@ -666,16 +706,25 @@ def _newest(root, name: str) -> int:
 
 
 def write_batch(
-    repo, batch: Sequence[Indexed], source: str, message: str, start=None, now=None
+    repo,
+    batch: Sequence[Indexed],
+    source: str,
+    message: str,
+    start=None,
+    now=None,
+    locate: Callable[[str], str] | None = None,
 ) -> dict:
     """Append one batch of indexed volumes, after the store's newest, in one commit.
 
     ``source`` is the URL prefix (``s3://bucket/``) the keys are relative to; it must be a
     virtual chunk container of the store. With ``start`` the store records it in its root
     attributes; a store with another start, or with volumes and no start, is refused.
+    ``locate(key)`` gives the object of a composite key (for a source whose files are
+    members of an archive); without it a key containing ``#`` is refused.
 
     Raises:
-        ValueError: ``start`` does not match the store, or a row is not after the newest.
+        ValueError: ``start`` does not match the store, a row is not after the newest, or a
+            key holds ``#`` and there is no ``locate``.
         icechunk.ConflictError: Another writer committed first; nothing is written.
     """
     import icechunk
@@ -759,7 +808,7 @@ def write_batch(
             continue
         group = root[name] if name in root else _create_group(root, name, entry.layout)
         _stamp_version(group, entry.layout)
-        refs_total += _append_sweeps(icechunk, session, group, name, entry, source)
+        refs_total += _append_sweeps(icechunk, session, group, name, entry, source, locate)
     _append(_table(root, "volumes", arrays), rows)
     _log_skipped(root, rows, now)
     session.commit(message)
@@ -779,7 +828,22 @@ def _stamp_version(group, layout: dict) -> None:
         group.attrs["layout"] = {"odim_version": layout["odim_version"], **held}
 
 
-def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source: str) -> int:
+def _location(key: str, locate: Callable[[str], str] | None) -> str:
+    """The object a key's chunks are in: the key itself, or ``locate(key)`` for composite keys.
+
+    Raises:
+        ValueError: The key holds ``#`` and the source gave no ``locate`` for it.
+    """
+    if locate is not None:
+        return locate(key)
+    if "#" in key:
+        raise ValueError(f"{key}: a key with '#' needs the source's locate function")
+    return key
+
+
+def _append_sweeps(
+    icechunk, session, group, name: str, entry: _Pending, source: str, locate=None
+) -> int:
     count = group["time"].shape[0]
     added = len(entry.sweeps)
     sweeps = [s for s, *_ in entry.sweeps]
@@ -824,7 +888,7 @@ def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source:
             specs.extend(
                 icechunk.VirtualChunkSpec(
                     index=[count + i, row, col],
-                    location=f"{source}{held.key or key}",
+                    location=f"{source}{_location(held.key or key, locate)}",
                     offset=offset,
                     length=length,
                     last_updated_at_checksum=checksum,
@@ -1374,16 +1438,15 @@ def merge_volumes(
     Raises:
         VolumeError: The files disagree on the radar, or hold one quantity of a sweep twice.
     """
-    from collections import Counter
-
     first = parts[0][2]
     merged: dict[tuple, SweepIndex] = {}
     for key, modified, index in parts:
         if (index.lat, index.lon, index.height) != (first.lat, first.lon, first.height):
             raise VolumeError(f"{key}: another radar position than {parts[0][0]}")
-        seen: Counter = Counter()
-        for sweep in index.sweeps:
-            nominal = nominal_elevation(series, sweep.elangle) if series else None
+        nominals = [nominal_elevation(series, s.elangle) if series else None for s in index.sweeps]
+        levels = [round(s.elangle, 4) if n is None else n for s, n in zip(index.sweeps, nominals)]
+        counts = occurrence_numbers(index.sweeps, levels, 4)
+        for sweep, nominal, level, nth in zip(index.sweeps, nominals, levels, counts):
             if nominal is not None:
                 allowed = 1e-9 if tolerance is None else tolerance
                 if abs(nominal - sweep.elangle) > allowed:
@@ -1391,9 +1454,6 @@ def merge_volumes(
                         f"{key} {sweep.dataset}: elevation {sweep.elangle} is not within "
                         f"{allowed} degrees of the scan's {nominal}"
                     )
-            level = round(sweep.elangle, 4) if nominal is None else nominal
-            nth = seen[level, sweep.rscale]
-            seen[level, sweep.rscale] += 1
             sig = (
                 level,
                 nth,
@@ -1538,10 +1598,20 @@ def physical(group, quantity: str, index: int) -> np.ndarray:
     return values
 
 
-def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
+def readback(
+    repo,
+    rows: pd.DataFrame,
+    store,
+    fetcher: Callable,
+    per_volume: int | None = None,
+    number_sweeps: bool = False,
+) -> dict:
     """Compare the store's codes and scales of ``rows`` with h5py reads of the source files.
 
     Rows from :func:`group_partial_rows` are read file by file (their ``files``).
+    ``per_volume`` limits the check to that many evenly spaced quantity-sweeps of each
+    file (all of them by default), for stores where every read costs a whole volume.
+    ``number_sweeps`` numbers repeated elevations as :func:`number_occurrences` does.
 
     Returns:
         ``{"volumes", "quantities", "mismatches": [...]}``.
@@ -1569,23 +1639,31 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
                 (_seconds(row.time), getattr(row, "series", "")),
                 store,
                 fetcher,
+                (per_volume, number_sweeps),
             )
     return {"volumes": len(rows), "quantities": checked, "mismatches": mismatches}
 
 
-def _readback_file(held, mismatches, key, volume, store, fetcher) -> int:
+def _readback_file(held, mismatches, key, volume, store, fetcher, options) -> int:
     import h5py
 
     root, times, vtimes, scans = held
     volume_time, series = volume
 
+    per_volume, number_sweeps = options
     checked = 0
     raw = fetcher(key, store)
     index = index_volume(raw)
+    if series:
+        for sweep in index.sweeps:
+            sweep.nominal = nominal_elevation(series, sweep.elangle)
+    if number_sweeps:
+        number_occurrences(index.sweeps)
+    wanted = [(s.dataset, q) for s in index.sweeps for q in s.quantities]
+    if per_volume is not None and len(wanted) > per_volume:
+        wanted = [wanted[int(i * len(wanted) / per_volume)] for i in range(per_volume)]
     with h5py.File(io.BytesIO(raw), "r") as h5:
         for sweep in index.sweeps:
-            if series:
-                sweep.nominal = nominal_elevation(series, sweep.elangle)
             found = [
                 (name, i)
                 for name, values in times.items()
@@ -1599,6 +1677,8 @@ def _readback_file(held, mismatches, key, volume, store, fetcher) -> int:
             name, i = found[0]
             group = root[name]
             for quantity, held in sweep.quantities.items():
+                if (sweep.dataset, quantity) not in wanted:
+                    continue
                 data_name = next(
                     k
                     for k in h5[sweep.dataset]
