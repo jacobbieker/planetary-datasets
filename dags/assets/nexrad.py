@@ -74,7 +74,7 @@ def nexrad_level2_sweeps(context: dg.AssetExecutionContext) -> dg.Output[int]:
         set(sweeps.listed_sites(today, store))
         | set(sweeps.listed_sites(today - dt.timedelta(1), store))
     )
-    totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "bytes": 0, "late": 0}
+    totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "bytes": 0, "late": 0, "before_start": 0}
     failed = {}
     for site in sites:
         try:

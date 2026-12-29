@@ -238,6 +238,23 @@ def test_catch_up_starts_an_empty_ledger_at_first_month(repos, lenient):
     assert ledger.FORWARD_FIRST_MONTH == "2027-01"
 
 
+def test_catch_up_never_fills_the_months_before_first_month(repos, lenient):
+    """A ledger holding earlier months never fills the months before ``first_month``."""
+    repo, late = repos
+    lister = Lister()
+    _run(repo, "2015-04", "2015-04", lister)
+    today = dt.date(2015, 7, 5)
+    with pytest.raises(ValueError, match="gap"):
+        ledger.catch_up(
+            repo, late, 1, store=object(), lister=lister, today=today, first_month="2015-06"
+        )
+    assert [str(m) for m in ledger.written_months(repo)] == ["2015-04"]
+    ledger.catch_up(
+        repo, late, 1, store=object(), lister=lister, today=today, first_month="2015-02"
+    )
+    assert [str(m) for m in ledger.written_months(repo)] == ["2015-04", "2015-05", "2015-06"]
+
+
 def test_verify_finds_changed_missing_and_extra(repos, lenient):
     repo, late = repos
     lister = Lister()

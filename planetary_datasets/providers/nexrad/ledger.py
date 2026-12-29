@@ -1101,13 +1101,15 @@ def catch_up(
 ) -> dict:
     """Write every settled month after the last one, then reconcile the newest written ones.
 
-    An empty ledger starts at ``first_month``.
+    Nothing before ``first_month`` is written: a ledger whose last month is earlier raises
+    ValueError (:func:`run` refuses the gap) instead of filling the months between.
 
     A reconcile that loses a commit race writes nothing and is reported as ``None`` in
     ``late``; the next run reconciles that month again.
     """
     months = written_months(repo)
-    start = months[-1] + 1 if months else pd.Period(first_month, freq="M")
+    first = pd.Period(first_month, freq="M")
+    start = max(months[-1] + 1, first) if months else first
     store = store if store is not None else source_store()
     end = settled_month(today)
     rows = run(repo, start, end, store=store, lister=lister, today=today) if start <= end else 0

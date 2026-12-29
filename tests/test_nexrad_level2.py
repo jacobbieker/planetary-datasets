@@ -797,3 +797,97 @@ def test_the_ray_encoding_is_lossless_through_the_store(site_repo):
                 stored = sweep[array][index]
                 assert stored.dtype == expected.dtype
                 assert stored.tobytes() == expected.tobytes(), (name, array, index)
+
+
+def _snapshot(repo):
+    return repo.lookup_branch("main")
+
+
+def _frame(objects):
+    return pd.DataFrame([vars(row) for row in _rows(objects)])
+
+
+def test_a_store_with_volumes_and_no_start_is_refused_unchanged(site_repo):
+    """A pilot store never adopts a start; the refusal writes nothing."""
+    repo, root = site_repo
+    objects = {_key(0): build_volume(ONE_CUT)[0]}
+    _store(repo, root, objects)
+    before = _snapshot(repo)
+    later = {_key(5): build_volume(ONE_CUT, start_ms=_five_minutes(1))[0]}
+    _write_objects(root, later)
+    fetcher = Fetcher(later)
+    with pytest.raises(ValueError, match="records no start"):
+        sweeps.ingest_rows("KTLX", _frame(later), repo=repo, fetcher=fetcher, start="2025-06-15")
+    with pytest.raises(ValueError, match="records no start"):
+        sweeps.forward("KTLX", repo=repo, lister=None, fetcher=fetcher, start="2025-06-15")
+    batch = [sweeps.index_row(r, None, fetcher) for r in _rows(later)]
+    with pytest.raises(ValueError, match="records no start"):
+        sweeps.write_batch(repo, "KTLX", batch, "test", start="2025-06-15")
+    assert _snapshot(repo) == before
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert "start" not in group.attrs
+
+
+def test_a_start_mismatch_is_refused_and_leaves_the_store_unchanged(site_repo):
+    """ingest_rows and write_batch both refuse a start other than the recorded one."""
+    repo, root = site_repo
+    objects = {_key(0): build_volume(ONE_CUT)[0]}
+    _write_objects(root, objects)
+    sweeps.ingest_rows(
+        "KTLX", _frame(objects), repo=repo, fetcher=Fetcher(objects), start="2025-06-15"
+    )
+    before = _snapshot(repo)
+    later = {_key(5): build_volume(ONE_CUT, start_ms=_five_minutes(1))[0]}
+    _write_objects(root, later)
+    fetcher = Fetcher(later)
+    with pytest.raises(ValueError, match="starts at"):
+        sweeps.ingest_rows("KTLX", _frame(later), repo=repo, fetcher=fetcher, start="2025-06-14")
+    batch = [sweeps.index_row(r, None, fetcher) for r in _rows(later)]
+    with pytest.raises(ValueError, match="starts at"):
+        sweeps.write_batch(repo, "KTLX", batch, "test", start="2025-06-14")
+    assert _snapshot(repo) == before
+    out = sweeps.write_batch(repo, "KTLX", batch, "test", start="2025-06-15")
+    assert out["volumes"] == 1
+
+
+def test_a_late_volume_after_the_start_goes_to_the_late_table(site_repo):
+    """A volume after the start but behind the newest is recorded in /late."""
+    repo, root = site_repo
+    objects = {
+        _key(minute): build_volume(ONE_CUT, start_ms=_five_minutes(minute // 5))[0]
+        for minute in (0, 5, 10)
+    }
+    _write_objects(root, objects)
+    rows = _frame(objects)
+    fetcher = Fetcher(objects)
+    kwargs = {"repo": repo, "fetcher": fetcher, "start": "2025-06-15 00:01"}
+    out = sweeps.ingest_rows("KTLX", rows[rows["key"] != _key(5)], **kwargs)
+    assert (out["volumes"], out["before_start"]) == (1, 1)
+    out = sweeps.ingest_rows("KTLX", rows[rows["key"] == _key(5)], **kwargs)
+    assert (out["volumes"], out["late"], out["before_start"]) == (0, 1, 0)
+    assert list(sweeps.late_volumes(repo)["key"]) == [_key(5)]
+
+
+def test_appending_keeps_the_group_codecs_and_ray_encoding(site_repo):
+    """A second batch appends with the codecs the group was created with."""
+    repo, root = site_repo
+    _store(repo, root, {_key(0): build_volume(CUTS, seed=1)[0]})
+
+    def codecs():
+        group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        sweep = group["sweep_00.48_cs"]
+        arrays = {
+            name: (
+                [type(f).__name__ for f in sweep[name].filters],
+                [c.to_dict() for c in sweep[name].compressors],
+            )
+            for name in ("ray_azimuth", "ray_elevation", "ray_time")
+        }
+        return sweep.attrs["ray_encoding"], arrays, sweep["ray_time"].shape[0]
+
+    encoding, first, count = codecs()
+    _store(repo, root, {_key(5): build_volume(CUTS, seed=2, start_ms=_five_minutes(1))[0]})
+    again, second, appended = codecs()
+    assert (again, second, appended) == (encoding, first, count + 1)
+    assert encoding == sweeps.RAY_ENCODING
+    assert first["ray_time"][0] == ["Delta"]

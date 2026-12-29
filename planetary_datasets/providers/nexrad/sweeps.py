@@ -424,17 +424,33 @@ def _start_text(start) -> str:
     return pd.Timestamp(start).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _refuse_start(root, start) -> str:
+    """The text of ``start``; ValueError unless ``root`` records it or holds no volumes.
+
+    A store that holds volumes but records no start (a pilot or older store) is refused,
+    so a forward run never adopts it.
+    """
+    text = _start_text(start)
+    held = root.attrs.get("start")
+    if held is None:
+        volumes = root.get("volumes")
+        if volumes is not None and "time" in volumes and volumes["time"].shape[0]:
+            raise ValueError(f"the store holds volumes but records no start, not {text}")
+    elif held != text:
+        raise ValueError(f"the store starts at {held}, not {text}")
+    return text
+
+
 def _check_start(repo, start) -> None:
-    """Raise ValueError if the store records a start other than ``start``."""
+    """Raise ValueError if the store at ``main`` cannot take a run from ``start``."""
     import zarr
     from zarr.errors import GroupNotFoundError
 
     try:
-        held = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get("start")
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     except GroupNotFoundError:
         return
-    if held is not None and held != _start_text(start):
-        raise ValueError(f"the store starts at {held}, not {_start_text(start)}")
+    _refuse_start(root, start)
 
 
 def _plan(root, item: Indexed, newest: dict[str, int]):
@@ -472,7 +488,8 @@ def write_batch(
     Raises:
         icechunk.ConflictError: Another writer committed first; nothing is written and a
             rerun of the same rows writes them once.
-        ValueError: ``start`` differs from the start the store records.
+        ValueError: ``start`` differs from the start the store records, or the store holds
+            volumes and records no start.
 
     Returns:
         ``{"volumes", "referenced", "sweeps", "refs", "groups", "late"}``.
@@ -486,11 +503,7 @@ def write_batch(
     except zarr.errors.GroupNotFoundError:
         root = zarr.open_group(session.store, mode="w")
     if start is not None:
-        text = _start_text(start)
-        held = root.attrs.get("start")
-        if held is not None and held != text:
-            raise ValueError(f"the store starts at {held}, not {text}")
-        root.attrs["start"] = text
+        root.attrs["start"] = _refuse_start(root, start)
     volumes = _volumes_group(root)
     last = last_volume(repo)
     pending: dict[str, _Pending] = {}
@@ -783,7 +796,8 @@ def ingest_rows(
         ``{"volumes", "referenced", "sweeps", "refs", "bytes", "late", "before_start"}``.
 
     Raises:
-        ValueError: ``start`` differs from the start the store records.
+        ValueError: ``start`` differs from the start the store records, or the store holds
+            volumes and records no start.
     """
     before = 0
     if start is not None:
@@ -886,9 +900,11 @@ def forward(
 
     Lists the site's day prefixes from the day of the store's newest volume (or the last
     :data:`FORWARD_START_DAYS` days for a new store, never before ``start``) to today,
-    without the ledger, and
-    indexes the volumes at least :data:`FORWARD_SETTLE` old. A volume that arrives behind
-    the newest indexed one is written to ``/late`` with its reason.
+    without the ledger, and indexes the volumes at least :data:`FORWARD_SETTLE` old. A
+    volume that arrives behind the newest indexed one is written to ``/late`` with its reason.
+
+    Raises:
+        ValueError: The store cannot take a run from ``start`` (see :func:`ingest_rows`).
 
     Returns:
         :func:`ingest_rows` totals.
@@ -896,6 +912,7 @@ def forward(
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
     repo = repo or open_site_repo(site)
+    _check_start(repo, start)
     last = last_volume(repo)
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
