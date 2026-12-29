@@ -572,7 +572,11 @@ def station_table(ds: xr.Dataset) -> xr.Dataset:
     """The station table of a points or profile file (names as strings)."""
     names = ds["station_name"].values
     if names.ndim == 2:
-        names = np.array([b"".join(row).decode("ascii", "replace").strip() for row in names])
+        names = np.array([b"".join(row) for row in names])
+    names = np.array(
+        [(n.decode("ascii", "replace") if isinstance(n, bytes) else str(n)) for n in names]
+    )
+    names = np.array([n.replace("\x00", " ").strip() for n in names])
     lon = "x" if "x" in ds else "lon"
     lat = "y" if "y" in ds else "lat"
     table = {
@@ -1298,6 +1302,7 @@ def readback(
     for kind in names:
         files = version.kind(kind).files
         for path, got in open_parts(store, kind):
+            logger.info(f"readback {path}")
             for i in rng.choice(
                 got.sizes["init_time"], min(samples, got.sizes["init_time"]), False
             ):
@@ -1523,6 +1528,9 @@ def main(argv=None) -> int:
             kinds=args.kinds,
         )
         summary = summarize(records)
+        for record in records:
+            if not _ok(record):
+                logger.error(f"readback difference: {record}")
         logger.info(f"readback: {summary}")
         return 1 if summary["differences"] else 0
     return 0

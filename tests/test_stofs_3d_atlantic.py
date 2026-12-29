@@ -66,6 +66,7 @@ def fake_points(path, offset: int, seed: int, names=("A", "B", "C"), steps: int 
     """A ``points.*`` file: station series with an HDF5 station table."""
     rng = np.random.default_rng(seed)
     chars = np.array([list(n.ljust(8)) for n in names], dtype="S1")
+    chars[0] = list(b"A" * 8)
     ds = xr.Dataset(
         {
             "zeta": (("time", "station"), rng.normal(0, 1, (steps, STATIONS))),
@@ -305,8 +306,8 @@ def test_points_profiles_stations_skips_and_maxima(source, local_config):
     store = _reader(local_config, "t/s3d_p.icechunk", config, creds)
     (p1, e1), (p2, e2) = s3.open_parts(store, "points.cwl")
     assert (p1, p2) == ("points_cwl/e1", "points_cwl/e2")
-    assert list(e1.station_name.values) == ["A", "B", "C"]
-    assert list(e2.station_name.values) == ["A", "B", "D"]
+    assert list(e1.station_name.values) == ["AAAAAAAA", "B", "C"]
+    assert list(e2.station_name.values) == ["AAAAAAAA", "B", "D"]
     root = zarr.open_group(store, path="points_cwl", mode="r")
     assert json.loads(root.attrs["skipped_cycles"]) == again
     with pytest.raises(ValueError, match="station tables differ"):
