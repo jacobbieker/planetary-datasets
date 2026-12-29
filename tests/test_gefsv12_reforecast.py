@@ -273,8 +273,15 @@ def test_batches_never_straddle_a_year():
     assert all(len({d.year for d in b}) == 1 for b in batches)
 
 
-def _fake_source(monkeypatch, tokens_by_day, indexed_extra=0, outside=(), whole=True):
-    """List and 'parse' synthetic files: ``tokens_by_day[date]`` are the variables of a run."""
+def _fake_source(
+    monkeypatch, tokens_by_day, indexed_extra=0, outside=(), whole=True, empty_by_day=None
+):
+    """List and 'parse' synthetic files: ``tokens_by_day[date]`` are the variables of a run.
+
+    ``empty_by_day[date]`` lists ``(member, token)`` of zero-byte objects; it is read at each
+    listing, so a test can change it between runs.
+    """
+    empty_by_day = {} if empty_by_day is None else empty_by_day
     lat, lon = np.linspace(90, -90, 361), np.linspace(0, 359.5, 720)
 
     def list_run(date, fs=None):
@@ -283,8 +290,16 @@ def _fake_source(monkeypatch, tokens_by_day, indexed_extra=0, outside=(), whole=
             for t in tokens_by_day.get(date, [])
             for m in (0, 1)
         ]
-        keys = [f.url for f in files] + [k for k, _ in outside]
-        return gefs.RunListing(files, list(outside) if files else [], keys)
+        empty = [
+            gefs.SourceFile(m, "Days:10-16", t, f"s3://noaa-gefs-retrospective/{date:%Y%m%d}/{t}e")
+            for m, t in empty_by_day.get(date, [])
+        ]
+        files = [f for f in files if (f.member, f.token) not in empty_by_day.get(date, [])]
+        keys = [f.url for f in files + empty] + [k for k, _ in outside]
+        listing = gefs.RunListing(files, list(outside) if files else [], keys)
+        listing.empty = [(f, "2023-02-13T17:27:05+00:00") for f in empty]
+        listing.outside += [(f.url.removeprefix("s3://"), "empty_file") for f in empty]
+        return listing
 
     def file_pieces(file, init, registry):
         coords = xr.Dataset(coords={"latitude": lat, "longitude": lon}).reset_coords()
@@ -520,6 +535,71 @@ def test_a_half_published_run_is_refused_unless_accepted(local_config, monkeypat
     assert found == {(m, "Days:10-16", "tmp") for m in (2, 3, 4)} | {
         (m, "Days:1-10", None) for m in range(5)
     }
+
+
+def test_a_zero_byte_object_is_listed_apart_and_not_referenced():
+    base = "noaa-gefs-retrospective/GEFSv12/reforecast/2000/2000110800"
+    keys = [
+        f"{base}/c00/Days:1-10/tmp_2m_2000110800_c00.grib2",
+        f"{base}/c00/Days:1-10/pres_mslet_2000110800_c00.grib2",
+        f"{base}/c00/Days:1-10/pres_mslet_2000110800_c00.grib2.idx",
+    ]
+    sizes = {keys[0]: 10, keys[1]: 0, keys[2]: 0}
+
+    class Fs:
+        def find(self, path, detail=False):
+            return {k: {"size": sizes[k], "LastModified": MODIFIED} for k in keys}
+
+    listing = gefs.list_run(pd.Timestamp("2000-11-08"), Fs())
+    assert [f.token for f in listing.files] == ["tmp_2m"]
+    assert [(f.token, stamp) for f, stamp in listing.empty] == [
+        ("pres_mslet", MODIFIED.isoformat())
+    ]
+    assert dict(listing.outside) == {keys[1]: "empty_file"}
+
+
+def test_a_run_whose_only_gap_is_a_zero_byte_object_is_written_and_recorded(
+    local_config, monkeypatch
+):
+    day = pd.Timestamp("2019-01-03")
+    _fake_source(monkeypatch, {day: ["tmp", "gust"]}, empty_by_day={day: [(1, "gust")]})
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([day])
+    root = _root(provider)
+    record = root.attrs[gefs.PARTIAL_ATTR]["2019-01-03"]
+    assert record["reason"] == gefs.EMPTY_REASON
+    assert record["missing"] == [
+        {
+            "member": 1,
+            "range": "Days:10-16",
+            "file": "gust",
+            "reason": gefs.EMPTY_REASON,
+            "last_modified": "2023-02-13T17:27:05+00:00",
+        }
+    ]
+    assert "zero-byte objects carry no data" in record["accepted"]
+    assert root.attrs[gefs.SKIPPED_ATTR]["by_reason"] == {"empty_file": 1}
+    gust = root["sfc/instant/gust"][0, :2, 0, 0, 0]
+    assert np.isnan(gust[1])
+
+
+def test_zero_byte_objects_of_stored_runs_are_recorded_once(local_config, monkeypatch):
+    day = pd.Timestamp("2019-01-03")
+    empty = {}
+    _fake_source(monkeypatch, {day: ["tmp"]}, empty_by_day=empty)
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    assert provider.run_batch([day])
+    assert gefs.PARTIAL_ATTR not in _root(provider).attrs
+    before = len(list(provider.repo().ancestry(branch="main")))
+    empty[day] = [(1, "tmp")]  # what a listing that sees sizes finds
+    assert provider.record_empty_files() == ["2019-01-03"]
+    root = _root(provider)
+    assert root.attrs[gefs.PARTIAL_ATTR]["2019-01-03"]["missing"][0]["file"] == "tmp"
+    assert root.attrs[gefs.SKIPPED_ATTR]["by_reason"] == {"empty_file": 1}
+    assert root.attrs[gefs.LEDGER_ATTR] == ["2019-01-03"]
+    assert len(list(provider.repo().ancestry(branch="main"))) == before + 1
+    assert provider.record_empty_files() == []
+    assert len(list(provider.repo().ancestry(branch="main"))) == before + 1
 
 
 def test_an_unlisted_partial_date_is_refused_when_others_are_accepted(local_config, monkeypatch):

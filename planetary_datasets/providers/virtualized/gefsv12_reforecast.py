@@ -274,6 +274,8 @@ class RunListing:
     keys: List[str] = field(default_factory=list)
     #: The last-modified time of every referenced GRIB file, as listed.
     modified: List[dt.datetime] = field(default_factory=list)
+    #: Zero-byte GRIB objects, not referenced, with their listed last-modified time (ISO).
+    empty: List[Tuple[SourceFile, str]] = field(default_factory=list)
 
     @property
     def digest(self) -> str:
@@ -309,9 +311,13 @@ def list_run(date: pd.Timestamp, fs=None) -> RunListing:
             listing.outside.append((key, "unknown_range"))
             continue
         token = name.split(f"_{date:%Y%m%d}00_")[0]
-        listing.files.append(
-            SourceFile(MEMBERS.index(member), forecast_range, token, f"s3://{key}")
-        )
+        file = SourceFile(MEMBERS.index(member), forecast_range, token, f"s3://{key}")
+        if found[key].get("size") == 0:
+            stamp = found[key].get("LastModified")
+            listing.empty.append((file, stamp.isoformat() if stamp else ""))
+            listing.outside.append((key, "empty_file"))
+            continue
+        listing.files.append(file)
         if found[key].get("LastModified"):
             listing.modified.append(found[key]["LastModified"])
     listing.files.sort(key=lambda f: (RANGES.index(f.forecast_range), f.member, f.token))
@@ -358,6 +364,37 @@ def partial_reason(date: pd.Timestamp, files: Sequence[SourceFile]) -> str | Non
         if not union:
             return f"{forecast_range}: no files"
     return None
+
+
+EMPTY_REASON = "zero-byte source object"
+
+
+def run_gaps(date: pd.Timestamp, listing: RunListing) -> dict | None:
+    """The ``partial_runs`` entry of a listed run, or None if it is whole.
+
+    A zero-byte object counts as present when judging whether the run is half-published (it
+    was published, and holds no data), and is listed under ``missing`` with
+    :data:`EMPTY_REASON` and its last-modified time; its messages read as NaN.
+    """
+    whole = listing.files + [f for f, _ in listing.empty]
+    reason = partial_reason(date, whole) if whole else None
+    if not reason and not listing.empty:
+        return None
+    missing = missing_files(date, whole) if reason else []
+    missing += [
+        {
+            "member": f.member,
+            "range": f.forecast_range,
+            "file": f.token,
+            "reason": EMPTY_REASON,
+            "last_modified": stamp,
+        }
+        for f, stamp in listing.empty
+    ]
+    accepted = ["date listed in accept_partial"] if reason else []
+    if listing.empty:
+        accepted.append("zero-byte objects carry no data")
+    return {"reason": reason or EMPTY_REASON, "missing": missing, "accepted": "; ".join(accepted)}
 
 
 def missing_files(date: pd.Timestamp, files: Sequence[SourceFile]) -> List[dict]:
@@ -1037,7 +1074,8 @@ class GefsReforecastProvider:
         accepted = _accepted(accept_partial)
         listings = {d: list_run(d, fs) for d in days}
         for d in days:
-            if listings[d].files and (reason := partial_reason(d, listings[d].files)):
+            whole = listings[d].files + [f for f, _ in listings[d].empty]
+            if whole and (reason := partial_reason(d, whole)):
                 if d.date().isoformat() not in accepted:
                     raise PartialRunError(
                         f"{self.name}: {d:%Y-%m-%d} looks half-published: {reason}"
@@ -1053,14 +1091,9 @@ class GefsReforecastProvider:
         for d, listing in listings.items():
             gaps.run_files[d.date().isoformat()] = {"n": len(listing.files), "sha": listing.digest}
             gaps.skipped.extend(listing.outside)
-            if listing.files and (reason := partial_reason(d, listing.files)):
-                missing = missing_files(d, listing.files)
-                logger.warning(f"{self.name}: {d:%Y-%m-%d} written partial: {reason}")
-                gaps.partial[d.date().isoformat()] = {
-                    "reason": reason,
-                    "missing": missing,
-                    "accepted": "date listed in accept_partial",
-                }
+            if entry := run_gaps(d, listing):
+                logger.warning(f"{self.name}: {d:%Y-%m-%d} written partial: {entry['reason']}")
+                gaps.partial[d.date().isoformat()] = entry
         counts["files_outside_layout"] = len(gaps.skipped)
         gaps.absent = [d for d, listing in listings.items() if not listing.files]
         jobs = []
@@ -1146,6 +1179,53 @@ class GefsReforecastProvider:
         if gaps.partial:
             root.attrs[PARTIAL_ATTR] = {**root.attrs.get(PARTIAL_ATTR, {}), **gaps.partial}
         _note_skipped(root, gaps.skipped)
+
+    def record_empty_files(self, fs=None) -> List[str]:
+        """Record the zero-byte objects of runs already stored; returns their dates.
+
+        Stores written before zero-byte objects were recognised referenced nothing from them
+        (they hold no messages) but did not record them. This lists every stored run again and
+        adds, in one new commit that only changes attributes and the skipped-file arrays, each
+        zero-byte object to the skipped files and to its run's ``partial_runs`` entry. Run it
+        while no backfill writes the store. Running it again adds nothing.
+        """
+        fs = fs or listing_fs()
+        session = self.repo().writable_session("main")
+        root = zarr.open_group(session.store, mode="a")
+        partial = dict(root.attrs.get(PARTIAL_ATTR, {}))
+        skipped, dates = [], []
+        stored = sorted(root.attrs.get(LEDGER_ATTR, []))
+        with ThreadPoolExecutor(8) as pool:
+            listings = list(pool.map(lambda day: list_run(pd.Timestamp(day), fs), stored))
+        for day, listing in zip(stored, listings):
+            if not listing.empty:
+                continue
+            skipped += [(k, r) for k, r in listing.outside if r == "empty_file"]
+            fresh = run_gaps(pd.Timestamp(day), listing)
+            old = partial.get(day)
+            if old is None:
+                partial[day] = fresh
+            else:
+                known = {(m["member"], m["range"], m["file"]) for m in old["missing"]}
+                extra = [
+                    m
+                    for m in fresh["missing"]
+                    if m.get("reason") == EMPTY_REASON
+                    and (m["member"], m["range"], m["file"]) not in known
+                ]
+                if not extra:
+                    continue
+                partial[day] = {
+                    **old,
+                    "missing": old["missing"] + extra,
+                    "accepted": f"{old['accepted']}; zero-byte objects carry no data",
+                }
+            dates.append(day)
+        if dates:
+            root.attrs[PARTIAL_ATTR] = partial
+            _note_skipped(root, skipped)
+            session.commit(f"{self.name}: record zero-byte source objects of {len(dates)} run(s)")
+        return dates
 
     def _group_dataset(self, group, schema, present, coords, first, stored) -> xr.Dataset:
         """The coordinates of a group: all of them on creation, ``init_time`` on append."""
@@ -1385,8 +1465,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="dates (YYYY-MM-DD) checked to be permanently partial; their runs are written "
         "with what exists, the rest recorded in partial_runs; any other partial run stops",
     )
+    parser.add_argument(
+        "--record-empty-files",
+        action="store_true",
+        help="only record the zero-byte objects of runs already stored, then exit",
+    )
     args = parser.parse_args(argv)
     provider = GefsReforecastProvider(args.product, parse_workers=args.workers)
+    if args.record_empty_files:
+        dates = provider.record_empty_files()
+        logger.info(f"{provider.name}: zero-byte objects recorded for {len(dates)} run(s)")
+        return 0
     for year in range(args.start_year, args.end_year + 1):
         commits = provider.run_year(
             year,
