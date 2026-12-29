@@ -62,6 +62,9 @@ MAX_VARIANTS = 8
 TIME_CHUNK = 512
 #: HDF5 filter ids this reader turns into zarr codecs: deflate and shuffle.
 DEFLATE, SHUFFLE = 1, 2
+#: Pseudo filter id of a quantity whose chunk is a whole zip archive entry holding the file
+#: (:mod:`planetary_datasets.providers.odim.rq0`); its codec reads the quantity out of it.
+ZIP_MEMBER = 32100
 VOLUME_ARRAYS = {
     "time": "int64",
     "key": str,
@@ -454,7 +457,11 @@ def _compatible(layout: dict, wanted: dict) -> bool:
     return all(held.get(q, spec) == spec for q, spec in wanted["quantities"].items())
 
 
-def _codecs(spec: dict):
+def _codecs(spec: dict, name: str = "", quantity: str = "", layout: dict | None = None):
+    if any(fid == ZIP_MEMBER for fid, _ in spec["filters"]):
+        from planetary_datasets.providers.odim import rq0
+
+        return rq0.member_codec(name, quantity, layout or {}), []
     from zarr.codecs import BytesCodec
     from zarr.codecs.numcodecs import Shuffle, Zlib
 
@@ -514,7 +521,7 @@ def _create_group(root, name: str, layout: dict):
 def _add_quantity(group, quantity: str, spec: dict, count: int) -> None:
     layout = dict(group.attrs["layout"])
     nrays, nbins = layout["nrays"], layout["nbins"]
-    serializer, compressors = _codecs(spec)
+    serializer, compressors = _codecs(spec, group.basename, quantity, layout)
     codes = group.create_array(
         quantity,
         shape=(count, nrays, nbins),
@@ -708,7 +715,7 @@ def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source:
             specs.extend(
                 icechunk.VirtualChunkSpec(
                     index=[count + i, row, col],
-                    location=f"{source}{key}",
+                    location=f"{source}{key.partition('#')[0]}",
                     offset=offset,
                     length=length,
                     last_updated_at_checksum=checksum,
@@ -1200,8 +1207,13 @@ def physical(group, quantity: str, index: int) -> np.ndarray:
     return values
 
 
-def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
+def readback(
+    repo, rows: pd.DataFrame, store, fetcher: Callable, per_volume: int | None = None
+) -> dict:
     """Compare the store's codes and scales of ``rows`` with h5py reads of the source files.
+
+    ``per_volume`` limits the check to that many evenly spaced quantity-sweeps of each
+    volume (all of them by default), for stores where every read costs a whole volume.
 
     Returns:
         ``{"volumes", "quantities", "mismatches": [...]}``.
@@ -1222,6 +1234,9 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
             continue
         raw = fetcher(row.key, store)
         index = index_volume(raw)
+        wanted = [(s.dataset, q) for s in index.sweeps for q in s.quantities]
+        if per_volume is not None and len(wanted) > per_volume:
+            wanted = [wanted[int(i * len(wanted) / per_volume)] for i in range(per_volume)]
         with h5py.File(io.BytesIO(raw), "r") as h5:
             for sweep in index.sweeps:
                 found = [
@@ -1237,6 +1252,8 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
                 name, i = found[0]
                 group = root[name]
                 for quantity, held in sweep.quantities.items():
+                    if (sweep.dataset, quantity) not in wanted:
+                        continue
                     data_name = next(
                         k
                         for k in h5[sweep.dataset]
