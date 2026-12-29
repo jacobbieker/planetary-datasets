@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import email.utils
 import io
 import os
 import re
@@ -232,7 +233,10 @@ def read_directory(
     total = int(headers["content-length"])
     if modified is not None:
         stamp = headers.get("last-modified")
-        served = pd.Timestamp(stamp).tz_convert("UTC").tz_localize(None) if stamp else None
+        served = None
+        if stamp:
+            when = email.utils.parsedate_to_datetime(stamp).astimezone(dt.timezone.utc)
+            served = pd.Timestamp(when).tz_localize(None)
         if served is None or served.floor("s") != pd.Timestamp(modified).floor("s"):
             raise ZipError(f"{url}: Last-Modified {stamp} is not the catalogue's {modified}")
     first_byte = max(total - TAIL, 0)
@@ -456,6 +460,8 @@ def read_quantity(
         if member is not None:
             match = MEMBER.fullmatch(member)
             what = h5["what"].attrs
+            if "date" not in what or "time" not in what:
+                raise ZipError(f"{member} has no date and time of its own")
             stamp = pvol._text(what["date"]) + pvol._text(what["time"])
             if not match:
                 raise ZipError(f"{member} is not a volume entry name")
@@ -619,7 +625,19 @@ WRITER = "rq0"
 
 def writer_claim(repo):
     """The store's writer claim for the block (:func:`pvol.writer_claim`)."""
-    return pvol.writer_claim(repo, WRITER)
+    if hasattr(pvol, "writer_claim"):
+        return pvol.writer_claim(repo, WRITER)
+    import contextlib
+
+    @contextlib.contextmanager
+    def claim():
+        pvol.claim_writer(repo, WRITER)
+        try:
+            yield
+        finally:
+            pvol.release_writer(repo, WRITER)
+
+    return claim()
 
 
 def check_workers(workers: int) -> int:
@@ -746,7 +764,9 @@ def main(argv=None) -> None:
     logger.info(f"{args.site}: {out}")
     if args.readback:
         sample = rows.sample(min(args.readback, len(rows)), random_state=args.seed)
-        result = pvol.readback(repo, sample, source, fetch, per_volume=args.per_volume)
+        result = pvol.readback(
+            repo, sample, source, fetch, per_volume=args.per_volume, number_sweeps=True
+        )
         logger.info(
             f"readback {result['volumes']} volumes, {result['quantities']} quantity sweeps, "
             f"{len(result['mismatches'])} mismatches: {result['mismatches'][:20]}"

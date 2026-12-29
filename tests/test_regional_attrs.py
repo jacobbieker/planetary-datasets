@@ -55,7 +55,8 @@ def test_licences_by_prefix():
     assert suspect["license_opt_in"] and "license" not in suspect
     assert ra.licence_for("metoffice/metoffice_global_deterministic_10km")["license_opt_in"]
     assert ra.licence_for("icon/icon_global") == ra.UNVERIFIED
-    assert ra.licence_for("dmi/kenda_switzerland") is None
+    for store in ("dmi/kenda_switzerland", "dmi/uk_woof", "gfs/gfs_forecast_6hr_1deg"):
+        assert ra.licence_for(store) == ra.UNVERIFIED
     for _, attrs in ra.LICENCES:
         assert "license" not in attrs or "license_source" in attrs
 
@@ -145,3 +146,25 @@ def test_plan_reads_only(tmp_path):
     plan = ra.plan_fixes(repo, "dmi/amps_nz")
     assert plan["array_attrs"]["geopotential"]["units"] == "gpm"
     assert repo.lookup_branch("main") == tip
+
+
+def _latlon_store(path, lat, lon):
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    for name, values in (("latitude", lat), ("longitude", lon)):
+        a = root.create_array(name, shape=(len(values),), dtype="float64")
+        a[:] = values
+    session.commit("x")
+    return repo
+
+
+def test_grid_type_set_only_on_a_regular_lat_lon_grid(tmp_path):
+    """Evenly spaced 1-D coordinates get the grid type; an irregular grid is left alone."""
+    regular = _latlon_store(tmp_path / "a", [0.0, 0.5, 1.0, 1.5], [10.0, 10.5, 11.0])
+    ra.apply_fixes(regular, "dmi/arome_france")
+    root = zarr.open_group(regular.readonly_session("main").store, mode="r")
+    assert root.attrs["grid_type"] == "regular_lat_lon" and "crs" not in root.attrs
+    irregular = _latlon_store(tmp_path / "b", [0.0, 0.5, 1.7, 2.0], [10.0, 10.5, 11.0])
+    plan = ra.plan_fixes(irregular, "dmi/arome_france")
+    assert "grid_type" not in plan["root"]

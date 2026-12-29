@@ -22,7 +22,22 @@ def _name(minute: int) -> str:
     return f"{SITE}_{stamp:%Y%m%d_%H%M%S}.pvol.h5"
 
 
-def write_zip(root: Path, day: dt.date, minutes, stored: tuple = ()) -> dict:
+def _stamped(raw: bytes, minute: int) -> bytes:
+    """The volume with the date and time of its own, 21 s after the nominal minute."""
+    import h5py
+
+    stamp = BASE + dt.timedelta(minutes=minute, seconds=21)
+    buffer = io.BytesIO(raw)
+    with h5py.File(buffer, "r+") as h5:
+        h5["what"].attrs.update(
+            {"date": f"{stamp:%Y%m%d}".encode(), "time": f"{stamp:%H%M%S}".encode()}
+        )
+    return buffer.getvalue()
+
+
+def write_zip(
+    root: Path, day: dt.date, minutes, stored: tuple = (), sweeps=SWEEPS, comment: bytes = b""
+) -> dict:
     """The day's zip under ``root`` with a ``_file_list`` entry and one volume per minute."""
     path = (
         root / "fileServer" / "rq0" / SITE / str(day.year) / "vol" / f"{SITE}_{day:%Y%m%d}.pvol.zip"
@@ -30,9 +45,11 @@ def write_zip(root: Path, day: dt.date, minutes, stored: tuple = ()) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     written = {}
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.comment = comment
         archive.writestr("_file_list", "list\n")
         for minute in minutes:
-            raw, codes = build_volume(minute, seed=minute)
+            raw, codes = build_volume(minute, sweeps=sweeps, seed=minute)
+            raw = _stamped(raw, minute)
             method = zipfile.ZIP_STORED if minute in stored else zipfile.ZIP_DEFLATED
             archive.writestr(zipfile.ZipInfo(_name(minute)), raw, compress_type=method)
             written[_name(minute)] = (raw, codes)
@@ -58,7 +75,8 @@ class LocalSource(rq0.Source):
         local = Path(url.removeprefix("file://")) if url.startswith("file://") else None
         data = (local or self.root / relative).read_bytes()
         if method == "HEAD":
-            return b"", {"Content-Length": str(len(data))}
+            stamp = pd.Timestamp(self.modified).strftime("%a, %d %b %Y %H:%M:%S GMT")
+            return b"", {"Content-Length": str(len(data)), "Last-Modified": stamp}
         if byte_range is None:
             return data, {}
         first, _, last = byte_range.partition("-")
@@ -182,6 +200,7 @@ def test_store_reads_back_the_codes_through_the_zip_codec(site_repo):
                 "rscale": 500.0,
                 "nrays": 40,
                 "nbins": 50,
+                "nth": 0,
             },
         }
     ]
@@ -305,3 +324,136 @@ def test_a_wrong_entry_name_is_refused_and_variants_match_their_shape(site_repo)
     assert rq0.read_quantity(raw, "DBZH", "00.30", 500.0, 40, 50).shape == (40, 50)
     with pytest.raises(rq0.ZipError):
         rq0.read_quantity(raw, "DBZH", "00.30", 500.0, 40, 51)
+
+
+def _ingest(repo, root, **kwargs):
+    source = LocalSource(root)
+    rows = rq0.list_site_days(SITE, [DAY], source)
+    out = pvol.ingest_rows(
+        rows, repo, rq0.SOURCE, source, rq0.fetch, indexer=rq0.index_row, **kwargs
+    )
+    return out, rows, source
+
+
+def test_repeated_elevations_are_stored_in_occurrence_groups(site_repo):
+    """Two sweeps at one elevation, exact or equal to 0.01 degrees, are both stored and read."""
+    repo, root = site_repo
+    sweeps = [
+        (0.5, 500.0, 50, ("DBZH",), False),
+        (0.5, 500.0, 50, ("DBZH",), False),
+        (0.501, 500.0, 50, ("DBZH",), False),
+        (0.51, 500.0, 50, ("DBZH",), False),
+        (1.5, 500.0, 50, ("DBZH",), False),
+    ]
+    written = write_zip(root, DAY, (0, 5), sweeps=sweeps)
+    out, rows, source = _ingest(repo, root)
+    assert (out["volumes"], out["referenced"], out["sweeps"]) == (2, 2, 10)
+    group = _open(repo)
+    assert sorted(k for k in group.group_keys() if k.startswith("sweep")) == [
+        "sweep_00.50_500m",
+        "sweep_00.50_500m_n1",
+        "sweep_00.50_500m_n2",
+        "sweep_00.51_500m",
+        "sweep_01.50_500m",
+    ]
+    for i, (_, codes) in enumerate(written.values()):
+        for name, dataset in (
+            ("sweep_00.50_500m", "dataset1"),
+            ("sweep_00.50_500m_n1", "dataset2"),
+            ("sweep_00.50_500m_n2", "dataset3"),
+            ("sweep_00.51_500m", "dataset4"),
+            ("sweep_01.50_500m", "dataset5"),
+        ):
+            assert np.array_equal(group[name]["DBZH"][i], codes[(dataset, "DBZH")])
+    assert not any(rows["key"].isin(set(_open(repo)["volumes/problem"][:])))
+    result = pvol.readback(repo, rows, source, rq0.fetch, number_sweeps=True)
+    assert result["mismatches"] == [] and result["quantities"] == 10
+
+
+def test_a_zip_comment_with_the_end_signature_does_not_fool_the_directory(tmp_path):
+    """The end record is the one whose comment runs to the end of the file."""
+    comment = b"junk PK\x05\x06" + bytes(18) + b" more"
+    written = write_zip(tmp_path, DAY, (0, 5), comment=comment)
+    url = f"{rq0.SOURCE}{SITE}/2025/vol/{SITE}_20250615.pvol.zip"
+    entries = rq0.read_directory(LocalSource(tmp_path), url)
+    assert set(entries) == {"_file_list", *written}
+
+
+def test_a_central_directory_that_does_not_fit_is_refused(tmp_path):
+    """A directory reaching past its end record, or entries outside the data, raise."""
+    write_zip(tmp_path, DAY, (0,))
+    path = tmp_path / "fileServer" / "rq0" / SITE / "2025" / "vol" / f"{SITE}_20250615.pvol.zip"
+    raw = bytearray(path.read_bytes())
+    at = raw.rfind(b"PK\x05\x06")
+    raw[at + 12 : at + 16] = (10**6).to_bytes(4, "little")
+    path.write_bytes(bytes(raw))
+    url = f"{rq0.SOURCE}{SITE}/2025/vol/{SITE}_20250615.pvol.zip"
+    with pytest.raises(rq0.ZipError):
+        rq0.read_directory(LocalSource(tmp_path), url)
+
+
+def test_a_zip_changed_since_the_listing_is_refused(tmp_path):
+    """Last-Modified of the zip has to be the catalogue's date."""
+    write_zip(tmp_path, DAY, (0,))
+    source = LocalSource(tmp_path)
+    source.modified = "2099-06-16T19:45:48Z"
+    url = f"{rq0.SOURCE}{SITE}/2025/vol/{SITE}_20250615.pvol.zip"
+    assert rq0.read_directory(source, url, pd.Timestamp("2099-06-16T19:45:48"))
+    with pytest.raises(rq0.ZipError, match="Last-Modified"):
+        rq0.read_directory(source, url, pd.Timestamp("2099-06-17T19:45:48"))
+
+
+def test_a_range_answer_has_to_be_the_range_asked():
+    """Wrong or missing Content-Range, or a short body, raises."""
+    good = {"Content-Range": "bytes 10-19/100"}
+    rq0.check_range("u", "10-19", good, 10)
+    for headers, length in (({}, 10), ({"Content-Range": "bytes 0-9/100"}, 10), (good, 9)):
+        with pytest.raises(RuntimeError):
+            rq0.check_range("u", "10-19", headers, length)
+
+
+def test_the_codec_refuses_an_entry_of_another_volume(site_repo):
+    """An entry whose name or own time is not the volume's raises."""
+    repo, root = site_repo
+    written = write_zip(root, DAY, (0, 60))
+    raw = written[_name(0)][0]
+    assert rq0.read_quantity(raw, "DBZH", "00.30", 500.0, member=_name(0)).shape == (40, 50)
+    with pytest.raises(rq0.ZipError, match="holds the volume"):
+        rq0.read_quantity(raw, "DBZH", "00.30", 500.0, member=_name(60))
+    with pytest.raises(rq0.ZipError, match="not a volume entry"):
+        rq0.read_quantity(raw, "DBZH", "00.30", 500.0, member="_file_list")
+    entry = b"PK\x03\x04" + bytes(22) + (5).to_bytes(2, "little") + bytes(2) + b"a.b.c"
+    assert rq0.entry_name(entry) == "a.b.c"
+
+
+def test_the_writer_claim_excludes_a_second_writer(site_repo):
+    """While one writer holds the store another is refused."""
+    repo, root = site_repo
+    write_zip(root, DAY, (0,))
+    pvol.claim_writer(repo, "backfill")
+    with pytest.raises(pvol.WriterError):
+        with rq0.writer_claim(repo):
+            pass
+    pvol.release_writer(repo, "backfill")
+    with rq0.writer_claim(repo):
+        assert _open(repo).attrs["writer"] == rq0.WRITER
+    assert not _open(repo).attrs.get("writer")
+
+
+def test_main_indexes_only_settled_days_and_records_the_start(site_repo, monkeypatch):
+    """The CLI leaves out a zip modified under the settle time and records the forward start."""
+    repo, root = site_repo
+    write_zip(root, DAY, (0, 5))
+    source = LocalSource(root, modified=f"{dt.datetime.now(dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
+    monkeypatch.setenv("ICECHUNK_LOCAL_PATH", "/unused")
+    monkeypatch.setattr(rq0, "Source", lambda: source)
+    monkeypatch.setattr(rq0, "open_site_repo", lambda site, create=True: repo)
+    rq0.main(["--site", SITE, "--start", "2025-06-15", "--end", "2025-06-16"])
+    assert "volumes" not in _open(repo) or _open(repo)["volumes"]["time"].shape == (0,)
+    source.modified = "2025-06-16T19:45:48Z"
+    source.zips.clear()
+    source.catalogs.clear()
+    rq0.main(["--site", SITE, "--start", "2025-06-15", "--end", "2025-06-16"])
+    group = _open(repo)
+    assert group["volumes"]["time"].shape == (2,)
+    assert group.attrs["start"] == "2025-06-15T00:00:00Z"
