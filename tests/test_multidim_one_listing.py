@@ -46,6 +46,7 @@ def _repo(path) -> icechunk.Repository:
 
 
 def test_products_sharing_a_store_write_what_they_did_before(tmp_path):
+    """Interleaved products, a growing fixed dimension and new columns store as before."""
     new_repo, old_repo = _repo(tmp_path / "new"), _repo(tmp_path / "old")
     for ds, prefix in _partitions():
         fixed = [f"{prefix}_bin"]
@@ -55,6 +56,7 @@ def test_products_sharing_a_store_write_what_they_did_before(tmp_path):
 
 
 def test_an_append_parses_array_metadata_a_bounded_number_of_times(tmp_path, monkeypatch):
+    """Two listings an append, and a lookup by name only for a column it creates."""
     repo = _repo(tmp_path)
     for ds, prefix in _partitions()[:4]:
         multidim.append_partition(repo, ds, None, fixed_dims=[f"{prefix}_bin"])
