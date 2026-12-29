@@ -76,6 +76,8 @@ def do_site(site: str, start, end, store, lister=sweeps.list_site_days, fetcher=
     name = writer_name()
     totals = {"volumes": 0, "referenced": 0, "refs": 0, "late": 0, "bytes": 0, "before_start": 0}
     readback = None
+    day_range = None
+    release_failed = None
     while True:
         try:
             pvol.claim_writer(repo, name)
@@ -114,6 +116,7 @@ def do_site(site: str, start, end, store, lister=sweeps.list_site_days, fetcher=
                 totals[key] += out.get(key, 0)
             if readback is None and out["referenced"]:
                 readback = first_readback(repo, rows, store, fetcher)
+                day_range = [str(rows["time"].min()), str(rows["time"].max())]
                 logger.info(f"{site} first readback {day}: {readback}")
                 if readback["mismatches"] or not readback["moments"]:
                     logger.error(f"{site}: first readback failed, stopping")
@@ -122,12 +125,15 @@ def do_site(site: str, start, end, store, lister=sweeps.list_site_days, fetcher=
         try:
             pvol.release_writer(repo, name)
         except Exception as exc:  # noqa: BLE001 - never hides the run's own error
-            logger.error(f"{site}: releasing {name}: {type(exc).__name__}: {exc}")
+            release_failed = f"{type(exc).__name__}: {exc}"[:300]
+            logger.error(f"{site}: releasing {name}: {release_failed}")
     if readback and (readback["mismatches"] or not readback["moments"]):
         return {
             "site": site,
             "failed": "first readback has mismatches or is vacuous",
             "first_readback": readback,
+            "first_day": day_range,
+            "release_failed": release_failed,
             **totals,
         }
     return {
@@ -135,6 +141,8 @@ def do_site(site: str, start, end, store, lister=sweeps.list_site_days, fetcher=
         **totals,
         "problems": totals["volumes"] - totals["referenced"],
         "first_readback": readback,
+        "first_day": day_range,
+        "release_failed": release_failed,
         "wall_h": round((time.time() - t) / 3600, 3),
     }
 
@@ -176,6 +184,8 @@ def main() -> None:
             (logs / "receipts" / f"{site}.error").write_text(json.dumps(receipt))
             continue
         path.write_text(json.dumps(receipt))
+        if receipt.get("release_failed"):
+            logger.error(f"{site}: writer claim left held: {receipt['release_failed']}")
         logger.info(f"{receipt}")
 
 
