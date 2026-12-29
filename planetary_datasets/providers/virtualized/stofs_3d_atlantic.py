@@ -1315,7 +1315,7 @@ def readback(
                 where = {"group": path, "kind": kind, "init_time": str(init)[:16], "step": step}
                 if "valid_time" in got:
                     times = np.concatenate([_with_retries(lambda u=u: _read_time(u)) for u in urls])
-                    mine = got.valid_time.isel(init_time=i).values
+                    mine = _with_retries(lambda: got.valid_time.isel(init_time=i).values)
                     bad = float(np.sum(mine != times[: mine.size]) + abs(mine.size - times.size))
                     out.append({**where, "var": "valid_time", "max_abs_diff": bad})
                 if is_points(kind):
@@ -1333,8 +1333,10 @@ def _dynamic_names(got: xr.Dataset) -> list[str]:
 
 
 def _check_stations(got: xr.Dataset, i: int, url: str) -> dict:
-    mine = station_table(
-        xr.Dataset({"station_name": got.station_name, "x": got.station_x, "y": got.station_y})
+    mine = _with_retries(
+        lambda: station_table(
+            xr.Dataset({"station_name": got.station_name, "x": got.station_x, "y": got.station_y})
+        )
     )
     src = _source(url)
     lon = "x" if src.has("x") else "lon"
@@ -1406,7 +1408,8 @@ def _check_mesh(store, version, group, kind, source_url, rng, width) -> list[dic
             continue
         size = ds[var].shape[0]
         lo = int(rng.integers(max(size - width, 1)))
-        mine = ds[var].isel({ds[var].dims[0]: slice(lo, lo + width)}).values
+        window = ds[var].isel({ds[var].dims[0]: slice(lo, lo + width)})
+        mine = _with_retries(lambda w=window: w.values)
         _, theirs = _with_retries(lambda v=var: _read_direct(url, v, (slice(lo, lo + width),)))
         out.append(
             {
