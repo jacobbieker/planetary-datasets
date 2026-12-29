@@ -235,3 +235,23 @@ def test_no_store_is_created_for_a_radar_without_settled_volumes(tmp_path, monke
     assert out["volumes"] == 0
     assert not rq0.store_exists("2")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_dropped_radars_stale_retry_does_not_pull_the_next_pass_into_the_past(
+    tmp_path, monkeypatch
+):
+    """State of a radar no longer in the pass is pruned, and past retries are ignored."""
+    loop = _load()
+    loop.LOGS = tmp_path
+    now = pd.Timestamp("2027-01-10T03:00", tz="UTC")
+    old = {"9": {"failures": 3, "retry_at": "2027-01-01T00:00:00+00:00"}}
+    assert loop.next_pass_at(old, now) == pd.Timestamp("2027-01-11T02:30", tz="UTC")
+    loop.save_state(old)
+    monkeypatch.setattr(rq0, "Source", lambda: object())
+    monkeypatch.setattr(loop, "active_sites", lambda source, days: ["2"])
+    monkeypatch.setattr(rq0, "list_sites", lambda source: ["2", "9"])
+    monkeypatch.setattr(rq0, "store_exists", lambda site: False)
+    monkeypatch.setattr(loop, "read_back", lambda day: True)
+    monkeypatch.setattr(rq0, "forward", lambda site, source=None, workers=16: {})
+    loop.one_pass()
+    assert loop.load_state() == {}

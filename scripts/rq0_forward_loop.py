@@ -74,6 +74,7 @@ def next_pass_at(state: dict, now: pd.Timestamp) -> pd.Timestamp:
     if daily <= now:
         daily += pd.Timedelta(days=1)
     retries = [pd.Timestamp(e["retry_at"]) for e in state.values()]
+    retries = [at for at in retries if at > now]
     return min([daily, *retries]) if retries else daily
 
 
@@ -182,7 +183,7 @@ def one_pass() -> dict:
         logger.info(f"{site}: {out}")
         for key in totals:
             totals[key] += out.get(key, 0)
-    save_state(state)
+    save_state({site: entry for site, entry in state.items() if site in sites})
     stats = {
         "pass_start": now.isoformat(timespec="seconds"),
         "radars": len(sites),
