@@ -762,6 +762,20 @@ def test_epct_providers_also_write_the_obs_store(ascat, local_config):
     assert MetopIasiProvider(config=local_config).obs_store_prefix is None
 
 
+def test_metimage_writes_only_the_polar_store(local_config, tmp_path):
+    metimage = MetopSgMetimageProvider(config=local_config)
+    assert metimage.obs_store_prefix is None
+    assert metimage.store_prefix == "bkr/polar/metop_sg_metimage.icechunk"
+    orbit = xr.Dataset(
+        {"vii_443": (("time", "y", "x"), np.ones((1, 4, 3), dtype="float32"))},
+        coords={"time": [np.datetime64("2026-12-29T08:00:29")]},
+    )
+    assert metimage.write_to_icechunk(metimage.get_icechunk_repo(), orbit) is True
+    stores = tmp_path / "stores"
+    assert (stores / "bkr/polar/metop_sg_metimage.icechunk").exists()
+    assert not (stores / "bkr/obs/metop_sg_metimage.icechunk").exists()
+
+
 def test_epct_download_asset_runs_the_image(local_config, monkeypatch):
     import dagster as dg
 
