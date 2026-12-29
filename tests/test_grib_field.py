@@ -16,7 +16,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from planetary_datasets.common.grib import GribFieldInfo, decode_grib_field, grib_field_info
+from planetary_datasets.common.grib import (
+    GribFieldInfo,
+    GribFramingError,
+    decode_grib_field,
+    first_message_before_junk,
+    grib_field_info,
+)
+from planetary_datasets.providers.icon_v1 import usable_archived_message
 
 eccodes = pytest.importorskip("eccodes")
 
@@ -380,3 +387,71 @@ def test_importing_the_module_does_not_import_eccodes():
     )
     result = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True)
     assert result.returncode == 0, result.stderr.decode()
+
+
+# -- salvaging a message followed by junk --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [b"", bytes(5000), np.random.default_rng(0).integers(0, 256, 3000, dtype=np.uint8).tobytes()],
+    ids=["clean", "zeros", "noise"],
+)
+def test_the_first_message_is_kept_when_junk_follows(tail):
+    message = _message()
+    first = first_message_before_junk(message + tail)
+    assert bytes(first) == message
+    np.testing.assert_allclose(decode_grib_field(first), _values(), atol=0.01)
+
+
+def test_junk_is_never_mistaken_for_a_good_message():
+    message = _message()
+    with pytest.raises(GribFramingError, match="another GRIB message follows"):
+        first_message_before_junk(message + _message(step=6))
+    with pytest.raises(GribFramingError, match="another GRIB message follows"):
+        first_message_before_junk(message + bytes(10) + _message()[:100])
+    with pytest.raises(GribFramingError, match="truncated"):
+        first_message_before_junk(message[:-50])
+    # A section whose length runs past the end: the bytes are not one message's own.
+    broken = bytearray(message)
+    broken[16:20] = (len(message)).to_bytes(4, "big")
+    with pytest.raises(GribFramingError, match="does not fit"):
+        first_message_before_junk(bytes(broken) + bytes(10))
+    with pytest.raises(GribFramingError, match="no GRIB message"):
+        first_message_before_junk(bytes(100))
+
+
+def test_the_decoder_refuses_junk_with_a_framing_error():
+    with pytest.raises(GribFramingError, match="bytes follow"):
+        decode_grib_field(_message() + bytes(10))
+
+
+ARCHIVED = (
+    "s3://bucket/bkr/icon/icon-art-eu/p/T/lvt1/100/lv1/85000/r/2026-10-11T12:00/s/PT003H00M.grib2"
+)
+
+
+def test_an_archived_message_is_salvaged_only_if_it_is_the_field_its_path_names():
+    data = _message() + bytes(64)
+    message, reason = usable_archived_message(data, ARCHIVED, ICON_GRID_NUMBER, 1000)
+    assert message is not None and "64 bytes of junk" in reason
+    np.testing.assert_allclose(decode_grib_field(message), _values(), atol=0.01)
+    for path, grid, cells, why in [
+        (ARCHIVED.replace("PT003H", "PT006H"), ICON_GRID_NUMBER, 1000, "step is 3 h"),
+        (ARCHIVED.replace("T12:00", "T00:00"), ICON_GRID_NUMBER, 1000, "run is"),
+        (ARCHIVED.replace("/85000/", "/50000/"), ICON_GRID_NUMBER, 1000, "level is"),
+        (ARCHIVED.replace("/lvt1/100/", "/lvt1/150/"), ICON_GRID_NUMBER, 1000, "level type"),
+        (ARCHIVED, ICON_GRID_NUMBER, 999, "1000 values"),
+        (ARCHIVED, 61, 1000, "grid 26"),
+    ]:
+        message, reason = usable_archived_message(data, path, grid, cells)
+        assert message is None and why in reason, (path, reason)
+    message, reason = usable_archived_message(_message()[:-10], ARCHIVED, ICON_GRID_NUMBER, 1000)
+    assert message is None and "truncated" in reason
+
+
+def test_a_single_level_archived_message_is_checked_without_a_level():
+    data = _message(level_type=1, scaled_value=0) + bytes(8)
+    path = "s3://b/bkr/icon/icon/p/T_2M/r/2026-10-11T12:00/s/PT003H00M.grib2"
+    message, _ = usable_archived_message(data, path, ICON_GRID_NUMBER, 1000)
+    assert message is not None
