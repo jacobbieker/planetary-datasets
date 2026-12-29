@@ -581,7 +581,30 @@ def test_forward_takes_over_from_the_backfill_with_its_defaults(site_repo, monke
     assert list(times) == expected
     assert pvol.late_volumes(repo).empty
     assert _open(repo).attrs["start"] == "2025-06-01T00:00:00Z"
-    assert _open(repo).attrs["writer"] == ""
+    assert _open(repo).attrs["writer"] == "forward"
+
+
+def test_a_forward_run_with_nothing_new_makes_no_commit(site_repo, monkeypatch):
+    """Rerunning forward over files it already holds leaves the branch where it was."""
+    repo, root = site_repo
+    monkeypatch.setattr(ord_comp, "SOURCE", f"file://{root}/")
+    rows = _write(root, {_key(m): build_composite(m)[0] for m in (0, 5)})
+    now = dt.datetime(2025, 6, 16, 12, tzinfo=dt.timezone.utc)
+
+    def run():
+        return ord_comp.forward(
+            repo=repo,
+            now=now,
+            store=object(),
+            lister=_Lister(rows),
+            fetcher=Fetcher(root),
+            start="2025-06-15",
+        )
+
+    assert run()["referenced"] == 2
+    before = repo.lookup_branch("main")
+    assert run()["volumes"] == 0
+    assert repo.lookup_branch("main") == before
 
 
 def _key_time(minute):
@@ -631,6 +654,10 @@ def test_a_read_failed_file_newer_than_the_axis_joins_it_on_retry(site_repo, mon
     assert _open(repo)["DBZH"]["time"].shape == (2,)
     assert pvol.late_volumes(repo).empty
     assert pvol._open_read_failed_keys(repo) == set()
+    table = pvol.skipped(repo)
+    retried = table[table["kind"] == "retried"]
+    assert retried["key"].tolist() == [_key(5)]
+    assert retried["reason"].tolist() == ["read on retry; on the time axis"]
     assert ingest(rows, retry_read_failed=True)["volumes"] == 0
 
 

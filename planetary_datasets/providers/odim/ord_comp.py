@@ -578,8 +578,10 @@ def forward(
     """Reference the settled UTC days after the store's newest composite, a commit a day.
 
     ``start`` defaults to the store's recorded start (the backfill's
-    :data:`BACKFILL_START`), or :data:`FORWARD_START` for a new store. The store's writer
-    is claimed as ``forward`` for the run (:func:`pvol.claim_writer`).
+    :data:`BACKFILL_START`), or :data:`FORWARD_START` for a new store. A run with nothing
+    new to ingest returns before any commit. Otherwise the store's writer is claimed as
+    ``forward`` (:func:`pvol.claim_writer`) and kept between runs, so only the first run
+    commits the claim and the backfill cannot start while forward owns the store.
 
     Raises:
         ValueError: The store records another start, or holds files and records none.
@@ -599,27 +601,33 @@ def forward(
         pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
     except GroupNotFoundError:
         pass
+    empty = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0}
+    store = store if store is not None else source_store()
+    rows = _forward_rows(repo, now, today, store, lister, start)
+    if not len(rows):
+        return {**empty, "before_start": 0}
     pvol.claim_writer(repo, "forward")
-    try:
-        return _forward(repo, now, today, store, lister, fetcher, start, workers)
-    finally:
-        pvol.release_writer(repo, "forward")
+    return ingest(rows, repo, store, fetcher, start=start, workers=workers, now=now)
 
 
-def _forward(repo, now, today, store, lister, fetcher, start, workers) -> dict:
+def _forward_rows(repo, now, today, store, lister, start) -> pd.DataFrame:
+    """The settled listed rows a forward run has to consider: none if nothing is new."""
     last = pvol.last_volume(repo)
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
     else:
         first = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
     if first > today:
-        return {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0, "before_start": 0}
-    store = store if store is not None else source_store()
+        return pd.DataFrame(columns=["key", "time", "size", "last_modified"])
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
     rows = lister(days, store)
     settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     rows = rows[rows["time"] < settled.floor("D")]
-    return ingest(rows, repo, store, fetcher, start=start, workers=workers, now=now)
+    table = pvol.skipped(repo)
+    done = pvol._held_keys(repo) | set(
+        table[table["kind"].isin(["read_failed", "before_start"])]["key"]
+    )
+    return rows if (~rows["key"].isin(done)).any() else rows.iloc[:0]
 
 
 def _max_rss_mb() -> int:
@@ -687,7 +695,8 @@ def backfill(
     appended to ``log_path`` (JSON lines). Only days that ended :data:`FORWARD_SETTLE` ago
     are indexed; once caught up it waits an hour at a time, and it returns when it reaches
     ``end``, where :func:`forward` (which defaults to the store's recorded start) takes
-    over. The store's writer is claimed as ``backfill`` for the run.
+    over. The store's writer is claimed as ``backfill`` (kept across restarts, so a crashed
+    backfill still holds it) and released only when the backfill reaches ``end``.
 
     Raises:
         ValueError: The store records another start.
@@ -695,10 +704,9 @@ def backfill(
     """
     repo = repo or open_repo()
     pvol.claim_writer(repo, "backfill")
-    try:
-        return _backfill(repo, store, log_path, lister, fetcher, start, end, clock, sleep, workers)
-    finally:
-        pvol.release_writer(repo, "backfill")
+    lines = _backfill(repo, store, log_path, lister, fetcher, start, end, clock, sleep, workers)
+    pvol.release_writer(repo, "backfill")
+    return lines
 
 
 def _backfill(repo, store, log_path, lister, fetcher, start, end, clock, sleep, workers):

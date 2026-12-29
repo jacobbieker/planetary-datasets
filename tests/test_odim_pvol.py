@@ -497,6 +497,7 @@ def test_a_second_writer_is_refused(site_repo):
     with pytest.raises(pvol.WriterError, match="backfill"):
         pvol.claim_writer(repo, "forward")
     pvol.release_writer(repo, "forward")
+    assert _open(repo).attrs["writer"] == "backfill"
     with pytest.raises(pvol.WriterError):
         pvol.claim_writer(repo, "forward")
     pvol.release_writer(repo, "backfill")
