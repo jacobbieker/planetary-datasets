@@ -572,4 +572,4 @@ def test_backfill_end_is_clamped_to_the_last_settled_day(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["x", "0", "1", str(tmp_path), "2025-06-15", "2099-01-01"])
     script.main()
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
-    assert ends[0] <= (now - ord_pvol.FORWARD_SETTLE).floor("D")
+    assert ends[0] in {(now - ord_pvol.FORWARD_SETTLE).floor("D"), (now - ord_pvol.FORWARD_SETTLE - pd.Timedelta("1min")).floor("D")}

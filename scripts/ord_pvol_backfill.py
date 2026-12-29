@@ -67,6 +67,8 @@ def sample_readback(repo, rows: pd.DataFrame, store, fetcher) -> dict:
     held = {str(k) for k in root["volumes"]["key"][:]}
     volumes = ord_pvol.group_rows(rows, ord_pvol.ScanBook.load(repo))
     volumes = volumes[volumes["key"].isin(held)]
+    if volumes.empty:
+        return {"volumes": 0, "quantities": 0, "mismatches": [], "vacuous": True}
     sample = volumes.sample(min(READBACK_VOLUMES, len(volumes)), random_state=0)
     check = pvol.readback(repo, sample, store, fetcher)
     return {
