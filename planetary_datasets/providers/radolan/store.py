@@ -36,6 +36,7 @@ import concurrent.futures as cf
 import datetime as dt
 import io
 import json
+import os
 import random
 import re
 import sys
@@ -61,7 +62,7 @@ ROOT = "bkr/precipradar/radolan"
 ROTATING = "https://opendata.dwd.de/weather/radar/radolan"
 CDC = "https://opendata.dwd.de/climate_environment/CDC/grids_germany/hourly/radolan"
 #: Composites written per commit.
-BATCH = 48
+BATCH = int(os.environ.get("RADOLAN_BATCH", "48"))
 WORKERS = 4
 #: Passes that may fail to read one source file before it is given up on and reported.
 MAX_READ_FAILURES = 5
@@ -715,7 +716,15 @@ def main(argv=None) -> int:
         p.add_argument("--start", required=True)
         p.add_argument("--end", required=True)
         p.add_argument("-n", type=int, default=5)
+        p.add_argument(
+            "--batch",
+            type=int,
+            help="composites per commit (default 48 or $RADOLAN_BATCH); each is verified",
+        )
     args = parser.parse_args(argv)
+    if getattr(args, "batch", None):
+        global BATCH
+        BATCH = args.batch
     if args.command == "forward":
         names = (
             [s.name for s in SPECS.values() if s.rotating] if args.spec == "all" else [args.spec]
