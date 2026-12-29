@@ -646,6 +646,31 @@ def writer_claim(repo):
     return pvol.writer_claim(repo, claim_name())
 
 
+def store_exists(site: str, config=None) -> bool:
+    """Whether the radar's store exists (nothing is created)."""
+    import icechunk
+
+    from planetary_datasets.config import get_config
+
+    cfg = config if config is not None else get_config()
+    prefix = store_prefix(site)
+    if cfg.use_local_store:
+        import pathlib
+
+        return pathlib.Path(cfg.store_path(prefix)).is_dir()
+    return icechunk.Repository.exists(cfg.icechunk_storage(prefix))
+
+
+def claim_holder(site: str) -> str | None:
+    """The writer claim held on the radar's store (root attribute ``writer``), if any."""
+    import zarr
+
+    if not store_exists(site):
+        return None
+    repo = open_site_repo(site, create=False)
+    return zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get("writer")
+
+
 def store_start(repo):
     """The start a store records, or None for a new store or one without a start."""
     import zarr
@@ -658,8 +683,15 @@ def store_start(repo):
     return root.attrs.get("start") or None
 
 
-def unrecorded_days(repo, source: Source, site: str, start, before: dt.date) -> list[dt.date]:
-    """Days from ``start`` to ``before`` whose catalogued zip has no volume in the store.
+def held_zips(repo) -> set[str]:
+    """The zips (paths under the source) of the volumes the store has, late ones included."""
+    return {zip_path(key) for key in pvol._held_keys(repo)}
+
+
+def unrecorded_days(
+    held: set[str], source: Source, site: str, start, before: dt.date
+) -> list[dt.date]:
+    """Days from ``start`` to ``before`` whose catalogued zip is not in ``held``.
 
     A zip that was not settled, or only appeared (or was refused) after the relist window had
     passed, is found here, so no zip is dropped without a trace: listing it again either
@@ -668,7 +700,6 @@ def unrecorded_days(repo, source: Source, site: str, start, before: dt.date) -> 
     zip with any volume in the store counts as recorded, and the entries of it that were
     refused are in ``/skipped`` or ``/volumes`` with their problem.
     """
-    held = {zip_path(key) for key in pvol._held_keys(repo)}
     first = pd.Timestamp(start).date()
     days = []
     for year in range(first.year, before.year + 1):
@@ -712,8 +743,12 @@ def forward(
     so an unsettled or late-appearing zip is never dropped silently. ``start``
     defaults to the store's recorded start, else :data:`FORWARD_START`.
 
+    A radar without a store gets one only once it has settled volumes to write: the store is
+    not created for a radar whose zips are all unsettled, empty or absent.
+
     Raises:
         ValueError: The store records another start, or holds volumes and records none.
+        pvol.WriterError: Another run holds the store's writer claim.
     """
     import zarr
     from zarr.errors import GroupNotFoundError
@@ -721,14 +756,19 @@ def forward(
     check_workers(workers)
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
-    repo = repo or open_site_repo(site)
-    start = pd.Timestamp(start if start is not None else (store_start(repo) or FORWARD_START))
+    if repo is None and store_exists(site):
+        repo = open_site_repo(site, create=False)
+    stored = start if start is not None else (store_start(repo) if repo is not None else None)
+    start = pd.Timestamp(stored or FORWARD_START)
     start = start.tz_convert(None) if start.tz is not None else start
-    try:
-        pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
-    except GroupNotFoundError:
-        pass
-    last = pvol.last_volume(repo)
+    last, held = None, set()
+    if repo is not None:
+        try:
+            pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
+        except GroupNotFoundError:
+            pass
+        last = pvol.last_volume(repo)
+        held = held_zips(repo)
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
     else:
@@ -739,11 +779,21 @@ def forward(
         return {**empty, "before_start": 0}
     source = source if source is not None else Source()
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
-    days = unrecorded_days(repo, source, site, start, first) + days
+    days = unrecorded_days(held, source, site, start, first) + days
     settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
-    with writer_claim(repo):
+
+    def settled_rows():
         rows = lister(site, days, source)
-        rows = rows[(rows["last_modified"] <= settled) & (rows["time"].dt.date < today)]
+        return rows[(rows["last_modified"] <= settled) & (rows["time"].dt.date < today)]
+
+    rows = None
+    if repo is None:
+        rows = settled_rows()
+        if rows.empty:
+            return {**empty, "before_start": 0}
+        repo = open_site_repo(site)
+    with writer_claim(repo):
+        rows = settled_rows() if rows is None else rows
         out = pvol.ingest_rows(
             rows,
             repo,
