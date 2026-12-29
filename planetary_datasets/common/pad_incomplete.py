@@ -21,6 +21,7 @@ import asyncio
 import datetime
 import itertools
 import json
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import icechunk
@@ -37,6 +38,10 @@ from planetary_datasets.common.store import _axis_arrays
 #: the store.
 PROBE_CONCURRENCY = 32
 PROBE_BATCH = 16
+#: Threads, and bytes per array per read, when the rows that moved are compared. A worker
+#: holds one slab of each snapshot, so the peak is about ``2 * workers * slab`` (256 MB).
+PAD_READ_WORKERS = 4
+PAD_SLAB_BYTES = 32 << 20
 
 #: Name of the per-step flag array the repair adds.
 COMPLETE = "complete"
@@ -396,6 +401,86 @@ def pad_incomplete_axis(
     return session, summary
 
 
+def _slabs(moved: list[int], rows: dict[int, int] | list[int], per_slab: int):
+    """Runs of consecutive moved rows that keep one offset, split into ``per_slab`` rows.
+
+    Yields:
+        ``(first source row, last source row + 1, offset)``.
+    """
+    start = prev = None
+    offset = 0
+    for src in moved:
+        delta = rows[src] - src
+        if start is not None and src == prev + 1 and delta == offset and src - start < per_slab:
+            prev = src
+            continue
+        if start is not None:
+            yield start, prev + 1, offset
+        start, prev, offset = src, src, delta
+    if start is not None:
+        yield start, prev + 1, offset
+
+
+def compare_moved(
+    old: zarr.Array,
+    new: zarr.Array,
+    axis: int,
+    moved: list[int],
+    rows,
+    path: str,
+    workers: int = PAD_READ_WORKERS,
+) -> str | None:
+    """Compare every moved row of ``old`` with its new position, in slabs, in a thread pool.
+
+    Every row is still compared in full: rows are only read together (contiguous runs that
+    moved by the same offset) instead of one request each. A worker holds one slab of each
+    array, at most :data:`PAD_SLAB_BYTES` apiece, so the peak is about
+    ``2 * workers * PAD_SLAB_BYTES``. A single row larger than that is read whole (with a
+    warning). The mismatch reported is the lowest source row, whatever order the slabs finish
+    in; ``moved`` is sorted here to say so.
+
+    Returns:
+        A sentence for the first mismatch (the lowest source row), or None.
+    """
+    if not moved:
+        return None
+    moved = sorted(moved)
+    row_bytes = max(old.dtype.itemsize * int(np.prod(old.shape)) // max(old.shape[axis], 1), 1)
+    if row_bytes > PAD_SLAB_BYTES:
+        logger.warning(
+            f"{path}: one row is {row_bytes >> 20} MB, over the {PAD_SLAB_BYTES >> 20} MB slab "
+            "cap; rows are read one at a time, whole"
+        )
+    per_slab = max(1, PAD_SLAB_BYTES // row_bytes)
+    slabs = list(_slabs(moved, rows, per_slab))
+    done = itertools.count(1)
+
+    def check(slab) -> int | None:
+        lo, hi, delta = slab
+        index = [slice(None)] * old.ndim
+        index[axis] = slice(lo, hi)
+        want = old[tuple(index)]
+        index[axis] = slice(lo + delta, hi + delta)
+        got = new[tuple(index)]
+        n = next(done)
+        if n % 50 == 0 or n == len(slabs):
+            logger.info(f"{path}: compared {n} of {len(slabs)} slab(s) of moved rows")
+        if np.array_equal(want, got, equal_nan=True):
+            return None
+        for src in range(lo, hi):
+            i = src - lo
+            here = tuple(i if d == axis else slice(None) for d in range(old.ndim))
+            if not np.array_equal(want[here], got[here], equal_nan=True):
+                return src
+        return lo
+
+    with ThreadPoolExecutor(workers) as pool:
+        bad = [src for src in pool.map(check, slabs) if src is not None]
+    if not bad:
+        return None
+    return f"{path}: row {min(bad)} differs at step {rows[min(bad)]}"
+
+
 def check_padding(
     store, before: zarr.Group, summary: dict[str, Any], append_dim: str, values: bool = True
 ) -> list[str]:
@@ -427,14 +512,8 @@ def check_padding(
             continue
         if not values:
             continue
-        for src in written:
-            if src == rows[src]:
-                continue
-            index = [slice(None)] * new.ndim
-            index[axis] = src
-            want = old[tuple(index)]
-            index[axis] = rows[src]
-            if not np.array_equal(want, new[tuple(index)], equal_nan=True):
-                problems.append(f"{path}: row {src} differs at step {rows[src]}")
-                break
+        moved = [src for src in written if src != rows[src]]
+        problem = compare_moved(old, new, axis, moved, rows, path)
+        if problem:
+            problems.append(problem)
     return problems
