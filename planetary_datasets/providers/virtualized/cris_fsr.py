@@ -69,15 +69,18 @@ requests attribution for unaltered data and that no endorsement is stated or imp
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import functools
 import hashlib
 import io
 import json
+import multiprocessing
 import random
 import re
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -88,8 +91,8 @@ from loguru import logger
 
 from planetary_datasets.config import Config, get_config
 from planetary_datasets.providers.virtualized.efire_viirs import (
+    _metadata,
     _RangedFile,
-    _references,
     _text,
     _timestamp,
 )
@@ -121,6 +124,8 @@ SLICE_GRANULES = 500
 FETCH_THREADS = 4
 RETRIES = 5
 CONFLICT_RETRIES = 5
+#: Start method of the worker processes; spawn is safe next to the Rust runtimes.
+MP_START_METHOD = "spawn"
 BACKOFF_BASE = 0.5
 BACKOFF_CAP = 30.0
 USER_AGENT = "planetary-datasets (jpss cris fsr references)"
@@ -524,6 +529,37 @@ def layout_digest(sdr: dict, geo: dict, product: Sequence[str] = ()) -> str:
 # ----------------------------------------------------------------------------- virtual
 
 
+@functools.lru_cache(maxsize=None)
+def _array_metadata(shape: tuple, chunks: tuple, dtype: str, fill: float, shuffle: bool):
+    """Zarr metadata of a one-granule array; the same for every granule, so built once."""
+    return _metadata(shape, chunks, np.dtype(dtype), fill, shuffle)
+
+
+def _references(dataset: Any, url: str):
+    """``dataset`` (an h5py dataset of gzip chunks) as one granule of chunk references."""
+    from virtualizarr.manifests import ChunkManifest, ManifestArray
+
+    if dataset.compression != "gzip" or dataset.chunks is None:
+        raise UnsupportedLayout(f"{dataset.name}: not gzip-chunked")
+    chunks = tuple(dataset.chunks)
+    entries = {}
+    for i in range(dataset.id.get_num_chunks()):
+        info = dataset.id.get_chunk_info(i)
+        if info.filter_mask:
+            raise UnsupportedLayout(f"{dataset.name}: chunk {info.chunk_offset} skips a filter")
+        index = ".".join(str(o // c) for o, c in zip(info.chunk_offset, chunks))
+        entries[f"0.{index}"] = {"path": url, "offset": info.byte_offset, "length": info.size}
+    meta = _array_metadata(
+        tuple(dataset.shape),
+        chunks,
+        np.dtype(dataset.dtype).str,
+        dataset.fillvalue.item(),
+        bool(dataset.shuffle),
+    )
+    grid = (1, *(-(-n // c) for n, c in zip(dataset.shape, chunks)))
+    return ManifestArray(chunkmanifest=ChunkManifest(entries, shape=grid), metadata=meta)
+
+
 def _attr(value: Any) -> Any:
     value = _text(value)
     if isinstance(value, np.ndarray):
@@ -840,6 +876,29 @@ def _concat(parts: list[xr.Dataset]) -> xr.Dataset:
     )
 
 
+def _open_many(url_base: str, store, items, threads: int) -> list:
+    """Open ``items`` on ``threads`` threads; runs in the main process or in a worker process."""
+    with ThreadPoolExecutor(threads) as pool:
+        return list(pool.map(lambda g: open_granule(url_base, store, *g[1:]), items))
+
+
+def _open_slice(url_base: str, store, chunk, workers: int, pool, processes: int) -> list:
+    """Open one slice of granules, spread over the worker processes of ``pool`` when given.
+
+    Opening a granule is mostly Python (parsing and building references), so one process is
+    bound by the interpreter lock at a few granules a second; processes scale it out.
+    """
+    if pool is None:
+        return _open_many(url_base, store, chunk, workers)
+    parts = [chunk[i::processes] for i in range(processes)]
+    jobs = [pool.submit(_open_many, url_base, store, part, workers) for part in parts if part]
+    results = [job.result() for job in jobs]
+    out = [None] * len(chunk)
+    for i, part in enumerate(p for p in parts if p):
+        out[i::processes] = results[i]
+    return out
+
+
 def _write_granules(
     session,
     group: str | None,
@@ -850,6 +909,7 @@ def _write_granules(
     workers: int,
     layout: str | None,
     previous_start: np.datetime64 | None,
+    processes: int = 1,
 ):
     """Append ``granules`` to ``group`` of ``session`` in slices of ``SLICE_GRANULES``.
 
@@ -866,42 +926,46 @@ def _write_granules(
     """
     rows: list[tuple[str, str, str, int, str]] = []
     written: list[str] = []
-    for chunk in _slices(list(granules), SLICE_GRANULES):
-        with ThreadPoolExecutor(workers) as pool:
-            opened = list(pool.map(lambda g: open_granule(url_base, store, *g[1:]), chunk))
-        parts = []
-        for granule, (ds, reason, detail) in zip(chunk, opened):
-            if ds is None:
-                logger.warning(f"left out {reason}: {detail}")
-                day = _timestamp(granule[0]).date().isoformat()
-                rows.append((granule[1], "sdr", day, granule[3], reason))
-                rows.append((granule[2], "geo", day, granule[4], reason))
+    with contextlib.ExitStack() as stack:
+        pool = None
+        if processes > 1:
+            context = multiprocessing.get_context(MP_START_METHOD)
+            pool = stack.enter_context(ProcessPoolExecutor(processes, mp_context=context))
+        for chunk in _slices(list(granules), SLICE_GRANULES):
+            opened = _open_slice(url_base, store, chunk, workers, pool, processes)
+            parts = []
+            for granule, (ds, reason, detail) in zip(chunk, opened):
+                if ds is None:
+                    logger.warning(f"left out {reason}: {detail}")
+                    day = _timestamp(granule[0]).date().isoformat()
+                    rows.append((granule[1], "sdr", day, granule[3], reason))
+                    rows.append((granule[2], "geo", day, granule[4], reason))
+                else:
+                    parts.append(ds)
+            if not parts:
+                continue
+            layout = layout or parts[0].attrs["layout"]
+            for part in parts:
+                if part.attrs["layout"] != layout:
+                    raise FormatChanged(
+                        f"{part['sdr_name'].values[0]}: layout {part.attrs['layout']} differs from "
+                        f"{layout}"
+                    )
+            ds = _encode_times(_concat(parts))
+            ds.attrs.clear()
+            starts = ds["granule"].values
+            if (np.diff(starts.astype("int64")) <= 0).any() or (
+                previous_start is not None and starts[0] <= previous_start
+            ):
+                raise RuntimeError(f"start times are not strictly increasing at {starts[0]}")
+            previous_start = starts[-1]
+            kwargs = {"group": group} if group else {}
+            if exists:
+                ds.vz.to_icechunk(session.store, append_dim="granule", **kwargs)
             else:
-                parts.append(ds)
-        if not parts:
-            continue
-        layout = layout or parts[0].attrs["layout"]
-        for part in parts:
-            if part.attrs["layout"] != layout:
-                raise FormatChanged(
-                    f"{part['sdr_name'].values[0]}: layout {part.attrs['layout']} differs from "
-                    f"{layout}"
-                )
-        ds = _encode_times(_concat(parts))
-        ds.attrs.clear()
-        starts = ds["granule"].values
-        if (np.diff(starts.astype("int64")) <= 0).any() or (
-            previous_start is not None and starts[0] <= previous_start
-        ):
-            raise RuntimeError(f"start times are not strictly increasing at {starts[0]}")
-        previous_start = starts[-1]
-        kwargs = {"group": group} if group else {}
-        if exists:
-            ds.vz.to_icechunk(session.store, append_dim="granule", **kwargs)
-        else:
-            ds.vz.to_icechunk(session.store, mode="a", **kwargs)
-            exists = True
-        written += ds["sdr_name"].values.tolist() + ds["geo_name"].values.tolist()
+                ds.vz.to_icechunk(session.store, mode="a", **kwargs)
+                exists = True
+            written += ds["sdr_name"].values.tolist() + ds["geo_name"].values.tolist()
     return len(written) // 2, rows, layout, previous_start, written
 
 
@@ -931,6 +995,7 @@ def write_day(
     config: Config,
     workers: int = WORKERS,
     granule_limit: int | None = None,
+    processes: int = 1,
 ) -> int:
     """Reference one day's granules, and record every key it leaves out, in one commit.
 
@@ -951,7 +1016,7 @@ def write_day(
 
     for attempt in range(CONFLICT_RETRIES):
         try:
-            return _write_day_once(satellite, day, config, workers, granule_limit)
+            return _write_day_once(satellite, day, config, workers, granule_limit, processes)
         except icechunk.ConflictError:
             if attempt == CONFLICT_RETRIES - 1:
                 raise
@@ -961,7 +1026,12 @@ def write_day(
 
 
 def _write_day_once(
-    satellite: str, day: dt.date, config: Config, workers: int, granule_limit: int | None
+    satellite: str,
+    day: dt.date,
+    config: Config,
+    workers: int,
+    granule_limit: int | None,
+    processes: int,
 ) -> int:
     import zarr
 
@@ -1016,6 +1086,7 @@ def _write_day_once(
             workers,
             layout,
             None if late else (np.datetime64(tail, "ns") if tail else None),
+            processes,
         )
         if not count:
             raise RuntimeError(f"jpss_cris_fsr_{satellite} {day}: no granule could be opened")
@@ -1091,6 +1162,7 @@ def run(
     max_days: int | None = None,
     workers: int = WORKERS,
     recheck: int | None = RECHECK_DAYS,
+    processes: int = 1,
 ) -> int:
     """Process every settled day not yet recorded, oldest first. Returns granules written.
 
@@ -1116,9 +1188,9 @@ def run(
         todo = todo[:max_days]
     total, began = 0, time.monotonic()
     for day in again:
-        total += write_day(satellite, day, config, workers)
+        total += write_day(satellite, day, config, workers, processes=processes)
     for i, day in enumerate(todo, 1):
-        total += write_day(satellite, day, config, workers)
+        total += write_day(satellite, day, config, workers, processes=processes)
         rate = i / ((time.monotonic() - began) / 3600)
         logger.info(f"jpss_cris_fsr_{satellite}: {i}/{len(todo)} days, {rate:.2f} days/hour")
     return total
@@ -1223,7 +1295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start", type=dt.date.fromisoformat)
     parser.add_argument("--end", type=dt.date.fromisoformat)
     parser.add_argument("--days", type=int, help="write at most this many days, oldest first")
-    parser.add_argument("--workers", type=int, default=WORKERS)
+    parser.add_argument("--workers", type=int, default=WORKERS, help="threads per process")
+    parser.add_argument("--processes", type=int, default=1, help="worker processes")
     parser.add_argument(
         "--recheck", type=int, default=RECHECK_DAYS, help="re-list this many written days (-1: all)"
     )
@@ -1240,6 +1313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.end,
         max_days=args.days,
         workers=args.workers,
+        processes=args.processes,
         recheck=None if args.recheck < 0 else args.recheck,
     )
     logger.info(f"jpss_cris_fsr_{args.satellite}: {written:,} granule(s) referenced")

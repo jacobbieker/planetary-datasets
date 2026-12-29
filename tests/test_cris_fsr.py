@@ -473,3 +473,13 @@ def test_verify_detects_a_changed_granule_attribute(archive, local_config):
         f[c.SDR_META].attrs["N_Granule_Version"] = np.array([[b"B1"]])
     report = c.verify("n21", local_config, samples=1)
     assert any("granule_version" in m for m in report["mismatches"])
+
+
+def test_worker_processes_give_the_same_store(archive, local_config, monkeypatch):
+    monkeypatch.setattr(c, "MP_START_METHOD", "fork")
+    for i in range(5):
+        granule(archive, f"2026122000{i}0100", seed=i)
+    assert c.write_day("n21", DAY, local_config, processes=2) == 5
+    _, ds = read(local_config)
+    assert ds["sdr_name"].values.tolist() == sorted(ds["sdr_name"].values.tolist())
+    assert c.verify("n21", local_config, samples=5)["mismatches"] == []
