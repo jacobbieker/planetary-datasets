@@ -35,7 +35,8 @@ Bookkeeping. The root attributes list the runs held (:data:`LEDGER_ATTR`), the r
 source files, the source files set aside, a ``revisions`` log of structural changes, and a
 ``reconciliation`` ledger per year: for every file the messages in its ``.idx`` are counted
 against the references written, and each message not written is counted under a named category
-(an identical duplicate of one in a higher-priority range). A batch whose counts do not balance
+(an identical duplicate of one in a higher-priority range, or an index entry repeating an
+earlier message of its own file byte for byte). A batch whose counts do not balance
 is not committed. Commits are batches of consecutive days, oldest first, append-only; a batch
 holds one variable's manifest in memory at a time.
 
@@ -483,6 +484,8 @@ class Parsed:
     groups: Dict[Tuple[str, tuple | None], xr.Dataset]
     indexed: int
     empty_nodes: int = 0
+    #: Index entries that repeat an earlier message of the file byte for byte, not parsed.
+    duplicates: int = 0
 
 
 def _index_entries(registry, url: str):
@@ -494,6 +497,22 @@ def _index_entries(registry, url: str):
     text = retry_call(lambda: obstore.get(store, f"{path}.idx").bytes().to_bytes()).decode()
     size = retry_call(lambda: obstore.head(store, path)["size"])
     return parse_grib_index(text, file_size=size)
+
+
+def _same_in_file(registry, url: str, first, second) -> bool:
+    """Whether two index entries of one file hold identical bytes."""
+    import obstore
+
+    if first.length is None or first.length != second.length:
+        return False
+    store, path = registry.resolve(url)
+    a, b = (
+        retry_call(
+            lambda e=e: obstore.get_range(store, path, start=e.offset, length=e.length).to_bytes()
+        )
+        for e in (first, second)
+    )
+    return a == b
 
 
 def _parse(url: str, registry) -> Parsed:
@@ -509,7 +528,14 @@ def _parse(url: str, registry) -> Parsed:
     if any(e.submessage is not None for e in entries):
         raise ValueError(f"{url}: submessages are not supported")
     passes: Dict[tuple, set] = {}
+    first: Dict[tuple, Any] = {}
+    duplicates = 0
     for entry in entries:
+        key = (entry.var, entry.level, entry.forecast_time, tuple(entry.extra or ()))
+        earlier = first.setdefault(key, entry)
+        if earlier is not entry and _same_in_file(registry, url, earlier, entry):
+            duplicates += 1
+            continue
         passes.setdefault(classify(entry), set()).add(entry.offset)
     groups: Dict[Tuple[str, tuple | None], xr.Dataset] = {}
     empty = 0
@@ -525,7 +551,7 @@ def _parse(url: str, registry) -> Parsed:
             if (node.path, override) in groups:
                 raise ValueError(f"{url}: group {node.path} appears in two passes")
             groups[(node.path, override)] = node.to_dataset(inherit=False)
-    return Parsed(groups, len(entries), empty)
+    return Parsed(groups, len(entries), empty, duplicates)
 
 
 @dataclass
@@ -609,6 +635,7 @@ class _FileResult:
     error: str | None = None
     indexed: int = 0
     parsed: int = 0
+    duplicates: int = 0
     empty_nodes: int = 0
     coords: Dict[str, xr.Dataset] = field(default_factory=dict)
     pieces: Dict[Tuple[str, str], List[tuple]] = field(default_factory=dict)
@@ -623,6 +650,7 @@ def _file_pieces(file: SourceFile, init: pd.Timestamp, registry) -> _FileResult:
         result.error = f"{type(exc).__name__}: {exc}"[:200]
         return result
     result.indexed, result.empty_nodes = parsed.indexed, parsed.empty_nodes
+    result.duplicates = parsed.duplicates
     for (group, override), ds in parsed.groups.items():
         keep = [c for c in ds.coords if set(ds[c].dims) <= set(SPATIAL)]
         result.coords[group] = ds[keep].reset_coords()
@@ -1089,6 +1117,8 @@ class GefsReforecastProvider:
             file = result.file
             counts["files"] += 1
             counts["source_messages"] += result.indexed
+            counts["identical_duplicates"] += result.duplicates
+            counts["identical_duplicates_in_file"] += result.duplicates
             counts["nodes_without_data"] += result.empty_nodes
             for group, extra in result.coords.items():
                 coords.setdefault((group, extra.sizes.get("latitude")), extra)
@@ -1126,8 +1156,11 @@ class GefsReforecastProvider:
                     counts["files_known_unparseable"] += 1
                 else:
                     bad.append(f"{r.file.url}: {r.error}")
-            elif r.indexed != r.parsed:
-                bad.append(f"{r.file.url}: {r.indexed} indexed, {r.parsed} referenced")
+            elif r.indexed - r.duplicates != r.parsed:
+                bad.append(
+                    f"{r.file.url}: {r.indexed} indexed, {r.duplicates} identical repeats, "
+                    f"{r.parsed} referenced"
+                )
         if bad:
             raise ReconciliationError(
                 f"{len(bad)} file(s) not fully referenced, nothing committed: {bad[:10]}"
