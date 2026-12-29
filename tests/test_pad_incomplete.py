@@ -513,3 +513,57 @@ def test_misplaced_chunks_fail_the_check_before_the_commit(tmp_path, monkeypatch
     with pytest.raises(PadError, match="chunks sit at"):
         pad_incomplete_axis(repo)
     assert repo.lookup_branch("main") == tip
+
+
+def test_moved_rows_group_into_slabs_of_one_offset():
+    """Consecutive moved rows with one offset share a slab, split at the size cap."""
+    from planetary_datasets.common.pad_incomplete import _slabs
+
+    rows = list(range(10))
+    for src in range(3, 8):
+        rows[src] = src + 2
+    assert list(_slabs([3, 4, 5, 6, 7], rows, 100)) == [(3, 8, 2)]
+    assert list(_slabs([3, 4, 5, 6, 7], rows, 2)) == [(3, 5, 2), (5, 7, 2), (7, 8, 2)]
+    rows[5] = 20
+    assert list(_slabs([3, 4, 5, 6, 7], rows, 100)) == [(3, 5, 2), (5, 6, 15), (6, 8, 2)]
+
+
+def _arrays(n=40, shift=2):
+    """An old array and a new one with rows 5..n-shift moved down by ``shift``."""
+    import zarr
+
+    old = zarr.create_array(
+        zarr.storage.MemoryStore(), shape=(n, 3, 4), chunks=(1, 3, 4), dtype="float32"
+    )
+    data = np.arange(n * 12, dtype="float32").reshape(n, 3, 4)
+    old[:] = data
+    new = zarr.create_array(
+        zarr.storage.MemoryStore(), shape=(n + shift, 3, 4), chunks=(1, 3, 4), dtype="float32"
+    )
+    shifted = np.full((n + shift, 3, 4), np.nan, "float32")
+    shifted[:5] = data[:5]
+    shifted[5 + shift : n + shift] = data[5:]
+    new[:] = shifted
+    rows = list(range(5)) + [src + shift for src in range(5, n)]
+    return old, new, rows
+
+
+def test_compare_moved_reads_slabs_not_rows_and_finds_the_lowest_bad_row(monkeypatch):
+    """The comparison reads slabs, stays exhaustive, and reports the lowest differing row."""
+    from planetary_datasets.common import pad_incomplete as pad
+
+    old, new, rows = _arrays()
+    moved = list(range(5, 40))
+    monkeypatch.setattr(pad, "PAD_SLAB_BYTES", 12 * 4 * 8)  # 8 rows per slab
+    reads = []
+    real = type(old).__getitem__
+    monkeypatch.setattr(
+        type(old), "__getitem__", lambda self, k: (reads.append(k), real(self, k))[1]
+    )
+    assert pad.compare_moved(old, new, 0, moved, rows, "x") is None
+    assert len(reads) == 2 * -(-len(moved) // 8)
+    bad = new[:]
+    bad[20 + 2, 1, 1] += 1
+    bad[30 + 2, 0, 0] += 1
+    new[:] = bad
+    assert "row 20 differs at step 22" in pad.compare_moved(old, new, 0, moved, rows, "x")
