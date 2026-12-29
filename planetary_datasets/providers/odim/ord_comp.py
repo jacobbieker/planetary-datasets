@@ -598,9 +598,14 @@ def forward(
     start = pd.Timestamp(start)
     start = start.tz_convert(None) if start.tz is not None else start
     try:
-        pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        pvol.refuse_start(root, start)
+        held = root.attrs.get("writer")
     except GroupNotFoundError:
-        pass
+        held = None
+    if held and held != "forward":
+        logger.info(f"waiting for writer claim: the store's writer is {held!r}")
+        raise pvol.WriterError(f"the store's writer is {held!r}, not 'forward'")
     empty = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0}
     store = store if store is not None else source_store()
     rows = _forward_rows(repo, now, today, store, lister, start)
