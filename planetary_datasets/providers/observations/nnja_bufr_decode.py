@@ -556,8 +556,9 @@ def _ncep_decoder_class():
                     self.process_template(state, bit_reader, template)
                     first = state.decoded_descriptors_all_subsets[index][0]
                     if first.id == BYTE_COUNT:
-                        bit_reader.bit_stream.pos = start + 8 * int(
-                            state.decoded_values_all_subsets[index][0]
+                        _advance_to(
+                            bit_reader,
+                            start + 8 * int(state.decoded_values_all_subsets[index][0]),
                         )
             return TemplateData(
                 template,
@@ -568,6 +569,25 @@ def _ncep_decoder_class():
             )
 
     return NcepDecoder
+
+
+def _advance_to(bit_reader, target: int) -> None:
+    """Move ``bit_reader`` forward to bit ``target`` through its public read calls.
+
+    pybufrkit's readers keep their position in different private attributes (bitstring 4's
+    ``bit_stream``, bitstring 5's ``reader``, the pure-Python ``pos``) and offer no seek, so
+    the padding to the next subset is read and dropped instead.
+
+    Raises:
+        CorruptError: If ``target`` lies behind the reader, as a byte count that is too small.
+    """
+    gap = target - bit_reader.get_pos()
+    if gap < 0:
+        raise CorruptError(f"subset byte count ends {-gap} bits before the subset does")
+    if gap >= 8:
+        bit_reader.read_bytes(gap // 8)
+    if gap % 8:
+        bit_reader.read_bin(gap % 8)
 
 
 class BufrDecoder:

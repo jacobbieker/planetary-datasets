@@ -619,3 +619,28 @@ def test_an_unknown_edition_is_corrupt_not_truncated():
         with pytest.raises(decode.CorruptError, match="edition"):
             list(decode.scan_messages([bytes(data)]))
         assert nb.scan_stream([bytes(data)]).status.startswith("corrupt")
+
+
+def _bit_readers(data: bytes) -> list:
+    """Every pybufrkit bit reader this install can build, plus its default."""
+    from pybufrkit import bitops
+
+    readers = [bitops.get_bit_reader(data)]
+    for name in ("BitStringBitReader", "BitString5BitReader", "PythonBitReader"):
+        try:
+            readers.append(getattr(bitops, name)(data))
+        except Exception:  # noqa: BLE001 - absent, or not for this bitstring version
+            continue
+    return readers
+
+
+def test_advance_to_moves_every_bit_reader_forward():
+    """The subset skip uses only pybufrkit's public reader calls, whatever the backend."""
+    readers = _bit_readers(bytes(range(16)))
+    assert len(readers) >= 2
+    for reader in readers:
+        reader.read_uint(3)
+        decode._advance_to(reader, 3 + 8 * 2 + 5)
+        assert reader.get_pos() == 24 and reader.read_uint(8) == 3, type(reader).__name__
+        with pytest.raises(decode.CorruptError, match="byte count"):
+            decode._advance_to(reader, 8)
