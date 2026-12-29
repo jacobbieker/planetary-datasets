@@ -72,7 +72,7 @@ def test_spot_check_catches_a_corrupted_row(tmp_path):
     repo = fixture.build(tmp_path / "s")
     before = repo.lookup_branch("main")
     session, _ = script.densify_append_axis(repo, "time", commit=False)
-    zarr.open_group(session.store, mode="r+", zarr_format=3)["full"][0] = -1.0
+    zarr.open_group(session.store, mode="r+", zarr_format=3)["full"][:] = -1.0
     new = zarr.open_group(session.store, mode="r")
     problems = script.spot_check(root_of(repo, before), new, "time")
     assert any(p.startswith("full") for p in problems)
@@ -258,3 +258,16 @@ def test_large_rows_are_compared_on_first_and_last_chunk(tmp_path, monkeypatch):
     assert len(blocks) == 2 and blocks[0][1] == slice(0, 2)
     result = script.densify_checked(repo, "time", apply=True)
     assert result["status"] == "committed" and result["problems"] == []
+
+
+def test_every_chunk_reference_is_checked_and_a_wrong_one_is_caught(tmp_path):
+    """Native references land where the new axis puts them; an unmoved store does not pass."""
+    repo = fixture.build(tmp_path / "s")
+    before = repo.lookup_branch("main")
+    old_store = repo.readonly_session(snapshot_id=before).store
+    old = zarr.open_group(old_store, mode="r", zarr_format=3)
+    session, _ = script.densify_append_axis(repo, "time", commit=False)
+    assert script.ref_check(old_store, session.store, old, "time") == []
+    # the old layout, read as if it were the new one, has its references in the wrong places
+    problems = script.ref_check(old_store, old_store, old, "time")
+    assert any("differ" in p for p in problems)

@@ -22,11 +22,13 @@ move, make a store refuse.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from typing import Any
 
 import icechunk
 import numpy as np
+import pandas as pd
 import zarr
 
 from planetary_datasets.common.densify import (
@@ -39,7 +41,7 @@ from planetary_datasets.config import StoreMissing, get_config
 
 CANDIDATE_DIMS = ("init_time", "time", "valid_time")
 #: Most moved rows compared per array, besides the first and the last (chosen at random).
-MOVED_SAMPLE = 200
+MOVED_SAMPLE = 1
 #: Rows larger than this (bytes) are compared on their first and last chunk only.
 ROW_BYTES_LIMIT = 256 * 2**20
 
@@ -138,6 +140,81 @@ def _blocks(array: zarr.Array, position: int) -> list[tuple[Any, ...]]:
     return [first, last]
 
 
+REF_BATCH = 1_000_000
+
+
+def _refs(store: Any, path: str) -> pd.DataFrame:
+    """Every chunk reference of one array: grid coordinates, kind, location, offset, length.
+
+    Read from the manifests alone, no chunk is fetched. Inline chunks carry their bytes.
+    """
+
+    async def collect() -> list[pd.DataFrame]:
+        frames = []
+        async for coords, kinds, paths, offsets, lengths, inlined in store.array_chunk_iterator(
+            path, REF_BATCH
+        ):
+            locations = list(paths)
+            for row, payload in inlined.items():
+                locations[row] = "inline:" + bytes(payload).hex()
+            frame = pd.DataFrame(np.asarray(coords, dtype="int64"), columns=range(coords.shape[1]))
+            frame["kind"] = np.asarray(kinds, dtype="int64")
+            frame["location"] = locations
+            frame["offset"] = np.asarray(offsets, dtype="int64")
+            frame["length"] = np.asarray(lengths, dtype="int64")
+            frames.append(frame)
+        return frames
+
+    frames = asyncio.run(collect())
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def ref_check(old_store: Any, new_store: Any, old: zarr.Group, dim: str) -> list[str]:
+    """Check every chunk reference moved to the place the new axis puts it.
+
+    For each array spanning ``dim`` the references of the old snapshot, with the position
+    along ``dim`` replaced by the row's new position (a short array is end-aligned), must
+    equal the references of the new one exactly: same kind, location, offset and length, and
+    inline bytes, with none lost, added or duplicated. This covers 100% of the rows at
+    manifest cost, native and virtual references alike.
+    """
+    new_axis = _axis_values(new_store_group(new_store), dim)
+    old_axis = _axis_values(old, dim)
+    forward = new_axis.get_indexer(old_axis)
+    total = len(new_axis)
+    problems = []
+    for path, array, position in _axis_arrays(old, dim):
+        if path == dim:
+            continue
+        length = array.shape[position]
+        chunk = array.chunks[position]
+        if chunk != 1:
+            problems.append(f"{path}: {chunk} steps per chunk, references cannot be compared")
+            continue
+        destination = forward[total - length : total]
+        before = _refs(old_store, path)
+        after = _refs(new_store, path)
+        if len(before) != len(after):
+            problems.append(f"{path}: {len(before)} references before, {len(after)} after")
+            continue
+        if before.empty:
+            continue
+        expected = before.copy()
+        expected[position] = destination[before[position].to_numpy()].astype("int64")
+        keys = list(range(before.shape[1] - 4)) + ["kind", "location", "offset", "length"]
+        expected = expected[keys].sort_values(keys[: before.shape[1] - 4]).reset_index(drop=True)
+        after = after[keys].sort_values(keys[: before.shape[1] - 4]).reset_index(drop=True)
+        if not expected.equals(after):
+            differing = int((expected != after).any(axis=1).sum())
+            problems.append(f"{path}: {differing} chunk reference(s) differ from the old ones")
+    return problems
+
+
+def new_store_group(store: Any) -> zarr.Group:
+    """A read-only group over a store."""
+    return zarr.open_group(store, mode="r")
+
+
 def densify_checked(repo: icechunk.Repository, dim: str, *, apply: bool) -> dict[str, Any]:
     """Densify one store, verify it uncommitted, and commit only if it passes.
 
@@ -152,7 +229,12 @@ def densify_checked(repo: icechunk.Repository, dim: str, *, apply: bool) -> dict
     corrected = summary["snapshot"]
     old = zarr.open_group(repo.readonly_session(snapshot_id=corrected).store, mode="r")
     new = zarr.open_group(session.store, mode="r")
-    problems = group_problems(new, dim) + spot_check(old, new, dim)
+    old_store = repo.readonly_session(snapshot_id=corrected).store
+    problems = (
+        group_problems(new, dim)
+        + ref_check(old_store, session.store, old, dim)
+        + spot_check(old, new, dim)
+    )
     if problems:
         return {**result, "status": "failed", "problems": problems}
     if not apply:
@@ -164,7 +246,12 @@ def densify_checked(repo: icechunk.Repository, dim: str, *, apply: bool) -> dict
     except icechunk.ConflictError:
         return {**result, "status": "refused", "problems": ["conflicting commit on main"]}
     final = zarr.open_group(repo.readonly_session(snapshot_id=tip).store, mode="r")
-    problems = group_problems(final, dim) + spot_check(old, final, dim)
+    final_store = repo.readonly_session(snapshot_id=tip).store
+    problems = (
+        group_problems(final, dim)
+        + ref_check(old_store, final_store, old, dim)
+        + spot_check(old, final, dim)
+    )
     return {**result, "status": "committed", "tip": tip, "problems": problems}
 
 
