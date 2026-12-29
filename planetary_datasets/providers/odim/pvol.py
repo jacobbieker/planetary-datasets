@@ -293,8 +293,11 @@ class Indexed:
     problem: str | None = None
 
 
-def index_row(row, store, fetcher: Callable) -> Indexed:
-    """Read and index one listed volume; a failure is the volume's ``problem``, not raised."""
+def index_row(row, store, fetcher: Callable, index: Callable | None = None) -> Indexed:
+    """Read and index one listed file; a failure is the file's ``problem``, not raised.
+
+    ``index(raw)`` defaults to :func:`index_volume`.
+    """
     try:
         raw = fetcher(row.key, store)
     except Exception as exc:  # noqa: BLE001 - recorded on the volume row
@@ -302,7 +305,7 @@ def index_row(row, store, fetcher: Callable) -> Indexed:
     if len(raw) != int(row.size):
         return Indexed(row, None, f"read {len(raw)} bytes, listing says {row.size}")
     try:
-        return Indexed(row, index_volume(raw))
+        return Indexed(row, (index or index_volume)(raw))
     except Exception as exc:  # noqa: BLE001 - recorded on the volume row
         return Indexed(row, None, f"index failed: {type(exc).__name__}: {exc}"[:500])
 
@@ -712,8 +715,13 @@ def ingest_rows(
     batch_volumes: int | None = 288,
     workers: int = 4,
     now=None,
+    indexer: Callable | None = None,
+    writer: Callable | None = None,
 ) -> dict:
     """Index and reference listed volumes after the store's newest, one commit per batch.
+
+    ``indexer(row, store, fetcher)`` and ``writer(repo, batch, source, message, start=)``
+    default to :func:`index_row` and :func:`write_batch`; other ODIM objects pass theirs.
 
     ``rows`` has ``key``, ``time`` (naive UTC), ``size`` and ``last_modified``. Rows before
     ``start`` are left out (``before_start``), rows behind the newest go to ``/late``. A
@@ -749,9 +757,9 @@ def ingest_rows(
             batches = [rows.iloc[i : i + batch_volumes] for i in range(0, len(rows), batch_volumes)]
         for batch in batches:
             chunk = list(batch.itertuples(index=False))
-            indexed = list(pool.map(lambda r: index_row(r, store, fetcher), chunk))
+            indexed = list(pool.map(lambda r: (indexer or index_row)(r, store, fetcher), chunk))
             message = f"{len(chunk)} volumes {chunk[0].time}..{chunk[-1].time}"
-            out = write_batch(repo, indexed, source, message, start=start)
+            out = (writer or write_batch)(repo, indexed, source, message, start=start)
             for key in ("volumes", "referenced", "sweeps", "refs"):
                 totals[key] += out[key]
             logger.info(f"{chunk[-1].time}: {out}")
