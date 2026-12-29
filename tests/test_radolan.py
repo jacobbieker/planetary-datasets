@@ -396,6 +396,7 @@ def test_negative_sign_flag_gives_negative_precip():
 
 
 def test_unreadable_file_is_retried_a_capped_number_of_passes(local_config, tmp_path, monkeypatch):
+    monkeypatch.setenv("RADOLAN_UNREADABLE_DIR", str(tmp_path / "kept"))
     """A permanently corrupt file is counted, then given up on, and never fails the pass."""
     directory = tmp_path / "m" / "ry"
     directory.mkdir(parents=True)
@@ -409,6 +410,25 @@ def test_unreadable_file_is_retried_a_capped_number_of_passes(local_config, tmp_
         assert store.read_failures(store.open_repo(spec))[name] == expected
     out = store.forward(spec, str(tmp_path / "m"))
     assert out["to_copy"] == 0 and out["gave_up"] == [name] and out["failed"] == {}
+    kept = store.unreadable_paths(store.open_repo(spec))[name]
+    assert kept == str(tmp_path / "kept" / "hdf5-ry" / name)
+    assert open(kept, "rb").read() == b"\x89HDF broken"
+
+
+def test_fetch_errors_are_not_counted_as_unreadable(local_config, tmp_path, monkeypatch):
+    """A download failure aborts the pass and never counts toward giving a file up."""
+    spec = store.SPECS["hdf5-ry"]
+    name = "raa01-ry_10000-2612291000-dwd---bin.hdf5"
+    monkeypatch.setattr(store, "rotating_names", lambda product: [name])
+
+    def outage(url):
+        raise ConnectionError("DWD down")
+
+    monkeypatch.setattr(store, "http_get", outage)
+    for _ in range(store.MAX_READ_FAILURES + 2):
+        with pytest.raises(ConnectionError):
+            store.forward(spec)
+    assert store.read_failures(store.open_repo(spec)) == {}
 
 
 def test_empty_store_reads_as_empty_not_as_an_error(local_config, tmp_path):

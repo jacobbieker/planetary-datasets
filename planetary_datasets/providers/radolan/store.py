@@ -352,8 +352,46 @@ def read_failures(repo) -> dict[str, int]:
     return dict(root.attrs.get("read_failures", {}))
 
 
-def record_read_failures(repo, names: list[str]) -> None:
-    """Count one more failed read for each of ``names``."""
+def keep_unreadable(spec: Spec, name: str, blob: bytes) -> str:
+    """Write the bytes of a source file that did not decode to the kept ``unreadable`` tree.
+
+    The directory is ``$RADOLAN_UNREADABLE_DIR`` (default ``radolan-unreadable``) and the file
+    ``<dir>/<spec>/<name>``; DWD rotates its files, so corrupt bytes are never lost.
+    """
+    import os
+    import pathlib
+
+    path = pathlib.Path(os.environ.get("RADOLAN_UNREADABLE_DIR", "radolan-unreadable"))
+    path = path.resolve() / spec.name / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(blob)
+    return str(path)
+
+
+def unreadable_paths(repo) -> dict[str, str]:
+    """Source file name -> where its bytes are kept."""
+    import zarr
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except NOT_FOUND:
+        return {}
+    return dict(root.attrs.get("unreadable_paths", {}))
+
+
+def record_read_failures(repo, names: list[str], paths: dict[str, str] | None = None) -> None:
+    """Count one more failed read for each of ``names``; ``paths`` say where the bytes are kept.
+
+    Only failures to decode bytes that were fetched belong here. A failure to fetch raises
+    out of :func:`forward` before this is reached and is never counted.
+    """
+    if paths:
+        _update_attr(
+            repo,
+            "unreadable_paths",
+            lambda old: {**(old or {}), **paths},
+            f"{len(paths)} unreadable source file(s) kept",
+        )
     if names:
         _update_attr(
             repo,
@@ -601,7 +639,9 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
             files = list(zip(part, pool.map(read, part)))
         frames, failed = decode_files(files)
         out["failed"].update(failed)
-        record_read_failures(repo, sorted(failed))
+        blobs = dict(files)
+        paths = {n: keep_unreadable(spec, n, blobs[n]) for n in failed if blobs.get(n)}
+        record_read_failures(repo, sorted(failed), paths)
         got = write_frames(spec, frames, repo)
         for key in ("new", "late", "duplicate"):
             out[key] += got[key]
