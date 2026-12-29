@@ -66,6 +66,7 @@ import xarray as xr
 import zarr
 from loguru import logger
 
+from planetary_datasets.common.ref_checksums import checksum_time, listing_time
 from planetary_datasets.config import Config, get_config
 from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
@@ -271,6 +272,8 @@ class RunListing:
     #: ``(key, reason)`` of every key that is not a referenced GRIB file or its index.
     outside: List[Tuple[str, str]] = field(default_factory=list)
     keys: List[str] = field(default_factory=list)
+    #: The last-modified time of every referenced GRIB file, as listed.
+    modified: List[dt.datetime] = field(default_factory=list)
 
     @property
     def digest(self) -> str:
@@ -283,10 +286,11 @@ def list_run(date: pd.Timestamp, fs=None) -> RunListing:
     fs = fs or listing_fs()
     listing = RunListing()
     try:
-        keys = retry_call(fs.find, cycle_folder(date))
+        found = retry_call(fs.find, cycle_folder(date), detail=True)
     except FileNotFoundError:
         return listing
-    listing.keys = list(keys)
+    keys = list(found)
+    listing.keys = keys
     names = set(keys)
     for key in keys:
         if key.endswith(".idx"):
@@ -308,6 +312,8 @@ def list_run(date: pd.Timestamp, fs=None) -> RunListing:
         listing.files.append(
             SourceFile(MEMBERS.index(member), forecast_range, token, f"s3://{key}")
         )
+        if found[key].get("LastModified"):
+            listing.modified.append(found[key]["LastModified"])
     listing.files.sort(key=lambda f: (RANGES.index(f.forecast_range), f.member, f.token))
     return listing
 
@@ -1027,7 +1033,7 @@ class GefsReforecastProvider:
             raise RuntimeError(f"{self.name}: batch starts before the newest stored run")
         fs, registry = listing_fs(), _registry()
         counts: Counter = Counter()
-        listed_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+        stamp = listing_time()  # just before listing; raised below to the newest file listed
         accepted = _accepted(accept_partial)
         listings = {d: list_run(d, fs) for d in days}
         for d in days:
@@ -1042,7 +1048,8 @@ class GefsReforecastProvider:
                         f"{self.name}: {d:%Y-%m-%d} changed while being listed "
                         f"({len(listings[d].files)} then {len(again.files)} files); rerun"
                     )
-        gaps = _Gaps(listed_at=listed_at)
+        newest = (checksum_time(m) for run in listings.values() for m in run.modified)
+        gaps = _Gaps(listed_at=checksum_time(max([stamp, *newest])))
         for d, listing in listings.items():
             gaps.run_files[d.date().isoformat()] = {"n": len(listing.files), "sha": listing.digest}
             gaps.skipped.extend(listing.outside)

@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Iterator, Protocol
 import numpy as np
 from loguru import logger
 
+from planetary_datasets.common.ref_checksums import checksum_time
 from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
 if TYPE_CHECKING:
@@ -380,12 +381,6 @@ def _present(root) -> np.ndarray:
     return np.asarray(root["bands_present"][:])
 
 
-def _checksum_time(modified: datetime.datetime) -> datetime.datetime:
-    """``modified`` rounded up to the whole second, as Icechunk compares it."""
-    whole = modified.replace(microsecond=0)
-    return whole if whole == modified else whole + datetime.timedelta(seconds=1)
-
-
 def _reference(session, slots: dict[int, dict[str, tuple]], source_url: str) -> None:
     """Set the virtual refs of ``{slot: {band: (key, size, modified)}}``.
 
@@ -402,7 +397,7 @@ def _reference(session, slots: dict[int, dict[str, tuple]], source_url: str) -> 
                     location=f"{source_url}/{key}",
                     offset=0,
                     length=size,
-                    last_updated_at_checksum=_checksum_time(modified),
+                    last_updated_at_checksum=checksum_time(modified),
                 )
             )
     for var, specs in by_band.items():

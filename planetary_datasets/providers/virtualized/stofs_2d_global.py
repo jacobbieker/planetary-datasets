@@ -86,6 +86,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.ref_checksums import checksum_time, listing_time
 from planetary_datasets.providers.virtualized.patmosx_cdr import _safe_attrs
 
 BUCKET = "noaa-gestofs-pds"
@@ -1180,9 +1181,8 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
             client_kwargs={"region_name": REGION},
             config_kwargs={"user_agent_extra": USER_AGENT},
         )
-    # rounded up to the whole second: an object listed now has an older or equal mtime
-    now = datetime.datetime.now(datetime.timezone.utc)
-    listed_at = now.replace(microsecond=0) + datetime.timedelta(seconds=1)
+    listing_start = listing_time()  # just before listing; raised below to the newest object listed
+    modified: list[datetime.datetime] = []
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
     pattern = re.compile(rf"^{re.escape(version.prefix)}\.t(?P<cycle>\d\d)z\.(?P<kind>.+)\.nc$")
@@ -1217,6 +1217,8 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
                 kind = owner[found["kind"]]
                 cycle = found_files[kind].setdefault(init, {})
                 cycle[found["kind"]] = f"s3://{key}"
+                if isinstance(entry, dict) and entry.get("LastModified"):
+                    modified.append(entry["LastModified"])
                 continue
             category = next((c for c, rx in EXCLUDED if rx.search(name)), None)
             if category:
@@ -1242,6 +1244,7 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
                 partial[kind].append(
                     {"init_time": str(init)[:16], "missing": missing, "present": present}
                 )
+    listed_at = checksum_time(max([listing_start, *(checksum_time(m) for m in modified)]))
     return Listing(complete, partial, ledger, excluded, listed_at)
 
 

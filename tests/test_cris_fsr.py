@@ -387,6 +387,23 @@ def test_a_source_object_changed_after_the_write_fails_the_read(archive, local_c
     assert ds["Latitude"].isel(granule=0).values.shape
 
 
+def test_an_object_published_after_the_stamp_but_in_the_listing_still_reads(archive, local_config):
+    """The checksum is no earlier than the newest listed mtime, even one after the stamp."""
+    import time
+
+    names = granule(archive, "202612200000000", seed=1)
+    future = time.time() + 20
+    for sub in (c.SDR_PREFIX, c.GEO_PREFIX):
+        for path in (archive / f"{sub}/2026/12/20").iterdir():
+            os.utime(path, (future, future))
+    assert (
+        os.stat(archive / c.SDR_PREFIX / "2026/12/20" / names["SCRIF"]).st_mtime > time.time() + 10
+    )
+    c.write_day("n21", DAY, local_config)
+    _, ds = read(local_config)
+    assert float(ds["ES_RealLW"].isel(granule=0).values.max()) > 0
+
+
 def test_a_source_object_changed_between_listing_and_writing_fails_the_read(
     archive, local_config, monkeypatch
 ):
