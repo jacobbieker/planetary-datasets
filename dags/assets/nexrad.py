@@ -35,7 +35,9 @@ def nexrad_level2_ledger(context: dg.AssetExecutionContext) -> dg.Output[int]:
 
     cfg = get_config()
     repo, late_repo = cfg.icechunk_repo(ledger.PREFIX), cfg.icechunk_repo(ledger.LATE_PREFIX)
-    out = ledger.catch_up(repo, late_repo, reconcile_months=2)
+    out = ledger.catch_up(
+        repo, late_repo, reconcile_months=2, first_month=ledger.FORWARD_FIRST_MONTH
+    )
     months = ledger.written_months(repo)
     context.log.info(f"appended {out['rows']} volumes; late objects {out['late']}")
     return dg.Output(

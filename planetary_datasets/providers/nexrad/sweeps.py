@@ -230,6 +230,31 @@ def _group_name(root, base: str, layout: dict, planned: dict[str, str] | None = 
     return None
 
 
+#: The lossless coding of the per-ray arrays, recorded on every group so a change is marked.
+RAY_ENCODING = (
+    "2: ray_azimuth blosc zstd5 bitshuffle; ray_elevation zstd5; "
+    "ray_time delta int32 then blosc zstd5 bitshuffle"
+)
+
+
+def _ray_codecs(name: str, default):
+    """``(filters, compressors)`` of one group array: lossless, measured on KTLX 2025-06.
+
+    The float32 azimuths keep their source bits (their low bits are noise, so bitshuffle is
+    the only gain); the whole-millisecond ray times are exact integers, so a delta filter
+    is exact too. Elevations compress best with plain zstd.
+    """
+    from zarr.codecs import BloscCodec
+    from zarr.codecs.numcodecs import Delta
+
+    bitshuffle = BloscCodec(cname="zstd", clevel=5, shuffle="bitshuffle", typesize=4)
+    if name == "ray_azimuth":
+        return None, bitshuffle
+    if name == "ray_time":
+        return [Delta(dtype="int32")], bitshuffle
+    return None, default
+
+
 def _create_group(root, name: str, layout: dict, index: l2.VolumeIndex, site: str):
     from zarr.codecs import ZstdCodec
 
@@ -284,12 +309,14 @@ def _create_group(root, name: str, layout: dict, index: l2.VolumeIndex, site: st
         shape = (0,) if len(dims_) == 1 else (0, rays)
         chunks = (TIME_CHUNK * 8,) if len(dims_) == 1 else (TIME_CHUNK, rays)
         fill = TIME_FILL if name_ in ("time", "volume_time") else 0
+        filters, compressors = _ray_codecs(name_, zstd)
         array = group.create_array(
             name_,
             shape=shape,
             chunks=chunks,
             dtype=dtype,
-            compressors=zstd,
+            filters=filters,
+            compressors=compressors,
             fill_value=fill if dtype != "float32" else float("nan"),
             dimension_names=list(dims_),
         )
@@ -302,6 +329,7 @@ def _create_group(root, name: str, layout: dict, index: l2.VolumeIndex, site: st
             "longitude": index.longitude,
             "altitude": index.height_m,
             "ray_order": "rays sorted by azimuth (stable), as the codec returns them",
+            "ray_encoding": RAY_ENCODING,
         }
     )
     return group
@@ -392,6 +420,23 @@ def _seconds(value) -> int:
     return int(pd.Timestamp(value).value // 10**9)
 
 
+def _start_text(start) -> str:
+    return pd.Timestamp(start).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _check_start(repo, start) -> None:
+    """Raise ValueError if the store records a start other than ``start``."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        held = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get("start")
+    except GroupNotFoundError:
+        return
+    if held is not None and held != _start_text(start):
+        raise ValueError(f"the store starts at {held}, not {_start_text(start)}")
+
+
 def _plan(root, item: Indexed, newest: dict[str, int]):
     """``(planned sweeps, newest starts)`` of a volume, or ``(None, problem)``."""
     if not ledger.KEY_RE.match(item.row.key):
@@ -414,15 +459,20 @@ def _plan(root, item: Indexed, newest: dict[str, int]):
     return planned, seen
 
 
-def write_batch(repo, site: str, batch: Sequence[Indexed], message: str, now=None) -> dict:
+def write_batch(
+    repo, site: str, batch: Sequence[Indexed], message: str, now=None, start=None
+) -> dict:
     """Append one batch of indexed volumes (time ascending) in one commit.
 
     A volume that cannot be referenced is a ``/volumes`` row with its problem; one that is
     not after the store's newest volume goes to ``/late`` with the reason. No row raises.
 
+    ``start`` (the store's first volume time) is recorded in the root attributes.
+
     Raises:
         icechunk.ConflictError: Another writer committed first; nothing is written and a
             rerun of the same rows writes them once.
+        ValueError: ``start`` differs from the start the store records.
 
     Returns:
         ``{"volumes", "referenced", "sweeps", "refs", "groups", "late"}``.
@@ -435,6 +485,12 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str, now=Non
         root = zarr.open_group(session.store, mode="r+")
     except zarr.errors.GroupNotFoundError:
         root = zarr.open_group(session.store, mode="w")
+    if start is not None:
+        text = _start_text(start)
+        held = root.attrs.get("start")
+        if held is not None and held != text:
+            raise ValueError(f"the store starts at {held}, not {text}")
+        root.attrs["start"] = text
     volumes = _volumes_group(root)
     last = last_volume(repo)
     pending: dict[str, _Pending] = {}
@@ -710,6 +766,7 @@ def ingest_rows(
     store=None,
     fetcher: Callable = fetch,
     now=None,
+    start=None,
 ) -> dict:
     """Index and reference volume rows of ``site`` after the store's newest volume.
 
@@ -719,9 +776,20 @@ def ingest_rows(
     time. A commit that loses a race raises ``icechunk.ConflictError`` with nothing written
     for that batch; a rerun picks up from the store's newest volume.
 
+    With ``start`` (naive UTC) rows before it are left out (counted in ``before_start``)
+    and the store records it; see :func:`write_batch`.
+
     Returns:
-        ``{"volumes", "referenced", "sweeps", "refs", "bytes", "late"}`` summed over batches.
+        ``{"volumes", "referenced", "sweeps", "refs", "bytes", "late", "before_start"}``.
+
+    Raises:
+        ValueError: ``start`` differs from the start the store records.
     """
+    before = 0
+    if start is not None:
+        _check_start(repo, start)
+        keep = rows["time"] >= pd.Timestamp(start)
+        before, rows = int((~keep).sum()), rows[keep]
     rows, late = _split_late(repo, rows)
     totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "bytes": 0, "late": 0}
     totals["late"] = record_late(repo, late, now=now)
@@ -736,11 +804,13 @@ def ingest_rows(
                 indexed,
                 f"nexrad level2 {site} {chunk[0].time}..{chunk[-1].time}: {len(chunk)} volumes",
                 now=now,
+                start=start,
             )
             out["bytes"] = sum(item.nbytes for item in indexed)
             for k in totals:
                 totals[k] += out[k]
             logger.info(f"{site} {chunk[-1].time}: {out}")
+    totals["before_start"] = before
     return totals
 
 
@@ -749,6 +819,9 @@ def ingest_rows(
 FORWARD_SETTLE = dt.timedelta(hours=2)
 #: Days listed back from today when a store has no volumes yet.
 FORWARD_START_DAYS = 2
+#: The first volume time of the forward stores (naive UTC); earlier volumes are the
+#: deferred backfill and are never indexed forward.
+FORWARD_START = pd.Timestamp("2027-01-01T00:00:00")
 
 
 def list_site_days(site: str, days: Sequence[dt.date], store=None) -> pd.DataFrame:
@@ -806,12 +879,14 @@ def forward(
     now: dt.datetime | None = None,
     store=None,
     lister: Callable = list_site_days,
+    start=FORWARD_START,
     **kwargs,
 ) -> dict:
     """Reference the volumes of ``site`` newer than its store's newest, up to settled ones.
 
     Lists the site's day prefixes from the day of the store's newest volume (or the last
-    :data:`FORWARD_START_DAYS` days for a new store) to today, without the ledger, and
+    :data:`FORWARD_START_DAYS` days for a new store, never before ``start``) to today,
+    without the ledger, and
     indexes the volumes at least :data:`FORWARD_SETTLE` old. A volume that arrives behind
     the newest indexed one is written to ``/late`` with its reason.
 
@@ -823,14 +898,17 @@ def forward(
     repo = repo or open_site_repo(site)
     last = last_volume(repo)
     if last is None:
-        first = today - dt.timedelta(days=FORWARD_START_DAYS)
+        first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
     else:
         first = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+    if first > today:
+        empty = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "bytes": 0}
+        return {**empty, "late": 0, "before_start": 0}
     days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
     rows = lister(site, days, store)
     cutoff = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     rows = rows[rows["time"] <= cutoff]
-    return ingest_rows(site, rows, repo=repo, store=store, **kwargs)
+    return ingest_rows(site, rows, repo=repo, store=store, start=start, **kwargs)
 
 
 def _volume_sweeps(root, volume_time: int) -> list[tuple[int, str, int]]:

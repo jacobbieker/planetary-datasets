@@ -85,6 +85,8 @@ PREFIX = "bkr/precipradar/nexrad_level2_ledger.icechunk"
 LATE_PREFIX = "bkr/precipradar/nexrad_level2_ledger_late.icechunk"
 USER_AGENT = "planetary-datasets-index/1.0"
 FIRST_MONTH = "1991-06"
+#: The first month the forward ledger writes; the months before are the deferred backfill.
+FORWARD_FIRST_MONTH = "2027-01"
 #: A month is written once its last day ended this long ago.
 SETTLE = dt.timedelta(days=3)
 #: Refuse a month when more of its listed objects than this are irregular.
@@ -1089,15 +1091,23 @@ def sample_months(repo, count: int, seed: int) -> list[pd.Period]:
 
 
 def catch_up(
-    repo, late_repo, reconcile_months: int = 2, store=None, lister=list_day, today=None
+    repo,
+    late_repo,
+    reconcile_months: int = 2,
+    store=None,
+    lister=list_day,
+    today=None,
+    first_month: str = FIRST_MONTH,
 ) -> dict:
     """Write every settled month after the last one, then reconcile the newest written ones.
+
+    An empty ledger starts at ``first_month``.
 
     A reconcile that loses a commit race writes nothing and is reported as ``None`` in
     ``late``; the next run reconciles that month again.
     """
     months = written_months(repo)
-    start = months[-1] + 1 if months else pd.Period(FIRST_MONTH, freq="M")
+    start = months[-1] + 1 if months else pd.Period(first_month, freq="M")
     store = store if store is not None else source_store()
     end = settled_month(today)
     rows = run(repo, start, end, store=store, lister=lister, today=today) if start <= end else 0

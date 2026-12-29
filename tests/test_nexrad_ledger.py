@@ -227,6 +227,17 @@ def test_catch_up_writes_and_reconciles(repos, lenient):
     assert [str(m) for m in ledger.written_months(repo)][-1] == "2015-06"
 
 
+def test_catch_up_starts_an_empty_ledger_at_first_month(repos, lenient):
+    """An empty forward ledger writes from ``first_month`` on, nothing before it."""
+    repo, late = repos
+    today = dt.date(2015, 7, 5)
+    ledger.catch_up(
+        repo, late, 1, store=object(), lister=Lister(), today=today, first_month="2015-06"
+    )
+    assert [str(m) for m in ledger.written_months(repo)] == ["2015-06"]
+    assert ledger.FORWARD_FIRST_MONTH == "2027-01"
+
+
 def test_verify_finds_changed_missing_and_extra(repos, lenient):
     repo, late = repos
     lister = Lister()
