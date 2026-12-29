@@ -675,3 +675,27 @@ def test_a_source_changed_after_the_write_fails_to_read(source, local_config):
     got = xr.open_zarr(store, group="fields_cwl/e1", consolidated=False)
     with pytest.raises(Exception, match="checksum"):
         got.zeta.values
+
+
+def test_a_source_changed_between_listing_and_writing_fails_to_read(source, local_config):
+    """With ``listed_at``, a file modified after the listing but before the write is caught."""
+    import datetime
+    import os
+    import time
+
+    src, registry, config, creds = source
+    version = _version()
+    repo = local_config.icechunk_repo("test/stofs_ck2.icechunk", config=config)
+    (c00,) = _cycle_files(src, (0,))
+    now = time.time()
+    listed_at = datetime.datetime.fromtimestamp(int(now) - 60, datetime.timezone.utc)
+    changed = now - 30  # after the listing, before the write
+    os.utime(c00[1][0].removeprefix("file://"), (changed, changed))
+    written = s2.append_cycles(
+        repo, version, "fields.cwl", [c00], registry, workers=1, listed_at=listed_at
+    )
+    assert written == 1
+    store = _reader(local_config, "test/stofs_ck2.icechunk", config, creds)
+    got = xr.open_zarr(store, group="fields_cwl/e1", consolidated=False)
+    with pytest.raises(Exception, match="checksum"):
+        got.zeta.values

@@ -827,10 +827,13 @@ def _key(ds: xr.Dataset, kind: str) -> dict:
     return out
 
 
-def _write_run(session, version: Version, kind: str, path: str, parts: list, sig, table=None):
+def _write_run(
+    session, version: Version, kind: str, path: str, parts: list, sig, table=None, listed_at=None
+):
     """Write consecutive cycles of one encoding to group ``path``: create it or append.
 
     ``table`` is the station table of a points kind, stored when the group is created.
+    ``listed_at`` becomes the references' checksum (see :func:`append_cycles`).
     """
     import zarr
 
@@ -852,11 +855,13 @@ def _write_run(session, version: Version, kind: str, path: str, parts: list, sig
             ds = ds.assign_coords(
                 {name: (("station",), table[name].values) for name in table.data_vars}
             )
-        ds.vz.to_icechunk(session.store, group=path)
+        ds.vz.to_icechunk(session.store, group=path, last_updated_at=listed_at)
         return
     held_coords = set(str(_open_group(session, path).attrs.get("coordinates", "")).split())
     static = [v for v in ds.variables if "init_time" not in ds[v].dims]
-    ds.drop_vars(static).vz.to_icechunk(session.store, group=path, append_dim="init_time")
+    ds.drop_vars(static).vz.to_icechunk(
+        session.store, group=path, append_dim="init_time", last_updated_at=listed_at
+    )
     # The append rewrites ``coordinates`` from the appended variables only.
     written = zarr.open_group(session.store, path=path, mode="a")
     written.attrs["coordinates"] = " ".join(sorted(held_coords | set(ds.coords)))
@@ -872,6 +877,7 @@ def _append_runs(
     workers: int,
     batch: int,
     new: bool = False,
+    listed_at=None,
 ) -> None:
     """Append cycles ``items`` (time-ordered, all after ``base``'s tail) to its encodings.
 
@@ -906,7 +912,9 @@ def _append_runs(
             if current is None or sig != current["structure"]:
                 if parts:
                     path = f"{base}/{current['group']}"
-                    _write_run(session, version, kind, path, parts, current["structure"], table)
+                    _write_run(
+                        session, version, kind, path, parts, current["structure"], table, listed_at
+                    )
                 for url in urls:
                     _with_retries(lambda: refuse_compact(url, kind))
                 _check_mesh(session, urls[0], sig)
@@ -927,7 +935,7 @@ def _append_runs(
             parts.append(cycle_dataset(ds, kind, init))
         if parts:
             path = f"{base}/{current['group']}"
-            _write_run(session, version, kind, path, parts, current["structure"], table)
+            _write_run(session, version, kind, path, parts, current["structure"], table, listed_at)
         del opened
     root.attrs["encodings"] = json.dumps(known)
 
@@ -1019,6 +1027,7 @@ def append_cycles(
     workers: int = 4,
     incomplete: Sequence[dict] = (),
     batch: int | None = None,
+    listed_at: datetime.datetime | None = None,
 ) -> int:
     """Append the cycles ``[(init_time, urls), ...]`` of one kind; returns the cycles written.
 
@@ -1036,6 +1045,10 @@ def append_cycles(
     ``encodings`` attribute, so no cycle is dropped and no array mixes encodings.
     ``incomplete`` lists cycles missing a file. Those not held are recorded once each in the
     kind group's ``skipped_cycles`` attribute with reason ``incomplete``.
+
+    ``listed_at`` (when the files were listed, :attr:`Listing.listed_at`) is stored as every
+    reference's checksum: reading a source object modified after it fails, which covers the
+    minutes between listing and writing. Without it the write time is used.
 
     Raises:
         StructureMismatch: when a cycle is outside ``version`` or a file's mesh has a node
@@ -1072,7 +1085,9 @@ def append_cycles(
     written = 0
     if todo or gaps:
         if todo:
-            _append_runs(session, version, kind, base, todo, registry, workers, batch)
+            _append_runs(
+                session, version, kind, base, todo, registry, workers, batch, listed_at=listed_at
+            )
         root = zarr.open_group(session.store, path=base, mode="a")
         if root.attrs.get("source_kind") != kind:
             root.attrs["source_kind"] = kind
@@ -1098,7 +1113,16 @@ def append_cycles(
         for init, urls in late:
             logger.warning(f"{version.name} {kind}: late cycle {init} goes to {late_base}")
         _append_runs(
-            session, version, kind, late_base, late, registry, workers, batch, new=fresh_group
+            session,
+            version,
+            kind,
+            late_base,
+            late,
+            registry,
+            workers,
+            batch,
+            new=fresh_group,
+            listed_at=listed_at,
         )
         group = zarr.open_group(session.store, path=late_base, mode="a")
         group.attrs["late_note"] = (
@@ -1126,12 +1150,15 @@ class Listing:
             for a file of no known kind.
         excluded: Per day, files counted per :data:`EXCLUDED` category (and ``rerun`` for
             rerun folders, ``other_version`` for cycles of the neighbouring version).
+        listed_at: When the listing started (UTC, whole seconds), stored as the references'
+            checksum.
     """
 
     complete: dict[str, list[tuple[np.datetime64, tuple[str, ...]]]]
     partial: dict[str, list[dict]]
     ledger: list[dict]
     excluded: dict[str, dict[str, int]]
+    listed_at: datetime.datetime | None = None
 
 
 def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=None) -> Listing:
@@ -1148,6 +1175,7 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
             client_kwargs={"region_name": REGION},
             config_kwargs={"user_agent_extra": USER_AGENT},
         )
+    listed_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
     pattern = re.compile(rf"^{re.escape(version.prefix)}\.t(?P<cycle>\d\d)z\.(?P<kind>.+)\.nc$")
@@ -1207,7 +1235,7 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
                 partial[kind].append(
                     {"init_time": str(init)[:16], "missing": missing, "present": present}
                 )
-    return Listing(complete, partial, ledger, excluded)
+    return Listing(complete, partial, ledger, excluded, listed_at)
 
 
 def note_listing(repo, version: Version, listing: Listing) -> None:
@@ -1291,7 +1319,16 @@ def run(
                 if upto is None or np.datetime64(c["init_time"]) <= upto
             ]
             partial[kind] = [c for c in partial.get(kind, []) if c not in gaps]
-            total += append_cycles(repo, version, kind, batch, registry, workers, incomplete=gaps)
+            total += append_cycles(
+                repo,
+                version,
+                kind,
+                batch,
+                registry,
+                workers,
+                incomplete=gaps,
+                listed_at=listing.listed_at,
+            )
         totals[kind] = total
         logger.info(f"{version.name} {kind}: {total} cycle(s) appended")
     return totals
