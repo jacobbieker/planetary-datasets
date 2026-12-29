@@ -165,6 +165,24 @@ def archive_items(source: str, start: pd.Timestamp, end: pd.Timestamp) -> list[t
     return items
 
 
+def _expand_tar(blob: bytes) -> Iterator[list[tuple[str, bytes]]]:
+    """Members of a tar (gzipped or not), one list per nested tar and one for the rest.
+
+    The monthly 2021-2024 archives nest daily tars; yielding each on its own keeps a month
+    of 10-minute composites out of memory at once.
+    """
+    plain = []
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as tar:
+        for member in sorted((m for m in tar if m.isfile()), key=lambda m: m.name):
+            data = tar.extractfile(member).read()
+            if member.name.endswith((".tar.gz", ".tar")):
+                yield from _expand_tar(data)
+            else:
+                plain.append((member.name, data))
+    if plain:
+        yield plain
+
+
 def fetch_archive(items: list[tuple[str, str]]) -> Iterator[tuple[str, list[tuple[str, bytes]]]]:
     """Yield ``(label, [(file name, bytes)])``, one label (a month or a day) at a time."""
     labels: dict[str, list[str]] = {}
@@ -173,14 +191,15 @@ def fetch_archive(items: list[tuple[str, str]]) -> Iterator[tuple[str, list[tupl
     for label, urls in labels.items():
         with cf.ThreadPoolExecutor(WORKERS) as pool:
             blobs = list(pool.map(http_get, urls))
-        files = []
+        singles = []
         for url, blob in zip(urls, blobs):
             if url.endswith(".tar.gz"):
-                with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
-                    files += [(m.name, tar.extractfile(m).read()) for m in tar if m.isfile()]
+                for files in _expand_tar(blob):
+                    yield label, files
             else:
-                files.append((url.rsplit("/", 1)[1], blob))
-        yield label, files
+                singles.append((url.rsplit("/", 1)[1], blob))
+        if singles:
+            yield label, singles
 
 
 def rotating_names(product: str) -> list[str]:
