@@ -380,3 +380,29 @@ def test_structure_is_the_dx_content_and_types_are_added_to_it():
     assert nb.structure_id(state, FEED, info, third) == 1
     assert nb.structure_id(state, FEED, info, nb.ScanResult()) == -1
     assert set(state[FEED][0]["types_first_seen"]) == {"3/255/10", "3/5/1"}
+
+
+def test_several_commits_with_different_dates_keep_every_row(local_config, blob):
+    """Rows of earlier commits survive later ones (times of different eras, NaT included)."""
+    from obstore.store import MemoryStore
+
+    keys = [
+        "observations/reanalysis/gps/gpsro/1998/10/bufr/gdas.19981026.t00z.gpsro.tm00.bufr_d",
+        "observations/reanalysis/gps/gpsro/2010/01/bufr/gdas.20100101.t06z.gpsro.tm00.bufr_d",
+        "observations/reanalysis/gps/gpsro/2020/01/bufr/gdas.20200101.t12z.gpsro.tm00.bufr_d",
+    ]
+    store = MemoryStore()
+    for key in keys:
+        store.put(key, blob)
+    repo = nb.open_repo()
+    for key in keys:
+        cycle = nb.cycle_of(key)
+        nb.index_feed(repo, store, FEED, cycle, cycle)
+    session = repo.readonly_session("main")
+    files = nb.read_group(session, "files").to_dataframe()
+    runs = nb.read_group(session, "runs").to_dataframe()
+    assert len(files) == 3 and files.n_runs.tolist() == [3, 3, 3]
+    assert files.run_start.tolist() == [0, 3, 6]
+    assert runs.file.tolist() == [0] * 3 + [1] * 3 + [2] * 3
+    assert runs.time_min.dropna().dt.year.tolist() == [2020, 2019] * 3
+    assert runs.is_dx.tolist() == [True, False, False] * 3

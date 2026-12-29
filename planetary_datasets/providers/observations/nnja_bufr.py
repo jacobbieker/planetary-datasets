@@ -97,6 +97,13 @@ CITATION = (
 )
 #: Longest run, in bytes, before a run is cut; also the largest single ranged read.
 MAX_RUN_BYTES = 64 << 20
+#: Encoding of the time columns: whole seconds since the epoch, so appends never change units
+#: (xarray otherwise picks units from the first batch, which can fail to decode later ones).
+TIME_ENCODING = {
+    "units": "seconds since 1970-01-01T00:00:00",
+    "dtype": "int64",
+    "_FillValue": -(2**63),
+}
 #: Most bytes between two messages of one run: BUFRLIB's pad, and the 4-byte record markers
 #: that dumps before about 2013 carry around each message.
 MAX_PAD = decode.MAX_GAP
@@ -495,14 +502,28 @@ def open_repo(prefix: str = STORE_PREFIX):
     return get_config().icechunk_repo(prefix)
 
 
-def read_group(session, group: str):
-    """Open one group of the index as an xarray dataset, or None if it does not exist yet."""
-    import xarray as xr
+def group_exists(session, group: str) -> bool:
+    """Whether the index holds ``group`` yet."""
+    import zarr
+    import zarr.errors
 
     try:
-        return xr.open_zarr(session.store, group=group, consolidated=False, chunks=None)
-    except (FileNotFoundError, KeyError, ValueError):
+        return group in zarr.open_group(session.store, mode="r")
+    except zarr.errors.GroupNotFoundError:
+        return False
+
+
+def read_group(session, group: str):
+    """Open one group of the index as an xarray dataset, or None if it does not exist yet.
+
+    Only a missing group gives None; a group that exists but cannot be read raises, so a
+    failure can never be mistaken for "new" and be overwritten.
+    """
+    import xarray as xr
+
+    if not group_exists(session, group):
         return None
+    return xr.open_zarr(session.store, group=group, consolidated=False, chunks=None)
 
 
 def held_files(session) -> pd.DataFrame:
@@ -537,12 +558,14 @@ def _frame_to_dataset(frame: pd.DataFrame, dim: str):
 def append_frame(session, group: str, dim: str, frame: pd.DataFrame, chunk: int) -> None:
     """Append rows to a group, creating it on the first call."""
     ds = _frame_to_dataset(frame, dim)
-    encoding = {name: {"chunks": (chunk,)} for name in ds.data_vars}
-    exists = read_group(session, group) is not None
-    if exists:
+    if group_exists(session, group):
         ds.to_zarr(session.store, group=group, append_dim=dim, mode="a", consolidated=False)
-    else:
-        ds.to_zarr(session.store, group=group, mode="w", encoding=encoding, consolidated=False)
+        return
+    encoding = {name: {"chunks": (chunk,)} for name in ds.data_vars}
+    for name, variable in ds.variables.items():
+        if variable.dtype.kind == "M":
+            encoding[name] = {**TIME_ENCODING, "chunks": (chunk,)}
+    ds.to_zarr(session.store, group=group, mode="w", encoding=encoding, consolidated=False)
 
 
 def _json_attr(root, name: str, default):
