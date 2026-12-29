@@ -35,7 +35,7 @@ from planetary_datasets.common.densify import (
     densify_append_axis,
 )
 from planetary_datasets.common.store import _axis_arrays
-from planetary_datasets.config import get_config
+from planetary_datasets.config import StoreMissing, get_config
 
 CANDIDATE_DIMS = ("init_time", "time", "valid_time")
 #: Most moved rows compared per array, besides the first and the last (chosen at random).
@@ -159,7 +159,12 @@ def main() -> int:
     failed = 0
     for given in args.prefixes:
         key = given.removeprefix("bkr/").removesuffix(".icechunk")
-        repo = get_config().icechunk_repo(f"bkr/{key}.icechunk")
+        try:
+            repo = get_config().icechunk_repo_existing(f"bkr/{key}.icechunk")
+        except StoreMissing as err:
+            print(f"{key}: REFUSED, {err}", flush=True)
+            failed += 1
+            continue
         group = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
         dims = [args.dim] if args.dim else unsorted_dims(group)
         if not dims:
