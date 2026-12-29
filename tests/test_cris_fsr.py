@@ -372,6 +372,7 @@ def test_verify_counts_agree_and_a_changed_source_is_detected(archive, local_con
 
 
 def test_a_source_object_changed_after_the_write_fails_the_read(archive, local_config):
+    """A source object modified after the write fails to read; untouched ones still read."""
     names = granule(archive, "202612200000000", seed=1)
     c.write_day("n21", DAY, local_config)
     _, ds = read(local_config)
@@ -384,6 +385,32 @@ def test_a_source_object_changed_after_the_write_fails_the_read(archive, local_c
         ds["ES_RealLW"].isel(granule=0).values
     # the geolocation file is untouched, so its arrays still read
     assert ds["Latitude"].isel(granule=0).values.shape
+
+
+def test_a_source_object_changed_between_listing_and_writing_fails_the_read(
+    archive, local_config, monkeypatch
+):
+    """References carry the listing time, so a change before the write is still caught."""
+    import datetime as dt
+    import time
+
+    names = granule(archive, "202612200000000", seed=1)
+    path = archive / "CrIS-FS-SDR/2026/12/20" / names["SCRIF"]
+    now = time.time()
+    plan_day = c.day_plan
+
+    def listed_then_changed(store, day):
+        """The real plan, with the file modified after its listing."""
+        plan = plan_day(store, day)
+        plan.listed_at = dt.datetime.fromtimestamp(int(now) - 60, dt.timezone.utc)
+        os.utime(path, (now - 30, now - 30))  # after the listing, before the write
+        return plan
+
+    monkeypatch.setattr(c, "day_plan", listed_then_changed)
+    c.write_day("n21", DAY, local_config)
+    _, ds = read(local_config)
+    with pytest.raises(Exception, match="checksum"):
+        ds["ES_RealLW"].isel(granule=0).values
 
 
 def test_transient_source_errors_are_retried_and_missing_objects_are_not(monkeypatch):
