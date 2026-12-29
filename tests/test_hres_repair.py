@@ -228,6 +228,30 @@ def test_threaded_blosc_restores_the_previous_settings():
     assert (numcodecs.blosc.use_threads, numcodecs.blosc.get_nthreads()) == before
 
 
+def test_threaded_blosc_restores_the_settings_after_an_error():
+    before = numcodecs.blosc.use_threads, numcodecs.blosc.get_nthreads()
+    with pytest.raises(ZeroDivisionError):
+        with threaded_blosc(3):
+            1 / 0
+    assert (numcodecs.blosc.use_threads, numcodecs.blosc.get_nthreads()) == before
+
+
+def test_a_write_failure_leaves_no_commit(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    tip = repo.lookup_branch("main")
+    real = zarr.Array.__setitem__
+
+    def failing(self, key, value):
+        if self.ndim == 4:
+            raise OSError("upload failed")
+        return real(self, key, value)
+
+    monkeypatch.setattr(zarr.Array, "__setitem__", failing)
+    with pytest.raises(OSError, match="upload failed"):
+        flip_slabs(repo, [12, 13], workers=3)
+    assert repo.lookup_branch("main") == tip
+
+
 def test_bisect_refuses_bad_bounds(tmp_path):
     days = _days()
     repo = _build(tmp_path, days)
