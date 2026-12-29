@@ -22,6 +22,12 @@ the EC2 ingests. Two lessons from it are carried over deliberately:
   remaining task, which silently lost a whole satellite in an earlier build.
 * Budget against *available* memory rather than total, because these hosts run several
   ingests at once.
+
+On Linux, "available" and "total" also respect the cgroup v2 memory limits of this
+process (``memory.max`` and ``memory.high`` on its own cgroup and every ancestor, e.g. a
+``systemd-run -p MemoryMax=6G`` unit inside ``app.slice``). Sizing from host RAM alone
+let a job in a 6 GB unit on a 125 GB host budget ~80 GB and be OOM-killed by the cgroup
+instead of backing off.
 """
 
 from __future__ import annotations
@@ -45,14 +51,129 @@ class MemoryLimitExceeded(RuntimeError):
     """Raised when a job needs, or has grown to use, more memory than it is allowed."""
 
 
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+@dataclass(frozen=True)
+class CgroupMemory:
+    """Memory limit and working set of one cgroup v2 directory, in bytes.
+
+    Attributes:
+        path: The cgroup directory.
+        limit: The tighter of ``memory.max`` and ``memory.high``.
+        used: ``memory.current`` minus ``inactive_file``: page cache the kernel would
+            reclaim before OOM-killing is not counted against the limit.
+    """
+
+    path: str
+    limit: int
+    used: int
+
+    @property
+    def headroom(self) -> int:
+        """Bytes left before the limit, never negative."""
+        return max(0, self.limit - self.used)
+
+
+def _read_limit(path: str) -> int | None:
+    """Parse a cgroup v2 ``memory.max``/``memory.high`` file; None for ``max`` or unreadable."""
+    try:
+        with open(path) as fh:
+            value = fh.read().strip()
+    except OSError:
+        return None
+    if not value or value == "max":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _read_used(directory: str) -> int | None:
+    try:
+        with open(os.path.join(directory, "memory.current")) as fh:
+            current = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    inactive_file = 0
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(directory, "memory.stat")) as fh:
+            for line in fh:
+                key, _, value = line.partition(" ")
+                if key == "inactive_file":
+                    inactive_file = int(value)
+                    break
+    return max(0, current - inactive_file)
+
+
+def _own_cgroup_path(proc_cgroup: str = "/proc/self/cgroup") -> str | None:
+    """This process's cgroup v2 path (``0::/...`` line), or None off cgroup v2."""
+    try:
+        with open(proc_cgroup) as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    return line[3:].strip() or "/"
+    except OSError:
+        return None
+    return None
+
+
+def cgroup_memory_limits(
+    root: str = CGROUP_ROOT, proc_cgroup: str = "/proc/self/cgroup"
+) -> list[CgroupMemory]:
+    """Every memory-limited cgroup from this process's own up to the root.
+
+    Returns an empty list when not on Linux cgroup v2 or when nothing is limited. Each
+    ancestor counts: a unit with ``MemoryMax=6G`` inside an ``app.slice`` already near its
+    own ``MemoryHigh`` is bounded by whichever has less room.
+    """
+    rel = _own_cgroup_path(proc_cgroup)
+    if rel is None:
+        return []
+    found: list[CgroupMemory] = []
+    rel = rel.strip("/")
+    while True:
+        directory = os.path.join(root, rel) if rel else root
+        limits = [
+            v
+            for v in (
+                _read_limit(os.path.join(directory, "memory.max")),
+                _read_limit(os.path.join(directory, "memory.high")),
+            )
+            if v is not None
+        ]
+        if limits:
+            used = _read_used(directory)
+            if used is not None:
+                found.append(CgroupMemory(directory, min(limits), used))
+        if not rel:
+            break
+        rel = os.path.dirname(rel)
+    return found
+
+
 def total_memory_gb() -> float:
-    """Total physical memory on the host, in GB."""
-    return psutil.virtual_memory().total / BYTES_PER_GB
+    """Total memory this process may use, in GB.
+
+    Physical host memory, capped by the tightest cgroup memory limit above this process.
+    """
+    total = psutil.virtual_memory().total
+    for group in cgroup_memory_limits():
+        total = min(total, group.limit)
+    return total / BYTES_PER_GB
 
 
 def available_memory_gb() -> float:
-    """Memory currently available for allocation without swapping, in GB."""
-    return psutil.virtual_memory().available / BYTES_PER_GB
+    """Memory currently available for allocation without swapping, in GB.
+
+    The host's available memory, capped by the smallest headroom (limit minus working set)
+    of any memory-limited cgroup above this process.
+    """
+    available = psutil.virtual_memory().available
+    for group in cgroup_memory_limits():
+        available = min(available, group.headroom)
+    return available / BYTES_PER_GB
 
 
 def process_tree_rss_gb(pid: int | None = None) -> float:
