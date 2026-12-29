@@ -26,12 +26,18 @@ a run does not have (non-Wednesdays stop at ``p04``), a step a range does not re
 a run lacks are *missing chunks*, which read back as NaN at no cost.
 
 Averages and accumulations of the source come as both three- and six-hour windows (0-3, 0-6,
-6-9, 6-12 ...). gribberish keeps one message per window start, the six-hour one, so only the
-six-hour windows are referenced (group ``avg6h``/``acc6h``); the three-hour windows are not.
+6-9, 6-12 ...). gribberish keys a message on its window start, so a file parsed whole keeps the
+six-hour window and drops the three-hour one. Each file is therefore parsed in two passes, one
+over the three-hour windows (groups ``avg3h``, ``acc3h``) and one over everything else
+(``avg6h``, ``acc6h``, ``instant`` ...), so every message is referenced.
 
 Bookkeeping. The root attributes list the runs held (:data:`LEDGER_ATTR`), the runs with no
-source files, any source file that could not be referenced, and a ``revisions`` log of structural
-changes. Commits are batches of consecutive days, oldest first, append-only.
+source files, the source files set aside, a ``revisions`` log of structural changes, and a
+``reconciliation`` ledger per year: for every file the messages in its ``.idx`` are counted
+against the references written, and each message not written is counted under a named category
+(an identical duplicate of one in a higher-priority range). A batch whose counts do not balance
+is not committed. Commits are batches of consecutive days, oldest first, append-only; a batch
+holds one variable's manifest in memory at a time.
 
 Source and licence: https://registry.opendata.aws/noaa-gefs-reforecast/ , "NOAA data
 disseminated through NODD are open to the public and can be used as desired." Cite: Hamill, T. M.
@@ -41,6 +47,11 @@ et al., 2022: The Reanalysis-based GEFS v12 reforecast (NOAA/PSL), Mon. Wea. Rev
 from __future__ import annotations
 
 import datetime as dt
+import functools
+import re
+import resource
+import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
@@ -59,6 +70,8 @@ ROOT = "GEFSv12/reforecast"
 STORE_BASE = "bkr/gfs/virtualized"
 LEDGER_ATTR = "ingested_runs"
 ABSENT_ATTR = "absent_runs"
+RECONCILIATION_ATTR = "reconciliation"
+SKIPPED_ATTR = "skipped_files"
 UNPARSED_ATTR = "unparsed_files"
 REVISIONS_ATTR = "revisions"
 
@@ -76,6 +89,8 @@ _NOT_LEVELS = ("time", "number", *SPATIAL)
 #: Attributes gribberish sets per file, which would mislabel every other run of a store.
 _RUN_SPECIFIC_ATTRS = ("reference_date", "forecast_date", "forecast_end_date")
 #: NCEP local parameters gribberish reports by number: the names the source files give them.
+#: Files known not to parse (path suffixes); set aside and listed in the store attributes.
+KNOWN_UNPARSEABLE: Tuple[str, ...] = ()
 RENAMES = {"var0_5_192": "dlwrf", "var0_5_193": "ulwrf"}
 
 CITATION = (
@@ -93,7 +108,11 @@ ROOT_ATTRS = {
     "license": LICENSE,
     "attribution": CITATION,
     "excluded": "stray folder 2020/2010070100 (outside 2000-01-01..2019-12-31)",
-    "windows": "three-hour average/accumulation windows are not referenced; six-hour ones are",
+    "levels": (
+        "depth_bls is the top of each soil layer in m (0 = 0-0.1 m, 0.1 = 0.1-0.4 m, "
+        "0.4 = 0.4-1 m, 1 = 1-2 m); isentropic is potential temperature in K"
+    ),
+    "windows": "three-hour (avg3h, acc3h) and six-hour (avg6h, acc6h) windows are both referenced",
 }
 
 
@@ -121,6 +140,10 @@ PRODUCTS: Dict[str, GefsProduct] = {
 
 class SchemaDrift(RuntimeError):
     """A run holds levels a stored variable has no slot for."""
+
+
+class ReconciliationError(RuntimeError):
+    """Messages of the source files are unaccounted for: nothing is committed."""
 
 
 # ---------------------------------------------------------------------------- listing
@@ -157,8 +180,15 @@ def cycle_folder(date: pd.Timestamp) -> str:
     return f"{BUCKET}/{ROOT}/{date:%Y}/{date:%Y%m%d}00"
 
 
-def list_cycle(date: pd.Timestamp, fs=None) -> List[SourceFile]:
-    """The GRIB files of the run at ``date`` (00 UTC), highest-priority range first."""
+def list_cycle(date: pd.Timestamp, fs=None, outside: List[str] | None = None) -> List[SourceFile]:
+    """The GRIB files of the run at ``date`` (00 UTC), highest-priority range first.
+
+    Args:
+        date: The run.
+        fs: Filesystem to list with.
+        outside: If given, receives the keys of GRIB files whose member or forecast range is
+            not one of :data:`MEMBERS` and :data:`RANGES` (they are not referenced).
+    """
     fs = fs or listing_fs()
     try:
         keys = fs.find(cycle_folder(date))
@@ -171,6 +201,8 @@ def list_cycle(date: pd.Timestamp, fs=None) -> List[SourceFile]:
         parts = key.split("/")
         member, forecast_range, name = parts[-3], parts[-2], parts[-1]
         if member not in MEMBERS or forecast_range not in RANGES:
+            if outside is not None:
+                outside.append(key)
             continue
         token = name.split(f"_{date:%Y%m%d}00_")[0]
         files.append(SourceFile(MEMBERS.index(member), forecast_range, token, f"s3://{key}"))
@@ -179,6 +211,59 @@ def list_cycle(date: pd.Timestamp, fs=None) -> List[SourceFile]:
 
 
 # ---------------------------------------------------------------------------- parsing
+
+_WINDOW = re.compile(r"(\d+)-(\d+) hour")
+
+
+def window_hours(entry) -> int | None:
+    """Length in hours of the averaging or accumulation window of an ``.idx`` entry, if any."""
+    match = _WINDOW.match(getattr(entry, "forecast_time", None) or "")
+    return int(match[2]) - int(match[1]) if match else None
+
+
+_ISENTROPIC = re.compile(r"^(\d+(?:\.\d+)?) K isentropic level")
+_TOP_SOIL_LAYER = re.compile(r"^0-[\d.]+ m below ground")
+
+
+def classify(entry) -> tuple[str, tuple | None]:
+    """The pass an ``.idx`` entry is parsed in: ``(window class, level override)``.
+
+    gribberish keys a message on the start of its window, so the 0-3 h and 0-6 h windows of
+    one file collide and one is dropped; parsed apart, both stay. It also loses two kinds of
+    level: an isentropic level is not a dimension, so the three levels of a variable collapse
+    into one, and the soil layer whose top is 0.0 m is dropped from the ``depth_bls`` axis.
+    Each of these is parsed on its own and given its level here: ``(dimension, value)``.
+    """
+    window = "three_hour_windows" if window_hours(entry) == 3 else "other"
+    level = getattr(entry, "level", None) or ""
+    if match := _ISENTROPIC.match(level):
+        return window, ("isentropic", float(match[1]))
+    if _TOP_SOIL_LAYER.match(level):
+        return window, ("depth_bls", 0.0)
+    return window, None
+
+
+@functools.cache
+def _pass_parser():
+    """The gribberish parser restricted to the ``.idx`` entries a pass keeps."""
+    from gribberish.virtualizarr import GribberishParser
+
+    class PassParser(GribberishParser):
+        """Parse only the entries ``keep`` accepts, counting those the index lists."""
+
+        def __init__(self, keep, **kwargs):
+            super().__init__(**kwargs)
+            self.keep = keep
+            self.indexed = 0
+
+        def _parse_via_index(self, store, path, entries):
+            self.indexed = len(entries)
+            kept = [e for e in entries if self.keep(e.offset)]
+            if not kept:
+                raise ValueError("a pass selected no message")
+            return super()._parse_via_index(store, path, kept)
+
+    return PassParser
 
 
 def _registry():
@@ -190,24 +275,56 @@ def _registry():
     )
 
 
-def _parse(url: str, registry) -> Dict[str, xr.Dataset] | None:
-    """One file's groups as virtual datasets; None if it cannot be referenced."""
+@dataclass
+class Parsed:
+    """One file parsed: its groups, the messages its index lists and the empty nodes."""
+
+    #: ``(group path, level override)`` -> dataset.
+    groups: Dict[Tuple[str, tuple | None], xr.Dataset]
+    indexed: int
+    empty_nodes: int = 0
+
+
+def _index_entries(registry, url: str):
+    """The ``.idx`` entries of a file (FileNotFoundError without one)."""
+    import obstore
+    from gribberish import parse_grib_index
+
+    store, path = registry.resolve(url)
+    text = obstore.get(store, f"{path}.idx").bytes().to_bytes().decode()
+    return parse_grib_index(text, file_size=obstore.head(store, path)["size"])
+
+
+def _parse(url: str, registry) -> Parsed:
+    """One file's groups as virtual datasets, every indexed message in some group.
+
+    Raises:
+        FileNotFoundError: No ``.idx`` beside the file.
+        ValueError: The file or its index cannot be parsed.
+    """
     import virtualizarr as vz
-    from gribberish.virtualizarr import GribberishParser
 
-    def open_with(use_index):
-        parser = GribberishParser(use_index=use_index, accumulate_dims=True, north_up=True)
-        return vz.open_virtual_datatree(url, registry=registry, parser=parser)
-
-    try:
-        tree = open_with(".idx")
-    except (FileNotFoundError, ValueError):
-        try:
-            tree = open_with(False)
-        except (FileNotFoundError, ValueError) as exc:
-            logger.warning(f"gefs: cannot reference {url}: {exc}")
-            return None
-    return {node.path: node.to_dataset(inherit=False) for node in tree.subtree if node.ds.data_vars}
+    entries = _index_entries(registry, url)
+    if any(e.submessage is not None for e in entries):
+        raise ValueError(f"{url}: submessages are not supported")
+    passes: Dict[tuple, set] = {}
+    for entry in entries:
+        passes.setdefault(classify(entry), set()).add(entry.offset)
+    groups: Dict[Tuple[str, tuple | None], xr.Dataset] = {}
+    empty = 0
+    for (window, override), offsets in sorted(passes.items(), key=str):
+        parser = _pass_parser()(
+            offsets.__contains__, use_index=".idx", accumulate_dims=True, north_up=True
+        )
+        tree = vz.open_virtual_datatree(url, registry=registry, parser=parser)
+        for node in tree.subtree:
+            if not node.ds.data_vars:
+                empty += 1
+                continue
+            if (node.path, override) in groups:
+                raise ValueError(f"{url}: group {node.path} appears in two passes")
+            groups[(node.path, override)] = node.to_dataset(inherit=False)
+    return Parsed(groups, len(entries), empty)
 
 
 @dataclass
@@ -216,9 +333,11 @@ class _Piece:
 
     steps: np.ndarray  # forecast hours, one per leading index
     levels: List[np.ndarray]  # level values per level dimension
-    paths: np.ndarray
+    present: np.ndarray  # True where the file holds the message
     offsets: np.ndarray
     lengths: np.ndarray
+    url: str = ""
+    forecast_range: str = ""
 
 
 @dataclass
@@ -238,10 +357,8 @@ def _field_attrs(attrs: dict) -> dict:
     return {k: v for k, v in attrs.items() if k not in _RUN_SPECIFIC_ATTRS}
 
 
-def _extract(
-    ds: xr.Dataset, init: pd.Timestamp
-) -> Dict[str, Tuple[dict, tuple, _Piece, Tuple[int, int]]]:
-    """The variables of one parsed group as ``name -> (attrs, level_dims, piece)``."""
+def _extract(ds: xr.Dataset, init: pd.Timestamp, file: SourceFile, override: tuple | None = None):
+    """The variables of one parsed group as ``name -> (attrs, level_dims, piece, spatial)``."""
     valid = pd.DatetimeIndex(ds["time"].values)
     steps = ((valid - init) / pd.Timedelta(hours=1)).astype(int).to_numpy()
     out = {}
@@ -257,31 +374,61 @@ def _extract(
             return np.asarray(a).reshape(grid).squeeze(axis=squeeze)
 
         level_dims = tuple(da.dims[i] for i in keep[1:])
+        levels = [np.asarray(ds[d].values) for d in level_dims]
+        arrays = [flat(manifest._paths) != "", flat(manifest._offsets), flat(manifest._lengths)]
+        if override is not None:
+            dim, value = override
+            if dim in level_dims:  # a lone preserved level: replaced by the one the index names
+                axis = level_dims.index(dim)
+                arrays = [a.squeeze(axis=axis + 1) for a in arrays]
+                level_dims = level_dims[:axis] + level_dims[axis + 1 :]
+                levels = levels[:axis] + levels[axis + 1 :]
+            arrays = [a[..., None] for a in arrays]
+            level_dims, levels = (*level_dims, dim), [*levels, np.array([value])]
         piece = _Piece(
             steps=steps,
-            levels=[np.asarray(ds[d].values) for d in level_dims],
-            paths=flat(manifest._paths),
-            offsets=flat(manifest._offsets),
-            lengths=flat(manifest._lengths),
+            levels=levels,
+            present=arrays[0],
+            offsets=arrays[1],
+            lengths=arrays[2],
+            url=file.url,
+            forecast_range=file.forecast_range,
         )
         spatial = tuple(int(da.sizes[d]) for d in SPATIAL)
         out[RENAMES.get(str(name), str(name))] = (dict(da.attrs), level_dims, piece, spatial)
     return out
 
 
-def _file_pieces(file: SourceFile, init: pd.Timestamp, registry):
-    """``(file, {group: coords}, {(group, name): (attrs, level_dims, piece, spatial)})``."""
-    groups = _parse(file.url, registry)
-    if not groups:
-        return file, None, None
-    coords: Dict[str, xr.Dataset] = {}
-    pieces: Dict[Tuple[str, str], tuple] = {}
-    for group, ds in groups.items():
+@dataclass
+class _FileResult:
+    """A file parsed into pieces, or why it was not."""
+
+    day: pd.Timestamp
+    file: SourceFile
+    error: str | None = None
+    indexed: int = 0
+    parsed: int = 0
+    empty_nodes: int = 0
+    coords: Dict[str, xr.Dataset] = field(default_factory=dict)
+    pieces: Dict[Tuple[str, str], List[tuple]] = field(default_factory=dict)
+
+
+def _file_pieces(file: SourceFile, init: pd.Timestamp, registry) -> _FileResult:
+    """Parse ``file`` into pieces; a failure is returned, not raised."""
+    result = _FileResult(init, file)
+    try:
+        parsed = _parse(file.url, registry)
+    except (FileNotFoundError, ValueError) as exc:
+        result.error = f"{type(exc).__name__}: {exc}"[:200]
+        return result
+    result.indexed, result.empty_nodes = parsed.indexed, parsed.empty_nodes
+    for (group, override), ds in parsed.groups.items():
         keep = [c for c in ds.coords if set(ds[c].dims) <= set(SPATIAL)]
-        coords[group] = ds[keep].reset_coords()
-        for name, item in _extract(ds, init).items():
-            pieces[(group, name)] = item
-    return file, coords, pieces
+        result.coords[group] = ds[keep].reset_coords()
+        for name, item in _extract(ds, init, file, override).items():
+            result.pieces.setdefault((group, name), []).append(item)
+            result.parsed += int(item[2].present.sum())
+    return result
 
 
 # ---------------------------------------------------------------------------- schema
@@ -325,25 +472,68 @@ def _read_schema(repo) -> _Schema | None:
 # ---------------------------------------------------------------------------- manifests
 
 
-def _manifest_array(
+def _codecs(name: str) -> List[dict]:
+    """The codec pipeline of a message chunk: gribberish's zarr codec, by its registered name.
+
+    Written out rather than imported from gribberish's private ``_gribberish_codecs``; a test
+    keeps the two equal.
+    """
+    native = {new: old for old, new in RENAMES.items()}.get(name, name)
+    return [{"name": "gribberish", "configuration": {"var": native, "north_up": True}}]
+
+
+def _same_bytes(first: tuple, second: tuple) -> bool:
+    """Whether two ``(url, offset, length)`` byte ranges hold identical bytes."""
+    if first[2] != second[2]:
+        return False
+    import fsspec
+
+    fs = fsspec.filesystem("s3", anon=True, use_listings_cache=False)
+    a, b = (fs.cat_file(u, start=o, end=o + n) for u, o, n in (first, second))
+    return a == b
+
+
+@dataclass
+class _Built:
+    """A variable's manifest and what became of its messages."""
+
+    array: Any
+    placed: int = 0
+    identical: int = 0
+    #: ``(day, member, step, level values, url, offset, length, range)`` of messages that
+    #: differ from the one already placed in their cell.
+    conflicts: List[tuple] = field(default_factory=list)
+
+
+def _build(
     name: str,
     var: _Var,
     product: GefsProduct,
     axes: List[np.ndarray],
     days: int,
-):
-    """``(days, member, step, levels..., lat, lon)``: every message where it belongs."""
-    from gribberish.virtualizarr.parser import _gribberish_codecs
+    day_offset: int = 0,
+    same=_same_bytes,
+) -> _Built:
+    """``(days, member, step, levels..., lat, lon)``: every message where it belongs.
+
+    The first piece to claim a cell keeps it. A later message for the same cell is verified to
+    be byte-identical to it (counted, then dropped); one that differs is returned in
+    ``conflicts`` so the caller keeps it under another name.
+    """
     from virtualizarr.manifests import ChunkManifest, ManifestArray
     from virtualizarr.manifests.utils import create_v3_array_metadata
 
     sizes = [len(a) for a in axes]
-    grid = (days, len(MEMBERS), len(product.steps), *sizes, 1, 1)
-    paths = np.full(grid, "", dtype=np.dtypes.StringDType())
+    grid = (days, len(MEMBERS), len(product.steps), *sizes)
+    owner = np.full(grid, -1, dtype=np.int32)
     offsets = np.zeros(grid, dtype=np.uint64)
     lengths = np.zeros(grid, dtype=np.uint64)
+    urls: List[str] = []
+    url_id: Dict[str, int] = {}
     step_index = {s: i for i, s in enumerate(product.steps)}
+    built = _Built(array=None)
     for (day, member), piece in var.pieces:
+        day += day_offset
         wanted = [step_index.get(int(s), -1) for s in piece.steps]
         if min(wanted) < 0:
             raise SchemaDrift(f"{name}: step outside the store's axis: {piece.steps.tolist()}")
@@ -354,35 +544,77 @@ def _manifest_array(
                 raise SchemaDrift(f"{name}: levels {values.tolist()} outside {axis.tolist()}")
             index.append(at)
         ix = np.ix_(*index)
-        targets = (
-            paths[day, member, ..., 0, 0],
-            offsets[day, member, ..., 0, 0],
-            lengths[day, member, ..., 0, 0],
-        )
-        # A message already placed by a higher-priority range is kept.
-        take = (targets[0][ix] == "") & (piece.paths != "")
-        for target, source in zip(targets, (piece.paths, piece.offsets, piece.lengths)):
+        cell = (day, member)
+        held = owner[cell][ix]
+        take = (held < 0) & piece.present
+        clash = (held >= 0) & piece.present
+        uid = url_id.setdefault(piece.url, len(url_id))
+        if uid == len(urls):
+            urls.append(piece.url)
+        for target, source in ((owner[cell], uid), (offsets[cell], piece.offsets)):
             current = target[ix]
-            current[take] = source[take]
+            current[take] = source if np.isscalar(source) else source[take]
             target[ix] = current
+        current = lengths[cell][ix]
+        current[take] = piece.lengths[take]
+        lengths[cell][ix] = current
+        built.placed += int(take.sum())
+        for pos in np.argwhere(clash):
+            pos = tuple(int(p) for p in pos)
+            where = tuple(int(index[k][p]) for k, p in enumerate(pos))
+            old = (urls[owner[cell][where]], int(offsets[cell][where]), int(lengths[cell][where]))
+            new = (piece.url, int(piece.offsets[pos]), int(piece.lengths[pos]))
+            if same(old, new):
+                built.identical += 1
+            else:
+                levels = tuple(piece.levels[k][p].item() for k, p in enumerate(pos[1:]))
+                built.conflicts.append(
+                    (day - day_offset, member, int(piece.steps[pos[0]]), levels, *new)
+                    + (piece.forecast_range,)
+                )
+    table = np.array([*urls, ""], dtype=np.dtypes.StringDType())
+    paths = table[owner][..., None, None]
     shape = (days, len(MEMBERS), len(product.steps), *sizes, *var.spatial)
     metadata = create_v3_array_metadata(
         shape=shape,
         data_type=np.dtype("float64"),
         chunk_shape=(1, 1, 1, *([1] * len(sizes)), *var.spatial),
         fill_value=float("nan"),
-        codecs=_gribberish_codecs(_codec_name(name), north_up=True),
+        codecs=_codecs(name),
         attributes=_field_attrs(var.attrs),
         dimension_names=("init_time", "member", "step", *var.level_dims, *SPATIAL),
     )
-    manifest = ChunkManifest.from_arrays(paths=paths, offsets=offsets, lengths=lengths)
-    return ManifestArray(metadata=metadata, chunkmanifest=manifest)
+    manifest = ChunkManifest.from_arrays(
+        paths=paths, offsets=offsets[..., None, None], lengths=lengths[..., None, None]
+    )
+    built.array = ManifestArray(metadata=metadata, chunkmanifest=manifest)
+    return built
 
 
-def _codec_name(name: str) -> str:
-    """The name the codec decodes by: gribberish's own, which ``RENAMES`` replaced."""
-    inverse = {new: old for old, new in RENAMES.items()}
-    return inverse.get(name, name)
+def _manifest_array(name, var, product, axes, days):
+    """The manifest array of ``var`` (see :func:`_build`)."""
+    return _build(name, var, product, axes, days).array
+
+
+def _slug(forecast_range: str) -> str:
+    return forecast_range.replace("Days:", "days").replace("-", "_")
+
+
+def _conflict_var(var: _Var, conflicts: List[tuple]) -> _Var:
+    """The messages that differ from a higher-priority copy, as a variable of their own."""
+    alt = _Var(var.level_dims, {**var.attrs, "duplicate_of": "see variable name"}, var.spatial)
+    for day, member, step, levels, url, offset, length, forecast_range in conflicts:
+        piece = _Piece(
+            steps=np.array([step]),
+            levels=[np.array([v]) for v in levels],
+            present=np.ones((1,) * (1 + len(levels)), dtype=bool),
+            offsets=np.full((1,) * (1 + len(levels)), offset, dtype=np.uint64),
+            lengths=np.full((1,) * (1 + len(levels)), length, dtype=np.uint64),
+            url=url,
+            forecast_range=forecast_range,
+        )
+        alt.pieces.append(((day, member), piece))
+    return alt
 
 
 def _revision(change: str, before: str | None) -> dict:
@@ -391,6 +623,24 @@ def _revision(change: str, before: str | None) -> dict:
         "snapshot_before": before,
         "change": change,
     }
+
+
+def peak_rss_mb() -> float:
+    """Peak resident memory of this process so far, in megabytes."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
+
+
+def _year_batches(days: Sequence[pd.Timestamp], size: int) -> Iterable[List[pd.Timestamp]]:
+    """Consecutive batches of at most ``size`` days that never straddle a year."""
+    batch: List[pd.Timestamp] = []
+    for day in days:
+        if batch and (len(batch) == size or day.year != batch[0].year):
+            yield batch
+            batch = []
+        batch.append(day)
+    if batch:
+        yield batch
 
 
 class GefsReforecastProvider:
@@ -403,6 +653,7 @@ class GefsReforecastProvider:
         product: GefsProduct | str,
         config: Config | None = None,
         parse_workers: int = 4,
+        members: Sequence[int] | None = None,
     ):
         """Set up a provider for one store.
 
@@ -410,10 +661,13 @@ class GefsReforecastProvider:
             product: A :data:`PRODUCTS` key or product.
             config: Store location override; defaults to the process-wide one.
             parse_workers: Files parsed at once (each is a handful of range requests).
+            members: Restrict to these member indexes (smoke tests only; a production store
+                holds all of them).
         """
         self.product = PRODUCTS[product] if isinstance(product, str) else product
         self.name = f"gefsv12_reforecast_{self.product.name}"
         self.parse_workers = parse_workers
+        self.members = None if members is None else set(members)
         self._config = config
         self._repo = None
 
@@ -452,7 +706,8 @@ class GefsReforecastProvider:
 
     def missing_days(self, desired: Iterable[pd.Timestamp]) -> List[pd.Timestamp]:
         """Days in ``desired`` neither stored nor already known to have no source files."""
-        done = self.ledger() | set(self._root_attrs().get(ABSENT_ATTR, []))
+        attrs = self._root_attrs()
+        done = set(attrs.get(LEDGER_ATTR, [])) | set(attrs.get(ABSENT_ATTR, []))
         return [pd.Timestamp(d) for d in desired if pd.Timestamp(d).date().isoformat() not in done]
 
     # ------------------------------------------------------------------ one batch
@@ -460,107 +715,153 @@ class GefsReforecastProvider:
     def run_range(self, days: Sequence[pd.Timestamp], batch_days: int | None = None) -> int:
         """Reference ``days`` (ascending) in commits of ``batch_days`` runs; returns commits."""
         pending = self.missing_days(days)
-        batch_days = batch_days or self.product.split_size
         commits = 0
-        for i in range(0, len(pending), batch_days):
-            commits += int(self.run_batch(pending[i : i + batch_days]))
+        for batch in _year_batches(pending, batch_days or self.product.split_size):
+            commits += int(self.run_batch(batch))
+        return commits
+
+    def run_year(self, year: int, verify: bool = True, samples: int = 4) -> int:
+        """Reference one year and, unless ``verify`` is off, check it back.
+
+        The check is a sampled readback of every array against ecCodes plus the full count
+        reconciliation (see ``gefsv12_reforecast_check.verify_year``); it raises on a mismatch.
+        """
+        commits = self.run_range(pd.date_range(f"{year}-01-01", f"{year}-12-31"))
+        if verify:
+            from planetary_datasets.providers.virtualized.gefsv12_reforecast_check import (
+                verify_year,
+            )
+
+            verify_year(self.repo(), year, samples=samples)
         return commits
 
     def run_batch(self, days: Sequence[pd.Timestamp]) -> bool:
-        """One commit for consecutive ``days``. False when nothing was referenced."""
+        """One commit for consecutive ``days`` of one year. False when nothing was referenced."""
         days = [pd.Timestamp(d).normalize() for d in days]
         if any(not (START <= d <= END) for d in days):
             raise ValueError(f"{self.name}: runs outside {START.date()}..{END.date()}")
+        if len({d.year for d in days}) != 1:
+            raise ValueError(f"{self.name}: a batch must lie within one year")
         ledger = self.ledger()
         if ledger and min(d.date().isoformat() for d in days) <= max(ledger):
             raise RuntimeError(f"{self.name}: batch starts before the newest stored run")
         fs, registry = listing_fs(), _registry()
-        listed = {d: list_cycle(d, fs) for d in days}
+        counts: Counter = Counter()
+        outside: List[str] = []
+        listed = {d: list_cycle(d, fs, outside) for d in days}
+        counts["files_outside_layout"] = len(outside)
         absent = [d for d, files in listed.items() if not files]
-        jobs = [
-            (f, d) for d, files in listed.items() for f in files if grid_of(f) == self.product.name
-        ]
+        jobs = []
+        for d, files in listed.items():
+            for f in files:
+                if self.members is not None and f.member not in self.members:
+                    continue
+                if grid_of(f) == self.product.name:
+                    jobs.append((f, d))
+                else:
+                    counts["files_other_grid_store"] += 1
         with ThreadPoolExecutor(self.parse_workers) as pool:
-            results = list(pool.map(lambda j: (j[1], *_file_pieces(j[0], j[1], registry)), jobs))
+            results = list(pool.map(lambda j: _file_pieces(j[0], j[1], registry), jobs))
+        skipped = self._screen(results, counts)
+        results = [r for r in results if r.error is None]
         present = [d for d in days if d not in absent]
         day_index = {d: i for i, d in enumerate(present)}
         variables: Dict[Tuple[str, str], _Var] = {}
-        coords: Dict[str, xr.Dataset] = {}
-        unparsed = []
-        for day, file, file_coords, pieces in results:
-            if pieces is None:
-                unparsed.append(file.url.removeprefix(f"s3://{BUCKET}/{ROOT}/"))
-                continue
-            for group, extra in file_coords.items():
+        coords: Dict[Tuple[str, int], xr.Dataset] = {}
+        for result in results:
+            file = result.file
+            counts["files"] += 1
+            counts["source_messages"] += result.indexed
+            counts["nodes_without_data"] += result.empty_nodes
+            for group, extra in result.coords.items():
                 coords.setdefault((group, extra.sizes.get("latitude")), extra)
-            for key, (attrs, level_dims, piece, spatial) in pieces.items():
-                if spatial != self.product.grid:
-                    continue
-                var = variables.setdefault(key, _Var(level_dims, attrs, spatial))
-                var.tokens.add(file.token)
-                for dim, values in zip(level_dims, piece.levels):
-                    seen = var.levels.get(dim)
-                    var.levels[dim] = values if seen is None else np.union1d(seen, values)
-                var.pieces.append(((day_index[day], file.member), piece))
+            for key, items in result.pieces.items():
+                for attrs, level_dims, piece, spatial in items:
+                    if spatial != self.product.grid:
+                        raise ReconciliationError(
+                            f"{file.url}: {key} is on grid {spatial}, the store's is "
+                            f"{self.product.grid}"
+                        )
+                    var = variables.setdefault(key, _Var(level_dims, attrs, spatial))
+                    var.tokens.add(file.token)
+                    for dim, values in zip(level_dims, piece.levels):
+                        seen = var.levels.get(dim)
+                        var.levels[dim] = values if seen is None else np.union1d(seen, values)
+                    var.pieces.append(((day_index[result.day], file.member), piece))
         if not variables:
-            self._record_absent(absent, unparsed)
+            self._record_absent(absent, skipped, outside)
             return False
         group_coords = {g: ds for (g, n), ds in coords.items() if n == self.product.grid[0]}
-        return self._write(present, variables, group_coords, absent, unparsed)
+        return self._write(present, variables, group_coords, absent, skipped, outside, counts)
 
-    def _record_absent(self, absent, unparsed) -> None:
-        if not (absent or unparsed):
+    @staticmethod
+    def _screen(results: List[_FileResult], counts: Counter) -> List[str]:
+        """Fail on a file that did not parse or whose parsed messages are not its index's.
+
+        Returns the files set aside by :data:`KNOWN_UNPARSEABLE`.
+        """
+        skipped, bad = [], []
+        for r in results:
+            if r.error is not None:
+                if r.file.url.endswith(KNOWN_UNPARSEABLE):
+                    skipped.append(r.file.url.removeprefix(f"s3://{BUCKET}/{ROOT}/"))
+                    r.error = "known unparseable"
+                    counts["files_known_unparseable"] += 1
+                else:
+                    bad.append(f"{r.file.url}: {r.error}")
+            elif r.indexed != r.parsed:
+                bad.append(f"{r.file.url}: {r.indexed} indexed, {r.parsed} referenced")
+        if bad:
+            raise ReconciliationError(
+                f"{len(bad)} file(s) not fully referenced, nothing committed: {bad[:10]}"
+            )
+        return skipped
+
+    def _record_absent(self, absent, skipped, outside) -> None:
+        if not (absent or skipped or outside):
             return
-        repo = self.repo()
-        session = repo.writable_session("main")
+        session = self.repo().writable_session("main")
         root = zarr.open_group(session.store, mode="a")
-        self._note_gaps(root, absent, unparsed)
+        self._note_gaps(root, absent, skipped, outside)
         session.commit(f"{self.name}: runs without source files")
 
     @staticmethod
-    def _note_gaps(root, absent, unparsed) -> None:
+    def _note_gaps(root, absent, skipped, outside) -> None:
         iso = {d.date().isoformat() for d in absent}
         root.attrs[ABSENT_ATTR] = sorted(set(root.attrs.get(ABSENT_ATTR, [])) | iso)
-        root.attrs[UNPARSED_ATTR] = sorted(set(root.attrs.get(UNPARSED_ATTR, [])) | set(unparsed))
+        aside = {k.removeprefix(f"{BUCKET}/{ROOT}/") for k in outside} | set(skipped)
+        root.attrs[SKIPPED_ATTR] = sorted(set(root.attrs.get(SKIPPED_ATTR, [])) | aside)
 
-    def _extend(self, session, schema: _Schema, new, variables, history) -> None:
-        """Add variables first seen in this batch, missing for every earlier run."""
-        by_group: Dict[str, Dict[str, Any]] = {}
-        new_levels: Dict[Tuple[str, str], np.ndarray] = {}
-        for group, name in new:
-            var = variables[(group, name)]
-            axes = []
-            for dim in var.level_dims:
-                axis = schema.levels.get((group, dim))
-                if axis is None:
-                    axis = new_levels.setdefault((group, dim), np.sort(var.levels[dim]))
-                axes.append(axis)
-            ma = _manifest_array(
-                name, _Var(var.level_dims, var.attrs, var.spatial), self.product, axes, len(history)
+    def _group_dataset(self, group, schema, present, coords, first, stored) -> xr.Dataset:
+        """The coordinates of a group: all of them on creation, ``init_time`` on append."""
+        times = np.array([np.datetime64(d, "ns") for d in present])
+        if first:
+            times = np.concatenate([stored, times])
+        else:
+            return xr.Dataset(coords={"init_time": times})
+        ds = xr.Dataset(coords={"init_time": times})
+        ds = ds.assign_coords(
+            member=("member", np.arange(len(MEMBERS), dtype=np.int8)),
+            step=("step", pd.to_timedelta(self.product.steps, unit="h").values),
+        )
+        ds["member"].attrs.update(
+            long_name="ensemble member",
+            flag_values=list(range(len(MEMBERS))),
+            flag_meanings=" ".join(MEMBERS),
+        )
+        for (g, dim), values in schema.levels.items():
+            if g == group:
+                ds = ds.assign_coords({dim: (dim, values)})
+        if group in coords:
+            extra = coords[group].drop_vars(
+                [v for v in coords[group].variables if v in ds.variables]
             )
-            dims = ("init_time", "member", "step", *var.level_dims, *SPATIAL)
-            by_group.setdefault(group, {})[name] = (ma, dims)
-            schema.arrays[(group, name)] = {
-                "level_dims": var.level_dims,
-                "attrs": var.attrs,
-                "spatial": var.spatial,
-            }
-        schema.levels.update(new_levels)
-        for group, data in sorted(by_group.items()):
-            ds = xr.Dataset(
-                {
-                    n: xr.Variable(d, ma, attrs=ma.metadata.attributes)
-                    for n, (ma, d) in data.items()
-                },
-                coords={"init_time": history},
-            )
-            for (g, dim), values in new_levels.items():
-                if g == group:
-                    ds = ds.assign_coords({dim: (dim, values)})
-            ds.vz.to_icechunk(session.store, group=group.lstrip("/") or None, mode="a")
-        logger.info(f"{self.name}: added {len(new)} variable(s) first seen in this batch")
+            ds = ds.assign_coords({k: extra[k] for k in extra.variables})
+        return ds
 
-    def _write(self, present, variables, coords, absent, unparsed) -> bool:
+    def _write(self, present, variables, coords, absent, skipped, outside, counts) -> bool:
+        import virtualizarr  # noqa: F401 - registers the ``.vz`` accessor
+
         product = self.product
         repo = self.repo()
         schema = _read_schema(repo)
@@ -580,63 +881,62 @@ class GefsReforecastProvider:
                     )
             schema = _Schema(arrays=arrays, levels=levels)
         session = repo.writable_session("main")
-        extended: List[str] = []
+        stored_times = np.array([], dtype="datetime64[ns]")
         if not first:
-            history = xr.open_zarr(
-                session.store,
-                group=next(iter(schema.arrays))[0].lstrip("/") or None,
-                consolidated=False,
-            )["init_time"].values
-            new = sorted(k for k in variables if k not in schema.arrays)
-            if new:
-                self._extend(session, schema, new, variables, history)
-                extended = [f"{g}/{n}" for g, n in new]
-
-        by_group: Dict[str, Dict[str, Any]] = {}
-        for (group, name), meta in schema.arrays.items():
-            var = variables.get((group, name)) or _Var(
-                meta["level_dims"], meta["attrs"], meta["spatial"]
-            )
-            axes = [schema.levels[(group, d)] for d in meta["level_dims"]]
-            var.attrs = meta["attrs"] or var.attrs
-            ma = _manifest_array(name, var, product, axes, len(present))
-            dims = ("init_time", "member", "step", *meta["level_dims"], *SPATIAL)
-            by_group.setdefault(group, {})[name] = (ma, dims)
-        for group, data in sorted(by_group.items()):
-            ds = xr.Dataset(
-                {
-                    n: xr.Variable(d, ma, attrs=ma.metadata.attributes)
-                    for n, (ma, d) in data.items()
-                },
-                coords={"init_time": np.array([np.datetime64(d, "ns") for d in present])},
-            )
-            if first:
-                ds = ds.assign_coords(
-                    member=("member", np.arange(len(MEMBERS), dtype=np.int8)),
-                    step=("step", pd.to_timedelta(product.steps, unit="h").values),
-                )
-                ds["member"].attrs.update(
-                    long_name="ensemble member",
-                    flag_values=list(range(len(MEMBERS))),
-                    flag_meanings=" ".join(MEMBERS),
-                )
-                for (g, dim), values in schema.levels.items():
-                    if g == group:
-                        ds = ds.assign_coords({dim: (dim, values)})
-                if group in coords:
-                    extra = coords[group].drop_vars(
-                        [v for v in coords[group].variables if v in ds.variables]
-                    )
-                    ds = ds.assign_coords({k: extra[k] for k in extra.variables})
-                ds.vz.to_icechunk(session.store, group=group.lstrip("/") or None)
+            first_group = next(iter(schema.arrays))[0].lstrip("/") or None
+            stored_times = xr.open_zarr(session.store, group=first_group, consolidated=False)[
+                "init_time"
+            ].values
+        history = len(stored_times)
+        known = set() if first else set(schema.arrays)
+        new_levels: Dict[Tuple[str, str], np.ndarray] = {}
+        for key, var in variables.items():
+            if key in known:
+                continue
+            for dim in var.level_dims:
+                if (key[0], dim) not in schema.levels:
+                    new_levels[(key[0], dim)] = np.sort(var.levels[dim])
+        schema.levels.update(new_levels)
+        wanted = sorted(set(schema.arrays) | set(variables))
+        added: List[str] = []
+        for group in sorted({g for g, _ in wanted}):
+            gdir = group.lstrip("/") or None
+            group_new = first or not any(g == group for g, _ in known)
+            ds = self._group_dataset(group, schema, present, coords, group_new, stored_times)
+            if group_new:
+                ds.vz.to_icechunk(session.store, group=gdir)
             else:
-                ds.vz.to_icechunk(
-                    session.store, group=group.lstrip("/") or None, append_dim="init_time"
+                ds.vz.to_icechunk(session.store, group=gdir, append_dim="init_time")
+            for key in [k for k in wanted if k[0] == group]:
+                name = key[1]
+                var = variables.get(key)
+                meta = schema.arrays.get(key)
+                if meta is None:
+                    meta = {
+                        "level_dims": var.level_dims,
+                        "attrs": var.attrs,
+                        "spatial": var.spatial,
+                    }
+                    schema.arrays[key] = meta
+                var = var or _Var(meta["level_dims"], meta["attrs"], meta["spatial"])
+                self._write_variable(
+                    session,
+                    group,
+                    name,
+                    var,
+                    meta,
+                    schema,
+                    key in known,
+                    present,
+                    history,
+                    counts,
+                    added,
                 )
         root = zarr.open_group(session.store, mode="a")
         iso = {d.date().isoformat() for d in present}
         root.attrs[LEDGER_ATTR] = sorted(set(root.attrs.get(LEDGER_ATTR, [])) | iso)
-        self._note_gaps(root, absent, unparsed)
+        self._note_gaps(root, absent, skipped, outside)
+        self._reconcile(root, present[0].year, counts)
         if first:
             import gribberish
 
@@ -649,30 +949,102 @@ class GefsReforecastProvider:
             root.attrs[REVISIONS_ATTR] = [
                 _revision(f"created with runs {min(iso)}..{max(iso)}", None)
             ]
-        elif extended:
+        elif added:
             revisions = list(root.attrs.get(REVISIONS_ATTR, []))
-            revisions.append(
-                _revision(f"added {len(extended)} variable(s): {extended[:6]}", before)
-            )
+            revisions.append(_revision(f"added {len(added)} variable(s): {added[:6]}", before))
             root.attrs[REVISIONS_ATTR] = revisions
+        peak = peak_rss_mb()
         session.commit(f"{self.name}: runs {min(iso)}..{max(iso)}")
-        logger.info(f"{self.name}: referenced {len(present)} runs {min(iso)}..{max(iso)}")
+        logger.info(
+            f"{self.name}: referenced {len(present)} runs {min(iso)}..{max(iso)}, "
+            f"{counts['refs_written']} refs, peak rss {peak:.0f} MB"
+        )
         return True
+
+    def _write_variable(
+        self, session, group, name, var, meta, schema, exists, present, history, counts, added
+    ) -> None:
+        """Build one variable's manifest, write it, and let go of it."""
+        gdir = group.lstrip("/") or None
+        axes = [schema.levels[(group, d)] for d in meta["level_dims"]]
+        var.attrs = meta["attrs"] or var.attrs
+        rows = len(present) if exists else history + len(present)
+        built = _build(name, var, self.product, axes, rows, 0 if exists else history)
+        counts["refs_written"] += built.placed
+        counts["identical_duplicates"] += built.identical
+        self._put(session, gdir, name, built.array, meta["level_dims"], exists)
+        if not exists:
+            added.append(f"{group}/{name}")
+        if built.conflicts:
+            counts["conflicting_duplicates_kept"] += len(built.conflicts)
+            alt_name = f"{name}__{_slug(built.conflicts[0][-1])}"
+            alt_var = _conflict_var(var, built.conflicts)
+            alt = _build(alt_name, alt_var, self.product, axes, rows, 0 if exists else history)
+            if alt.conflicts or alt.identical:
+                raise ReconciliationError(f"{group}/{name}: more than two differing copies")
+            counts["refs_written"] += alt.placed
+            self._put(session, gdir, alt_name, alt.array, meta["level_dims"], False)
+            added.append(f"{group}/{alt_name}")
+            schema.arrays[(group, alt_name)] = meta
+        del built
+
+    @staticmethod
+    def _put(session, gdir, name, array, level_dims, exists) -> None:
+        ds = xr.Dataset(
+            {
+                name: xr.Variable(
+                    ("init_time", "member", "step", *level_dims, *SPATIAL),
+                    array,
+                    attrs=array.metadata.attributes,
+                )
+            }
+        )
+        if exists:
+            ds.vz.to_icechunk(session.store, group=gdir, append_dim="init_time")
+        else:
+            ds.vz.to_icechunk(session.store, group=gdir, mode="a")
+
+    @staticmethod
+    def _reconcile(root, year: int, counts: Counter) -> None:
+        """Check the batch balances, then add it to the year's ledger.
+
+        Every message the indexes of the batch's files list is either referenced or an
+        identical copy of one that is; anything else raises, and nothing is committed.
+        """
+        remainder = (
+            counts["source_messages"] - counts["refs_written"] - counts["identical_duplicates"]
+        )
+        if remainder:
+            raise ReconciliationError(
+                f"{remainder} source message(s) unaccounted for: {dict(counts)}"
+            )
+        ledger = dict(root.attrs.get(RECONCILIATION_ATTR, {}))
+        year_counts = Counter(ledger.get(str(year), {}))
+        year_counts.update(counts)
+        ledger[str(year)] = dict(year_counts)
+        root.attrs[RECONCILIATION_ATTR] = ledger
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Reference a span of runs into one store, oldest first (the production backfill)."""
+    """Reference a span of runs into one store, oldest first (the production backfill).
+
+    Each year is checked back after it is written: a sampled readback of every array against
+    ecCodes and the full reference-count reconciliation. A mismatch stops the run.
+    """
     import argparse
 
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("product", choices=sorted(PRODUCTS))
-    parser.add_argument("--start", default=START.date().isoformat())
-    parser.add_argument("--end", default=END.date().isoformat())
+    parser.add_argument("--start-year", type=int, default=START.year)
+    parser.add_argument("--end-year", type=int, default=END.year)
     parser.add_argument("--workers", type=int, default=4, help="files parsed at once")
+    parser.add_argument("--samples", type=int, default=4, help="messages read back per array")
+    parser.add_argument("--no-verify", action="store_true")
     args = parser.parse_args(argv)
     provider = GefsReforecastProvider(args.product, parse_workers=args.workers)
-    days = pd.date_range(args.start, args.end)
-    logger.info(f"{provider.name}: {provider.run_range(days)} commit(s) into {provider.store_path}")
+    for year in range(args.start_year, args.end_year + 1):
+        commits = provider.run_year(year, verify=not args.no_verify, samples=args.samples)
+        logger.info(f"{provider.name}: {year}: {commits} commit(s) into {provider.store_path}")
     return 0
 
 

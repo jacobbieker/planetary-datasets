@@ -23,8 +23,7 @@ YEARLY = dg.StaticPartitionsDefinition(
 
 def _reference_year(product: str, context: dg.AssetExecutionContext) -> dg.Output[int]:
     year = pd.Timestamp(context.partition_key).year
-    days = pd.date_range(f"{year}-01-01", f"{year}-12-31")
-    commits = GefsReforecastProvider(product).run_range(days)
+    commits = GefsReforecastProvider(product).run_year(year)
     return dg.Output(value=commits, metadata={"year": dg.MetadataValue.int(year)})
 
 
