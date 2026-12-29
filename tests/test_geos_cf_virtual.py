@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 import pathlib
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -906,3 +907,56 @@ def test_a_day_with_a_geos_chem_pm_field_beside_the_total_one_is_written(portal,
     assert "nitrate_particulate_matter_2_5um_rh35_geos_chem" in odd
     assert "nitrate_particulate_matter_2_5um_rh35_geos_chem" not in base
     assert g.written(repo, c) == {"2019-03-07", "2019-03-08"}
+
+
+def _refuse(p, day_path, exc):
+    """Make ``p`` fail listing the directory ``day_path`` with ``exc``."""
+    listing = p.list
+
+    def guarded(path):
+        if path.strip("/").endswith(day_path):
+            raise exc
+        return listing(path)
+
+    p.list = guarded
+
+
+def _two_days(root):
+    collection = "met_inst_1hr_glo_L1440x721_p23"
+    for day in ("2026-10-01", "2026-10-02"):
+        ana_file(root, "v2/ana", "GEOS.cf.ana", collection, pd.Timestamp(day), levels=2, seed=1)
+    return collection
+
+
+def test_a_day_the_portal_refuses_is_skipped_and_later_days_go_on(portal, local_config):
+    """A 403 on one day's listing does not stop every later day being written."""
+    import requests
+
+    root, p = portal
+    _two_days(root)
+    refused = requests.HTTPError("403 Forbidden", response=SimpleNamespace(status_code=403))
+    _refuse(p, "Y2026/M10/D01", refused)
+    now = dt.datetime(2026, 10, 10)
+    assert g.run_stream(g.STREAMS["v2_ana"], local_config, p, open_workers=0, now=now) == 1
+
+
+def test_a_recent_day_that_cannot_be_listed_still_ends_the_pass(portal, local_config):
+    """A timeout on a recent day ends the pass, so days stay in order."""
+    import requests
+
+    root, p = portal
+    _two_days(root)
+    _refuse(p, "Y2026/M10/D01", requests.ConnectTimeout("timed out"))
+    now = dt.datetime(2026, 10, 10)
+    assert g.run_stream(g.STREAMS["v2_ana"], local_config, p, open_workers=0, now=now) == 0
+
+
+def test_a_long_settled_day_that_cannot_be_listed_is_skipped(portal, local_config):
+    """A day listing has failed on for over a month no longer blocks the stream."""
+    import requests
+
+    root, p = portal
+    _two_days(root)
+    _refuse(p, "Y2026/M10/D01", requests.ConnectTimeout("timed out"))
+    now = dt.datetime(2026, 12, 1)
+    assert g.run_stream(g.STREAMS["v2_ana"], local_config, p, open_workers=0, now=now) == 1

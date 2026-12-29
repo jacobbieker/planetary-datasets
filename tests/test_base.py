@@ -218,3 +218,39 @@ def test_run_range_releases_freed_heap_after_each_partition(provider, monkeypatc
     monkeypatch.setattr(base, "release_freed_memory", lambda **kw: calls.append(kw))
     assert provider.run_range(THREE_HOURS) == 3
     assert calls == [{"log": False}] * 3
+
+
+def _count_releases(monkeypatch) -> list:
+    from planetary_datasets import base
+
+    calls: list = []
+    monkeypatch.setattr(base, "release_freed_memory", lambda **kw: calls.append(kw))
+    return calls
+
+
+def test_a_caller_looping_run_partition_releases_heap_each_time(provider, monkeypatch):
+    """Lane drivers call run_partition in their own loop; each partition is released."""
+    calls = _count_releases(monkeypatch)
+    for stamp in THREE_HOURS:
+        provider.run_partition(stamp)
+    assert len(calls) == 3
+
+
+def test_a_failing_partition_still_releases(local_config, monkeypatch):
+    class Broken(FakeProvider):
+        def process(self, input_files, it, temp_dir=None, **kwargs):
+            raise RuntimeError("bad file")
+
+    calls = _count_releases(monkeypatch)
+    with pytest.raises(RuntimeError, match="bad file"):
+        Broken(config=local_config).run_partition(THREE_HOURS[0])
+    assert len(calls) == 1
+
+
+def test_run_range_releases_once_per_partition(provider, monkeypatch):
+    calls = _count_releases(monkeypatch)
+    assert provider.run_range(THREE_HOURS) == 3
+    assert len(calls) == 3
+    # The switch is restored, so a later direct call releases again.
+    provider.run_partition(pd.Timestamp("2026-01-01T05:00"))
+    assert len(calls) == 4

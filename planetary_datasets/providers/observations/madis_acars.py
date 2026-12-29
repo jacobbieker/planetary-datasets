@@ -186,6 +186,10 @@ class MadisAcarsEdrProvider(PointObservationProvider):
     append_dim = "time"
     store_prefix = "bkr/obs/madis_acars_edr.icechunk"
     partition_freq = "D"
+    #: A day is not a whole number of stored chunks (79,251 rows in the live store), so an
+    #: append starts part-way through one. Without realigning, a day over the 200,000-row
+    #: dask chunk failed with "would overlap multiple Dask chunks" (62 days by 2026-12-29).
+    align_chunks = True
 
     @staticmethod
     def url(hour: pd.Timestamp) -> str:

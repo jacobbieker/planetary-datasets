@@ -44,6 +44,8 @@ DUST_THREDDS_BASE = "https://thredds.silam.fmi.fi/thredds/fileServer"
 DUST_VERSION = "v5_7_2"
 DUST_V6_VERSION = "v6_1"
 DUST_MAX_STEP = 120
+#: Dask chunks a dust step file is opened with: the whole grid, as it is stored.
+DUST_READ_CHUNKS = {"lat": -1, "lon": -1}
 
 AEROSOL_BUCKET = "fmi-opendata-silam-surface-netcdf"
 AEROSOL_REGION = "eu-west-1"
@@ -241,8 +243,16 @@ class SILAMDustV61Provider(SILAMDustProvider):
 
 
 def _open_dust_step(path: str, init_time: pd.Timestamp) -> xr.Dataset:
-    """Open one dust forecast step and reshape it to ``(init_time, step, lat, lon)``."""
-    data = xr.open_dataset(path, chunks={})
+    """Open one dust forecast step and reshape it to ``(init_time, step, lat, lon)``.
+
+    Each variable is one dask chunk spanning the whole grid, the chunk the store is
+    written in. The files are chunked 200x200 on disk, and opening them at that chunking
+    (``chunks={}``) put ~160 read tasks per variable and step into the graph (~660,000
+    for a 120 step run), each going back through the open-file cache, only for
+    ``process`` to merge them again: on a 16 step test run the write took 373 s and
+    peaked at 3.9 GB that way, 314 s and 3.0 GB this way, with identical values.
+    """
+    data = xr.open_dataset(path, chunks=DUST_READ_CHUNKS)
     data = data.rename({"lat": "latitude", "lon": "longitude"})
     # The hybrid level machinery describes a single surface level; the coefficient
     # variables differ between SILAM versions, hence errors="ignore".

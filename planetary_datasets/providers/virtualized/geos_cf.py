@@ -940,6 +940,17 @@ def choose_files(
     return chosen, live_names if stream.hindcast else set()
 
 
+#: A day older than this that cannot be listed is skipped instead of ending the pass.
+UNLISTABLE_SKIP_AFTER = dt.timedelta(days=30)
+
+
+def listing_refused(exc: BaseException) -> bool:
+    """Whether a listing failed with a client error (403, 410...), which retries won't fix."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return status is not None and 400 <= status < 500
+
+
 def run_stream(
     stream: Stream,
     config: Config,
@@ -955,7 +966,9 @@ def run_stream(
 
     Days go oldest first, across the hindcast and the live analysis of a stream with both,
     so a group gets every hindcast day before its first live one. A day that cannot be
-    listed ends the pass, for the same reason: the next pass starts again from it.
+    listed ends the pass, for the same reason: the next pass starts again from it. A day
+    the portal refuses outright, or one older than :data:`UNLISTABLE_SKIP_AFTER`, is
+    skipped instead, so one bad directory cannot stop the stream for good.
     """
     now = now or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     listed = {
@@ -1006,6 +1019,15 @@ def run_stream(
                     if day in listed[source]
                 }
             except Exception as exc:  # noqa: BLE001 - retried next pass, from this day
+                if listing_refused(exc) or now.date() - day > UNLISTABLE_SKIP_AFTER:
+                    # A day the portal refuses (403 since 2026-11 for fcst 2025-12-28) or
+                    # one long settled that still cannot be listed would otherwise end
+                    # every pass here, and nothing after it would ever be written.
+                    logger.warning(
+                        f"geos_cf_{stream.name} {day}: listing failed: {exc}; skipped, "
+                        "later days go on"
+                    )
+                    continue
                 logger.warning(
                     f"geos_cf_{stream.name} {day}: listing failed: {exc}; pass ends here"
                 )

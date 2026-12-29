@@ -59,7 +59,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Iterable, List
+from typing import Iterable, List, Mapping
 
 import h5py
 import icechunk
@@ -183,8 +183,13 @@ SKIPPED_DAYS: dict[str, frozenset[str]] = {}
 #: times smaller compressed) batched 7.5 GB of data and the lane peaked at 27 GB
 #: (2026-11-27), while the products compressing two-fold batched about 1.4 GB. 40
 #: ACM_CAP frames at 4.5 GiB a batch peaked at 15 GB and wrote 7% faster than before;
-#: at 1.5 GiB they peaked at 5 GB but took 23% longer.
-BATCH_BYTES = 9 * 2**29
+#: at 1.5 GiB they peaked at 5 GB but took 23% longer. Most of that 23% was each batch
+#: parsing the shared store's metadata some 30 times (40-60 s a batch, 3046 arrays); with
+#: one listing a batch, a batch's fixed cost is its commit and the partial last chunks it
+#: rewrites (~13 s for ATL_NOM_1B locally). At 2 GiB a lane holds about half the frames it
+#: did (ATL_NOM_1B frames are ~0.55 GiB: 4 rather than 9), and RSS grows ~1.6 GB per GiB
+#: batched, so a lane peaks ~4 GB lower.
+BATCH_BYTES = 2**31
 #: Names the track dimension goes by across the products.
 ALONG_TRACK_NAMES = ("along_track", "nray")
 #: Header groups copied into the per-frame variables.
@@ -370,13 +375,27 @@ def concat_frames(frames: list[xr.Dataset], product: Product, first_index: int) 
     return multidim.concat_frames(frames, product.prefix, first_index)
 
 
-def stored_layout(group: zarr.Group | None) -> tuple[dict[str, tuple[str, ...]], dict[str, int]]:
+#: The store's arrays by name (from one ``group.arrays()`` listing), or the group itself.
+Arrays = Mapping[str, zarr.Array] | zarr.Group
+
+
+def stored_arrays(group: zarr.Group | None) -> dict[str, zarr.Array]:
+    """Every array of ``group`` by name, from one listing; empty for no store yet.
+
+    A batch looked the store's arrays up three times over (its layout, its names and each
+    variable's stored rank), each parsing the metadata of every product's arrays.
+    """
+    return dict(group.arrays()) if group is not None else {}
+
+
+def stored_layout(group: Arrays | None) -> tuple[dict[str, tuple[str, ...]], dict[str, int]]:
     """Each stored array's dimension names, and each dimension's size past the first axis."""
     dims: dict[str, tuple[str, ...]] = {}
     sizes: dict[str, int] = {}
     if group is None:
         return dims, sizes
-    for name, array in group.arrays():
+    arrays = group.arrays() if isinstance(group, zarr.Group) else group.items()
+    for name, array in arrays:
         names = tuple(array.metadata.dimension_names or ())
         dims[name] = names
         for dim, size in zip(names[1:], array.shape[1:], strict=True):
@@ -418,7 +437,7 @@ def write_beside(
     return ds.rename_vars(renames) if renames else ds
 
 
-def match_stored_rank(ds: xr.Dataset, group: zarr.Group | None) -> xr.Dataset:
+def match_stored_rank(ds: xr.Dataset, group: Arrays | None) -> xr.Dataset:
     """``ds`` with each variable in the rank and dimensions of the stored array of its name.
 
     Only size-1 dimensions are added or dropped, which holds every value exactly. The
@@ -598,14 +617,15 @@ class EarthCAREProvider(BaseProvider):
                 logger.warning(f"{self.name}: {exc}; left out")
         if not frames:
             return 0
-        layout = stored_layout(self._group())
+        arrays = stored_arrays(self._group())
+        layout = stored_layout(arrays)
         frames = [write_beside(frame, layout) for frame in frames]
         count = len(frames)
         # Empties frames as it joins them, so the day's files are freed once in ds.
         ds = concat_frames(frames, product, first_index)
         repo = self.get_icechunk_repo()
-        ds = naming.prepare_for_store(ds, self.store_prefix, naming.stored_arrays(repo), raw=True)
-        ds = match_stored_rank(ds, self._group())
+        ds = naming.prepare_for_store(ds, self.store_prefix, set(arrays), raw=True)
+        ds = match_stored_rank(ds, arrays)
         append_partition(
             repo,
             ds,

@@ -25,6 +25,13 @@ import zarr.errors
 from icechunk.xarray import to_icechunk
 from loguru import logger
 
+from planetary_datasets.common.codec_level import (
+    check_clevel,
+    create_clevel,
+    set_blosc_level,
+    set_codecs_zstd_level,
+    write_clevel,
+)
 from planetary_datasets.common.dataset import coords_match, snap_coords_to
 
 # Coordinates that must line up with the existing store or an append will corrupt it.
@@ -142,9 +149,15 @@ def match_string_dtypes(ds: xr.Dataset, existing: xr.Dataset) -> xr.Dataset:
 def build_encoding(
     ds: xr.Dataset,
     append_dim: str = "time",
-    clevel: int = 9,
+    clevel: int | None = None,
 ) -> dict:
-    """Build the zstd/bitshuffle encoding dict used for initial writes."""
+    """Build the zstd/bitshuffle encoding dict used for initial writes.
+
+    ``clevel`` defaults to :func:`~planetary_datasets.common.codec_level.create_clevel`:
+    9, unless ``PLANETARY_DATASETS_ZSTD_CLEVEL`` asks for another level.
+    """
+    if clevel is None:
+        clevel = create_clevel()
     encoding: dict = {}
     for var in ds.data_vars:
         encoding[var] = {
@@ -159,6 +172,63 @@ def build_encoding(
             "dtype": "int64",
         }
     return encoding
+
+
+def set_zstd_level(
+    repo: icechunk.Repository,
+    clevel: int,
+    group: str | None = None,
+    dry_run: bool = False,
+    message: str | None = None,
+) -> list[str]:
+    """Change the Blosc/zstd level later writes to ``group`` compress with.
+
+    Appends take their codecs from each array's stored metadata, so the level a store was
+    created with (:func:`build_encoding`'s default 9) holds for its whole life. Level 9
+    selects zstd's slowest strategies: measured on VIIRS M-band and METimage granules it
+    encodes at 2-12 MB/s a core, where level 7 runs 6-14x faster for 1-4% larger chunks.
+    Backfills of large swath stores spend nearly all their time there.
+
+    Only the ``zarr.json`` of each array is rewritten, in one commit. Blosc frames say how
+    they were compressed, so chunks already written read back unchanged whatever the
+    level. An array's metadata is also what an append changes when it resizes, so run this
+    with no writer on the group; a writer that races it fails its commit and redoes it.
+
+    Args:
+        repo: Repository to update.
+        clevel: Blosc compression level (1-9) for every zstd-compressed array.
+        group: Zarr group whose arrays (at any depth) to change; None for the whole store.
+        dry_run: Report the arrays that would change without writing anything.
+        message: Commit message; a default naming the level is used when omitted.
+
+    Returns:
+        Paths of the arrays whose level was (or, with ``dry_run``, would be) changed.
+
+    Raises:
+        ValueError: ``clevel`` is outside 1-9.
+    """
+    from zarr.core.buffer import default_buffer_prototype
+    from zarr.core.sync import sync
+
+    check_clevel(clevel)
+    session = repo.readonly_session("main") if dry_run else repo.writable_session("main")
+    store = session.store
+    prototype = default_buffer_prototype()
+    root = zarr.open_group(store, mode="r", path=_group_path(group), zarr_format=3)
+    changed: list[str] = []
+    for _, node in root.members(max_depth=None):
+        if not isinstance(node, zarr.Array):
+            continue
+        key = f"{node.path}/zarr.json"
+        meta = json.loads(sync(store.get(key, prototype=prototype)).to_bytes())
+        if not set_codecs_zstd_level(meta.get("codecs", []), clevel):
+            continue
+        changed.append(node.path)
+        if not dry_run:
+            sync(store.set(key, prototype.buffer.from_bytes(json.dumps(meta).encode())))
+    if changed and not dry_run:
+        session.commit(message or f"zstd level {clevel} for {len(changed)} array(s)")
+    return sorted(changed)
 
 
 #: Mantissa bits a float32 carries. Keeping all of them is a no-op.
@@ -1576,6 +1646,11 @@ def _write_once(
             )
 
     ds = match_string_dtypes(ds, existing)
+
+    clevel = write_clevel()
+    if clevel is not None:
+        appended = [name for name, var in ds.variables.items() if append_dim in var.dims]
+        set_blosc_level(session.store, appended, clevel, group=group)
 
     # "a-" appends only the variables that have append_dim. Everything else - static
     # 2-D latitude/longitude, say - was written with the store and was just checked

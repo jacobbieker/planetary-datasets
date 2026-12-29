@@ -19,6 +19,9 @@ axis, per scan in the same store; nothing of it goes to ``/late``, which holds o
 that arrive after their volume was written.
 
 Forward stores start at :data:`FORWARD_START`; the archive before it is not indexed here.
+A range older than a scan's newest volume goes to ``/late`` (the time axis only grows), so a
+backfill must run in time order and finish before forward writes the store; forward then
+continues from the backfill's newest volume (the store's recorded start).
 One writer per store: a forward run claims it as :data:`WRITER`.
 
 Attribution: "Contains EUMETNET OPERA radar data (ORD), CC BY 4.0".
@@ -54,6 +57,18 @@ FORWARD_START_DAYS = 2
 #: Settled days before the newest volume's day listed again, so late files reach /late.
 FORWARD_RELIST_DAYS = 2
 WRITER = "ord_pvol_forward"
+BACKFILL_WRITER = "ord_pvol_backfill"
+#: How far a measured elevation may be from a nominal one of its scan, in degrees. The DK
+#: radars' elevations jitter by up to 0.31 around a scan's median (twice that, 0.62, is
+#: past the 0.2 cap); NO's three real scans differ by more than 1 degree somewhere.
+TOLERANCE = 0.2
+#: Radars this module does not index, with why.
+REFUSED = {
+    ("HU", "hubud"): (
+        "its files hold 1 to 3 elevations at 1.09-1.1 degrees at irregular times (00:00, "
+        "00:03, 00:05, ...), so they neither form scans nor join into volumes"
+    ),
+}
 KEY = re.compile(
     r"^(\d{4})/(\d{2})/(\d{2})/([A-Z]{2})/([a-z0-9]+)/PVOL/\5@(\d{8}T\d{4})"
     r"@(\d+(?:\.\d+)?(?:_\d+(?:\.\d+)?)*)@([A-Z0-9]+(?:_[A-Z0-9]+)*)\.h5$"
@@ -93,9 +108,9 @@ def parse_key(key: str) -> tuple[pd.Timestamp, str, str] | None:
 
 
 def key_elevations(key: str) -> str:
-    """The canonical elevation set of a PVOL key: sorted, ``0.3_0.5_...``, ``:g`` formatted.
+    """The canonical elevation text of a PVOL key: sorted, ``0.3_0.5_...``, ``:g`` formatted.
 
-    ``0.50_0.3`` and ``0.3_0.5`` are one scan.
+    ``0.50_0.3`` and ``0.3_0.5`` are the same list.
     """
     parsed = parse_key(key)
     if parsed is None:
@@ -103,9 +118,131 @@ def key_elevations(key: str) -> str:
     return "_".join(f"{e:g}" for e in sorted(float(e) for e in parsed[1].split("_")))
 
 
-def group_rows(rows: pd.DataFrame) -> pd.DataFrame:
-    """Group listed files into volumes (:func:`pvol.group_partial_rows`)."""
-    return pvol.group_partial_rows(rows, key_elevations)
+class UnsupportedSite(ValueError):
+    """The radar is one this module refuses (:data:`REFUSED`)."""
+
+
+def check_site(country: str, site: str) -> None:
+    """Raise :class:`UnsupportedSite` for a radar in :data:`REFUSED`."""
+    if (country, site) in REFUSED:
+        raise UnsupportedSite(f"{country}/{site} is not indexed: {REFUSED[country, site]}")
+
+
+class ScanBook:
+    """The nominal scans (elevation sets) of one radar, sticky across runs.
+
+    A file's measured elevations (from its key) belong to a nominal scan with the same
+    number of elevations and every elevation within :data:`TOLERANCE` of the scan's, the
+    nearest scan if several fit. A file that fits none starts a new scan, whose nominal
+    elevations are its own rounded to 0.1 degree. Scans are never merged and never change;
+    they are kept in the store's ``scan_sets`` attribute.
+
+    A file already in the store keeps the scan its volume was written with (``assigned``,
+    from ``/volumes``), whatever the scans are now.
+    """
+
+    def __init__(
+        self,
+        sets: list[list[float]] | None = None,
+        tolerance: float = TOLERANCE,
+        assigned: dict[str, str] | None = None,
+    ):
+        self.sets = [list(s) for s in sets or []]
+        self.tolerance = tolerance
+        self.assigned = dict(assigned or {})
+        self.saved = len(self.sets)
+
+    @classmethod
+    def load(cls, repo) -> "ScanBook":
+        """The scans and file assignments a store records (none for a new store).
+
+        Raises:
+            ValueError: The store has volumes but no ``scan_sets``.
+        """
+        import zarr
+        from zarr.errors import GroupNotFoundError
+
+        try:
+            root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+        except GroupNotFoundError:
+            return cls()
+        assigned: dict[str, str] = {}
+        if "volumes" in root and root["volumes"]["time"].shape[0]:
+            if "scan_sets" not in root.attrs:
+                raise ValueError("the store has volumes but records no scan_sets; it is refused")
+            keys, series = root["volumes"]["key"][:], root["volumes"]["series"][:]
+            for key, scan in zip(keys, series, strict=True):
+                for part in str(key).split(pvol.KEY_SEP):
+                    assigned[part] = str(scan)
+        sets = [list(map(float, s)) for s in root.attrs.get("scan_sets", [])]
+        return cls(sets, float(root.attrs.get("scan_tolerance", TOLERANCE)), assigned)
+
+    def save(self, repo) -> bool:
+        """Record new scans in the store, in one commit; whether anything was written.
+
+        The store's scans are read again inside the write session and kept; ours that it
+        lacks are added after them.
+        """
+        import zarr
+
+        if len(self.sets) == self.saved:
+            return False
+        session = repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="a")
+        stored = [list(map(float, x)) for x in root.attrs.get("scan_sets", [])]
+        merged = stored + [x for x in self.sets if x not in stored]
+        root.attrs.update({"scan_sets": merged, "scan_tolerance": self.tolerance})
+        session.commit(f"{len(merged) - len(stored)} new nominal scans")
+        self.sets = merged
+        self.saved = len(merged)
+        return True
+
+    def match(self, key: str) -> str | None:
+        """The nominal scan of a key (its volume's, or the nearest fitting one), or None.
+
+        Never adds a scan.
+        """
+        if key in self.assigned:
+            return self.assigned[key]
+        measured = sorted(float(e) for e in key_elevations(key).split("_"))
+        best, best_dev = None, None
+        for i, nominal in enumerate(self.sets):
+            if len(nominal) != len(measured):
+                continue
+            dev = max(abs(a - b) for a, b in zip(nominal, measured, strict=True))
+            if dev <= self.tolerance and (best_dev is None or dev < best_dev):
+                best, best_dev = i, dev
+        return None if best is None else "_".join(f"{e:g}" for e in self.sets[best])
+
+    def series(self, key: str) -> str:
+        """The nominal scan of a key, adding one if none fits."""
+        found = self.match(key)
+        if found is not None:
+            return found
+        measured = sorted(float(e) for e in key_elevations(key).split("_"))
+        self.sets.append([round(e, 1) for e in measured])
+        logger.info(f"new nominal scan {len(self.sets) - 1}: {self.sets[-1]} from {key}")
+        return "_".join(f"{e:g}" for e in self.sets[-1])
+
+    def lookup(self, key: str) -> str:
+        """The nominal scan of a key without adding one (the key's own elevations if none)."""
+        found = self.match(key)
+        if found is not None:
+            return found
+        measured = sorted(float(e) for e in key_elevations(key).split("_"))
+        return "_".join(f"{round(e, 1):g}" for e in measured)
+
+
+def group_rows(rows: pd.DataFrame, book: ScanBook | None = None) -> pd.DataFrame:
+    """Group listed files into volumes (:func:`pvol.group_partial_rows`) by nominal scan.
+
+    Without a ``book`` the scans are those of ``rows`` alone, found in time order.
+    """
+    if book is None:
+        book = ScanBook()
+        for key in rows.sort_values(["time", "key"])["key"]:
+            book.series(key)
+    return pvol.group_partial_rows(rows, book.lookup)
 
 
 def list_site_days(country: str, site: str, days, store=None) -> pd.DataFrame:
@@ -152,7 +289,7 @@ def listed_sites(day: dt.date, store=None) -> list[tuple[str, str]]:
         if not COUNTRY.fullmatch(country):
             continue
         for site in _prefixes(store, f"{day:%Y/%m/%d}/{country}/"):
-            if SITE.fullmatch(site) and "PVOL" in _prefixes(
+            if (country, site) not in REFUSED and SITE.fullmatch(site) and "PVOL" in _prefixes(
                 store, f"{day:%Y/%m/%d}/{country}/{site}/"
             ):
                 sites.append((country, site))
@@ -178,7 +315,34 @@ def _set_attribution(repo) -> None:
 
 
 def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: int = 4, **kw):
-    """Index and reference listed PVOL files as volumes (:func:`pvol.ingest_rows`)."""
+    """Index and reference listed PVOL files as volumes (:func:`pvol.ingest_rows`).
+
+    Files already in the store (``/volumes`` or ``/late``) are left out first. Of the rest,
+    only those that can reach the time axis (at or after ``start``, not skipped as
+    ``read_failed``, and newer than the newest volume of their scan) are classified, and
+    any new scans are recorded in the store before a volume is written, so a rerun names
+    the groups the same way and no scan is made for a file that is not indexed.
+    """
+    from functools import partial
+
+    pvol.require_series(repo)
+    book = ScanBook.load(repo)
+    held = pvol._held_keys(repo)
+    again = set()
+    if kw.get("retry_problems"):
+        again |= pvol._problem_keys(repo)
+    if kw.get("retry_read_failed"):
+        again |= pvol._open_read_failed_keys(repo)
+    held -= {part for key in again for part in key.split(pvol.KEY_SEP)}
+    rows = rows[~rows["key"].isin(held)]
+    reach = rows
+    if start is not None:
+        reach = reach[reach["time"] >= pd.Timestamp(start)]
+    failed = {part for key in pvol._read_failed_keys(repo) for part in key.split(pvol.KEY_SEP)}
+    reach = reach[~reach["key"].isin(failed - {part for k in again for part in k.split(pvol.KEY_SEP)})]
+    for key in reach["key"]:
+        book.series(key)
+    book.save(repo)
     out = pvol.ingest_rows(
         rows,
         repo,
@@ -188,12 +352,24 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         start=start,
         batch_volumes=None,
         workers=workers,
-        indexer=pvol.index_partial,
-        grouper=group_rows,
+        indexer=partial(pvol.index_partial, tolerance=book.tolerance),
+        grouper=lambda r: group_rows(r, book),
         **kw,
     )
     _set_attribution(repo)
     return out
+
+
+def store_start(repo):
+    """The start a store records, or None for a new store or one without a start."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return None
+    return root.attrs.get("start") or None
 
 
 def forward(
@@ -204,7 +380,7 @@ def forward(
     store=None,
     lister: Callable = list_site_days,
     fetcher: Callable = fetch,
-    start=FORWARD_START,
+    start=None,
     workers: int = 4,
     **kw,
 ) -> dict:
@@ -216,16 +392,26 @@ def forward(
     A run with nothing new returns before any commit; otherwise the store's writer is
     claimed as :data:`WRITER`.
 
+    ``start`` defaults to the store's recorded start (a backfilled store starts earlier than
+    :data:`FORWARD_START`), or :data:`FORWARD_START` for a new store, so forward continues
+    from the newest volume of a backfill.
+
     Raises:
+        UnsupportedSite: The radar is in :data:`REFUSED`.
         ValueError: The store records another start, or holds volumes and records none.
         pvol.WriterError: Another writer holds the store.
     """
     import zarr
     from zarr.errors import GroupNotFoundError
 
+    check_site(country, site)
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
     repo = repo or open_site_repo(country, site)
+    if start is None:
+        start = store_start(repo) or FORWARD_START
+    start = pd.Timestamp(start)
+    start = start.tz_convert(None) if start.tz is not None else start
     try:
         pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
     except GroupNotFoundError:
@@ -270,7 +456,7 @@ def survey(day: dt.date, store=None, fetcher: Callable = fetch) -> pd.DataFrame:
             continue
         volumes = group_rows(rows)
         sample = volumes.iloc[len(volumes) // 2]
-        got = pvol.index_partial(sample, store, fetcher)
+        got = pvol.index_partial(sample, store, fetcher, TOLERANCE)
         refs = (
             sum(len(q.refs) for s in got.index.sweeps for q in s.quantities.values())
             if got.index
@@ -317,23 +503,27 @@ def main(argv=None) -> None:
     if not (args.site and args.start and args.end):
         parser.error("--site, --start and --end are required without --survey")
     country, site = args.site.split("/")
+    check_site(country, site)
     start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
     store, repo = source_store(), open_site_repo(country, site)
     days = pd.date_range(start.floor("D"), end - pd.Timedelta("1ns"), freq="D").date
     rows = list_site_days(country, site, days, store)
     rows = rows[(rows["time"] >= start) & (rows["time"] < end)]
-    out = ingest(
-        rows,
-        repo,
-        store,
-        workers=args.workers,
-        start=pd.Timestamp(args.store_start) if args.store_start else FORWARD_START,
-        retry_problems=args.retry_problems,
-        retry_read_failed=args.retry_read_failed,
-    )
+    store_at = pd.Timestamp(args.store_start) if args.store_start else None
+    store_at = store_at or store_start(repo) or FORWARD_START
+    with pvol.writer_claim(repo, BACKFILL_WRITER):
+        out = ingest(
+            rows,
+            repo,
+            store,
+            workers=args.workers,
+            start=pd.Timestamp(store_at),
+            retry_problems=args.retry_problems,
+            retry_read_failed=args.retry_read_failed,
+        )
     logger.info(f"{args.site}: {out}")
     if args.readback:
-        volumes = group_rows(rows)
+        volumes = group_rows(rows, ScanBook.load(repo))
         sample = volumes.sample(min(args.readback, len(volumes)), random_state=args.seed)
         result = pvol.readback(repo, sample, store, fetch)
         logger.info(

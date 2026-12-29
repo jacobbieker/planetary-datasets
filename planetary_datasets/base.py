@@ -283,6 +283,22 @@ class BaseProvider(ABC):
             check_present: Skip the "already stored?" query. :meth:`run_range` sets this
                 False because it has already filtered the timestamps.
         """
+        try:
+            return self._run_one_partition(it, check_present)
+        finally:
+            # After the partition's locals are gone: callers that loop over run_partition
+            # themselves (lane drivers, backfill scripts) otherwise keep the largest
+            # partition's heap in glibc arenas for good. One long-lived JRR loop went from
+            # 0.4 GB to a 6.5 GB baseline in two days and was OOM-killed at 12 GB.
+            if self._release_after_partition:
+                release_freed_memory(log=False)
+
+    #: :meth:`run_partition` hands freed heap back to the OS after each partition. False
+    #: while :meth:`run_range` loops, which releases once per partition itself.
+    _release_after_partition: bool = True
+
+    def _run_one_partition(self, it: pd.Timestamp, check_present: bool) -> bool:
+        """The body of :meth:`run_partition`, without the release afterwards."""
         repo = self.get_icechunk_repo()
 
         if check_present and not self.missing_timesteps(pd.DatetimeIndex([it])):
@@ -365,19 +381,25 @@ class BaseProvider(ABC):
 
         written = 0
         refused: list[GranulesRefused] = []
-        # Filter once here rather than re-reading the time coordinate per partition.
-        for it in self.missing_timesteps(timestamps):
-            try:
-                if self.run_partition(it, check_present=False):
-                    written += 1
-            except GranulesRefused as exc:
-                logger.error(f"{self.name}: partition {it} refused granules: {exc}")
-                refused.append(exc)
-            except Exception as exc:  # noqa: BLE001 - one bad partition must not stop a backfill
-                logger.exception(f"{self.name}: partition {it} failed: {exc}")
-            # Hand the partition's freed heap back, so a range holds one partition's peak at
-            # a time rather than its largest for good.
-            release_freed_memory(log=False)
+        # The release below also covers subclasses whose run_partition does not reach the
+        # base one, so the base one's own release is switched off for the loop.
+        self._release_after_partition = False
+        try:
+            # Filter once here rather than re-reading the time coordinate per partition.
+            for it in self.missing_timesteps(timestamps):
+                try:
+                    if self.run_partition(it, check_present=False):
+                        written += 1
+                except GranulesRefused as exc:
+                    logger.error(f"{self.name}: partition {it} refused granules: {exc}")
+                    refused.append(exc)
+                except Exception as exc:  # noqa: BLE001 - one bad partition must not stop a backfill
+                    logger.exception(f"{self.name}: partition {it} failed: {exc}")
+                # Hand the partition's freed heap back, so a range holds one partition's peak
+                # at a time rather than its largest for good.
+                release_freed_memory(log=False)
+        finally:
+            self.__dict__.pop("_release_after_partition", None)
         if refused:
             raise GranulesRefused("; ".join(str(r) for r in refused))
         return written

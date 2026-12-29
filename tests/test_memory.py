@@ -217,3 +217,89 @@ def test_malloc_trim_is_a_no_op_off_glibc(monkeypatch, error):
 def test_release_freed_memory_never_raises_on_this_host():
     """Whatever the host libc, a release returns rather than raising."""
     assert memory.release_freed_memory("host").released in (True, False)
+
+
+def _cgroup_tree(tmp_path, groups: dict[str, dict[str, str]], own: str):
+    """Lay out a fake cgroup v2 hierarchy and a /proc/self/cgroup pointing into it."""
+    root = tmp_path / "cgroup"
+    for rel, files in groups.items():
+        directory = root / rel if rel else root
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, value in files.items():
+            (directory / name).write_text(value + "\n")
+    proc = tmp_path / "proc_cgroup"
+    proc.write_text(f"0::{own}\n")
+    return str(root), str(proc)
+
+
+GB = 1024**3
+UNIT = "user.slice/app.slice/madis-bf.service"
+
+
+def test_cgroup_limits_walk_up_and_ignore_unlimited(tmp_path):
+    root, proc = _cgroup_tree(
+        tmp_path,
+        {
+            "": {},
+            "user.slice": {"memory.max": "max", "memory.high": "max", "memory.current": "1"},
+            "user.slice/app.slice": {
+                "memory.max": str(100 * GB),
+                "memory.high": str(90 * GB),
+                "memory.current": str(80 * GB),
+                "memory.stat": f"anon {70 * GB}\ninactive_file {5 * GB}\n",
+            },
+            UNIT: {
+                "memory.max": str(6 * GB),
+                "memory.high": "max",
+                "memory.current": str(2 * GB),
+                "memory.stat": f"anon {GB}\nfile {GB}\ninactive_file {GB}\n",
+            },
+        },
+        f"/{UNIT}",
+    )
+    groups = memory.cgroup_memory_limits(root=root, proc_cgroup=proc)
+    assert [(g.limit, g.used, g.headroom) for g in groups] == [
+        (6 * GB, GB, 5 * GB),  # reclaimable page cache is not counted
+        (90 * GB, 75 * GB, 15 * GB),  # memory.high is tighter than memory.max
+    ]
+
+
+def test_no_cgroup_v2_means_no_limits(tmp_path):
+    proc = tmp_path / "proc_cgroup"
+    proc.write_text("12:memory:/legacy\n")
+    assert memory.cgroup_memory_limits(root=str(tmp_path), proc_cgroup=str(proc)) == []
+    assert memory.cgroup_memory_limits(proc_cgroup=str(tmp_path / "missing")) == []
+
+
+def _patch_host(monkeypatch, groups, total_gb=125.0, available_gb=60.0):
+    host = type("vm", (), {"total": int(total_gb * GB), "available": int(available_gb * GB)})
+    monkeypatch.setattr(memory.psutil, "virtual_memory", lambda: host)
+    monkeypatch.setattr(memory, "cgroup_memory_limits", lambda: groups)
+
+
+def test_budget_follows_the_unit_limit_not_host_ram(monkeypatch):
+    monkeypatch.delenv("MEMORY_CEILING_GB", raising=False)
+    _patch_host(monkeypatch, [memory.CgroupMemory("unit", 6 * GB, 2 * GB)])
+    assert memory.total_memory_gb() == pytest.approx(6.0)
+    assert memory.available_memory_gb() == pytest.approx(4.0)
+    assert memory.memory_budget_gb(0.8) == pytest.approx(3.2)
+    with pytest.raises(memory.MemoryLimitExceeded, match="of 6.0 GB total"):
+        memory.require_memory(5.0, what="madis day")
+
+
+def test_tightest_headroom_wins_across_ancestors(monkeypatch):
+    _patch_host(
+        monkeypatch,
+        [
+            memory.CgroupMemory("unit", 12 * GB, 1 * GB),  # 11 GB room
+            memory.CgroupMemory("app.slice", 90 * GB, 87 * GB),  # 3 GB room
+        ],
+    )
+    assert memory.total_memory_gb() == pytest.approx(12.0)
+    assert memory.available_memory_gb() == pytest.approx(3.0)
+
+
+def test_host_memory_is_unchanged_without_cgroup_limits(monkeypatch):
+    _patch_host(monkeypatch, [], total_gb=125.0, available_gb=60.0)
+    assert memory.total_memory_gb() == pytest.approx(125.0)
+    assert memory.available_memory_gb() == pytest.approx(60.0)
