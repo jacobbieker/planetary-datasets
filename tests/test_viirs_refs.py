@@ -462,3 +462,34 @@ def test_day_scope_class_names_and_attributes_are_unchanged(local_config, source
     assert klass["Latitude"].attrs["number_of_overflow_values"] == 5
     assert "granule_array_attrs" not in klass
     assert viirs_refs.verify(repo, 50, fetch=by_key(files))["mismatches"] == []
+
+
+def test_references_carry_the_object_last_modified_when_asked(local_config, source, monkeypatch):
+    """The checksum callable's value reaches every reference; none means no checksum."""
+    import datetime as dt
+
+    import icechunk
+
+    base, entries, files = source
+    seen = []
+    original = icechunk.IcechunkStore.set_virtual_ref
+
+    def spy(self, key, location, **kwargs):
+        seen.append(kwargs.get("checksum"))
+        return original(self, key, location, **kwargs)
+
+    monkeypatch.setattr(icechunk.IcechunkStore, "set_virtual_ref", spy)
+    stamp = dt.datetime(2018, 1, 5, 6, 0, tzinfo=dt.timezone.utc)
+    repo = open_repo(local_config, base)
+    written = viirs_refs.append_days(
+        repo,
+        STREAM,
+        [pd.Timestamp("2018-01-05")],
+        fetch=files.__getitem__,
+        entries=lambda day: entries,
+        workers=1,
+        chunk_url=lambda url: url.replace(f"{HOST.rsplit('/', 1)[0]}/", f"file://{base}/"),
+        checksum=lambda href: stamp,
+    )
+    assert written == 3
+    assert seen and set(seen) == {stamp}

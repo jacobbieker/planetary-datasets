@@ -585,3 +585,47 @@ def test_a_source_attribute_named_like_the_marker_is_refused(local_config, sourc
     repo = open_repo(local_config, base)
     with pytest.raises(refs.Unreferenceable, match="per_granule_attrs_note"):
         run(repo, base, {name: (base / name).read_bytes()})
+
+
+def test_every_reference_carries_the_listing_last_modified_as_its_checksum(
+    local_config, source, monkeypatch
+):
+    """A source replaced after listing must fail to read: the listing time is each ref's checksum."""
+    import datetime as dt
+
+    import icechunk
+
+    base, files = source
+    stamps = {
+        key: pd.Timestamp("2024-03-16 01:00:00", tz="Europe/Paris") + pd.Timedelta(hours=i)
+        for i, key in enumerate(files)
+    }
+    seen = []
+    original = icechunk.IcechunkStore.set_virtual_ref
+
+    def spy(self, key, location, **kwargs):
+        seen.append((location, kwargs.get("checksum")))
+        return original(self, key, location, **kwargs)
+
+    monkeypatch.setattr(icechunk.IcechunkStore, "set_virtual_ref", spy)
+    repo = open_repo(local_config, base)
+    written = refs.append_days(
+        repo,
+        "OFFL",
+        "AER_LH",
+        "03",
+        [pd.Timestamp("2024-03-15")],
+        fetch=files.__getitem__,
+        url_for=lambda key: f"file://{base}/{key}",
+        entries=lambda day: [
+            {"name": k, "size": len(v), "LastModified": stamps[k].to_pydatetime()}
+            for k, v in files.items()
+        ],
+        workers=1,
+    )
+    assert written == 3 and seen
+    expected = {f"file://{base}/{k}": stamps[k].tz_convert("UTC").to_pydatetime() for k in files}
+    assert {location for location, _ in seen} == set(expected)
+    for location, checksum in seen:
+        assert checksum == expected[location]
+        assert checksum.tzinfo is dt.timezone.utc

@@ -11,6 +11,7 @@ Source: https://cmr.earthdata.nasa.gov/search/site/docs/search/api.html
 
 from __future__ import annotations
 
+import email.utils
 import netrc
 import threading
 import time
@@ -179,11 +180,15 @@ class EarthdataHttpStore:
         return response
 
     def head(self, path: str) -> dict[str, Any]:
-        """``{"size": bytes}`` of the object, from a one-byte range read."""
+        """The object size (and last_modified when sent), from a one-byte range read."""
         response = self._request(path, {"Range": "bytes=0-0"})
         total = response.headers.get("Content-Range", "").rpartition("/")[2]
         size = int(total) if total.isdigit() else int(response.headers["Content-Length"])
-        return {"path": path, "size": size}
+        out = {"path": path, "size": size}
+        stamp = response.headers.get("Last-Modified")
+        if stamp:
+            out["last_modified"] = email.utils.parsedate_to_datetime(stamp)
+        return out
 
     def get_range(self, path: str, *, start: int, end: int | None = None, length=None):
         """Bytes ``[start, end)`` (or ``length`` from ``start``) of the object."""

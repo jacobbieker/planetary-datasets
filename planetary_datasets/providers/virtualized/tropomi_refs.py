@@ -317,6 +317,7 @@ def _rows(entries: Iterable[dict], collection: str) -> list[dict[str, Any]]:
                     "key": entry["name"],
                     "size": int(entry["size"]),
                     "start": pd.Timestamp(found["start"]),
+                    "modified": entry.get("LastModified"),
                 }
             )
     rows.sort(key=lambda r: (r["start"], r["created"], r["key"]))
@@ -375,6 +376,7 @@ def append_days(
                     "size_bytes": row["size"],
                 },
                 granule=granule_groups(url_for(row["key"]), fetch(row["key"])),
+                checksum=stacked_refs.utc(row["modified"]),
             )
 
         with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:

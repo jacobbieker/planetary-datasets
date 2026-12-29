@@ -39,6 +39,7 @@ jitter and a bounded number of tries; refused data is never retried.
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import hashlib
 import io
 import json
@@ -106,6 +107,9 @@ class Item:
         end: End time.
         meta: Further scalar fields kept per granule (``str`` or ``int``), e.g. the orbit.
         granule: The parsed file.
+        checksum: The source object's last-modified time (UTC) or ETag from its listing, passed
+            to every reference so a source replaced after listing fails to read instead of
+            returning other bytes. ``None`` writes no checksum.
     """
 
     key: str
@@ -114,6 +118,7 @@ class Item:
     end: pd.Timestamp
     meta: dict[str, str | int]
     granule: Granule
+    checksum: str | dt.datetime | None = None
 
 
 def _virtual_arrays(granule: Granule) -> dict[tuple[str, str], Any]:
@@ -427,7 +432,7 @@ def _write_class(
                 if not ref["path"]:
                     continue
                 coords = "/".join([str(index), *(chunk.split(".") if data.shape else [])])
-                _set_ref(store, f"{array_path}/c/{coords}", ref)
+                _set_ref(store, f"{array_path}/c/{coords}", ref, item.checksum)
     # Copied arrays (strings, compact datasets, loaded coordinates).
     for (gname, name), (values, dims, attrs) in template.inline.items():
         array_path = "/".join(p for p in (path, gname, name) if p)
@@ -487,8 +492,19 @@ def _times(stamps: Sequence[pd.Timestamp]) -> np.ndarray:
     return np.array([pd.Timestamp(s).to_datetime64() for s in stamps], dtype="datetime64[ns]")
 
 
-def _set_ref(store, key: str, ref: dict[str, Any]) -> None:
-    store.set_virtual_ref(key, ref["path"], offset=ref["offset"], length=ref["length"])
+def utc(stamp: Any) -> dt.datetime | None:
+    """A listing's last-modified time as the ``datetime.timezone.utc`` datetime Icechunk takes."""
+    if stamp is None:
+        return None
+    stamp = pd.Timestamp(stamp)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    return stamp.to_pydatetime().astimezone(dt.timezone.utc)
+
+
+def _set_ref(store, key: str, ref: dict[str, Any], checksum: str | dt.datetime | None) -> None:
+    store.set_virtual_ref(
+        key, ref["path"], offset=ref["offset"], length=ref["length"], checksum=checksum
+    )
 
 
 def sample_granules(root, per_month: int) -> list[tuple[str, int]]:
