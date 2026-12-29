@@ -278,9 +278,8 @@ def test_codec_eras_have_their_own_stores_and_route_by_month(local_config):
     assert "chunking" in late.attrs["series_split_reason"]
     aer = merra2.era_provider("M2TMNXAER", "2015-07-01", config=local_config)
     assert aer.store_prefix.endswith("merra2_tavgM_2d_aer_nx_2015on.icechunk")
-    assert merra2.era_provider("M2TMNXAER", "2015-06-01", config=local_config).store_prefix.endswith(
-        "merra2_tavgM_2d_aer_nx.icechunk"
-    )
+    first = merra2.era_provider("M2TMNXAER", "2015-06-01", config=local_config)
+    assert first.store_prefix.endswith("merra2_tavgM_2d_aer_nx.icechunk")
     # every era in ERAS has a generated provider
     assert set(merra2.ERA_PROVIDERS) == {(s, e) for s, eras in merra2.ERAS.items() for e, _ in eras}
 
