@@ -72,6 +72,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import functools
+import hashlib
 import json
 import random
 import re
@@ -884,8 +885,9 @@ def _append_runs(
     ``new`` starts a new encoding group at the first cycle whatever its structure (late
     cycles that do not follow the latest group). Cycles are opened ``batch`` at a time, so
     at most ``batch`` cycles' manifests are in
-    memory. A cycle whose structure differs from the latest encoding's starts the next one;
-    its files are first checked for compact datasets (:func:`refuse_compact`).
+    memory. A cycle whose structure differs from the latest encoding's starts the next one.
+    Every cycle's files are checked for compact datasets (:func:`refuse_compact`) and, for
+    ``fields`` kinds, against the stored mesh (:func:`_check_mesh_sample`).
     """
     import zarr
 
@@ -901,22 +903,21 @@ def _append_runs(
         parts: list = []
         table = None
         for (init, urls), ds in zip(chunk, opened):
-            if _empty_manifests(ds, kind):
-                for url in urls:
-                    _with_retries(lambda: refuse_compact(url, kind))
-            _check_mesh_sample(session, urls[0], kind)
             sig = json.loads(json.dumps(_key(ds, kind), sort_keys=True))
             nodes = sig["dims"].get("node")
             if nodes is not None and nodes != version.nodes:
                 raise StructureMismatch(f"{urls[0]}: {nodes} nodes, not {version.nodes}")
+            # Every cycle: loaded variables (station positions, times) have no manifest to
+            # betray a compact dataset, so the files' layouts are read each time.
+            for url in urls:
+                _with_retries(lambda: refuse_compact(url, kind))
+            _check_mesh_sample(session, urls[0], kind)
             if current is None or sig != current["structure"]:
                 if parts:
                     path = f"{base}/{current['group']}"
                     _write_run(
                         session, version, kind, path, parts, current["structure"], table, listed_at
                     )
-                for url in urls:
-                    _with_retries(lambda: refuse_compact(url, kind))
                 _check_mesh(session, urls[0], sig)
                 current = {
                     "group": f"e{len(known) + 1}",
@@ -964,41 +965,45 @@ def _check_mesh(session, url: str, sig: dict) -> None:
         raise StructureMismatch(f"{url}: node positions differ from the stored mesh")
 
 
-def _empty_manifests(ds: xr.Dataset, kind: str) -> list[str]:
-    """Referenced variables with no chunk at all: compact (or never written) HDF5 data.
-
-    VirtualiZarr gives a compact dataset an empty manifest, so this costs nothing per
-    cycle; a hit triggers the h5py check of :func:`refuse_compact`.
-    """
-    exempt = _never_read(kind)
-    out = []
-    for name, var in ds.variables.items():
-        manifest = getattr(var.data, "manifest", None)
-        if name in exempt or manifest is None or var.size == 0:
-            continue
-        if not manifest.dict():
-            out.append(name)
-    return out
-
-
-#: Nodes compared per cycle with the stored mesh: the first and last of the node axis.
+#: Nodes compared per cycle with the stored mesh at each end of the node axis.
 MESH_SAMPLE = 1024
+#: Further windows of :data:`MESH_WINDOW` nodes per cycle, at random places on the mesh.
+MESH_WINDOWS = 8
+MESH_WINDOW = 128
+
+
+def _mesh_windows(url: str, n: int) -> list[slice]:
+    """The node ranges :func:`_check_mesh_sample` compares for ``url``: both ends and windows.
+
+    The windows' places come from the file's name, so each cycle checks other parts of the
+    mesh and a rerun checks the same ones.
+    """
+    k = min(MESH_SAMPLE, n)
+    parts = [slice(0, k), slice(n - k, n)]
+    width = min(MESH_WINDOW, n)
+    seed = int(hashlib.sha256(url.encode()).hexdigest()[:16], 16)
+    starts = np.random.default_rng(seed).integers(0, n - width + 1, MESH_WINDOWS)
+    return parts + [slice(int(a), int(a) + width) for a in sorted(starts)]
 
 
 def _check_mesh_sample(session, url: str, kind: str) -> None:
-    """Compare a ``fields`` file's first and last node positions with the stored mesh.
+    """Compare node positions of a ``fields`` file with the stored mesh, every cycle.
 
-    Run every cycle, on :data:`MESH_SAMPLE` nodes at each end, so a mesh that moves within
-    one encoding is refused.
+    Both ends of the node axis and :data:`MESH_WINDOWS` windows across it (see
+    :func:`_mesh_windows`) are compared, so a mesh that moves within one encoding is refused.
+    A file without ``x``/``y`` is not compared; the full digest of :func:`_check_mesh` runs
+    at each new encoding.
+
+    Raises:
+        StructureMismatch: When positions differ, or no stored mesh (or its ``x``/``y``)
+            exists to compare with: :func:`write_mesh` must run first.
     """
     if not kind.startswith("fields"):
         return
     mesh = _open_group(session, "mesh")
     if mesh is None or "x" not in mesh or "y" not in mesh:
-        return
-    n = mesh["x"].shape[0]
-    k = min(MESH_SAMPLE, n)
-    parts = (slice(0, k), slice(n - k, n))
+        raise StructureMismatch(f"{url}: no stored mesh x/y to compare with; write the mesh first")
+    parts = _mesh_windows(url, mesh["x"].shape[0])
 
     def read():
         with _Source(url) as src:
@@ -1150,8 +1155,8 @@ class Listing:
             for a file of no known kind.
         excluded: Per day, files counted per :data:`EXCLUDED` category (and ``rerun`` for
             rerun folders, ``other_version`` for cycles of the neighbouring version).
-        listed_at: When the listing started (UTC, whole seconds), stored as the references'
-            checksum.
+        listed_at: When the listing started (UTC, rounded up to the second), stored as the
+            references' checksum.
     """
 
     complete: dict[str, list[tuple[np.datetime64, tuple[str, ...]]]]
@@ -1175,7 +1180,9 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
             client_kwargs={"region_name": REGION},
             config_kwargs={"user_agent_extra": USER_AGENT},
         )
-    listed_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    # rounded up to the whole second: an object listed now has an older or equal mtime
+    now = datetime.datetime.now(datetime.timezone.utc)
+    listed_at = now.replace(microsecond=0) + datetime.timedelta(seconds=1)
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
     pattern = re.compile(rf"^{re.escape(version.prefix)}\.t(?P<cycle>\d\d)z\.(?P<kind>.+)\.nc$")
