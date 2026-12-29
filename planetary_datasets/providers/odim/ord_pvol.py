@@ -239,9 +239,11 @@ def forward(
     settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     rows = rows[rows["time"] < settled.floor("D")]
     table = pvol.skipped(repo)
-    done = pvol._held_keys(repo) | set(
-        table[table["kind"].isin(["read_failed", "before_start"])]["key"]
-    )
+    done = pvol._held_keys(repo) | {
+        part
+        for key in table[table["kind"].isin(["read_failed", "before_start"])]["key"]
+        for part in key.split(pvol.KEY_SEP)
+    }
     if not (~rows["key"].isin(done)).any():
         return empty
     pvol.claim_writer(repo, WRITER)

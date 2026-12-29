@@ -1127,6 +1127,7 @@ def ingest_rows(
         rows, late = split_late(repo, rows, by_time=True)
         totals["late"] = record_late(repo, late, now=now)
         rows, extras = grouper(rows)
+        extras = extras[~extras["key"].isin(_held_keys(repo))]
         totals["late"] += record_late(repo, extras, now=now, reason=EXTRA_REASON)
         skip = _read_failed_keys(repo) - fresh
         rows = rows[~rows["key"].isin(skip)].reset_index(drop=True)
