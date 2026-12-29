@@ -40,6 +40,7 @@ import urllib.request
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from xml.etree import ElementTree
 
 import numpy as np
 import pandas as pd
@@ -116,6 +117,8 @@ class Source:
                     urllib.request.Request(url, headers=headers, method=method),
                     timeout=self.timeout,
                 ) as response:
+                    if byte_range and method == "GET" and response.status != 206:
+                        raise RuntimeError(f"{url}: status {response.status} for a range")
                     return response.read(), dict(response.headers)
             except urllib.error.HTTPError as exc:
                 raise RuntimeError(f"{url}: status {exc.code}") from exc
@@ -164,12 +167,15 @@ def _year_catalog(source: Source, site: str, year: int) -> dict[str, pd.Timestam
                 raise
             body = b""
         found = {}
-        for name, modified in re.findall(
-            rb'<dataset name="([^"]+\.pvol\.zip)"[^>]*>.*?<date type="modified">([^<]+)</date>',
-            body,
-            re.DOTALL,
-        ):
-            found[name.decode()] = pd.Timestamp(modified.decode()).tz_localize(None)
+        for element in ElementTree.fromstring(body).iter() if body else ():
+            name = element.get("name", "")
+            if not element.tag.endswith("dataset") or not name.endswith(".pvol.zip"):
+                continue
+            dates = [
+                d.text for d in element if d.tag.endswith("date") and d.get("type") == "modified"
+            ]
+            if len(dates) == 1 and dates[0]:
+                found[name] = pd.Timestamp(dates[0]).tz_localize(None)
         source.catalogs[(site, year)] = found
     return source.catalogs[(site, year)]
 
@@ -221,7 +227,7 @@ def read_directory(source: Source, url: str) -> dict[str, Entry]:
     }
 
 
-def inflate_entry(raw: bytes) -> bytes:
+def inflate_entry(raw: bytes, name: str | None = None) -> bytes:
     """The file inside bytes that start at a zip local header and end at or after its data.
 
     The inflated size and CRC-32 are checked against the entry's own (local header, or the
@@ -240,6 +246,8 @@ def inflate_entry(raw: bytes) -> bytes:
         raise ZipError("not a zip local header")
     if flags & 1:
         raise ZipError("encrypted entry")
+    if name is not None and raw[LOCAL_HEADER.size : LOCAL_HEADER.size + name_len] != name.encode():
+        raise ZipError(f"the entry is not {name}")
     data = raw[LOCAL_HEADER.size + name_len + extra_len :]
     if method == 0:
         if flags & 8:
@@ -330,7 +338,7 @@ def fetch(key: str, source: Source) -> bytes:
     entry = _entry(source, key)
     last = entry.offset + entry.length - 1
     raw, _ = source.request(f"{SOURCE}{path}", f"{entry.offset}-{last}")
-    return inflate_entry(raw)
+    return inflate_entry(raw, key.partition("#")[2])
 
 
 def index_row(row, source: Source, fetcher: Callable = fetch) -> pvol.Indexed:
@@ -354,8 +362,12 @@ def index_row(row, source: Source, fetcher: Callable = fetch) -> pvol.Indexed:
     return pvol.index_row(row, source, fetcher, index=index)
 
 
-def read_quantity(raw: bytes, quantity: str, elangle: str, rscale: float) -> np.ndarray:
+def read_quantity(
+    raw: bytes, quantity: str, elangle: str, rscale: float, nrays: int = 0, nbins: int = 0
+) -> np.ndarray:
     """The codes of one quantity of the sweep at ``elangle`` (``%05.2f`` text) and ``rscale``.
+
+    ``nrays`` and ``nbins``, when not 0, also have to match (the sweep group variant).
 
     Raises:
         ZipError: No sweep, or more than one, matches, or the sweep lacks the quantity.
@@ -369,6 +381,8 @@ def read_quantity(raw: bytes, quantity: str, elangle: str, rscale: float) -> np.
                 continue
             where = h5[name]["where"].attrs
             if f"{float(where['elangle']):05.2f}" != elangle or float(where["rscale"]) != rscale:
+                continue
+            if (nrays and int(where["nrays"]) != nrays) or (nbins and int(where["nbins"]) != nbins):
                 continue
             for data_name in h5[name]:
                 if not data_name.startswith("data"):
@@ -394,6 +408,8 @@ def _codec_class():
         quantity: str = "DBZH"
         elangle: str = "00.50"
         rscale: float = 250.0
+        nrays: int = 0
+        nbins: int = 0
         is_fixed_size = False
 
         @classmethod
@@ -403,6 +419,8 @@ def _codec_class():
                 quantity=str(config["quantity"]),
                 elangle=str(config["elangle"]),
                 rscale=float(config["rscale"]),
+                nrays=int(config.get("nrays", 0)),
+                nbins=int(config.get("nbins", 0)),
             )
 
         def to_dict(self) -> dict:
@@ -412,6 +430,8 @@ def _codec_class():
                     "quantity": self.quantity,
                     "elangle": self.elangle,
                     "rscale": self.rscale,
+                    "nrays": self.nrays,
+                    "nbins": self.nbins,
                 },
             }
 
@@ -421,7 +441,12 @@ def _codec_class():
         async def _decode_single(self, chunk_bytes, chunk_spec) -> NDBuffer:
             shape = tuple(chunk_spec.shape)
             codes = read_quantity(
-                inflate_entry(chunk_bytes.to_bytes()), self.quantity, self.elangle, self.rscale
+                inflate_entry(chunk_bytes.to_bytes()),
+                self.quantity,
+                self.elangle,
+                self.rscale,
+                self.nrays,
+                self.nbins,
             )
             dtype = chunk_spec.dtype.to_native_dtype()
             if codes.shape != shape[-2:] or codes.dtype != dtype:
@@ -461,7 +486,11 @@ def member_codec(group_name: str, quantity: str, layout: dict):
     if not match:
         raise ValueError(f"not a sweep group name: {group_name!r}")
     return register_codec()(
-        quantity=quantity, elangle=match[1], rscale=float(layout.get("rscale", match[2]))
+        quantity=quantity,
+        elangle=match[1],
+        rscale=float(layout.get("rscale", match[2])),
+        nrays=int(layout.get("nrays", 0)),
+        nbins=int(layout.get("nbins", 0)),
     )
 
 

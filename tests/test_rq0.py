@@ -80,7 +80,7 @@ class LocalSource(rq0.Source):
             f'<date type="modified">{self.modified}</date></dataset>'
             for p in sorted(folder.glob("*.zip"))
         )
-        return body.encode()
+        return f"<catalog>{body}</catalog>".encode()
 
 
 @pytest.fixture
@@ -176,7 +176,13 @@ def test_store_reads_back_the_codes_through_the_zip_codec(site_repo):
     assert list(codecs) == [
         {
             "name": rq0.CODEC,
-            "configuration": {"quantity": "DBZH", "elangle": "00.30", "rscale": 500.0},
+            "configuration": {
+                "quantity": "DBZH",
+                "elangle": "00.30",
+                "rscale": 500.0,
+                "nrays": 40,
+                "nbins": 50,
+            },
         }
     ]
     result = pvol.readback(repo, rows, source, rq0.fetch)
@@ -281,3 +287,21 @@ def test_workers_are_capped_and_early_days_need_a_local_store(monkeypatch):
     monkeypatch.delenv("ICECHUNK_LOCAL_PATH", raising=False)
     with pytest.raises(SystemExit):
         rq0.main(["--site", "2", "--start", "2026-11-01", "--end", "2026-11-02"])
+
+
+def test_a_wrong_entry_name_is_refused_and_variants_match_their_shape(site_repo):
+    """An entry other than the listed one raises; a codec with other nrays or nbins finds none."""
+    repo, root = site_repo
+    written = write_zip(root, DAY, (0, 5))
+    source = LocalSource(root)
+    rows = rq0.list_site_days(SITE, [DAY], source)
+    entry = rq0._entry(source, rows["key"][1])
+    path = root / "fileServer" / "rq0" / rows["key"][1].partition("#")[0]
+    span = path.read_bytes()[entry.offset : entry.offset + entry.length]
+    assert rq0.inflate_entry(span, _name(5))
+    with pytest.raises(rq0.ZipError):
+        rq0.inflate_entry(span, _name(0))
+    raw = written[_name(0)][0]
+    assert rq0.read_quantity(raw, "DBZH", "00.30", 500.0, 40, 50).shape == (40, 50)
+    with pytest.raises(rq0.ZipError):
+        rq0.read_quantity(raw, "DBZH", "00.30", 500.0, 40, 51)
