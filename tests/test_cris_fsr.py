@@ -521,8 +521,7 @@ def test_verify_detects_a_changed_granule_attribute(archive, local_config):
     assert any("granule_version" in m for m in report["mismatches"])
 
 
-def test_worker_processes_give_the_same_store(archive, local_config, monkeypatch):
-    monkeypatch.setattr(c, "MP_START_METHOD", "fork")
+def test_worker_processes_give_the_same_store(archive, local_config):
     for i in range(5):
         granule(archive, f"2026122000{i}0100", seed=i)
     assert c.write_day("n21", DAY, local_config, processes=2) == 5
