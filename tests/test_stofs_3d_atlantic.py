@@ -709,3 +709,21 @@ def test_permanent_errors_are_not_retried():
     assert not s3._retryable(OSError("truncated file: eof"))
     assert not s3._retryable(OSError("unexpected EOF while reading"))
     assert s3._retryable(OSError("connection reset by peer"))
+
+
+def test_listing_time_is_rounded_up_to_the_next_whole_second(monkeypatch):
+    """A file written in the listing's own second must not fail its checksum read."""
+    import s3fs
+
+    class FakeS3:
+        def __init__(self, **kwargs):
+            pass
+
+        def ls(self, path, detail=False):
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(s3fs, "S3FileSystem", FakeS3)
+    before = datetime.datetime.now(datetime.timezone.utc)
+    listing = s3.list_cycles(version_of(TEMPERATURE), DAY, DAY)
+    assert listing.listed_at.microsecond == 0
+    assert listing.listed_at > before

@@ -1081,7 +1081,9 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
                 "user_agent_extra": USER_AGENT,
             },
         )
-    listed_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    # rounded up to the whole second: an object listed now has an older or equal mtime
+    now = datetime.datetime.now(datetime.timezone.utc)
+    listed_at = now.replace(microsecond=0) + datetime.timedelta(seconds=1)
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
     pattern = re.compile(rf"^{FILE_PREFIX}\.t(?P<cycle>\d\d)z\.(?P<name>.+)$")
