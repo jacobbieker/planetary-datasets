@@ -654,6 +654,12 @@ def test_a_failing_read_propagates_and_an_oversized_row_is_read_whole(monkeypatc
     finally:
         logger.remove(handle)
     assert any("slab cap" in str(m) for m in messages)
+    # The oversized rows are really compared: corrupt one and it is reported.
+    bad = new[:]
+    bad[17 + 2, 0, 0] += 1
+    new[:] = bad
+    monkeypatch.setattr(pad, "PAD_SLAB_BYTES", 10)
+    assert pad.compare_moved(old, new, 0, moved, rows, "x") == "x: row 17 differs at step 19"
 
 
 def test_check_padding_with_small_slabs_still_catches_a_tampered_row(tmp_path, monkeypatch):
@@ -663,6 +669,8 @@ def test_check_padding_with_small_slabs_still_catches_a_tampered_row(tmp_path, m
     monkeypatch.setattr(pad, "PAD_SLAB_BYTES", 8)
     repo = build(tmp_path / "s")
     _, summary = pad_incomplete_axis(repo)
+    # Position 4 of "late" is where its source row 0 landed: a moved row (offset +4).
+    assert summary["rows"]["late"][0] == 4
     session = repo.writable_session("main")
     zarr.open_group(session.store, mode="r+", zarr_format=3)["late"][4] = 999.0
     session.commit("tamper")
