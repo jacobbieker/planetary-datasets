@@ -97,6 +97,21 @@ LICENCES: list[tuple[str, dict[str, Any]]] = [
     ("icon/icon_*", UNVERIFIED),
     ("geos/geos_*", UNVERIFIED),
 ]
+REGULAR_LAT_LON = {
+    "grid_type": "regular_lat_lon",
+    "crs_note": (
+        "Regular latitude/longitude grid: 1-D latitude and longitude coordinates in degrees at "
+        "constant spacing. The source does not state a datum here, so none is asserted."
+    ),
+}
+#: Root attributes set where missing, by store prefix. Only grids whose type is certain from
+#: the coordinates (1-D, evenly spaced) appear; projected, curvilinear and unstructured grids
+#: are not guessed.
+ROOT_ATTRS: list[tuple[str, dict[str, Any]]] = [
+    ("dmi/arome_*", REGULAR_LAT_LON),
+    ("gfs/gfs_forecast_6hr", REGULAR_LAT_LON),
+    ("gfs/gfs_forecast_6hr_1deg", REGULAR_LAT_LON),
+]
 #: Flags added even where a ``license`` already exists.
 ALWAYS = ("license_opt_in", "non_commercial_suspect")
 
@@ -175,6 +190,17 @@ def licence_for(prefix: str) -> dict[str, Any] | None:
     return None
 
 
+def _is_regular_lat_lon(root: zarr.Group) -> bool:
+    """True when latitude and longitude are 1-D and evenly spaced."""
+    for name in ("latitude", "longitude"):
+        if name not in root or root[name].ndim != 1 or root[name].shape[0] < 3:
+            return False
+        steps = np.diff(np.asarray(root[name][:], dtype="float64"))
+        if not np.allclose(steps, steps[0], rtol=1e-3):
+            return False
+    return True
+
+
 def _median_gph(root: zarr.Group, name: str) -> float:
     """Median of a subsample of ``name`` at the pressure level nearest 500 hPa."""
     array = root[name]
@@ -200,6 +226,11 @@ def _plan(root: zarr.Group, prefix: str) -> dict[str, Any]:
             has_licence = "license" in root.attrs or "license_status" in root.attrs
             if key in ALWAYS or not has_licence:
                 if root.attrs.get(key) != value:
+                    plan["root"][key] = value
+    for pattern, attrs in ROOT_ATTRS:
+        if fnmatch.fnmatchcase(prefix, pattern) and _is_regular_lat_lon(root):
+            for key, value in attrs.items():
+                if key not in root.attrs:
                     plan["root"][key] = value
     for name, attrs in ARRAY_ATTRS.get(prefix, {}).items():
         if name not in root:
