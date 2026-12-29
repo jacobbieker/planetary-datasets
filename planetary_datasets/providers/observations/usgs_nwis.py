@@ -571,7 +571,7 @@ class _NWISProvider(BaseProvider):
         """
         kept = None
         if self._kept is not None:
-            kept = self._kept / f"{hashlib.sha1(url.encode()).hexdigest()}.gz"
+            kept = self._kept / f"{hashlib.sha256(url.encode()).hexdigest()}.gz"
             if kept.exists():
                 return gzip.decompress(kept.read_bytes())
         time.sleep(self.request_interval)
