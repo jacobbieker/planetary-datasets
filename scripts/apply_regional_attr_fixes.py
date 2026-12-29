@@ -4,8 +4,8 @@
 
 PREFIX is a store such as ``dmi/amps_d1``; ``bkr/dmi/amps_d1.icechunk`` is accepted too.
 Without ``--apply`` the plan is printed and nothing is written. With it, each store gets one
-new commit and a readback against the snapshot it followed: planned attributes present, no node or chunk changed,
-shape, dtype, chunks and sampled values unchanged.
+new commit and a readback against the snapshot it followed: planned attributes present, no node
+or chunk changed, shape, dtype, chunks and sampled values unchanged.
 """
 
 from __future__ import annotations
