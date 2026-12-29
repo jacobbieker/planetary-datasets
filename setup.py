@@ -10,14 +10,14 @@ install_requires = (this_directory / "requirements.txt").read_text().splitlines(
 
 setup(
     name="planetary_datasets",
-    version="0.0.267",
+    version="0.0.289",
     description="Datasets for ML models for planetary use-cases (e.g. solar mapping, land use, forecasting)",
     author="Jacob Bieker",
     author_email="jacob@bieker.tech",
     url="https://github.com/jacobbieker/planetary-datasets",
     install_requires=install_requires,
     # CALIPSO files are HDF4.
-    extras_require={"calipso": ["pyhdf"]},
+    extras_require={"calipso": ["pyhdf"], "nexrad": ["xradar>=0.14,<0.15"]},
     long_description=long_description,
     long_description_content_type="text/markdown",
     # Scoped deliberately: a bare find_packages() also picks up dags/, which would put a
