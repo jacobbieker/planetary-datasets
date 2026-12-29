@@ -506,8 +506,72 @@ def test_a_half_published_run_is_refused_unless_accepted(local_config, monkeypat
     with pytest.raises(gefs.PartialRunError, match="2019-01-03"):
         provider.run_batch([day])
     assert provider.ledger() == set()
-    assert provider.run_batch([day], accept_partial=True)
-    assert "2019-01-03" in _root(provider).attrs[gefs.PARTIAL_ATTR]
+    with pytest.raises(TypeError):
+        provider.run_batch([day], accept_partial=True)
+    assert provider.run_batch([day], accept_partial=["2019-01-03"])
+    record = _root(provider).attrs[gefs.PARTIAL_ATTR]["2019-01-03"]
+    assert "expected 5" in record["reason"]
+    # members 2-4 of five lack the run's one Days:10-16 file; no member has Days:1-10
+    found = {(m["member"], m["range"], m["file"]) for m in record["missing"]}
+    assert found == {(m, "Days:10-16", "tmp") for m in (2, 3, 4)} | {
+        (m, "Days:1-10", None) for m in range(5)
+    }
+
+
+def test_an_unlisted_partial_date_is_refused_when_others_are_accepted(local_config, monkeypatch):
+    """Only the dates listed may be written partial."""
+    one, two = pd.Timestamp("2019-01-03"), pd.Timestamp("2019-01-04")
+    _fake_source(monkeypatch, {one: ["tmp"], two: ["tmp"]}, whole=False)
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    with pytest.raises(gefs.PartialRunError, match="2019-01-04"):
+        provider.run_batch([one, two], accept_partial=["2019-01-03"])
+    assert provider.ledger() == set()
+
+
+def test_an_accepted_run_that_changes_between_listings_is_rerun_whole(local_config, monkeypatch):
+    """A file published between listings stops the batch; the rerun writes the run whole.
+
+    The rerun lists the new file in its first listing, so the batch's checksum time is
+    never earlier than a referenced file's publication.
+    """
+    day = pd.Timestamp("2019-01-03")
+    _fake_source(monkeypatch, {day: ["tmp"]}, whole=False)
+    calls = []
+
+    def list_run(date, fs=None):
+        members = (0, 1) if not calls else range(5)
+        calls.append(date)
+        files = [
+            gefs.SourceFile(
+                m, "Days:10-16", "tmp", f"s3://noaa-gefs-retrospective/{date:%Y%m%d}/tmp"
+            )
+            for m in members
+        ]
+        return gefs.RunListing(files, [], [f"{f.url}/{f.member}" for f in files])
+
+    monkeypatch.setattr(gefs, "list_run", list_run)
+    monkeypatch.setattr(
+        gefs, "partial_reason", lambda date, files: None if len(files) == 5 else "members"
+    )
+    provider = gefs.GefsReforecastProvider("0p50", config=local_config)
+    with pytest.raises(gefs.ListingChangedError, match="rerun"):
+        provider.run_batch([day], accept_partial=["2019-01-03"])
+    assert provider.ledger() == set() and len(calls) == 2
+    assert provider.run_batch([day], accept_partial=["2019-01-03"])
+    assert len(calls) == 3  # whole at the first listing: no second one
+    assert "2019-01-03" not in _root(provider).attrs.get(gefs.PARTIAL_ATTR, {})
+
+
+def test_missing_files_names_each_member_and_file():
+    """Absent members lack every file of the range; others lack what the rest have."""
+    thursday = pd.Timestamp("2019-01-03")
+    files = [f for f in _files(range(4)) if not (f.member == 1 and f.token == "gust")]
+    missing = {(m["member"], m["file"]) for m in gefs.missing_files(thursday, files)}
+    tokens = {f.token for f in files}
+    assert missing == {(1, "gust")} | {(4, t) for t in tokens}
+    no_main = [f for f in _files(range(5)) if f.forecast_range == "Days:1-10"]
+    empty = [m for m in gefs.missing_files(thursday, no_main) if m["range"] == "Days:10-16"]
+    assert [(m["member"], m["file"]) for m in empty] == [(m, None) for m in range(5)]
 
 
 def test_list_run_names_the_reason_for_every_key_it_does_not_reference():
