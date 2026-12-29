@@ -85,6 +85,8 @@ PREFIX = "bkr/precipradar/nexrad_level2_ledger.icechunk"
 LATE_PREFIX = "bkr/precipradar/nexrad_level2_ledger_late.icechunk"
 USER_AGENT = "planetary-datasets-index/1.0"
 FIRST_MONTH = "1991-06"
+#: The first month the forward ledger writes; the months before are the deferred backfill.
+FORWARD_FIRST_MONTH = "2027-01"
 #: A month is written once its last day ended this long ago.
 SETTLE = dt.timedelta(days=3)
 #: Refuse a month when more of its listed objects than this are irregular.
@@ -760,7 +762,7 @@ def select(repo, start, end, sites: Sequence[str] | None = None, late_repo=None)
     return frame.sort_values(["time", "site", "suffix"], kind="stable").reset_index(drop=True)
 
 
-def irregular(repo, late_repo=None) -> pd.DataFrame:
+def irregular(repo, late_repo=None, days: tuple[dt.date, dt.date] | None = None) -> pd.DataFrame:
     """Every irregular object.
 
     Returns:
@@ -778,7 +780,17 @@ def irregular(repo, late_repo=None) -> pd.DataFrame:
             group = zarr.open_group(source.readonly_session("main").store, mode="r")["irregular"]
         except (GroupNotFoundError, KeyError):
             continue
-        frame = pd.DataFrame({k: group[k][:] for k in IRREGULAR_ARRAYS})
+        if days is None:
+            frame = pd.DataFrame({k: group[k][:] for k in IRREGULAR_ARRAYS})
+        else:
+            prefix_day = group["prefix_day"][:]
+            lo, hi = ((d - EPOCH_DAY).days for d in days)
+            rows = np.flatnonzero((prefix_day >= lo) & (prefix_day <= hi))
+            if not len(rows):
+                continue
+            first, stop = int(rows[0]), int(rows[-1]) + 1
+            frame = pd.DataFrame({k: group[k][first:stop] for k in IRREGULAR_ARRAYS})
+            frame = frame[(frame["prefix_day"] >= lo) & (frame["prefix_day"] <= hi)]
         frame["reason"] = np.array(REASONS, dtype=object)[frame["reason"].to_numpy()]
         frame["prefix_day"] = [EPOCH_DAY + dt.timedelta(days=int(d)) for d in frame["prefix_day"]]
         frame["last_modified"] = pd.to_datetime(frame["last_modified"], unit="s")
@@ -941,9 +953,8 @@ def _odd_frame(listings: Sequence[DayListing]) -> pd.DataFrame:
 
 
 def _stored_odd(repo, late_repo, month: pd.Period) -> pd.DataFrame:
-    odd = irregular(repo, late_repo)
-    own = set(_month_days(month))
-    odd = odd[np.array([d in own for d in odd["prefix_day"]], dtype=bool)]
+    own = _month_days(month)
+    odd = irregular(repo, late_repo, days=(own[0], own[-1]))
     seconds = (pd.to_datetime(odd["last_modified"]).astype("int64") // 10**9).to_numpy()
     return pd.DataFrame(
         {
@@ -1080,17 +1091,37 @@ def sample_months(repo, count: int, seed: int) -> list[pd.Period]:
 
 
 def catch_up(
-    repo, late_repo, reconcile_months: int = 2, store=None, lister=list_day, today=None
+    repo,
+    late_repo,
+    reconcile_months: int = 2,
+    store=None,
+    lister=list_day,
+    today=None,
+    first_month: str = FIRST_MONTH,
 ) -> dict:
-    """Write every settled month after the last one, then reconcile the newest written ones."""
+    """Write every settled month after the last one, then reconcile the newest written ones.
+
+    Nothing before ``first_month`` is written: a ledger whose last month is earlier raises
+    ValueError (:func:`run` refuses the gap) instead of filling the months between.
+
+    A reconcile that loses a commit race writes nothing and is reported as ``None`` in
+    ``late``; the next run reconciles that month again.
+    """
     months = written_months(repo)
-    start = months[-1] + 1 if months else pd.Period(FIRST_MONTH, freq="M")
+    first = pd.Period(first_month, freq="M")
+    start = max(months[-1] + 1, first) if months else first
     store = store if store is not None else source_store()
     end = settled_month(today)
     rows = run(repo, start, end, store=store, lister=lister, today=today) if start <= end else 0
-    late = {}
+    import icechunk
+
+    late: dict[str, int | None] = {}
     for month in written_months(repo)[-reconcile_months:] if reconcile_months else []:
-        late[str(month)] = reconcile(repo, late_repo, month, store=store, lister=lister)
+        try:
+            late[str(month)] = reconcile(repo, late_repo, month, store=store, lister=lister)
+        except icechunk.ConflictError as exc:
+            logger.warning(f"reconcile {month} lost a commit race, nothing written: {exc}")
+            late[str(month)] = None
     return {"rows": rows, "late": late}
 
 
