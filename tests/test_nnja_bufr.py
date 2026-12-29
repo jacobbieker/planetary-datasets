@@ -561,3 +561,50 @@ def test_rescan_plans_held_unreadable_dumps_again():
     assert nb.plan_objects(held, listing, "f")[1] == []
     (planned,) = nb.plan_objects(held, listing, "f", rescan=True)[1]
     assert planned[0].key == "a"
+
+
+def test_unchanged_input_makes_no_commit_even_with_ledger_entries(local_config, source):
+    """No-op runs must not add commits, also when skipped names are listed every time."""
+    source.put("observations/reanalysis/gps/gpsro/2020/01/bufr/README.txt", b"x")
+    repo = nb.open_repo()
+    nb.index_feed(repo, source, FEED)
+    nb.index_feed(repo, source, FEED)
+    head = repo.lookup_branch("main")
+    for _ in range(2):
+        nb.index_feed(repo, source, FEED)
+    assert repo.lookup_branch("main") == head
+
+
+def test_dump_that_stays_truncated_is_rescanned_once(local_config, blob):
+    """A rescan that ends in the same status is not repeated on every run."""
+    import zarr
+    from obstore.store import MemoryStore
+
+    store = MemoryStore()
+    store.put(KEY, blob[:30000])
+    repo = nb.open_repo()
+    nb.index_feed(repo, store, FEED)
+    for _ in range(3):
+        nb.index_feed(repo, store, FEED, rescan=True)
+    session = repo.readonly_session("main")
+    assert nb.read_group(session, "files").sizes["file"] == 2
+    root = zarr.open_group(session.store, mode="r")
+    assert len(json.loads(root.attrs["ledger"])) == 2
+
+
+def test_bad_length_or_marker_is_corrupt_not_truncated(local_config):
+    """Corrupt dumps get their own status and ledger kind."""
+    import zarr
+    from obstore.store import MemoryStore
+
+    data = set_length(SAMPLE.read_bytes(), 6864, 52)
+    result = nb.scan_stream([data])
+    assert result.status.startswith("corrupt")
+    assert nb.scan_stream([SAMPLE.read_bytes()[:30000]]).status.startswith("truncated")
+    store = MemoryStore()
+    store.put(KEY, data)
+    repo = nb.open_repo()
+    assert nb.index_feed(repo, store, FEED)["unreadable"] == 1
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    (entry,) = json.loads(root.attrs["ledger"])
+    assert entry["kind"] == "corrupt" and entry["rescan"] is True

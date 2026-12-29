@@ -236,7 +236,8 @@ class ScanResult:
         dx_sets: One dict per DX set: offset, length, n_messages, sha1.
         n_messages: Messages in the object.
         n_subsets: Subsets in the object's data messages.
-        status: ``ok``, ``not_bufr`` or ``truncated:<reason>``.
+        status: ``ok``, ``not_bufr``, ``corrupt`` (bad marker, length or end marker after
+            valid messages) or ``truncated`` (cut short), each with ``: <reason>``.
         types: Sorted message types seen (category/subcategory/local subcategory).
     """
 
@@ -472,9 +473,14 @@ def scan_stream(chunks: Iterable[bytes], max_bytes: int = MAX_RUN_BYTES) -> Scan
             result.n_subsets += header.subsets
             types.add("/".join(str(v) for v in header.type_key))
     except decode.ScanError as error:
-        result.status = f"truncated: {error}"
-        if not headers:
+        if isinstance(error, decode.NotBufrError) and not headers:
             result.status = f"not_bufr: {error}"
+        elif isinstance(error, decode.CorruptError):
+            result.status = f"corrupt: {error}"
+        elif not headers:
+            result.status = f"not_bufr: {error}"
+        else:
+            result.status = f"truncated: {error}"
     close_set()
     result.types = sorted(types)
     result.runs = list(runs_of(headers, max_bytes))
@@ -655,6 +661,22 @@ def structure_id(root_state: dict, feed: str, info: ObjectInfo, scan: ScanResult
     return entry["id"]
 
 
+def _worth_rescanning(held: pd.DataFrame, info: ObjectInfo, row) -> bool:
+    """Whether a held unreadable dump should be scanned again.
+
+    False when the status is ``ok``, or when the object (same etag and size) has already been
+    scanned again and ended in the same status, so a dump that stays broken is not rescanned
+    on every run.
+    """
+    status = str(getattr(row, "status", "ok"))
+    if status == "ok":
+        return False
+    same = held[(held.key == info.key) & (held["size"] == info.size) & (held.status == status)]
+    if info.etag:
+        same = same[same.etag == info.etag]
+    return len(same) < 2
+
+
 def plan_objects(
     held: pd.DataFrame,
     listing: Sequence[ObjectInfo],
@@ -671,8 +693,8 @@ def plan_objects(
         feed: The feed the listing is of.
         start: First cycle the listing covers (None for no limit).
         end: Last cycle the listing covers (None for no limit).
-        rescan: Also plan objects held with a status other than ``ok`` (``truncated`` or
-            ``not_bufr``) for a new revision, as if they had been rewritten.
+        rescan: Also plan objects held with a status other than ``ok`` (``truncated``,
+            ``corrupt`` or ``not_bufr``) for a new revision, as if they had been rewritten.
 
     Returns:
         ``(new, rewritten, vanished)``: objects to append at revision 0, ``(object,
@@ -689,7 +711,7 @@ def plan_objects(
             new.append(info)
         elif int(row.size) != info.size or (row.etag and info.etag and row.etag != info.etag):
             rewritten.append((info, row))
-        elif rescan and str(getattr(row, "status", "ok")) != "ok":
+        elif rescan and _worth_rescanning(held, info, row):
             rewritten.append((info, row))
     listed = {info.key for info in listing}
     lower = pd.Timestamp(start) if start is not None else pd.Timestamp.min
@@ -870,7 +892,8 @@ def commit_batch(
         )
         append_frame(session, "dx_sets", "dx_set", dx_sets, FILE_CHUNK)
     root = zarr.open_group(session.store, mode="a")
-    root.attrs["structures"] = json.dumps(structures)
+    if structures != _json_attr(root, "structures", {}):
+        root.attrs["structures"] = json.dumps(structures)
     for name, entries in (("revisions", revision_log), ("ledger", ledger)):
         held = _json_attr(root, name, [])
         seen = {_entry_id(entry) for entry in held}

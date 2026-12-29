@@ -50,6 +50,14 @@ class ScanError(ValueError):
     """The byte stream stopped looking like a sequence of BUFR messages."""
 
 
+class CorruptError(ScanError):
+    """The bytes are not a valid message: bad marker, edition, length or end marker."""
+
+
+class NotBufrError(CorruptError):
+    """There is no BUFR marker where a message should start."""
+
+
 @dataclass(frozen=True)
 class MessageHeader:
     """Section 0-3 facts of one BUFR message.
@@ -136,7 +144,7 @@ def parse_header(head: bytes, offset: int) -> MessageHeader:
         ScanError: If ``head`` is not a message start or its edition is not 3 or 4.
     """
     if head[:4] != START:
-        raise ScanError(f"no BUFR marker at offset {offset}")
+        raise NotBufrError(f"no BUFR marker at offset {offset}")
     length, edition = _int(head[4:7]), head[7]
     sec1 = 8
     if edition >= 4:
@@ -164,7 +172,7 @@ def parse_header(head: bytes, offset: int) -> MessageHeader:
             local_version=head[sec1 + 11],
         )
     else:
-        raise ScanError(f"unsupported BUFR edition {edition} at offset {offset}")
+        raise CorruptError(f"unsupported BUFR edition {edition} at offset {offset}")
     return MessageHeader(
         offset=offset,
         length=length,
@@ -302,7 +310,7 @@ def scan_messages(
             if at < 0 and len(window) <= MAX_GAP:
                 return
             if at < 0:
-                raise ScanError(f"no BUFR marker at offset {offset}")
+                raise NotBufrError(f"no BUFR marker at offset {offset}")
             stream.skip(at)
             continue
         head = stream.peek(HEAD_BYTES)
@@ -311,7 +319,7 @@ def scan_messages(
         except (IndexError, ValueError):
             raise ScanError(f"truncated header at offset {offset}") from None
         if header.length < MIN_LENGTH:
-            raise ScanError(f"message at offset {offset} has impossible length {header.length}")
+            raise CorruptError(f"message at offset {offset} has impossible length {header.length}")
         if header.is_dx and keep_dx:
             raw = stream.read(header.length)
             if len(raw) != header.length:
@@ -326,9 +334,9 @@ def scan_messages(
                 raise ScanError(f"message at offset {offset} is cut short")
             tail = None
             if end != END:
-                raise ScanError(f"message at offset {offset} lacks the 7777 end marker")
+                raise CorruptError(f"message at offset {offset} lacks the 7777 end marker")
         if tail is not None and tail[-4:] != END:
-            raise ScanError(f"message at offset {offset} lacks the 7777 end marker")
+            raise CorruptError(f"message at offset {offset} lacks the 7777 end marker")
         yield header, tail
 
 
