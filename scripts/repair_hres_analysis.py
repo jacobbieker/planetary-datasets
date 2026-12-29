@@ -48,6 +48,9 @@ def main() -> None:
     parser.add_argument("--day", default="2017-06-27", help="day to fill (fill step)")
     parser.add_argument("--stride", type=int, default=50, help="sample every Nth slab")
     parser.add_argument("--offset", type=int, default=0, help="first sampled slab below the tail")
+    parser.add_argument("--workers", type=int, default=3, help="variables flipped at once")
+    parser.add_argument("--blosc-threads", type=int, default=None, help="threads per encode")
+    parser.add_argument("--memory-gb", type=float, default=4.0, help="slab data in flight (GB)")
     args = parser.parse_args()
 
     writing = args.apply and args.step != "plan"
@@ -71,7 +74,13 @@ def main() -> None:
             raise SystemExit("no flipped slab found: nothing to do")
         logger.info(f"{len(positions)} flipped slab(s); the tail starts at {boundary}")
         done = repair.flip_slabs(
-            repo, positions, commit=args.apply, on_slab=lambda i, _: logger.info(f"slab {i} done")
+            repo,
+            positions,
+            commit=args.apply,
+            on_slab=lambda i, _: logger.info(f"slab {i} done"),
+            workers=args.workers,
+            blosc_threads=args.blosc_threads,
+            memory_budget=int(args.memory_gb * 2**30),
         )
         logger.info(f"{len(done)} slab(s) {'corrected' if args.apply else 'would be corrected'}")
     elif args.step == "sort":
