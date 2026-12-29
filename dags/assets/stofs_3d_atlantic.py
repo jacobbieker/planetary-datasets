@@ -4,8 +4,8 @@ One unpartitioned asset for the open-ended product version only (forward-only: c
 have no scheduled asset and are not backfilled; their code stays for manual runs). A
 materialisation resumes from the oldest last cycle of each kind and references every cycle up to
 two days ago, one commit per month of cycles. The first run on an empty store starts two days
-back, so an interrupted run resumes and a rerun with nothing new is a cheap no-op. The data stays in NOAA's
-bucket; the stores hold only chunk references.
+back, so an interrupted run resumes and a rerun with nothing new is a cheap no-op. The data stays in
+NOAA's bucket; the stores hold only chunk references.
 
 Tagged manual (opt-in). Each version has its own concurrency key: two writers on one store
 race.
