@@ -27,7 +27,16 @@ left out; a live run needs ``--min-completeness`` (95%), since DWD may still be 
 it. Skipped runs are listed at the end and appended to ``--skipped-log`` (a TSV,
 ``logs/icon_v1_<variant>_skipped.tsv`` by default), with their fraction and the parameters
 missing most. A run at or above its threshold is written with NaN where its fields are
-missing.
+missing. ``--not-skipped`` leaves logged runs out of later passes, but a run whose latest
+row is ``--recheck-after-days`` old (7) is listed again, a few a pass: the mirror's
+backfills can complete it, and a run logged with defective files is tried again.
+
+**Order.** Missing runs are written oldest first, so ``init_time`` stays sorted, unless
+the archive backlog older than a run only DWD's live server has is longer than
+:data:`IN_ORDER_BACKLOG`; then the live-only runs go first so they do not expire.
+
+**Lag.** Every pass logs how far the newest stored run is behind the newest run DWD
+lists, as a ``LAGGING`` warning beyond :data:`LAG_WARNING` (12 h).
 
 **Grid eras.** ICON-ART and ICON-ART-EU changed grids with the 2026-10-06T00 run. Walking
 forward from the archive's start, the old-grid runs fill the base store
@@ -111,25 +120,39 @@ SKIPPED_COLUMNS = (
 )
 
 
+#: Archived runs still to do, older than the newest live-only run, that may be written
+#: before it. At most this many, the pass writes in time order; more, and the live-only
+#: runs go first so DWD does not delete them while the backlog drains.
+IN_ORDER_BACKLOG = 4
+
+#: How far the newest stored run may fall behind the newest run DWD lists before every
+#: pass logs a warning about it.
+LAG_WARNING = pd.Timedelta(12, "h")
+
+
 def plan(
     provider: ICONV1Provider,
     start: pd.Timestamp | None,
     end: pd.Timestamp | None,
     live: bool = True,
+    in_order_backlog: int = IN_ORDER_BACKLOG,
 ) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
     """The runs in ``[start, end]``, and those of them not stored yet, in the order to write.
 
     Runs come from the archive and, with ``live``, from DWD's live server too, which the
-    provider reads a run from while it is under a day old. Runs only the live server has
-    are written first, newest last: DWD deletes them after about a day, and a long archive
-    backlog walked first would let them expire. The rest follow oldest first. Writing out of
-    order leaves ``init_time`` unsorted until the store's reorder asset runs.
+    provider reads a run from while it is under a day old. The missing runs are written
+    oldest first, so appends keep ``init_time`` sorted, unless more than
+    ``in_order_backlog`` archived runs older than a run only the live server has are still
+    to do: then the live-only runs come first, newest last, as DWD deletes them after about
+    a day and a long backlog walked first would let them expire. Writing out of order
+    leaves ``init_time`` unsorted until the store's reorder asset runs.
 
     Args:
         provider: Provider of the variant to backfill.
         start: First run to consider, or None for the earliest available.
         end: Last run to consider, or None for the latest available.
         live: Also consider runs DWD's live server lists.
+        in_order_backlog: Most older archived runs to write before the live-only ones.
 
     Returns:
         ``(available, missing)``: every run in range oldest first, and the missing ones in
@@ -144,7 +167,63 @@ def plan(
         runs = runs[runs <= end]
     missing = set(provider.missing_timesteps(runs)) if len(runs) else set()
     live_only = sorted(run for run in missing if run not in archived)
-    return list(runs), live_only + sorted(missing - set(live_only))
+    rest = sorted(missing - set(live_only))
+    if live_only and sum(run < live_only[-1] for run in rest) > in_order_backlog:
+        return list(runs), live_only + rest
+    return list(runs), sorted(missing)
+
+
+def report_lag(
+    provider: ICONV1Provider,
+    stored: set[pd.Timestamp] | None = None,
+    now: pd.Timestamp | None = None,
+    threshold: pd.Timedelta = LAG_WARNING,
+) -> pd.Timedelta | None:
+    """Warn when the newest stored run is more than ``threshold`` behind DWD's newest.
+
+    The reference is the newest run DWD's live server lists. If it cannot be listed, it is
+    the run DWD would have finished by ``now``: the latest six-hourly run at least six
+    hours old, so a store a run behind is never reported.
+
+    Args:
+        provider: Provider of the variant.
+        stored: Runs already stored, if known; read from the store otherwise.
+        now: The current time (UTC, naive), for tests.
+        threshold: Lag above which a warning is logged.
+
+    Returns:
+        The lag, or None if nothing is stored.
+    """
+    now = now if now is not None else pd.Timestamp.now("UTC").tz_localize(None)
+    stored = provider.stored_times() if stored is None else stored
+    try:
+        newest_listed = max(list_runs(provider.model, "live"), default=None)
+        reference = "the newest run DWD lists"
+    except Exception as exc:  # noqa: BLE001 - the check must not stop the pass
+        logger.warning(f"{provider.name}: could not list DWD's runs for the lag check: {exc}")
+        newest_listed = None
+    if newest_listed is None:
+        newest_listed = (now - pd.Timedelta(6, "h")).floor("6h")
+        reference = "the run DWD should have published by now"
+    if not stored:
+        logger.warning(
+            f"{provider.name}: LAGGING: nothing stored yet; {reference} is {newest_listed}"
+        )
+        return None
+    newest_stored = max(stored)
+    lag = newest_listed - newest_stored
+    if lag > threshold:
+        logger.warning(
+            f"{provider.name}: LAGGING: newest stored run {newest_stored:%Y-%m-%dT%H:%M} is "
+            f"{lag / pd.Timedelta(1, 'h'):.0f} h behind {reference} "
+            f"({newest_listed:%Y-%m-%dT%H:%M}); check the lane's log and skipped-run ledger"
+        )
+    else:
+        logger.info(
+            f"{provider.name}: newest stored run {newest_stored:%Y-%m-%dT%H:%M}, "
+            f"{lag / pd.Timedelta(1, 'h'):.0f} h behind {reference}"
+        )
+    return lag
 
 
 def skipped_archive_runs(path: pathlib.Path, threshold: float = 1.0) -> set[pd.Timestamp]:
@@ -170,6 +249,118 @@ def skipped_archive_runs(path: pathlib.Path, threshold: float = 1.0) -> set[pd.T
     fraction = (present / expected).where(expected > 0, 1.0)
     below = set(latest.loc[fraction < threshold, "init_time"])
     return {pd.Timestamp(t) for t in defective | below}
+
+
+#: Days after which a run ``--not-skipped`` leaves out is checked against the archive
+#: again; see :func:`runs_due_for_recheck`.
+RECHECK_AFTER_DAYS = 7.0
+
+#: Most ledgered runs checked again in one pass.
+RECHECK_PER_PASS = 4
+
+
+def runs_due_for_recheck(
+    path: pathlib.Path,
+    threshold: float,
+    older_than: pd.Timedelta,
+    now: pd.Timestamp | None = None,
+) -> list[tuple[pd.Timestamp, bool]]:
+    """Runs :func:`skipped_archive_runs` leaves out whose latest row is ``older_than``.
+
+    The mirror's own backfills can fill an archived run in after it was logged, and the
+    defective-file check can be relaxed (salvaging a message with junk after it), so a run
+    left out for good would stay a gap for good. Each is offered again once its latest row
+    is old enough; checking it appends a new row, so a run that is still short waits
+    another ``older_than``. Runs logged as not matching their schema are never offered: an
+    archived run's layout does not change.
+
+    Args:
+        path: The skipped-run TSV.
+        threshold: The archive completeness threshold in force.
+        older_than: Age of the latest row after which a run is offered again.
+        now: The current time (UTC, naive), for tests.
+
+    Returns:
+        ``(init_time, defective)`` pairs, the longest-waiting first; ``defective`` is True
+        for a run whose latest row records defective files rather than counts.
+    """
+    if not path.exists():
+        return []
+    now = now if now is not None else pd.Timestamp.now("UTC").tz_localize(None)
+    table = pd.read_csv(path, sep="\t", dtype={"most_missing": str})
+    table = table[table["source"] == "archive"]
+    if table.empty:
+        return []
+    latest = table.drop_duplicates("init_time", keep="last")
+    mismatched = latest["most_missing"].fillna("").str.startswith("schema mismatch")
+    latest = latest[~mismatched]
+    left_out = skipped_archive_runs(path, threshold)
+    logged_at = pd.to_datetime(latest["logged_at"], utc=True).dt.tz_localize(None)
+    due = latest[(logged_at <= now - older_than).to_numpy()]
+    due = due.assign(_logged=logged_at[due.index]).sort_values("_logged", kind="stable")
+    return [
+        (pd.Timestamp(row.init_time), bool(pd.isna(row.present)))
+        for row in due.itertuples()
+        if pd.Timestamp(row.init_time) in left_out
+    ]
+
+
+def recheck_skipped(
+    provider: ICONV1Provider,
+    path: pathlib.Path,
+    due: list[tuple[pd.Timestamp, bool]],
+    to_do: set[pd.Timestamp],
+    limit: int,
+) -> list[pd.Timestamp]:
+    """List up to ``limit`` of the runs ``due`` again; return those to write after all.
+
+    A run already stored, or not planned this pass, is passed over without a listing. A
+    run that was logged incomplete is listed in the archive: at or above the provider's
+    archive threshold now, it is returned; still short, it is logged again (a new row,
+    so it waits another period). A run logged with defective files is returned as it is,
+    for the write to try again; if its files are still defective the write logs it anew.
+
+    Args:
+        provider: Provider of the variant.
+        path: The skipped-run TSV.
+        due: From :func:`runs_due_for_recheck`.
+        to_do: Runs the pass found missing from the store.
+        limit: Most runs to check.
+
+    Returns:
+        The runs to write, oldest first.
+    """
+    found: list[pd.Timestamp] = []
+    checked = 0
+    for it, defective in due:
+        if checked >= limit:
+            break
+        if it not in to_do:
+            continue
+        checked += 1
+        if defective:
+            logger.info(f"{provider.name}: {it} logged with defective files; trying it again")
+            found.append(it)
+            continue
+        try:
+            _, listed = provider.list_run(it, "archive")
+        except Exception as exc:  # noqa: BLE001 - one listing must not stop the pass
+            logger.warning(f"{provider.name}: could not list {it} again: {exc}")
+            continue
+        threshold = provider.threshold_for("archive")
+        if listed.fraction >= threshold:
+            logger.info(
+                f"{provider.name}: {it} now lists {listed.fraction:.1%} of its fields in the "
+                f"archive, at or above {threshold:.0%}; writing it"
+            )
+            found.append(it)
+        else:
+            logger.info(
+                f"{provider.name}: {it} still lists {listed.fraction:.1%} in the archive; "
+                "logged again"
+            )
+            log_skipped(path, listed)
+    return sorted(found)
 
 
 #: Failures that come from the archived files themselves, so retrying cannot help.
@@ -368,6 +559,19 @@ def main(argv: list[str] | None = None) -> int:
         help="leave out runs --skipped-log already records as incomplete in the archive",
     )
     parser.add_argument(
+        "--recheck-after-days",
+        type=float,
+        default=RECHECK_AFTER_DAYS,
+        help="with --not-skipped, check a left-out run against the archive again once its "
+        "latest row is this many days old; 0 never does",
+    )
+    parser.add_argument(
+        "--recheck-per-pass",
+        type=int,
+        default=RECHECK_PER_PASS,
+        help="most left-out runs checked again in one pass",
+    )
+    parser.add_argument(
         "--archive-only",
         action="store_true",
         help="consider only archived runs, and read them from the archive even while DWD's "
@@ -408,7 +612,17 @@ def main(argv: list[str] | None = None) -> int:
     archived, missing = plan(provider, args.start, args.end, live=not args.archive_only)
     if args.not_skipped:
         before = skipped_archive_runs(skipped_log, args.min_archive_completeness)
-        missing = [run for run in missing if run not in before]
+        again: list[pd.Timestamp] = []
+        if args.recheck_after_days > 0 and not args.dry_run:
+            due = runs_due_for_recheck(
+                skipped_log,
+                args.min_archive_completeness,
+                pd.Timedelta(args.recheck_after_days, "D"),
+            )
+            again = recheck_skipped(
+                provider, skipped_log, due, set(missing) & before, args.recheck_per_pass
+            )
+        missing = [run for run in missing if run not in before or run in again]
     if args.limit is not None:
         missing = missing[: args.limit]
     logger.info(
@@ -417,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if missing:
         logger.info(f"{provider.name}: first {missing[0]}, last {missing[-1]}")
+    report_lag(provider)
     if args.dry_run:
         report_completeness(provider, missing)
         return 0
