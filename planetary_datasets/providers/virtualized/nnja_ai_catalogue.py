@@ -20,29 +20,41 @@ Stores. One per NNJA-AI version, under ``bkr/obs/`` (the versions are never one 
 :data:`SUPERSEDED`).
 
 Layout. One group per dataset ``<family>/<feed>/<message type>`` (``cris/crisf4/NC021206``).
-Brightband changes a dataset's columns from time to time, so within it there is one subgroup per
-schema, ``s_<digest>``, the digest being a hash of the column names; a real change of a column's
-type opens another subgroup, ``s_<digest>_<n>`` (Arrow's ``null`` type, which a column with no
-value in a file gets, matches any type: it varies from day to day). Files with the same schema
-share a subgroup. A subgroup has one dimension, ``row_group``, and the arrays
+Files of one dataset differ in which columns they have (the conv feeds write only the BUFR
+sequences present: 11 column sets in a week of one v2 feed) so a subgroup holds the union of the
+columns; each row has a ``column_set`` id into the dataset's ``column_sets`` attribute (id ->
+column names, first file), which readers can select on (``with_columns``). Only a real change of
+a column's type opens another subgroup, ``s_<digest>_<n>`` (Arrow's ``null`` type, which a column
+with no value in a file gets, matches any type: it varies from day to day). A subgroup has
+one dimension, ``row_group``, and the arrays
 ``file_path``, ``file_size``, ``generation``, ``md5``, ``revision``, ``first_seen``, ``obs_date``,
 ``rg_index``, ``num_rows``, ``byte_offset``, ``byte_size``, ``time_min``, ``time_max``,
-``lat_min``, ``lat_max``, ``lon_min``, ``lon_max``, ``said_min`` and ``said_max``. Statistics
+``lat_min``, ``lat_max``, ``lon_min``, ``lon_max``, ``said_min``, ``said_max`` and
+``column_set``. Statistics
 come from the Parquet footer; a column without statistics gives NaT, NaN or -1 (unknown), and an
 unknown span always counts as a match. ``byte_offset`` and ``byte_size`` are the row group's
 extent in the file (its compressed column chunks, contiguous as Brightband writes them).
 
-Attributes. Dataset group: ``version``, ``dataset``, ``schemas`` (key -> subgroup, columns, types,
-first file and day), ``revisions`` (every object seen rewritten) and ``removed`` (objects seen
-gone). Store: ``license``, ``source``, ``source_url``, ``attribution``, ``citation``.
+Attributes. Dataset group: ``version``, ``dataset``, ``schemas`` (key -> subgroup, columns,
+types, first file and day), ``column_sets``, ``revisions`` (every object seen rewritten),
+``removed`` and ``restored`` (objects seen gone and back) and ``skipped`` (unparsable paths).
+Store: ``license``, ``source``, ``source_url``, ``attribution``, ``citation``.
 
 Appends only add rows. An object is identified by its path and its GCS ``generation`` (the
 content version; the ETag also changes with metadata edits, which Brightband has done to every
 object, so it is not used). A listed object whose generation differs from the one catalogued is
 a rewrite: its new row groups are appended with the next ``revision``, the old rows stay, the
 event goes into ``revisions``, and readers use the highest revision of each path only. A reader
-checks the live generation and size of every file it opens and refuses on a mismatch
-(:class:`StaleObject`).
+checks the live generation and size of every file it opens (and again once it has read it) and
+refuses on a mismatch (:class:`StaleObject`).
+
+Rewrites and removals of objects in days older than a refresh window are found only by a
+refresh with no window (``full_relist``), which lists the whole dataset: run one periodically.
+An object that vanishes goes into the dataset's ``removed`` attribute, and into ``restored``
+when it reappears. A parquet object whose path does not parse (no ``OBS_DATE=`` folder) is
+logged and kept in the dataset's ``skipped`` attribute, never dropped silently. A file with no
+row groups is recorded by one sentinel row (``rg_index`` -1, ``num_rows`` 0) so it is not read
+again, and readers never select it.
 
 Licence: CC BY 4.0 (https://psl.noaa.gov/data/nnja_obs/, "How to cite"; the NNJA-AI data "is
 distributed with the same license as the original NNJA data"). Attribution: NOAA PSL NNJA, cite
@@ -130,11 +142,16 @@ ARRAYS: dict[str, tuple[str, object]] = {
     "lon_max": ("float64", np.nan),
     "said_min": ("int32", UNKNOWN_SAID),
     "said_max": ("int32", UNKNOWN_SAID),
+    "column_set": ("int32", -1),
 }
 
 
 class StaleObject(RuntimeError):
     """A source object whose generation or size no longer matches the catalogue."""
+
+
+class MissingFilterColumn(ValueError):
+    """A filter was requested on a column a file does not have."""
 
 
 class SchemaMismatch(ValueError):
@@ -237,11 +254,13 @@ def list_objects(
     start: dt.date | None = None,
     end: dt.date | None = None,
     root: str = ROOT,
+    skipped: list[str] | None = None,
 ) -> list[SourceObject]:
     """Parquet objects of one dataset, optionally only those of the days ``start`` to ``end``.
 
     A window is listed one month prefix at a time, so a refresh of the last few days costs a
-    request or two rather than the dataset's whole listing.
+    request or two rather than the dataset's whole listing. A parquet object whose path does
+    not parse is logged and appended to ``skipped``.
     """
     base = f"{root}/{version}/{dataset}"
     if start is None and end is None:
@@ -256,6 +275,10 @@ def list_objects(
     for path, info in sorted(listing.items()):
         parsed = parse_path(path, root)
         if parsed is None:
+            if path.endswith(".parquet"):
+                logger.warning("{}: parquet object with an unparsable path, skipped", path)
+                if skipped is not None:
+                    skipped.append(path)
             continue
         _, _, day = parsed
         if (start and day < start) or (end and day > end):
@@ -279,22 +302,37 @@ def schema_digest(schema: pa.Schema) -> str:
 def resolve_schema(schemas: dict, digest: str, columns: Sequence[tuple[str, str]]) -> str:
     """Key in ``schemas`` of the subgroup a file with these columns belongs to, adding it if new.
 
-    A file joins the subgroup with its name digest unless a column has a different non-null
-    type there (``null`` matches any type; the subgroup then keeps the non-null one). A real
-    type change opens a further subgroup, ``<digest>_<n>``. ``schemas`` is updated in place.
+    A subgroup holds the union of its files' columns. A file joins the first subgroup in which
+    no column has a different non-null type (``null`` matches any type; the subgroup keeps the
+    non-null one). A real type change opens a further subgroup, ``<digest>_<n>``. ``schemas``
+    is updated in place.
     """
     types = dict(columns)
-    candidates = [k for k, v in schemas.items() if v["names_digest"] == digest]
-    for key in candidates:
-        known = schemas[key]["types"]
-        if all(t == "null" or known[n] in ("null", t) for n, t in types.items()):
+    for key, info in schemas.items():
+        known = info["types"]
+        if all(
+            n not in known or "null" in (known[n], t) or known[n] == t for n, t in types.items()
+        ):
             for name, kind in types.items():
-                if known[name] == "null":
+                if known.get(name, "null") == "null":
                     known[name] = kind
+            info["columns"] += [n for n, _ in columns if n not in info["columns"]]
             return key
-    key = digest if not candidates else f"{digest}_{len(candidates)}"
-    schemas[key] = {"names_digest": digest, "columns": [n for n, _ in columns], "types": types}
+    key = digest if digest not in schemas else f"{digest}_{len(schemas)}"
+    schemas[key] = {"columns": [n for n, _ in columns], "types": types}
     return key
+
+
+def column_set_id(column_sets: dict, digest: str, names: Sequence[str], obj: "SourceObject") -> int:
+    """Id of a file's column-name set in the dataset's ``column_sets`` attribute, added if new."""
+    if digest not in column_sets:
+        column_sets[digest] = {
+            "id": len(column_sets),
+            "columns": list(names),
+            "first_file": obj.path,
+            "first_date": obj.obs_date.isoformat(),
+        }
+    return column_sets[digest]["id"]
 
 
 def _first(names: Iterable[str], candidates: Sequence[str]) -> str | None:
@@ -303,16 +341,38 @@ def _first(names: Iterable[str], candidates: Sequence[str]) -> str | None:
     return next((c for c in candidates if c in present), None)
 
 
-def _as_us(value) -> np.datetime64:
-    """A Parquet statistic of a time column as a UTC ``datetime64[us]``."""
+_UNIT_NS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+
+def stat_to_us(value, kind: pa.DataType, ceil: bool) -> np.datetime64:
+    """A Parquet statistic of a time column as a UTC ``datetime64[us]``.
+
+    An integer column is epoch seconds; a timestamp column is UTC (a naive one is taken as
+    UTC). Sub-microsecond values round down for a minimum and up (``ceil``) for a maximum, so
+    a statistic never excludes a row it covers.
+    """
     if value is None:
         return np.datetime64("NaT", "us")
-    if isinstance(value, (int, np.integer)):
+    if pa.types.is_integer(kind):
         return np.datetime64(int(value), "s").astype("datetime64[us]")
-    stamp = pd.Timestamp(value)
-    if stamp.tzinfo is not None:
-        stamp = stamp.tz_convert("UTC").tz_localize(None)
-    return stamp.to_datetime64().astype("datetime64[us]")
+    if not pa.types.is_timestamp(kind):
+        return np.datetime64("NaT", "us")
+    if isinstance(value, (int, np.integer)):
+        nanos = int(value) * _UNIT_NS[kind.unit]
+    else:
+        stamp = pd.Timestamp(value)
+        if stamp.tzinfo is not None:
+            stamp = stamp.tz_convert("UTC").tz_localize(None)
+        nanos = stamp.value
+    return np.datetime64(-(-nanos // 1000) if ceil else nanos // 1000, "us")
+
+
+def _time_bounds(stats, kind: pa.DataType) -> tuple[np.datetime64, np.datetime64]:
+    """``(min, max)`` of a time column chunk as ``datetime64[us]``; NaT when unusable."""
+    nat = np.datetime64("NaT", "us")
+    if stats is None or not stats.has_min_max:
+        return nat, nat
+    return stat_to_us(stats.min, kind, False), stat_to_us(stats.max, kind, True)
 
 
 def _bounds(stats, convert) -> tuple:
@@ -385,9 +445,9 @@ def read_footer(file) -> FileFooter:
                 ("said", said_column),
             )
         }
-        low, high = _bounds(stats["time"], _as_us)
-        record["time_min"] = low if low is not None else np.datetime64("NaT", "us")
-        record["time_max"] = high if high is not None else np.datetime64("NaT", "us")
+        record["time_min"], record["time_max"] = _time_bounds(
+            stats["time"], schema.field(time_column).type if time_column else pa.null()
+        )
         record["lat_min"], record["lat_max"] = _float_bounds(stats["lat"])
         record["lon_min"], record["lon_max"] = _float_bounds(stats["lon"])
         low, high = _bounds(stats["said"], lambda v: int(v) if v is not None else None)
@@ -504,6 +564,8 @@ class RefreshReport:
         rewritten: Objects whose generation changed (new revision appended).
         unchanged: Objects already catalogued at the same generation.
         removed: Catalogued objects no longer listed (full listings only).
+        restored: Objects recorded as removed that are listed again.
+        skipped: Parquet objects whose path could not be parsed.
         row_groups: Row groups appended.
         seconds: Wall time.
     """
@@ -514,13 +576,16 @@ class RefreshReport:
     rewritten: int = 0
     unchanged: int = 0
     removed: int = 0
+    restored: int = 0
+    skipped: int = 0
     row_groups: int = 0
     seconds: float = 0.0
 
 
-def _rows(obj: SourceObject, footer: FileFooter, revision: int, now: int) -> dict:
+def _rows(obj: SourceObject, footer: FileFooter, revision: int, now: int, column_set: int) -> dict:
     """Column arrays for the row groups of one file."""
-    count = len(footer.row_groups)
+    groups = footer.row_groups or [_sentinel()]
+    count = len(groups)
     columns: dict[str, np.ndarray] = {
         "file_path": np.array([obj.path] * count, dtype=object),
         "file_size": np.full(count, obj.size, dtype="int64"),
@@ -530,10 +595,18 @@ def _rows(obj: SourceObject, footer: FileFooter, revision: int, now: int) -> dic
         "first_seen": np.full(count, now, dtype="int64"),
         "obs_date": np.full(count, np.datetime64(obj.obs_date.isoformat(), "s")),
     }
+    columns["column_set"] = np.full(count, column_set, dtype="int32")
     for name, (dtype, _) in ARRAYS.items():
         if name not in columns:
-            columns[name] = np.array([r[name] for r in footer.row_groups], dtype=dtype)
+            columns[name] = np.array([r[name] for r in groups], dtype=dtype)
     return columns
+
+
+def _sentinel() -> dict:
+    """The record of a file with no row groups: kept so the file is not read again."""
+    record = {name: fill for name, (_, fill) in ARRAYS.items()}
+    record.update({"rg_index": -1, "num_rows": 0, "byte_size": 0})
+    return record
 
 
 def _concat(parts: list[dict]) -> dict:
@@ -583,8 +656,10 @@ def refresh_dataset(
     started = time.monotonic()
     now = int(time.time()) if now is None else now
     report = RefreshReport(dataset)
-    objects = list_objects(fs, version, dataset, start, end, root)
+    unparsed: list[str] = []
+    objects = list_objects(fs, version, dataset, start, end, root, unparsed)
     report.listed = len(objects)
+    report.skipped = len(unparsed)
     known = known_objects(repo.readonly_session("main").store, dataset)
     todo: list[tuple[SourceObject, int]] = []
     for obj in objects:
@@ -597,6 +672,7 @@ def refresh_dataset(
             report.unchanged += 1
     complete = start is None and end is None
     gone = sorted(set(known) - {o.path for o in objects}) if complete else []
+    gone = sorted(set(gone) - active_removed(repo.readonly_session("main").store, dataset))
     report.removed = len(gone)
 
     def batch_write(
@@ -605,6 +681,7 @@ def refresh_dataset(
         group = zarr.open_group(store, mode="a", path=dataset)
         schemas = dict(group.attrs.get("schemas", {}))
         revisions = list(group.attrs.get("revisions", []))
+        column_sets = dict(group.attrs.get("column_sets", {}))
         by_schema: dict[str, list[dict]] = {}
         for (obj, revision), footer in zip(batch, footers):
             before = len(schemas)
@@ -620,9 +697,10 @@ def refresh_dataset(
                 )
                 _open_arrays(store, schemas[key]["group"], create=True)
                 logger.info("{}: new schema {} first seen in {}", dataset, key, obj.path)
-            if not footer.row_groups:
-                continue
-            by_schema.setdefault(key, []).append(_rows(obj, footer, revision, now))
+            schemas[key]["n_columns"] = len(schemas[key]["columns"])
+            names = [n for n, _ in footer.columns]
+            number = column_set_id(column_sets, footer.digest, names, obj)
+            by_schema.setdefault(key, []).append(_rows(obj, footer, revision, now, number))
             if revision:
                 prior = known[obj.path]
                 revisions.append(
@@ -645,7 +723,13 @@ def refresh_dataset(
             _append(arrays, columns)
             report.row_groups += len(columns["file_path"])
         group.attrs.update(
-            {"version": version, "dataset": dataset, "schemas": schemas, "revisions": revisions}
+            {
+                "version": version,
+                "dataset": dataset,
+                "schemas": schemas,
+                "column_sets": column_sets,
+                "revisions": revisions,
+            }
         )
 
     for first in range(0, len(todo), commit_every):
@@ -660,18 +744,61 @@ def refresh_dataset(
             session, f"{commit_message or 'catalogue'} {dataset}: {first + len(batch)}/{len(todo)}"
         )
         logger.info("{} {}: {}/{} objects", version, dataset, first + len(batch), len(todo))
-    if gone:
+    ledgers = _ledger_events(repo, dataset, objects, gone, unparsed, now, report)
+    if ledgers:
         session = repo.writable_session("main")
         group = zarr.open_group(session.store, mode="a", path=dataset)
-        removed = list(group.attrs.get("removed", []))
-        seen = {item["path"] for item in removed}
-        removed += [{"path": p, "detected": now} for p in gone if p not in seen]
-        group.attrs["removed"] = removed
-        for path in gone:
-            logger.warning("{} is catalogued but no longer listed", path)
-        _commit(session, f"{commit_message or 'catalogue'} {dataset}: removed objects")
+        for name, items in ledgers.items():
+            group.attrs[name] = [*group.attrs.get(name, []), *items]
+        _commit(session, f"{commit_message or 'catalogue'} {dataset}: ledgers")
     report.seconds = time.monotonic() - started
     return report
+
+
+def active_removed(store, dataset: str) -> set[str]:
+    """Paths whose latest ledger event is ``removed`` (not yet ``restored``)."""
+    import zarr
+
+    try:
+        attrs = dict(zarr.open_group(store, mode="r", path=dataset).attrs)
+    except (FileNotFoundError, KeyError, zarr.errors.GroupNotFoundError):
+        return set()
+    last: dict[str, tuple[int, str]] = {}
+    for kind in ("removed", "restored"):
+        for item in attrs.get(kind, []):
+            last[item["path"]] = max(last.get(item["path"], (0, "")), (item["detected"], kind))
+    return {path for path, (_, kind) in last.items() if kind == "removed"}
+
+
+def _ledger_events(repo, dataset, objects, gone, unparsed, now, report) -> dict[str, list]:
+    """New ``removed``, ``restored`` and ``skipped`` ledger entries of one refresh."""
+    store = repo.readonly_session("main").store
+    active = active_removed(store, dataset)
+    events: dict[str, list] = {}
+    restored = [o.path for o in objects if o.path in active]
+    if restored:
+        events["restored"] = [{"path": p, "detected": now + 1} for p in restored]
+        report.restored = len(restored)
+        for path in restored:
+            logger.warning("{} is listed again after being removed", path)
+    if gone:
+        events["removed"] = [{"path": p, "detected": now} for p in gone]
+        for path in gone:
+            logger.warning("{} is catalogued but no longer listed", path)
+    if unparsed:
+        import zarr
+
+        try:
+            seen = {
+                item["path"]
+                for item in zarr.open_group(store, mode="r", path=dataset).attrs.get("skipped", [])
+            }
+        except (FileNotFoundError, KeyError, zarr.errors.GroupNotFoundError):
+            seen = set()
+        fresh = [p for p in unparsed if p not in seen]
+        if fresh:
+            events["skipped"] = [{"path": p, "detected": now} for p in fresh]
+    return events
 
 
 def _commit(session, message: str) -> None:
@@ -697,6 +824,10 @@ def store_attrs(version: str) -> dict:
         "attribution": ATTRIBUTION,
         "citation": CITATION,
         "superseded_versions": SUPERSEDED,
+        "maintenance": (
+            "Rewrites and removals of objects older than a refresh window are found only by a "
+            "refresh with no window (full relist); run one periodically."
+        ),
     }
 
 
@@ -786,6 +917,7 @@ class Catalogue:
         end: str | pd.Timestamp | None = None,
         bbox: tuple[float, float, float, float] | None = None,
         platforms: Sequence[int] | None = None,
+        with_columns: Sequence[str] | None = None,
     ) -> pd.DataFrame:
         """Row groups of ``dataset`` that may hold observations in a window and area.
 
@@ -796,13 +928,22 @@ class Catalogue:
             bbox: ``(west, south, east, north)`` in degrees; ``west > east`` crosses the
                 antimeridian.
             platforms: SAID codes (224 SNPP, 225 N20, 226 N21 ...).
+            with_columns: Keep only row groups of files that have all these columns.
 
         Returns:
             The catalogue rows whose statistics overlap the request. A row group with an
             unknown span (no statistics) is kept: pruning only ever drops a row group that
             provably holds nothing requested.
         """
-        return prune(self.table(dataset), start, end, bbox, platforms)
+        table = self.table(dataset)
+        table = table[table["rg_index"] >= 0]
+        if with_columns:
+            import zarr
+
+            sets = zarr.open_group(self.store, mode="r", path=dataset).attrs["column_sets"]
+            ids = [v["id"] for v in sets.values() if set(with_columns) <= set(v["columns"])]
+            table = table[table["column_set"].isin(ids)]
+        return prune(table, start, end, bbox, platforms)
 
     def read(
         self,
@@ -818,10 +959,12 @@ class Catalogue:
         """Read the matching row groups in place and return them as one Arrow table.
 
         See :meth:`select` for the selection. With ``exact`` the rows are also filtered to
-        the window, box and platforms (columns missing from a file skip that filter for it).
+        the window, box and platforms.
 
         Raises:
             StaleObject: A file's generation or size differs from the catalogue.
+            MissingFilterColumn: An exact filter needs a column a selected file lacks (pass
+                ``with_columns`` to :meth:`select` to avoid such files, or ``exact=False``).
         """
         rows = self.select(dataset, start, end, bbox, platforms)
         return read_row_groups(
@@ -891,32 +1034,58 @@ def check_object(fs, path: str, generation: int, size: int, cache: dict | None =
         )
 
 
+def _check_handle(handle, path: str, generation: int, size: int) -> None:
+    """Raise :class:`StaleObject` when the opened handle's own details differ (gcsfs files)."""
+    details = getattr(handle, "details", None)
+    if isinstance(details, dict) and "size" in details:
+        live = object_version(details)
+        if (live[0], live[1]) != (generation, size):
+            raise StaleObject(f"{path}: opened as generation {live[0]}, size {live[1]}")
+
+
+def _time_scalar(stamp: pd.Timestamp, kind: pa.DataType) -> pa.Scalar:
+    """``stamp`` (UTC) as a scalar comparable with a time column of type ``kind``.
+
+    Integer columns are epoch seconds (as in the footer statistics, :func:`stat_to_us`). A
+    column coarser than the stamp rounds it up, which is exact for both ``>= start`` and
+    ``< end`` on whole units.
+    """
+    if pa.types.is_timestamp(kind):
+        per_unit = _UNIT_NS[kind.unit]
+        return pa.scalar(-(-stamp.value // per_unit), type=kind)
+    if pa.types.is_integer(kind):
+        return pa.scalar(-(-stamp.value // 10**9), type=kind)
+    raise MissingFilterColumn(f"time column of type {kind} cannot be filtered")
+
+
 def _row_mask(table: pa.Table, window, bbox, platforms) -> pa.Array | None:
-    """Boolean mask of the rows of ``table`` inside the window, box and platforms."""
+    """Boolean mask of the rows of ``table`` inside the window, box and platforms.
+
+    Raises:
+        MissingFilterColumn: A requested filter has no column in the table.
+    """
     names = table.schema.names
     mask = None
 
     def both(left, right):
         return right if left is None else pc.and_(left, right)
 
-    time_column = _first(names, TIME_COLUMNS)
-    if window is not None and time_column:
+    def need(candidates, what):
+        column = _first(names, candidates)
+        if column is None:
+            raise MissingFilterColumn(f"no {what} column ({'/'.join(candidates)}) to filter on")
+        return column
+
+    if window is not None and any(w is not None for w in window):
+        time_column = need(TIME_COLUMNS, "time")
         column, kind = table[time_column], table.schema.field(time_column).type
         start, end = _utc(window[0]), _utc(window[1])
-        unit = kind.unit if pa.types.is_timestamp(kind) else "us"
         if start is not None:
-            mask = both(
-                mask,
-                pc.greater_equal(
-                    column, pa.scalar(start.to_pydatetime(), pa.timestamp(unit, "UTC"))
-                ),
-            )
+            mask = both(mask, pc.greater_equal(column, _time_scalar(start, kind)))
         if end is not None:
-            mask = both(
-                mask, pc.less(column, pa.scalar(end.to_pydatetime(), pa.timestamp(unit, "UTC")))
-            )
-    lat, lon = _first(names, LAT_COLUMNS), _first(names, LON_COLUMNS)
-    if bbox is not None and lat and lon:
+            mask = both(mask, pc.less(column, _time_scalar(end, kind)))
+    if bbox is not None:
+        lat, lon = need(LAT_COLUMNS, "latitude"), need(LON_COLUMNS, "longitude")
         west, south, east, north = bbox
         mask = both(
             mask, pc.and_(pc.greater_equal(table[lat], south), pc.less_equal(table[lat], north))
@@ -925,8 +1094,8 @@ def _row_mask(table: pa.Table, window, bbox, platforms) -> pa.Array | None:
         if west > east:
             inside = pc.or_(pc.greater_equal(table[lon], west), pc.less_equal(table[lon], east))
         mask = both(mask, inside)
-    said = _first(names, SAID_COLUMNS)
-    if platforms is not None and said:
+    if platforms is not None:
+        said = need(SAID_COLUMNS, "platform")
         mask = both(mask, pc.is_in(table[said], pa.array(sorted(set(platforms)), table[said].type)))
     return mask
 
@@ -942,7 +1111,8 @@ def read_row_groups(
 ) -> pa.Table:
     """Read the row groups listed in ``rows`` (a catalogue selection) in place.
 
-    Each file is opened once, its generation and size checked against the catalogue, and only
+    Each file is opened once, its generation and size checked against the catalogue (before,
+    on the opened handle, and after the read), and only
     its listed row groups read, with only ``columns`` (plus the columns an exact filter needs).
     Files are concatenated in catalogue order; schemas that differ across files are unified
     (missing columns become null).
@@ -951,6 +1121,7 @@ def read_row_groups(
         StaleObject: A file changed since it was catalogued.
         SchemaMismatch: A row group's row count differs from the catalogue's.
     """
+    rows = rows[rows["rg_index"] >= 0]
     wanted = list(columns) if columns is not None else None
     filtering = any(x is not None for x in (window, bbox, platforms))
     tables = []
@@ -960,6 +1131,8 @@ def read_row_groups(
         if verify:
             check_object(fs, path, int(first["generation"]), int(first["file_size"]), live)
         with fs.open(path, "rb", block_size=2**20) as handle:
+            if verify:
+                _check_handle(handle, path, int(first["generation"]), int(first["file_size"]))
             parquet = pq.ParquetFile(handle)
             available = set(parquet.schema_arrow.names)
             extra = {*TIME_COLUMNS, *LAT_COLUMNS, *LON_COLUMNS, *SAID_COLUMNS} & available
@@ -980,6 +1153,10 @@ def read_row_groups(
                 if wanted is not None:
                     table = table.select([c for c in wanted if c in table.schema.names])
                 tables.append(table)
+        if verify:
+            # A rewrite while the row groups were being read: the bytes may mix two versions.
+            recheck: dict = {}
+            check_object(fs, path, int(first["generation"]), int(first["file_size"]), recheck)
     if not tables:
         return pa.table({})
     return pa.concat_tables(tables, promote_options="default")

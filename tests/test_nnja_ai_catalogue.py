@@ -9,6 +9,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import zarr
 from fsspec.implementations.local import LocalFileSystem
 
 from planetary_datasets.providers.virtualized import nnja_ai_catalogue as nc
@@ -214,8 +215,6 @@ def test_rewrite_is_recorded_and_stale_read_refused(source, repo):
     assert len(everything) == 12 + 2  # old rows stay, two new row groups appended
     newest = cat.table(dataset)
     assert (newest[newest.file_path == path]["revision"] == 1).all()
-    import zarr
-
     revisions = zarr.open_group(cat.store, mode="r", path=dataset).attrs["revisions"]
     assert (
         revisions[0]["path"] == path
@@ -224,27 +223,42 @@ def test_rewrite_is_recorded_and_stale_read_refused(source, repo):
     assert cat.read(dataset, "2025-03-02", "2025-03-03").num_rows > 0
 
 
-def test_schema_change_gets_its_own_subgroup(source, repo):
+def test_differing_column_sets_share_one_subgroup(source, repo):
     build(source, repo)
     write_day(source, "v1", "cris/crisf4/NC021206", "2025-03-09", [0], extra_column=True)
     build(source, repo, datasets=["cris/crisf4/NC021206"], start=dt.date(2025, 3, 9))
     cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
-    schemas = nc.dataset_schemas(cat.store, "cris/crisf4/NC021206")
-    assert len(schemas) == 2
-    assert sorted(s["n_columns"] for s in schemas.values()) == [5, 6]
-    table = cat.table("cris/crisf4/NC021206")
-    assert table["schema"].nunique() == 2
-    both = cat.read("cris/crisf4/NC021206", columns=["OBS_TIMESTAMP", "NEW"])
+    dataset = "cris/crisf4/NC021206"
+    schemas = nc.dataset_schemas(cat.store, dataset)
+    assert len(schemas) == 1 and next(iter(schemas.values()))["n_columns"] == 6
+    sets = zarr.open_group(cat.store, mode="r", path=dataset).attrs["column_sets"]
+    assert sorted(len(v["columns"]) for v in sets.values()) == [5, 6]
+    table = cat.table(dataset)
+    assert table["column_set"].nunique() == 2
+    assert len(cat.select(dataset, with_columns=["NEW"])) == 1
+    both = cat.read(dataset, columns=["OBS_TIMESTAMP", "NEW"])
     assert both.num_rows == 12 * 50 + 50 and both["NEW"].null_count == 12 * 50
 
 
 def test_removed_objects_are_recorded_not_dropped(source, repo):
     build(source, repo)
-    os.remove(f"{source}/v1/conv/adpsfc/NC000001/OBS_DATE=2025-03-01/f.parquet")
+    path = f"{source}/v1/conv/adpsfc/NC000001/OBS_DATE=2025-03-01/f.parquet"
+    os.remove(path)
     reports = build(source, repo, datasets=["conv/adpsfc/NC000001"])
     assert reports[0].removed == 1
     cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
-    assert len(cat.table("conv/adpsfc/NC000001")) == 1
+    dataset = "conv/adpsfc/NC000001"
+    assert len(cat.table(dataset)) == 1
+    attrs = zarr.open_group(cat.store, mode="r", path=dataset).attrs
+    assert [item["path"] for item in attrs["removed"]] == [path]
+    again = build(source, repo, datasets=[dataset])
+    assert again[0].removed == 0  # not recorded twice
+    write_day(source, "v1", dataset, "2025-03-01", [3], seed=9)
+    # Same path, new generation: restored and also a rewrite.
+    back = build(source, repo, datasets=[dataset])
+    assert back[0].restored == 1 and back[0].rewritten == 1
+    attrs = zarr.open_group(nc.Catalogue.open("v1", repo=repo).store, mode="r", path=dataset).attrs
+    assert [item["path"] for item in attrs["restored"]] == [path]
 
 
 def test_null_typed_columns_share_a_subgroup_but_type_changes_do_not(source, repo):
@@ -266,3 +280,170 @@ def test_null_typed_columns_share_a_subgroup_but_type_changes_do_not(source, rep
     build(source, repo)
     cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
     assert len(nc.dataset_schemas(cat.store, "cris/crisf4/NC021206")) == 2
+
+
+def write_table(path, tables):
+    """Write ``tables`` as the row groups of one Parquet file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with pq.ParquetWriter(path, tables[0].schema) as writer:
+        for table in tables:
+            writer.write_table(table)
+    return path
+
+
+def test_zero_row_group_file_is_recorded_once_and_never_selected(source, repo):
+    dataset = "cris/crisf4/NC021206"
+    path = f"{source}/v1/{dataset}/OBS_DATE=2025-03-12/f.parquet"
+    schema = pa.schema([("OBS_TIMESTAMP", pa.timestamp("us", "UTC")), ("LAT", pa.float64())])
+    os.makedirs(os.path.dirname(path))
+    pq.ParquetWriter(path, schema).close()
+    first = build(source, repo, datasets=[dataset])[0]
+    assert first.new == 4 and first.row_groups == 13
+    again = build(source, repo, datasets=[dataset])[0]
+    assert again.new == 0 and again.unchanged == 4
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    table = cat.table(dataset)
+    assert (table[table.file_path == path][["rg_index", "num_rows"]].to_numpy() == [-1, 0]).all()
+    assert path not in set(cat.select(dataset).file_path)
+    # Rewritten down to nothing: the revision is recorded all the same.
+    write_day(source, "v1", dataset, "2025-03-02", [0], seed=3)
+    build(source, repo, datasets=[dataset])
+    os.remove(f"{source}/v1/{dataset}/OBS_DATE=2025-03-02/f.parquet")
+    pq.ParquetWriter(f"{source}/v1/{dataset}/OBS_DATE=2025-03-02/f.parquet", schema).close()
+    build(source, repo, datasets=[dataset])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    revisions = zarr.open_group(cat.store, mode="r", path=dataset).attrs["revisions"]
+    assert len(revisions) == 2 and revisions[-1]["generation_after"] != 0
+
+
+def test_unparsable_parquet_path_is_logged_in_the_skipped_ledger(source, repo):
+    stray = f"{source}/v1/cris/crisf4/NC021206/stray.parquet"
+    write_table(stray, [pa.table({"LAT": [1.0]})])
+    report = build(source, repo, datasets=["cris/crisf4/NC021206"])[0]
+    assert report.skipped == 1 and report.new == 3
+    cat = nc.Catalogue.open("v1", repo=repo)
+    attrs = zarr.open_group(cat.store, mode="r", path="cris/crisf4/NC021206").attrs
+    assert [item["path"] for item in attrs["skipped"]] == [stray]
+    build(source, repo, datasets=["cris/crisf4/NC021206"])
+    attrs = zarr.open_group(
+        nc.Catalogue.open("v1", repo=repo).store, mode="r", path="cris/crisf4/NC021206"
+    ).attrs
+    assert len(attrs["skipped"]) == 1
+
+
+def edge_file(source, kind, dataset="x/y/z"):
+    """A file of three row groups with rows exactly on 10:00 and 11:00, in the time ``kind``."""
+    stamps = pd.to_datetime(
+        [
+            "2025-03-05T09:59:59",
+            "2025-03-05T10:00:00",
+            "2025-03-05T10:30:00",
+            "2025-03-05T11:00:00",
+            "2025-03-05T11:00:01",
+        ]
+    )
+    if kind == "epoch":
+        times = pa.array((stamps.astype("int64") // 10**9).to_numpy(), pa.int64())
+    elif kind == "naive":
+        times = pa.array(stamps.to_numpy("datetime64[us]"), pa.timestamp("us"))
+    elif kind == "ns":
+        times = pa.array(stamps.to_numpy("datetime64[ns]"), pa.timestamp("ns", "UTC"))
+    else:
+        times = pa.array(stamps.to_numpy("datetime64[us]"), pa.timestamp("us", "UTC"))
+    table = pa.table(
+        {"OBS_TIME": times, "LAT": np.arange(5.0), "LON": np.arange(5.0), "ID": np.arange(5)}
+    )
+    path = f"{source}/v1/{dataset}/OBS_DATE=2025-03-05/f.parquet"
+    write_table(path, [table.slice(0, 2), table.slice(2, 2), table.slice(4, 1)])
+    return dataset
+
+
+@pytest.mark.parametrize("kind", ["utc", "naive", "epoch", "ns"])
+def test_time_window_edges_start_inclusive_end_exclusive(source, repo, kind):
+    dataset = edge_file(source, kind)
+    build(source, repo, datasets=[dataset])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    got = cat.read(dataset, "2025-03-05T10:00:00", "2025-03-05T11:00:00")
+    assert got["ID"].to_pylist() == [1, 2]
+    aware = cat.read(dataset, pd.Timestamp("2025-03-05T10:00:00", tz="UTC"), "2025-03-05T11:00:01")
+    assert aware["ID"].to_pylist() == [1, 2, 3]
+    assert cat.read(dataset, end="2025-03-05T10:00:00")["ID"].to_pylist() == [0]
+    assert cat.read(dataset, start="2025-03-05T11:00:01")["ID"].to_pylist() == [4]
+
+
+def test_exact_read_across_the_antimeridian_and_null_statistics(source, repo):
+    stamps = pa.array(
+        pd.date_range("2025-03-05", periods=6, freq="h").to_numpy("datetime64[us]"),
+        pa.timestamp("us", "UTC"),
+    )
+    lon = [179.0, -179.0, 170.0, -170.0, 0.0, 180.0]
+    table = pa.table({"OBS_TIMESTAMP": stamps, "LAT": [0.0] * 6, "LON": lon, "ID": np.arange(6)})
+    path = f"{source}/v1/x/y/z/OBS_DATE=2025-03-05/f.parquet"
+    os.makedirs(os.path.dirname(path))
+    with pq.ParquetWriter(path, table.schema, write_statistics=False) as writer:
+        writer.write_table(table.slice(0, 3))
+        writer.write_table(table.slice(3, 3))
+    build(source, repo, datasets=["x/y/z"])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    rows = cat.table("x/y/z")
+    assert rows["time_min"].isna().all() and rows["lat_min"].isna().all()
+    assert len(cat.select("x/y/z", bbox=(175, -1, -175, 1))) == 2  # unknown spans are kept
+    got = cat.read("x/y/z", bbox=(175.0, -1.0, -175.0, 1.0))
+    assert sorted(got["ID"].to_pylist()) == [0, 1, 5]  # 179, -179 and 180; 170/-170/0 are out
+    got = cat.read("x/y/z", "2025-03-05T01:00", "2025-03-05T03:00", bbox=(175.0, -1.0, -175.0, 1.0))
+    assert got["ID"].to_pylist() == [1]
+
+
+def test_filter_without_its_column_raises(source, repo):
+    dataset = edge_file(source, "utc")
+    build(source, repo, datasets=[dataset])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    with pytest.raises(nc.MissingFilterColumn, match="platform"):
+        cat.read(dataset, platforms=[224])
+    assert cat.read(dataset, platforms=[224], exact=False).num_rows == 5
+    path = f"{source}/v1/x/y/bare/OBS_DATE=2025-03-05/f.parquet"
+    write_table(path, [pa.table({"ID": [1, 2]})])
+    build(source, repo, datasets=["x/y/bare"])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    with pytest.raises(nc.MissingFilterColumn, match="time"):
+        cat.read("x/y/bare", "2025-03-05", "2025-03-06")
+    with pytest.raises(nc.MissingFilterColumn, match="latitude"):
+        cat.read("x/y/bare", bbox=(0, 0, 1, 1))
+    assert cat.read("x/y/bare")["ID"].to_pylist() == [1, 2]
+
+
+class FlakyGcs(FakeGcs):
+    """Filesystem that fails its n-th open of a parquet file."""
+
+    def __init__(self, fail_on=None, **kwargs):
+        super().__init__(**kwargs)
+        self.fail_on, self.opened = fail_on, 0
+
+    def open(self, path, *args, **kwargs):
+        self.opened += 1
+        if self.fail_on == self.opened:
+            raise OSError("connection reset")
+        return super().open(path, *args, **kwargs)
+
+
+def test_resume_after_a_footer_failure(source, repo):
+    dataset = "cris/crisf4/NC021206"
+    with pytest.raises(OSError):
+        nc.refresh(
+            "v1",
+            [dataset],
+            fs=FlakyGcs(fail_on=3),
+            repo=repo,
+            root=source,
+            commit_every=1,
+            workers=1,
+        )
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    assert len(cat.table(dataset)) == 8  # two files of four row groups were committed
+    report = nc.refresh("v1", [dataset], fs=FakeGcs(), repo=repo, root=source, commit_every=1)[0]
+    assert report.new == 1 and report.unchanged == 2
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
+    assert (
+        len(cat.table(dataset)) == 12
+        and cat.table(dataset, latest=False).file_path.is_unique is False
+    )
