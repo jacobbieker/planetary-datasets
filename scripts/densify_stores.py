@@ -111,7 +111,7 @@ def spot_check(old: zarr.Group, new: zarr.Group, dim: str) -> list[str]:
             index[position] = dst
             after = np.asarray(new[path][tuple(index)])
             kind = before.dtype.kind
-            same = np.array_equal(before, after, equal_nan=kind in "fc")
+            same = np.array_equal(before, after, equal_nan=kind in "fcmM")
             if not same:
                 problems.append(f"{path}: old row {src} differs from new row {dst}")
     return problems
