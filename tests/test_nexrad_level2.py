@@ -949,7 +949,7 @@ def test_daily_forward_commits_each_settled_day_once(site_repo):
 
 
 def test_readback_retries_storage_errors_and_reports_them(site_repo, monkeypatch):
-    """A transient StorageError is retried, counted and listed; a persistent one raises."""
+    """Only transient StorageErrors are retried, counted and listed; others raise at once."""
     import icechunk
 
     pytest.importorskip("xradar")
@@ -960,20 +960,77 @@ def test_readback_retries_storage_errors_and_reports_them(site_repo, monkeypatch
     real = sweeps._readback_volume
     calls = []
 
-    def flaky(*args):
-        calls.append(1)
-        if len(calls) == 1:
-            raise icechunk.StorageError("connect timeout")
-        return real(*args)
+    def failing_with(*errors):
+        def read(*args):
+            calls.append(1)
+            if len(calls) <= len(errors):
+                raise errors[len(calls) - 1]
+            return real(*args)
 
-    monkeypatch.setattr(sweeps, "_readback_volume", flaky)
+        return read
+
+    timeout = icechunk.StorageError("dispatch failure: HTTP connect timeout occurred after 3.1s")
+    monkeypatch.setattr(sweeps, "_readback_volume", failing_with(timeout))
     out = sweeps.readback(repo, rows, None, Fetcher(objects), backoff=0)
-    assert (out["volumes"], out["retries"], out["mismatches"]) == (1, 1, [])
+    assert (out["volumes"], out["retries"], out["mismatches"], len(calls)) == (1, 1, [], 2)
     assert "connect timeout" in out["retried"][0]
 
-    def broken(*args):
-        raise icechunk.StorageError("down")
+    calls.clear()
+    missing = icechunk.StorageError("error fetching virtual reference: 404 Not Found NoSuchKey")
+    monkeypatch.setattr(sweeps, "_readback_volume", failing_with(missing, missing))
+    with pytest.raises(icechunk.StorageError, match="404"):
+        sweeps.readback(repo, rows, None, Fetcher(objects), backoff=0)
+    assert len(calls) == 1
 
-    monkeypatch.setattr(sweeps, "_readback_volume", broken)
-    with pytest.raises(icechunk.StorageError):
+    calls.clear()
+    monkeypatch.setattr(sweeps, "_readback_volume", failing_with(*[timeout] * 5))
+    with pytest.raises(icechunk.StorageError, match="timeout"):
         sweeps.readback(repo, rows, None, Fetcher(objects), retries=2, backoff=0)
+    assert len(calls) == 3
+
+    calls.clear()
+    monkeypatch.setattr(sweeps, "_readback_volume", failing_with(ValueError("bad sweep")))
+    with pytest.raises(ValueError, match="bad sweep"):
+        sweeps.readback(repo, rows, None, Fetcher(objects), backoff=0)
+    assert len(calls) == 1
+
+
+def test_storage_error_kinds():
+    """Timeouts, connection errors, 5xx and throttling are transient; 404 and auth are not."""
+    transient = sweeps.transient_storage_error
+    assert transient(OSError("HTTP connect timeout occurred after 3.1s"))
+    assert transient(OSError("status 503 Service Unavailable"))
+    assert transient(OSError("SlowDown: please reduce your request rate"))
+    assert not transient(OSError("404 Not Found"))
+    assert not transient(OSError("Access Denied (403) after connection reset"))
+    assert not transient(OSError("checksum mismatch"))
+
+
+def test_daily_forward_records_late_volumes_of_an_earlier_day(site_repo):
+    """With the default daily cadence a late upload for an indexed day reaches /late."""
+    repo, root = site_repo
+    keys = [
+        "2025/06/15/KTLX/KTLX20250615_000000_V06",
+        "2025/06/15/KTLX/KTLX20250615_010000_V06",
+        "2025/06/16/KTLX/KTLX20250616_000000_V06",
+    ]
+    objects = {
+        k: build_volume(CUTS[:1], start_ms=_five_minutes(12 * i))[0] for i, k in enumerate(keys)
+    }
+    _write_objects(root, objects)
+    kwargs = {"repo": repo, "fetcher": Fetcher(objects), "start": "2025-06-15"}
+
+    def lister(site, days, store):
+        frame = pd.DataFrame([vars(row) for row in _rows(objects)])
+        return frame[frame["time"].dt.date.isin(days)].reset_index(drop=True)
+
+    now = dt.datetime(2025, 6, 17, 3, tzinfo=dt.timezone.utc)
+    assert sweeps.forward("KTLX", now=now, lister=lister, **kwargs)["volumes"] == 3
+    late_key = "2025/06/15/KTLX/KTLX20250615_003000_V06"
+    objects[late_key] = build_volume(CUTS[:1], start_ms=_five_minutes(6))[0]
+    _write_objects(root, objects)
+    out = sweeps.forward("KTLX", now=now, lister=lister, **kwargs)
+    assert (out["volumes"], out["late"]) == (0, 1)
+    assert list(sweeps.late_volumes(repo)["key"]) == [late_key]
+    with pytest.raises(ValueError, match="daily=False"):
+        sweeps.forward("KTLX", now=now, lister=lister, batch_volumes=10, **kwargs)

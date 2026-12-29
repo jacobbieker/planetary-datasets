@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -850,6 +851,8 @@ def ingest_rows(
 #: A volume is indexed forward only once it is this old, so late uploads of earlier volumes
 #: of the same site have arrived; the store refuses a volume older than its newest.
 FORWARD_SETTLE = dt.timedelta(hours=2)
+#: Days before the newest volume's day that forward lists again, so late uploads reach /late.
+FORWARD_RELIST_DAYS = 2
 #: Days listed back from today when a store has no volumes yet.
 FORWARD_START_DAYS = 2
 #: The first volume time of the forward stores (naive UTC); earlier volumes are the
@@ -921,16 +924,18 @@ def forward(
     With ``daily`` (the default) only whole UTC days that ended at least
     :data:`FORWARD_SETTLE` ago are indexed, one commit per day, so each commit adds a day to
     the ray chunks and manifest splits instead of rewriting them (data lands about 02:00 UTC
-    the next day). Without it every volume at least :data:`FORWARD_SETTLE` old is indexed,
-    ``batch_volumes`` a commit.
+    the next day); ``batch_volumes`` is then refused. Without it every volume at least
+    :data:`FORWARD_SETTLE` old is indexed, ``batch_volumes`` a commit.
 
-    Lists the site's day prefixes from the day of the store's newest volume (or the last
+    Lists the site's day prefixes from :data:`FORWARD_RELIST_DAYS` days before the day of
+    the store's newest volume (or the last
     :data:`FORWARD_START_DAYS` days for a new store, never before ``start``) to today,
     without the ledger, and indexes the volumes at least :data:`FORWARD_SETTLE` old. A
     volume that arrives behind the newest indexed one is written to ``/late`` with its reason.
 
     Raises:
-        ValueError: The store cannot take a run from ``start`` (see :func:`ingest_rows`).
+        ValueError: The store cannot take a run from ``start`` (see :func:`ingest_rows`), or
+            ``batch_volumes`` is given with ``daily``.
 
     Returns:
         :func:`ingest_rows` totals.
@@ -943,7 +948,8 @@ def forward(
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
     else:
-        first = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+        newest = dt.datetime.fromtimestamp(last[0], dt.timezone.utc).date()
+        first = max(newest - dt.timedelta(days=FORWARD_RELIST_DAYS), pd.Timestamp(start).date())
     if first > today:
         empty = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "bytes": 0}
         return {**empty, "late": 0, "before_start": 0}
@@ -951,6 +957,8 @@ def forward(
     rows = lister(site, days, store)
     cutoff = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     if daily:
+        if kwargs.get("batch_volumes") is not None:
+            raise ValueError("daily forward commits one day at a time; pass daily=False")
         rows = rows[rows["time"] < cutoff.floor("D")]
         kwargs = {**kwargs, "batch_volumes": None}
     else:
@@ -1030,10 +1038,11 @@ def readback(
     ``reference`` (xradar's reader by default) on the downloaded object, as are the sorted ray
     azimuths and the sweep count. A moment held by one side only is a mismatch.
 
-    A volume whose store read fails with ``icechunk.StorageError`` (a transient network
-    error) is read again, up to ``retries`` times ``backoff * attempt`` seconds apart; every
-    retry is counted in ``retries`` and listed in ``retried``, and a volume that still fails
-    raises.
+    A volume whose store read fails with a transient ``icechunk.StorageError`` (see
+    :func:`transient_storage_error`) is read again, up to ``retries`` times
+    ``backoff * attempt`` seconds apart; every retry is counted in ``retries`` and listed in
+    ``retried``. A volume that still fails, any other StorageError (not found, access
+    denied) and any other exception raise at once.
 
     Returns:
         ``{"volumes", "sweeps", "moments", "mismatches", "retries", "retried"}``,
@@ -1058,7 +1067,7 @@ def readback(
                 _readback_volume(root, row, store, fetcher, atol, reference, one)
                 break
             except icechunk.StorageError as exc:
-                if attempt == retries:
+                if attempt == retries or not transient_storage_error(exc):
                     raise
                 out["retries"] += 1
                 out["retried"].append(f"{row.key}: {type(exc).__name__}: {str(exc)[:200]}")
@@ -1068,6 +1077,28 @@ def readback(
             out[key] += one[key]
         out["mismatches"] += one["mismatches"]
     return out
+
+
+_PERMANENT = re.compile(
+    r"\b(404|403|401)\b|not ?found|nosuchkey|nosuchbucket|access ?denied|forbidden|"
+    r"unauthori[sz]ed|invalid ?credential|signature",
+    re.IGNORECASE,
+)
+_TRANSIENT = re.compile(
+    r"time[d ]?out|timeout|connect|connection|reset by peer|broken pipe|dispatch failure|"
+    r"throttl|slow ?down|too many requests|temporar|unavailable|\b(429|500|502|503|504)\b",
+    re.IGNORECASE,
+)
+
+
+def transient_storage_error(exc: BaseException) -> bool:
+    """Whether a store error is worth retrying: timeouts, connection errors, 5xx, throttling.
+
+    Not found, access denied and credential errors are permanent, as is anything the
+    message does not name as transient.
+    """
+    text = str(exc)
+    return not _PERMANENT.search(text) and bool(_TRANSIENT.search(text))
 
 
 def _readback_volume(root, row, store, fetcher, atol, reference, out: dict) -> None:
