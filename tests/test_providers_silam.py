@@ -167,6 +167,62 @@ def test_dust_process_reshapes_to_init_time_and_step(dust):
     assert {"latitude", "longitude"} <= set(processed.coords)
 
 
+def test_dust_steps_are_read_one_whole_grid_block_per_variable(tmp_path):
+    """Files chunked small on disk still give one read task per variable and step.
+
+    SILAM writes 200x200 chunks; reading at that chunking put ~160 tasks per variable
+    and step into a write that stores the whole grid as one chunk. The values must be
+    exactly what an eager open of the same files gives.
+    """
+    rng = np.random.default_rng(0)
+    paths = []
+    for step in (1, 2):
+        valid = INIT + pd.Timedelta(step, "h")
+        lat, lon = np.linspace(-80.0, 80.0, 12), np.linspace(-170.0, 170.0, 20)
+        values = rng.random((1, 1, lat.size, lon.size), dtype="float32")
+        values[0, 0, 0, 0] = np.nan
+        ds = xr.Dataset(
+            {
+                "cnc_dust": (("time", "hybrid", "lat", "lon"), values),
+                "wd_dust": (("time", "lat", "lon"), values[:, 0] * 2),
+            },
+            coords={
+                "time": pd.DatetimeIndex([valid]),
+                "hybrid": np.array([10.0], "float32"),
+                "lat": lat,
+                "lon": lon,
+            },
+        )
+        path = tmp_path / f"SILAM-dust-glob01_v5_7_2_{INIT:%Y%m%d%H}_{step:03d}.nc4"
+        encoding = {
+            "cnc_dust": {"chunksizes": (1, 1, 4, 5), "zlib": True},
+            "wd_dust": {"chunksizes": (1, 4, 5), "zlib": True},
+        }
+        ds.to_netcdf(path, encoding=encoding)
+        paths.append(str(path))
+
+    step = silam._open_dust_step(paths[0], INIT)
+    assert step["cnc_dust"].data.numblocks == (1, 1, 1, 1)
+    assert step["wd_dust"].data.numblocks == (1, 1, 1, 1)
+
+    processed = SILAMDustProvider().process(paths, INIT)
+    eager = xr.concat(
+        [
+            silam._to_step_dim(
+                xr.open_dataset(p)
+                .rename({"lat": "latitude", "lon": "longitude"})
+                .isel(hybrid=0, drop=True),
+                INIT,
+            )
+            for p in paths
+        ],
+        dim="step",
+    ).load()
+    for name in ("cnc_dust", "wd_dust"):
+        np.testing.assert_array_equal(processed[name].values, eager[name].values)
+        assert processed[name].dtype == eager[name].dtype
+
+
 def test_dust_run_partition_writes_then_skips(dust):
     assert dust.run_partition(INIT) is True
     assert dust.run_partition(INIT) is False
