@@ -87,6 +87,8 @@ ERA = "copy"
 COPIED_ATTR = "geos_cf_copied"
 UNAVAILABLE_ATTR = "geos_cf_unavailable"
 SIGHTINGS_ATTR = "geos_cf_absent_sightings"
+#: Root attribute: the collections this store takes (a host's share of the copying).
+COLLECTIONS_ATTR = "geos_cf_collections"
 #: First day with every collection on the portal, the start of what the copier can save.
 DEFAULT_SINCE = dt.date(2026, 12, 12)
 #: Hours of leads copied from each run.
@@ -437,12 +439,44 @@ def fetch(url: str, to: pathlib.Path, session=None, sleep=time.sleep) -> int:
 # ----------------------------------------------------------------------------- the store
 
 
-def open_repo(prefix: str = STORE_PREFIX, first_day: dt.date = DEFAULT_SINCE):
-    """The copy store, created with its root attributes (the era marker) on first use."""
+def open_repo(
+    prefix: str = STORE_PREFIX,
+    first_day: dt.date = DEFAULT_SINCE,
+    collections: Sequence[str] | None = None,
+):
+    """The copy store, created with its root attributes (the era marker) on first use.
+
+    ``collections`` fixes which collections this store takes, so that two hosts, each with
+    its own store, can never drift onto the same collection. It is written to the root
+    attribute :data:`COLLECTIONS_ATTR` on first use (or when an older store has none) and
+    must match afterwards.
+
+    Raises:
+        ValueError: when the store already takes a different set of collections, or a name
+            is not a copied collection.
+    """
     import icechunk
     import zarr
 
+    chosen = sorted(collections) if collections else sorted(TIERS)
+    unknown = [c for c in chosen if not wanted(c)]
+    if unknown:
+        raise ValueError(f"not copied collections: {unknown}")
     repo = get_config().icechunk_repo(prefix)
+    try:
+        stored = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get(
+            COLLECTIONS_ATTR
+        )
+        if stored is not None and sorted(stored) != chosen:
+            raise ValueError(f"{prefix} takes {sorted(stored)}, not {chosen}")
+        if stored is None:
+            session = repo.writable_session("main")
+            zarr.open_group(session.store, mode="a").attrs[COLLECTIONS_ATTR] = chosen
+            session.commit(f"{prefix}: fix the collections it takes")
+    except zarr.errors.GroupNotFoundError:
+        stored = None
+    if stored is not None:
+        return repo
     try:
         zarr.open_group(repo.readonly_session("main").store, mode="r")
     except Exception:  # noqa: BLE001 - no root group yet
@@ -452,6 +486,7 @@ def open_repo(prefix: str = STORE_PREFIX, first_day: dt.date = DEFAULT_SINCE):
                 "model": "NASA GMAO GEOS-CF",
                 "era": ERA,
                 "first_day": first_day.isoformat(),
+                COLLECTIONS_ATTR: chosen,
                 "source": f"{PORTAL}/v2/fcst/",
                 "bridge_hours": BRIDGE / pd.Timedelta(hours=1),
                 "run_hour": RUN_HOUR,
@@ -954,7 +989,14 @@ def run(
     today = today or now.date()
     first_day = first_day_of(zarr.open_group(repo.readonly_session("main").store, mode="r"))
     since = max(since or first_day, first_day)
+    mine = set(
+        zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get(
+            COLLECTIONS_ATTR, TIERS
+        )
+    )
     tasks, absent = observe(portal, since, today)
+    tasks = [t for t in tasks if t.collection in mine]
+    absent = {name: runs for name, runs in absent.items() if name in mine}
     length = (today - first_day).days + 1
     stats = {"copied": 0, "skipped": 0, "failed": 0, "bytes": 0, "expiry": {}}
     if not dry_run:
@@ -1002,11 +1044,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--portal", default=PORTAL)
     parser.add_argument("--store-prefix", default=STORE_PREFIX)
+    parser.add_argument(
+        "--collections",
+        default=None,
+        help="comma-separated full collection names this store takes (default: all nine)",
+    )
     parser.add_argument("--scratch", type=pathlib.Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     scratch = args.scratch or pathlib.Path(get_config().scratch_dir) / "geos_cf_copy"
-    repo = open_repo(args.store_prefix, args.first_day)
+    chosen = args.collections.split(",") if args.collections else None
+    repo = open_repo(args.store_prefix, args.first_day, chosen)
     budget = None if args.budget_minutes is None else args.budget_minutes * 60
     stats = run(
         Portal(args.portal),

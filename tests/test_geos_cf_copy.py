@@ -562,3 +562,43 @@ def test_a_head_404_is_a_missing_file_at_once(tmp_path):
     with pytest.raises(FileNotFoundError):
         c.fetch("https://x/f", tmp_path / "f", session=session, sleep=slept.append)
     assert Counting.heads == 1 and session.gets == 0 and slept == []
+
+
+def test_a_store_takes_only_its_collections_and_refuses_a_different_split(
+    portal, local_config, tmp_path
+):
+    """A host's share is fixed in the store: other collections are not copied or recorded."""
+    root, p = portal
+    bridge(root, MET, FIRST, 60, offset=30)
+    bridge(root, GHG, FIRST, 180)
+    repo = c.open_repo("bkr/geos/share.icechunk", FIRST, [MET])
+    stats = c.run(p, repo, tmp_path / "s", today=FIRST + dt.timedelta(days=3), now=NOW)
+    assert stats["copied"] == 1
+    store = repo.readonly_session("main").store
+    assert sorted(zarr.open_group(store, mode="r").attrs[c.COLLECTIONS_ATTR]) == [MET]
+    assert c.copied(repo, "ghg_inst_3hr_v72") == {}
+    unavailable = zarr.open_group(store, mode="r").attrs.get(c.UNAVAILABLE_ATTR, {})
+    assert GHG not in unavailable and SAT not in unavailable
+    with pytest.raises(ValueError, match="takes"):
+        c.open_repo("bkr/geos/share.icechunk", FIRST, [GHG])
+    with pytest.raises(ValueError, match="not copied"):
+        c.open_repo("bkr/geos/other.icechunk", FIRST, [AQC])
+    assert c.open_repo("bkr/geos/share.icechunk", FIRST, [MET]) is not None
+
+
+def test_an_older_store_without_a_share_is_given_one(local_config):
+    """A store made before shares existed is fixed to the collections it is opened with."""
+    import icechunk
+
+    repo = local_config.icechunk_repo("bkr/geos/old.icechunk")
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="a").attrs.update(
+        {"era": "copy", "first_day": "2026-12-12"}
+    )
+    session.commit("old", rebase_with=icechunk.ConflictDetector())
+    c.open_repo("bkr/geos/old.icechunk", FIRST, [MET, GHG])
+    attrs = zarr.open_group(
+        local_config.icechunk_repo("bkr/geos/old.icechunk").readonly_session("main").store,
+        mode="r",
+    ).attrs
+    assert sorted(attrs[c.COLLECTIONS_ATTR]) == sorted([MET, GHG])
