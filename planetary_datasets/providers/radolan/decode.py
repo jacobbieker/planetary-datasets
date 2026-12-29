@@ -76,9 +76,12 @@ class Frame:
     extra_times: dict = field(default_factory=dict)
 
 
+#: The header proper. Some 2005 composites carry a 72-byte transfer preamble in front of it
+#: ("20050809075000  72   1620210  RADAR_RWdwd_0750 ..."), so it is searched for, and the
+#: preamble stays in the stored ``header`` string.
 _PREFIX = re.compile(
-    rb"^(?P<product>[A-Z]{2})(?P<day>\d\d)(?P<hour>\d\d)(?P<minute>\d\d)"
-    rb"(?P<station>\d{5})(?P<month>\d\d)(?P<year>\d\d)"
+    rb"(?P<product>[A-Z]{2})(?P<day>\d\d)(?P<hour>\d\d)(?P<minute>\d\d)"
+    rb"(?P<station>\d{5})(?P<month>\d\d)(?P<year>\d\d)BY"
 )
 
 
@@ -101,7 +104,7 @@ def parse_bin(data: bytes, source_name: str = "") -> Frame:
     if data[:2] == GZIP_MAGIC:
         data = gzip.decompress(data)
     end = data.find(b"\x03")
-    prefix = _PREFIX.match(data)
+    prefix = _PREFIX.search(data[: max(end, 0)]) if end > 0 else None
     if end < 0 or prefix is None:
         raise ValueError(f"{source_name}: not a RADOLAN binary composite")
     header = data[:end].decode("latin-1")
