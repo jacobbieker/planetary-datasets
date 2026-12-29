@@ -227,6 +227,34 @@ def test_catch_up_writes_and_reconciles(repos, lenient):
     assert [str(m) for m in ledger.written_months(repo)][-1] == "2015-06"
 
 
+def test_catch_up_starts_an_empty_ledger_at_first_month(repos, lenient):
+    """An empty forward ledger writes from ``first_month`` on, nothing before it."""
+    repo, late = repos
+    today = dt.date(2015, 7, 5)
+    ledger.catch_up(
+        repo, late, 1, store=object(), lister=Lister(), today=today, first_month="2015-06"
+    )
+    assert [str(m) for m in ledger.written_months(repo)] == ["2015-06"]
+    assert ledger.FORWARD_FIRST_MONTH == "2027-01"
+
+
+def test_catch_up_never_fills_the_months_before_first_month(repos, lenient):
+    """A ledger holding earlier months never fills the months before ``first_month``."""
+    repo, late = repos
+    lister = Lister()
+    _run(repo, "2015-04", "2015-04", lister)
+    today = dt.date(2015, 7, 5)
+    with pytest.raises(ValueError, match="gap"):
+        ledger.catch_up(
+            repo, late, 1, store=object(), lister=lister, today=today, first_month="2015-06"
+        )
+    assert [str(m) for m in ledger.written_months(repo)] == ["2015-04"]
+    ledger.catch_up(
+        repo, late, 1, store=object(), lister=lister, today=today, first_month="2015-02"
+    )
+    assert [str(m) for m in ledger.written_months(repo)] == ["2015-04", "2015-05", "2015-06"]
+
+
 def test_verify_finds_changed_missing_and_extra(repos, lenient):
     repo, late = repos
     lister = Lister()
@@ -317,3 +345,45 @@ def test_the_cli_writes_only_when_asked(repos, lenient, monkeypatch):
     assert calls == ["verify"]
     ledger.main(["--start", "2015-05", "--end", "2015-06"])
     assert calls == ["verify", "run"]
+
+
+def test_a_reconcile_that_loses_a_race_writes_nothing_and_reruns(repos, lenient, monkeypatch):
+    repo, late = repos
+    lister = Lister()
+    _run(repo, "2015-05", "2015-06", lister)
+    lister.listings[dt.date(2015, 6, 10)] = [_obj("2015/06/10/KTLX/KTLX20150610_120000_V06")]
+    zarr.open_group(late.writable_session("main").store, mode="w")
+    real = ledger._commit
+
+    def racing(session, message):
+        other = late.writable_session("main")
+        zarr.open_group(other.store, mode="a").attrs["racer"] = True
+        other.commit("a concurrent writer")
+        return real(session, message)
+
+    monkeypatch.setattr(ledger, "_commit", racing)
+    today = dt.date(2015, 7, 5)
+    out = ledger.catch_up(repo, late, 1, store=object(), lister=lister, today=today)
+    assert out["late"] == {"2015-06": None}
+    assert ledger.select(late, "2015-06-01", "2015-07-01").empty
+    monkeypatch.setattr(ledger, "_commit", real)
+    out = ledger.catch_up(repo, late, 1, store=object(), lister=lister, today=today)
+    assert out["late"] == {"2015-06": 1}
+
+
+def test_irregular_reads_only_the_asked_days(repos, lenient):
+    repo, _ = repos
+    _run(repo, "2015-05", "2015-06", Lister())
+    every = ledger.irregular(repo)
+    june = ledger.irregular(repo, days=(dt.date(2015, 6, 1), dt.date(2015, 6, 30)))
+    may = ledger.irregular(repo, days=(dt.date(2015, 5, 1), dt.date(2015, 5, 31)))
+    one = ledger.irregular(repo, days=(dt.date(2015, 6, 1), dt.date(2015, 6, 1)))
+    assert len(june) == len(every) > len(one) > 0 and may.empty
+    assert all(d == dt.date(2015, 6, 1) for d in one["prefix_day"])
+
+
+def test_the_dagster_definitions_load_the_nexrad_assets():
+    from dags.loader import build_definitions
+
+    keys = {k.to_user_string() for a in build_definitions().assets for k in a.keys}
+    assert {"precipradar/nexrad_level2_ledger", "precipradar/nexrad_level2_sweeps"} <= keys

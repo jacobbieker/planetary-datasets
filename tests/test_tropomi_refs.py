@@ -132,9 +132,13 @@ def stored(repo):
     return zarr.open_group(repo.readonly_session("main").store, mode="r")
 
 
-def classes(repo, day="2024/03/15"):
-    """``{class name: granule count}`` of a day."""
-    return {name: g["granule_source_key"].shape[0] for name, g in stored(repo)[day].groups()}
+def classes(repo):
+    """``{class group: granule count}`` of the store."""
+    return {
+        name: g["granule_source_key"].shape[0]
+        for name, g in stored(repo).groups()
+        if "granule_source_key" in g
+    }
 
 
 def test_equal_shapes_are_stacked_and_a_truncated_granule_is_its_own_class(local_config, source):
@@ -145,7 +149,7 @@ def test_equal_shapes_are_stacked_and_a_truncated_granule_is_its_own_class(local
     found = classes(repo)
     assert sorted(found.values()) == [1, 2]
     two = next(n for n, c in found.items() if c == 2)
-    group = stored(repo)[f"2024/03/15/{two}"]
+    group = stored(repo)[f"{two}"]
     latitude = group["PRODUCT/latitude"]
     assert latitude.shape == (2, 1, 12, 4)
     assert dict(latitude.metadata.dimension_names and [("d", latitude.metadata.dimension_names)])
@@ -165,7 +169,9 @@ def test_every_group_and_dataset_of_the_file_is_stored_and_verifies(local_config
     result = refs.verify(repo, 3, fetch=files.__getitem__)
     assert result["mismatches"] == [] and result["sampled"] >= 2
     klass = next(
-        g for _, g in stored(repo)["2024/03/15"].groups() if g["granule_orbit"].shape[0] == 2
+        g
+        for _, g in stored(repo).groups()
+        if "granule_orbit" in g and g["granule_orbit"].shape[0] == 2
     )
     group_attrs = json.loads(str(klass["granule_group_attrs"][0]))
     assert group_attrs["PRODUCT"]["group_note"] == "product group"
@@ -188,8 +194,8 @@ def test_a_rerun_writes_nothing_and_a_new_file_is_appended_along_granule(local_c
     assert refs.verify(repo, 3, fetch=files.__getitem__)["mismatches"] == []
 
 
-def test_days_of_a_batch_share_one_commit(local_config, source):
-    """Two days written together are one snapshot, each under its own day group."""
+def test_days_of_a_batch_share_one_commit_and_classes_recur_across_days(local_config, source):
+    """Two days written together are one snapshot; a class holds both days on one axis."""
     base, files = source
     key = NAME.format(
         day="2024/03/16",
@@ -206,7 +212,65 @@ def test_days_of_a_batch_share_one_commit(local_config, source):
     before = len(list(repo.ancestry(branch="main")))
     assert run(repo, base, files, days=("2024-03-15", "2024-03-16")) == 4
     assert len(list(repo.ancestry(branch="main"))) == before + 1
-    assert classes(repo, "2024/03/16") == {next(iter(classes(repo, "2024/03/16"))): 1}
+    found = classes(repo)
+    assert sorted(found.values()) == [1, 3]
+    twelve = next(n for n, c in found.items() if c == 3)
+    starts = stored(repo)[twelve]["granule_start_time"][...]
+    assert list(starts) == sorted(starts)
+    index = stored(repo)["granule_index/2024/03"]
+    assert index["key"].shape == (4,)
+    assert set(index["class_group"][...]) == set(found)
+    assert run(repo, base, files, days=("2024-03-15", "2024-03-16")) == 0
+    assert refs.verify(repo, 50, fetch=files.__getitem__)["mismatches"] == []
+
+
+def test_per_granule_histogram_attributes_do_not_split_the_class(local_config, source):
+    """Overflow counts differ per file: same class, values kept per granule and verified."""
+    base, files = source
+    odd = {}
+    for n, count in enumerate((7, 9)):
+        key = extra_file(base, f"0{n}00", f"334{n}0")
+        (name,) = key
+        path = base / name
+        with h5py.File(path, "r+") as handle:
+            hist = handle["PRODUCT"].create_dataset("hist", data=np.arange(4, dtype="int32"))
+            hist.attrs["number_of_overflow_values"] = np.int32(count)
+            hist.attrs["units"] = "1"
+            hist.attrs["comment"] = "source comment"
+            hist.attrs["geolocation_sampling_total"] = np.int32(100 + count)
+            delta = handle["PRODUCT"].create_dataset("delta_time", data=np.arange(4, dtype="int32"))
+            delta.attrs["units"] = f"milliseconds since 2024-03-1{n} 00:00:00"
+        odd[name] = path.read_bytes()
+    repo = open_repo(local_config, base)
+    assert run(repo, base, odd) == 2
+    assert list(classes(repo).values()) == [2]
+    klass = stored(repo)[next(iter(classes(repo)))]
+    assert "number_of_overflow_values" not in klass["PRODUCT/hist"].attrs
+    assert klass["PRODUCT/hist"].attrs["units"] == "1"
+    per_granule = [json.loads(str(v)) for v in klass["granule_array_attrs"][...]]
+    assert [p["PRODUCT/hist"]["number_of_overflow_values"] for p in per_granule] == [7, 9]
+    assert [p["PRODUCT/hist"]["geolocation_sampling_total"] for p in per_granule] == [107, 109]
+    assert [p["PRODUCT/delta_time"]["units"] for p in per_granule] == [
+        "milliseconds since 2024-03-10 00:00:00",
+        "milliseconds since 2024-03-11 00:00:00",
+    ]
+    assert "units" not in klass["PRODUCT/delta_time"].attrs
+    assert klass["PRODUCT/delta_time"].attrs["per_granule_attrs"] == ["units"]
+    assert "granule_array_attrs" in klass["PRODUCT/delta_time"].attrs["per_granule_attrs_note"]
+    assert klass["PRODUCT/hist"].attrs["comment"] == "source comment"
+    assert klass["PRODUCT/hist"].attrs["per_granule_attrs"] == [
+        "geolocation_sampling_total",
+        "number_of_overflow_values",
+    ]
+    assert refs.verify(repo, 50, fetch=odd.__getitem__)["mismatches"] == []
+    changed = {}
+    for name, data in odd.items():
+        copy = base / "changed.nc"
+        copy.write_bytes(data)
+        with h5py.File(copy, "r+") as handle:
+            handle["PRODUCT/hist"].attrs["number_of_overflow_values"] = np.int32(99)
+        changed[name] = copy.read_bytes()
+    assert refs.verify(repo, 50, fetch=changed.__getitem__)["mismatches"]
 
 
 def test_a_lost_commit_race_leaves_the_batch_pending_and_a_rerun_writes_it(local_config, source):
@@ -322,7 +386,7 @@ def test_store_prefix():
     """The prefix is a function of stream, product and collection, and is the v2 layout."""
     assert (
         refs.store_prefix("OFFL", "AER_LH", "03")
-        == "bkr/polar/tropomi_offl_aer_lh_c03_virtual_stacked.icechunk"
+        == "bkr/polar/tropomi_offl_aer_lh_c03_stacked.icechunk"
     )
 
 
@@ -346,13 +410,13 @@ def test_a_late_granule_goes_to_a_sibling_group_and_verify_covers_it(local_confi
     run(repo, base, files)
     before = classes(repo)
     two = next(n for n, c in before.items() if c == 2)
-    tail = stored(repo)[f"2024/03/15/{two}"]["granule_start_time"][...].copy()
+    tail = stored(repo)[f"{two}"]["granule_start_time"][...].copy()
     assert run(repo, base, {**files, **late}) == 1
     after = classes(repo)
     assert after[two] == 2 and after[f"{two}_late1"] == 1
     root = stored(repo)
-    assert (root[f"2024/03/15/{two}"]["granule_start_time"][...] == tail).all()
-    assert "signature" in root[f"2024/03/15/{two}_late1"].attrs
+    assert (root[f"{two}"]["granule_start_time"][...] == tail).all()
+    assert "signature" in root[f"{two}_late1"].attrs
     assert refs.verify(repo, 50, fetch={**files, **late}.__getitem__)["mismatches"] == []
     # another late file is a second sibling; a later file still appends to the main group.
     later = extra_file(base, "2340", "33291", date="20240314")
@@ -374,7 +438,7 @@ def test_two_processor_versions_never_share_a_granule_axis(local_config, source)
     found = classes(repo)
     assert sorted(found.values()) == [1, 2]
     odd = next(n for n, c in found.items() if c == 1)
-    assert [str(p) for p in stored(repo)[f"2024/03/15/{odd}/granule_processor"][...]] == ["020500"]
+    assert [str(p) for p in stored(repo)[f"{odd}/granule_processor"][...]] == ["020500"]
 
 
 def test_attribute_text_longer_than_the_stored_width_is_refused_not_cut(local_config, source):
@@ -414,7 +478,9 @@ def test_fill_values_are_kept_and_verify_compares_attributes_both_ways(local_con
     repo = open_repo(local_config, base)
     run(repo, base, files)
     klass = next(
-        g for _, g in stored(repo)["2024/03/15"].groups() if g["granule_orbit"].shape[0] == 2
+        g
+        for _, g in stored(repo).groups()
+        if "granule_orbit" in g and g["granule_orbit"].shape[0] == 2
     )
     assert klass["PRODUCT/compact_var"].attrs["source_FillValue"] == -1
     assert klass["PRODUCT/latitude"].attrs["source_FillValue"] == -999
@@ -489,3 +555,33 @@ def test_retry_repeats_transient_errors_with_full_jitter_and_stops_at_refusals()
     assert calls == [2]
     assert stacked_refs.is_transient(RuntimeError("HTTP status 503 from server"))
     assert not stacked_refs.is_transient(ValueError("bad value"))
+
+
+def test_manifests_are_split_along_granule_for_a_new_and_a_reopened_store(local_config):
+    """The splitting config is applied at every open: granule, 64 chunks per split."""
+
+    def split_sizes(repo):
+        return [
+            (str(dim), size)
+            for _, dims in repo.config.manifest.splitting.split_sizes
+            for dim, size in dims
+        ]
+
+    for _ in range(2):
+        repo = refs.open_repo("OFFL", "AER_LH", "03", create=True)
+        ((dim, size),) = split_sizes(repo)
+        assert "granule" in dim and size == 64
+
+
+def test_a_source_attribute_named_like_the_marker_is_refused(local_config, source):
+    """The marker attributes never overwrite a source attribute; a clash is refused."""
+    base, _ = source
+    key = extra_file(base, "0100", "33400")
+    (name,) = key
+    with h5py.File(base / name, "r+") as handle:
+        hist = handle["PRODUCT"].create_dataset("hist", data=np.arange(4, dtype="int32"))
+        hist.attrs["number_of_overflow_values"] = np.int32(1)
+        hist.attrs["per_granule_attrs_note"] = "mine"
+    repo = open_repo(local_config, base)
+    with pytest.raises(refs.Unreferenceable, match="per_granule_attrs_note"):
+        run(repo, base, {name: (base / name).read_bytes()})
