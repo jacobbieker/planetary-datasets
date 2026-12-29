@@ -862,6 +862,7 @@ def test_every_isentropic_level_is_referenced(tmp_path):
 
 
 def test_list_run_keeps_the_last_modified_time_of_every_referenced_file():
+    """Only referenced GRIB files contribute a last-modified time."""
     base = "noaa-gefs-retrospective/GEFSv12/reforecast/2019/2019010200"
     keys = [f"{base}/c00/Days:1-10/tmp_2m_2019010200_c00.grib2", f"{base}/c00/notes.txt"]
 
