@@ -63,7 +63,7 @@ def open_site_repo(country: str, site: str, config=None, create: bool = True):
     )
 
 
-def _set_attribution(repo) -> None:
+def _set_attribution(repo, source: str = ord_pvol.SOURCE) -> None:
     import zarr
 
     session = repo.writable_session("main")
@@ -71,7 +71,7 @@ def _set_attribution(repo) -> None:
     wanted = {
         "license": ord_pvol.LICENSE,
         "attribution": ord_pvol.ATTRIBUTION,
-        "source": ord_pvol.SOURCE,
+        "source": source,
         "read_cost": ord_pvol.READ_COST,
         "ord_type": "PVOL",
         "layout": "one entry per file; groups by sweep shape",
@@ -141,7 +141,16 @@ def write_batch(repo, batch, source, message, start=None):
     return {**out, "late": len(late)}
 
 
-def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: int = 4, **kw):
+def ingest(
+    rows,
+    repo,
+    store,
+    fetcher: Callable = fetch,
+    start=None,
+    workers: int = 4,
+    source: str = ord_pvol.SOURCE,
+    **kw,
+):
     """Index and reference listed files, one commit per UTC day (:func:`pvol.ingest_rows`).
 
     Files already in the store are left out; of those sharing a time, the first by key is
@@ -159,7 +168,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
     out = pvol.ingest_rows(
         rows,
         repo,
-        ord_pvol.SOURCE,
+        source,
         store,
         fetcher,
         start=start,
@@ -169,7 +178,7 @@ def ingest(rows, repo, store, fetcher: Callable = fetch, start=None, workers: in
         writer=write_batch,
         **kw,
     )
-    _set_attribution(repo)
+    _set_attribution(repo, source)
     out["late"] += same_time
     out["problems"] = out["volumes"] - out["referenced"]
     if out["problems"]:
