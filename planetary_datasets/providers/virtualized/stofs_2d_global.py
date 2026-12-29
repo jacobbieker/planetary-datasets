@@ -415,13 +415,26 @@ def compact_datasets(url: str) -> list[str]:
         return sorted(found)
 
 
-def refuse_compact(url: str, kind: str) -> None:
-    """Raise :class:`CompactDataset` when ``url`` has a compact dataset other than the mesh's.
+def _never_read(kind: str) -> frozenset[str]:
+    """Variables of a ``kind`` file that are never read through VirtualiZarr.
 
-    Mesh variables are read with h5netcdf (:func:`load_mesh`), which handles compact data;
-    any other compact dataset can be neither referenced nor loaded through VirtualiZarr.
+    The mesh is read with h5py (:func:`load_mesh`), which handles compact data, and
+    ``fields`` files' copies of the mesh are dropped. In ``points`` files ``x`` and ``y`` are
+    the station positions, loaded through VirtualiZarr, so nothing is exempt there.
     """
-    bad = [n for n in compact_datasets(url) if n.split("/")[-1] not in MESH_VARIABLES]
+    if kind == "mesh" or kind.startswith("fields"):
+        return MESH_VARIABLES
+    return frozenset()
+
+
+def refuse_compact(url: str, kind: str) -> None:
+    """Raise :class:`CompactDataset` when ``url`` has a compact dataset that would be read.
+
+    VirtualiZarr reads compact data as zeros, whether referenced or loaded; only variables
+    :func:`_never_read` are exempt.
+    """
+    exempt = _never_read(kind)
+    bad = [n for n in compact_datasets(url) if n.split("/")[-1] not in exempt]
     if bad:
         raise CompactDataset(f"{url}: compact datasets {bad} cannot be referenced")
 
@@ -567,6 +580,8 @@ def cycle_dataset(ds: xr.Dataset, kind: str, init: np.datetime64) -> xr.Dataset:
         if name not in MESH_VARIABLES and name not in STATION_VARIABLES and name != "time"
     ]
     out = ds[keep]
+    if "time" not in ds.variables and not is_maximum(kind):
+        raise StructureMismatch(f"{kind} {init}: the file has no time variable")
     times = ds["time"].values.astype("datetime64[ns]") if "time" in ds.variables else None
     if times is not None and times.size and not is_maximum(kind):
         early, late = init - np.timedelta64(2, "D"), init + np.timedelta64(10, "D")
@@ -848,11 +863,21 @@ def _write_run(session, version: Version, kind: str, path: str, parts: list, sig
 
 
 def _append_runs(
-    session, version: Version, kind: str, base: str, items, registry, workers: int, batch: int
+    session,
+    version: Version,
+    kind: str,
+    base: str,
+    items,
+    registry,
+    workers: int,
+    batch: int,
+    new: bool = False,
 ) -> None:
     """Append cycles ``items`` (time-ordered, all after ``base``'s tail) to its encodings.
 
-    Cycles are opened ``batch`` at a time, so at most ``batch`` cycles' manifests are in
+    ``new`` starts a new encoding group at the first cycle whatever its structure (late
+    cycles that do not follow the latest group). Cycles are opened ``batch`` at a time, so
+    at most ``batch`` cycles' manifests are in
     memory. A cycle whose structure differs from the latest encoding's starts the next one;
     its files are first checked for compact datasets (:func:`refuse_compact`).
     """
@@ -860,7 +885,7 @@ def _append_runs(
 
     root = zarr.open_group(session.store, path=base, mode="a")
     known = encodings(session, base)
-    current = known[-1] if known else None
+    current = None if new else (known[-1] if known else None)
     for i in range(0, len(items), batch):
         chunk = items[i : i + batch]
         with ThreadPoolExecutor(workers) as pool:
@@ -870,6 +895,10 @@ def _append_runs(
         parts: list = []
         table = None
         for (init, urls), ds in zip(chunk, opened):
+            if _empty_manifests(ds, kind):
+                for url in urls:
+                    _with_retries(lambda: refuse_compact(url, kind))
+            _check_mesh_sample(session, urls[0], kind)
             sig = json.loads(json.dumps(_key(ds, kind), sort_keys=True))
             nodes = sig["dims"].get("node")
             if nodes is not None and nodes != version.nodes:
@@ -927,6 +956,56 @@ def _check_mesh(session, url: str, sig: dict) -> None:
         raise StructureMismatch(f"{url}: node positions differ from the stored mesh")
 
 
+def _empty_manifests(ds: xr.Dataset, kind: str) -> list[str]:
+    """Referenced variables with no chunk at all: compact (or never written) HDF5 data.
+
+    VirtualiZarr gives a compact dataset an empty manifest, so this costs nothing per
+    cycle; a hit triggers the h5py check of :func:`refuse_compact`.
+    """
+    exempt = _never_read(kind)
+    out = []
+    for name, var in ds.variables.items():
+        manifest = getattr(var.data, "manifest", None)
+        if name in exempt or manifest is None or var.size == 0:
+            continue
+        if not manifest.dict():
+            out.append(name)
+    return out
+
+
+#: Nodes compared per cycle with the stored mesh: the first and last of the node axis.
+MESH_SAMPLE = 1024
+
+
+def _check_mesh_sample(session, url: str, kind: str) -> None:
+    """Compare a ``fields`` file's first and last node positions with the stored mesh.
+
+    Run every cycle, on :data:`MESH_SAMPLE` nodes at each end, so a mesh that moves within
+    one encoding is refused.
+    """
+    if not kind.startswith("fields"):
+        return
+    mesh = _open_group(session, "mesh")
+    if mesh is None or "x" not in mesh or "y" not in mesh:
+        return
+    n = mesh["x"].shape[0]
+    k = min(MESH_SAMPLE, n)
+    parts = (slice(0, k), slice(n - k, n))
+
+    def read():
+        with _Source(url) as src:
+            if not (src.has("x") and src.has("y")):
+                return None
+            return [src.read(v, (part,)).astype("float64") for v in ("x", "y") for part in parts]
+
+    got = _with_retries(read)
+    if got is None:
+        return
+    want = [np.asarray(mesh[v][part], dtype="float64") for v in ("x", "y") for part in parts]
+    if any(g.shape != w.shape or not np.array_equal(g, w) for g, w in zip(got, want)):
+        raise StructureMismatch(f"{url}: node positions differ from the stored mesh")
+
+
 def _ns(values) -> set[int]:
     return {int(v) for v in np.asarray(values).astype("datetime64[ns]").astype("int64")}
 
@@ -949,8 +1028,9 @@ def append_cycles(
     * cycles after the kind's last ``init_time`` are appended to the kind group, in one
       commit;
     * cycles not held but at or before that tail (a late upload, a gap filled) go to the
-      sibling group ``<kind>/late``, time-sorted, in a second commit, each logged. A late
-      cycle at or before ``late``'s own tail is recorded with reason ``late_unordered``.
+      sibling group ``<kind>/late``, time-sorted, in a second commit, each logged. When they
+      do not follow ``late``'s latest group in time, they start a new group (``eN+1``), so
+      every group's axis is sorted and nothing is discarded.
 
     Each group holds one subgroup per encoding (``e1``, ``e2`` ...), recorded in its
     ``encodings`` attribute, so no cycle is dropped and no array mixes encodings.
@@ -1007,31 +1087,29 @@ def append_cycles(
         written += len(todo)
     if late:
         session = repo.writable_session("main")
-        tail = late_held.max() if late_held.size else None
-        ordered = [c for c in late if tail is None or c[0] > tail]
-        unordered = [
-            {"init_time": str(t)[:16], "key": urls[0], "reason": "late_unordered"}
-            for t, urls in late
-            if tail is not None and t <= tail
-        ]
-        for init, urls in ordered:
+        known = encodings(session, late_base)
+        tail = None
+        if known:
+            last_group = f"{late_base}/{known[-1]['group']}"
+            tail = xr.open_zarr(session.store, group=last_group, consolidated=False)[
+                "init_time"
+            ].values.max()
+        fresh_group = tail is not None and late[0][0] <= tail
+        for init, urls in late:
             logger.warning(f"{version.name} {kind}: late cycle {init} goes to {late_base}")
-        if ordered:
-            _append_runs(session, version, kind, late_base, ordered, registry, workers, batch)
-            group = zarr.open_group(session.store, path=late_base, mode="a")
-            group.attrs["late_note"] = (
-                "cycles that arrived after later cycles were written; the kind group's "
-                "init_time is never reordered"
-            )
-        root = zarr.open_group(session.store, path=base, mode="a")
-        for item in note_skipped(root, unordered):
-            logger.warning(f"{version.name} {kind}: late cycle not appended {item}")
-        if session.has_uncommitted_changes:
-            session.commit(
-                f"{version.name} {kind}: {len(ordered)} late cycle(s), virtual",
-                rebase_with=icechunk.ConflictDetector(),
-            )
-        written += len(ordered)
+        _append_runs(
+            session, version, kind, late_base, late, registry, workers, batch, new=fresh_group
+        )
+        group = zarr.open_group(session.store, path=late_base, mode="a")
+        group.attrs["late_note"] = (
+            "cycles that arrived after later cycles were written, each run time-sorted in its "
+            "own encoding group; the kind group's init_time is never reordered"
+        )
+        session.commit(
+            f"{version.name} {kind}: {len(late)} late cycle(s), virtual",
+            rebase_with=icechunk.ConflictDetector(),
+        )
+        written += len(late)
     return written
 
 
@@ -1325,7 +1403,11 @@ class _Source:
 
 
 def _diff(mine: np.ndarray, theirs: np.ndarray) -> float:
-    """Largest absolute difference; NaN against NaN is equal, a shape mismatch is infinite."""
+    """Largest absolute difference of two arrays.
+
+    NaN against NaN is equal; NaN against a value (a masked or missing store value), or a
+    shape mismatch, is infinite.
+    """
     mine, theirs = np.asarray(mine), np.asarray(theirs)
     if mine.shape != theirs.shape:
         return float("inf")
@@ -1336,8 +1418,10 @@ def _diff(mine: np.ndarray, theirs: np.ndarray) -> float:
         bad = mine != theirs
         return float(bad.sum())
     m, t = mine.astype("f8"), theirs.astype("f8")
-    both_nan = np.isnan(m) & np.isnan(t)
-    return float(np.nanmax(np.where(both_nan, 0, np.abs(m - t)), initial=0))
+    if not np.array_equal(np.isnan(m), np.isnan(t)):
+        return float("inf")
+    finite = ~np.isnan(m)
+    return float(np.max(np.abs(m[finite] - t[finite]), initial=0))
 
 
 def open_parts(store, kind: str, late: bool = False) -> list[tuple[str, xr.Dataset]]:
@@ -1413,6 +1497,8 @@ def readback(
         for late in (False, True)
         for path, got in open_parts(store, kind, late=late)
     ]
+    if mesh is not None:
+        out.extend(_mesh_against_cycles(mesh, groups, version, root_url, rng, width))
     for kind, path, got in groups:
         for i in rng.choice(got.sizes["init_time"], min(samples, got.sizes["init_time"]), False):
             init = got.init_time.values[i]
@@ -1463,6 +1549,32 @@ def readback(
                 for src in sources:
                     src.__exit__(None, None, None)
     return out
+
+
+def _mesh_against_cycles(mesh, groups, version: Version, root_url: str, rng, width: int):
+    """The stored mesh's ``x``/``y`` against a random ``fields`` cycle's own file.
+
+    The mesh check above reads the file the mesh was loaded from; this one reads another.
+    """
+    fields = [(kind, got) for kind, _, got in groups if kind.startswith("fields")]
+    if not fields:
+        return []
+    kind, got = fields[int(rng.integers(len(fields)))]
+    i = int(rng.integers(got.sizes["init_time"]))
+    init = got.init_time.values[i]
+    day = init.astype("datetime64[D]").astype(datetime.date)
+    url = root_url + version.key(day, str(init)[11:13], version.segments(kind)[0])
+    lo = int(rng.integers(max(mesh.sizes["node"] - width, 1)))
+    rows = []
+    with _Source(url) as src:
+        for var in ("x", "y"):
+            if var in mesh.variables and src.has(var):
+                mine = mesh[var].isel(node=slice(lo, lo + width)).values
+                theirs = src.read(var, (slice(lo, lo + width),))
+                rows.append(
+                    {"group": "mesh", "var": var, "file": url, "max_abs_diff": _diff(mine, theirs)}
+                )
+    return rows
 
 
 class VerifyFailed(AssertionError):

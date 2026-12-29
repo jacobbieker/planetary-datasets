@@ -344,18 +344,20 @@ def test_late_cycles_go_to_a_late_group_and_the_axis_is_never_reordered(source, 
     assert s2.append_cycles(repo, version, "fields.cwl", [c12, c18], registry, workers=1) == 2
     assert s2.append_cycles(repo, version, "fields.cwl", [c06, c12, c18], registry, 1) == 1
     assert s2.append_cycles(repo, version, "fields.cwl", [c06, c12], registry, workers=1) == 0
-    assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 0
+    assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
+    assert s2.append_cycles(repo, version, "fields.cwl", [c00, c06], registry, workers=1) == 0
     store = _reader(local_config, "test/stofs_l.icechunk", config, creds)
     ((_, main),) = s2.open_parts(store, "fields.cwl")
-    ((path, late),) = s2.open_parts(store, "fields.cwl", late=True)
-    assert path == "fields_cwl/late/e1"
+    (p1, late1), (p2, late2) = s2.open_parts(store, "fields.cwl", late=True)
+    assert (p1, p2) == ("fields_cwl/late/e1", "fields_cwl/late/e2")
     assert list(main.init_time.values) == [c12[0], c18[0]]
-    assert list(late.init_time.values) == [c06[0]]
+    assert list(late1.init_time.values) == [c06[0]]
+    assert list(late2.init_time.values) == [c00[0]]
     root = zarr.open_group(store, path="fields_cwl", mode="r")
-    (skipped,) = json.loads(root.attrs["skipped_cycles"])
-    assert skipped["reason"] == "late_unordered" and skipped["init_time"] == "2026-12-26T00:00"
-    want = xr.open_dataset(c06[1][0].removeprefix("file://"), mask_and_scale=False)
-    np.testing.assert_array_equal(late.zeta.isel(init_time=0).values, want.zeta.values)
+    assert "skipped_cycles" not in root.attrs
+    for got, cycle in ((late1, c06), (late2, c00)):
+        want = xr.open_dataset(cycle[1][0].removeprefix("file://"), mask_and_scale=False)
+        np.testing.assert_array_equal(got.zeta.isel(init_time=0).values, want.zeta.values)
 
 
 def test_lost_race_raises_conflict_and_keeps_nothing(source, local_config, monkeypatch):
@@ -464,9 +466,14 @@ def test_join_parts_checks_stations_and_order():
 
 def _compact_file(path, compact: str) -> None:
     """A fields file whose variable ``compact`` is stored compact, as HDF5 allows."""
+    fake_fields(path, s2.init_time(DAY, "00"), 0)
+    _compact_any(path, compact)
+
+
+def _compact_any(path, compact: str) -> None:
+    """Rewrite variable ``compact`` of an HDF5 file with the compact layout."""
     import h5py
 
-    fake_fields(path, s2.init_time(DAY, "00"), 0)
     with h5py.File(path, "r+") as f:
         values = f[compact][...]
         attrs = dict(f[compact].attrs)
@@ -532,7 +539,8 @@ def test_verify_passes_on_the_source_and_catches_a_changed_value(source, local_c
     )
     session = writer.writable_session("main")
     array = zarr.open_array(session.store, path="fields_cwl/e1/zeta", mode="r+")
-    array[0] = array[0] + 1.0
+    original = array[0]
+    array[0] = original + 1.0
     session.commit("corrupt one cycle")
     store = _reader(local_config, "test/stofs_vf.icechunk", config, creds)
     rows = s2.readback(store, version, samples=2, width=NODES, source_root=f"file://{src}/")
@@ -540,6 +548,18 @@ def test_verify_passes_on_the_source_and_catches_a_changed_value(source, local_c
     assert bad and all(r["group"] == "fields_cwl/e1" and r["var"] == "zeta" for r in bad)
     with pytest.raises(s2.VerifyFailed):
         s2.verify(store, version, samples=2, width=NODES, source_root=f"file://{src}/")
+
+    session = writer.writable_session("main")
+    array = zarr.open_array(session.store, path="fields_cwl/e1/zeta", mode="r+")
+    array[0] = original
+    array[1] = np.nan
+    session.commit("a cycle lost in the store")
+    store = _reader(local_config, "test/stofs_vf.icechunk", config, creds)
+    rows = s2.readback(store, version, samples=2, width=NODES, source_root=f"file://{src}/")
+    bad = [r for r in rows if r["max_abs_diff"] != 0]
+    assert [(r["var"], r["init_time"], r["max_abs_diff"]) for r in bad] == [
+        ("zeta", "2026-12-26T06:00", float("inf"))
+    ]
 
 
 def test_mesh_comes_from_the_first_file_with_the_whole_mesh(source, local_config):
@@ -575,3 +595,62 @@ def test_a_moved_mesh_under_the_same_node_count_is_refused(source, local_config)
         f["x"][0] = f["x"][0] + 1.0
     with pytest.raises(s2.StructureMismatch, match="node positions"):
         s2.append_cycles(repo, version, "fields.cwl", [c06], registry, workers=1)
+
+
+def test_compact_station_positions_are_refused(source, local_config):
+    """Station x/y are read through VirtualiZarr, so a compact copy is refused."""
+    src, registry, config, creds = source
+    version = _version(("points.cwl",))
+    classic, hdf5 = src / "p.nc", src / "p4.nc"
+    fake_points(classic, s2.init_time(DAY, "00"), 0)
+    xr.open_dataset(classic).load().to_netcdf(hdf5)
+    _compact_any(hdf5, "x")
+    assert s2.compact_datasets(f"file://{hdf5}") == ["x"]
+    repo = local_config.icechunk_repo("test/stofs_cp.icechunk", config=config)
+    cycle = [(s2.init_time(DAY, "00"), (f"file://{hdf5}",))]
+    with pytest.raises(s2.CompactDataset, match="x"):
+        s2.append_cycles(repo, version, "points.cwl", cycle, registry, workers=1)
+    assert s2._never_read("fields.cwl") >= {"x", "y"} and not s2._never_read("points.cwl")
+
+
+def test_a_compact_dataset_mid_encoding_is_caught_per_cycle(source, local_config):
+    """A cycle whose data variable turns compact is refused even within one encoding."""
+    src, registry, config, creds = source
+    version = _version()
+    repo = local_config.icechunk_repo("test/stofs_cc.icechunk", config=config)
+    c00, c06 = _cycle_files(src, (0, 6))
+    assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
+    _compact_any(c06[1][0].removeprefix("file://"), "zeta")
+    with pytest.raises(s2.CompactDataset, match="zeta"):
+        s2.append_cycles(repo, version, "fields.cwl", [c06], registry, workers=1)
+
+
+def test_a_mesh_moving_within_an_encoding_is_refused(source, local_config):
+    """Every fields cycle's first and last node positions are compared with the mesh."""
+    import h5py
+
+    src, registry, config, creds = source
+    version = _version()
+    repo = local_config.icechunk_repo("test/stofs_mw.icechunk", config=config)
+    c00, c06 = _cycle_files(src, (0, 6))
+    assert s2.write_mesh(repo, version, c00[1][0], registry)
+    assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
+    with h5py.File(c06[1][0].removeprefix("file://"), "r+") as f:
+        f["x"][NODES - 1] = f["x"][NODES - 1] + 1.0
+    with pytest.raises(s2.StructureMismatch, match="node positions"):
+        s2.append_cycles(repo, version, "fields.cwl", [c06], registry, workers=1)
+
+
+def test_diff_counts_nan_against_a_value_as_a_mismatch():
+    """A NaN in the store where the source has a value fails the comparison."""
+    assert s2._diff(np.array([1.0, np.nan]), np.array([1.0, np.nan])) == 0
+    assert s2._diff(np.array([1.0, np.nan]), np.array([1.0, 2.0])) == float("inf")
+    assert s2._diff(np.array([1.0, 2.0]), np.array([1.0, np.nan])) == float("inf")
+    assert s2._diff(np.array([1.0, 2.5]), np.array([1.0, 2.0])) == 0.5
+
+
+def test_a_file_without_time_is_refused_clearly():
+    """A non-maximum file with no time variable raises a clear error."""
+    ds = xr.Dataset({"zeta": (("node",), np.zeros(3))})
+    with pytest.raises(s2.StructureMismatch, match="no time"):
+        s2.cycle_dataset(ds, "fields.cwl", s2.init_time(DAY, "00"))
