@@ -55,7 +55,8 @@ def test_licences_by_prefix():
     assert suspect["license_opt_in"] and "license" not in suspect
     assert ra.licence_for("metoffice/metoffice_global_deterministic_10km")["license_opt_in"]
     assert ra.licence_for("icon/icon_global") == ra.UNVERIFIED
-    assert ra.licence_for("dmi/kenda_switzerland") is None
+    for store in ("dmi/kenda_switzerland", "dmi/uk_woof", "gfs/gfs_forecast_6hr_1deg"):
+        assert ra.licence_for(store) == ra.UNVERIFIED
     for _, attrs in ra.LICENCES:
         assert "license" not in attrs or "license_source" in attrs
 

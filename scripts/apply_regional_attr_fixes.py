@@ -2,9 +2,9 @@
 
     python scripts/apply_regional_attr_fixes.py [--apply] PREFIX [PREFIX ...]
 
-PREFIX is a store such as ``dmi/amps_d1`` (no ``bkr/``, no ``.icechunk``). Without ``--apply``
-the plan is printed and nothing is written. With it, each store gets one new commit and a
-readback against the snapshot it followed: planned attributes present, no node or chunk changed,
+PREFIX is a store such as ``dmi/amps_d1``; ``bkr/dmi/amps_d1.icechunk`` is accepted too.
+Without ``--apply`` the plan is printed and nothing is written. With it, each store gets one
+new commit and a readback against the snapshot it followed: planned attributes present, no node or chunk changed,
 shape, dtype, chunks and sampled values unchanged.
 """
 
@@ -24,8 +24,9 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     failed = 0
-    for prefix in args.prefixes:
-        repo = get_config().icechunk_repo(prefix)
+    for given in args.prefixes:
+        prefix = given.removeprefix("bkr/").removesuffix(".icechunk")
+        repo = get_config().icechunk_repo(f"bkr/{prefix}.icechunk")
         if not args.apply:
             print(f"{prefix}: plan {plan_fixes(repo, prefix)}", flush=True)
             continue
