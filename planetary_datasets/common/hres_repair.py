@@ -170,9 +170,10 @@ def flip_slabs(
     """Reverse the level axis of each listed slab, in every pressure-level variable.
 
     One commit per slab, so an interruption leaves whole slabs corrected. Each slab is read
-    back from the committed snapshot: the rewritten values must equal the reversed originals
-    and geopotential must no longer be flipped. Slabs that are not flipped are skipped, which
-    makes a re-run safe.
+    back from the committed snapshot and compared with the reversed values of the snapshot it
+    started from, one variable at a time (peak memory is a few copies of one variable's slab,
+    about 5 GB for the float32 ones); geopotential must no longer be flipped. Slabs that are
+    not flipped are skipped, which makes a re-run safe.
 
     Args:
         repo: The store.
@@ -194,17 +195,14 @@ def flip_slabs(
         if not is_flipped(group, position):
             logger.info(f"slab {position} is already in order, skipping")
             continue
-        expected = {}
         names = []
         for path, array, time_axis, level_axis in level_arrays(group):
-            slab = _slab(array, position, time_axis)
-            inner = level_axis - (1 if level_axis > time_axis else 0)
-            expected[path] = np.flip(slab, axis=inner)
             names.append(path)
             if commit:
+                inner = level_axis - (1 if level_axis > time_axis else 0)
                 index = [slice(None)] * array.ndim
                 index[time_axis] = position
-                array[tuple(index)] = expected[path]
+                array[tuple(index)] = np.flip(_slab(array, position, time_axis), axis=inner)
         if not commit:
             done.append(position)
             continue
@@ -222,10 +220,16 @@ def flip_slabs(
         check = zarr.open_group(
             repo.readonly_session(snapshot_id=snapshot).store, mode="r", zarr_format=3
         )
-        for path, array, time_axis, _ in level_arrays(check):
-            read = _slab(array, position, time_axis)
-            if not np.array_equal(read, expected[path], equal_nan=True):
+        before = zarr.open_group(
+            repo.readonly_session(snapshot_id=started).store, mode="r", zarr_format=3
+        )
+        # One variable at a time, so memory is a few slabs of one variable, not all seven.
+        for path, array, time_axis, level_axis in level_arrays(check):
+            inner = level_axis - (1 if level_axis > time_axis else 0)
+            original = np.flip(_slab(before[path], position, time_axis), axis=inner)
+            if not np.array_equal(_slab(array, position, time_axis), original, equal_nan=True):
                 raise RepairError(f"slab {position}: {path} does not read back as written")
+            del original
         if is_flipped(check, position):
             raise RepairError(f"slab {position} is still flipped after the rewrite")
         done.append(position)
