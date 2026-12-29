@@ -1229,8 +1229,10 @@ class _Source:
 
 
 _SOURCES: dict[str, _Source] = {}
+#: Outputs along ``time`` of each source file seen, so a file is opened only when read.
+_OUTPUT_COUNTS: dict[str, int] = {}
 #: Source files kept open at once during a readback.
-OPEN_SOURCES = 6
+OPEN_SOURCES = 16
 
 
 def _source(url: str) -> _Source:
@@ -1243,7 +1245,8 @@ def _source(url: str) -> _Source:
 
 
 def close_sources() -> None:
-    """Close every cached source file."""
+    """Close every cached source file and forget their output counts."""
+    _OUTPUT_COUNTS.clear()
     while _SOURCES:
         _SOURCES.pop(next(iter(_SOURCES))).close()
 
@@ -1254,8 +1257,11 @@ def _read_direct(url: str, var: str, index: tuple | None):
     Returns ``(outputs along time in the file, values)``; values are None when the first
     index is past the file's outputs.
     """
+    n = _OUTPUT_COUNTS.get(url)
+    if n is not None and _past_end(index, n):
+        return n, None
     src = _source(url)
-    n = src.outputs()
+    n = _OUTPUT_COUNTS[url] = src.outputs()
     if _past_end(index, n):
         return n, None
     return n, src.read(var, index)
@@ -1357,6 +1363,10 @@ def readback(
                     out.append({**where, "var": "stations", **_check_stations(got, i, urls[0])})
                 for var in _dynamic_names(got):
                     out.append({**where, **_check_var(raw, var, i, step, urls, rng, width)})
+            bad = sum(not _ok(r) for r in out if r["group"] == path)
+            logger.info(
+                f"readback {path}: {sum(r['group'] == path for r in out)} checks, {bad} differ"
+            )
     for group, kind in (("mesh", "fields.out2d"), ("mesh_field2d", "field2d")):
         out += _check_mesh(store, version, group, kind, source_url, rng, width)
     close_sources()
