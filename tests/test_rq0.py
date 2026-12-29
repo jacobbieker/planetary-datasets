@@ -481,10 +481,12 @@ def test_a_zip_older_than_the_relist_window_is_not_dropped(site_repo):
     start = pd.Timestamp("2025-06-01")
     out = rq0.forward(SITE, repo=repo, now=now, source=source, start=start, workers=2)
     assert out["volumes"] == 3
-    assert rq0.unrecorded_days(repo, source, SITE, start, now.date()) == []
+    assert rq0.unrecorded_days(rq0.held_zips(repo), source, SITE, start, now.date()) == []
     write_zip(root, DAY + dt.timedelta(days=3), (3 * 24 * 60,))
     source.catalogs.clear()
-    assert rq0.unrecorded_days(repo, source, SITE, start, now.date()) == [DAY + dt.timedelta(3)]
+    assert rq0.unrecorded_days(rq0.held_zips(repo), source, SITE, start, now.date()) == [
+        DAY + dt.timedelta(3)
+    ]
     again = rq0.forward(SITE, repo=repo, now=now, source=source, workers=2)
     assert again["late"] == 1
 
