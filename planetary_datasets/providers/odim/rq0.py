@@ -664,7 +664,9 @@ def unrecorded_days(repo, source: Source, site: str, start, before: dt.date) -> 
     A zip that was not settled, or only appeared (or was refused) after the relist window had
     passed, is found here, so no zip is dropped without a trace: listing it again either
     indexes it or, if it is behind the newest volume, records it in ``/late``. A zip with
-    no volume entries stays unrecorded and is listed again on each pass.
+    no volume entries stays unrecorded and is listed again on each pass. The check is per zip: a
+    zip with any volume in the store counts as recorded, and the entries of it that were
+    refused are in ``/skipped`` or ``/volumes`` with their problem.
     """
     held = {zip_path(key) for key in pvol._held_keys(repo)}
     first = pd.Timestamp(start).date()
@@ -702,7 +704,8 @@ def forward(
     """Reference the settled days of ``site`` after its store's newest volume, a commit a day.
 
     Lists from the day of the newest volume (the last :data:`FORWARD_START_DAYS` days for a
-    new store), never before ``start``, and indexes the zips last modified at least
+    new store, plus every catalogued zip since ``start`` that the store lacks), never before
+    ``start``, and indexes the zips last modified at least
     :data:`FORWARD_SETTLE` ago; the :data:`FORWARD_RELIST_DAYS` days before the newest
     volume's day are listed again, so volumes that arrive late reach ``/late``. Older days
     whose catalogued zip has no volume in the store are listed too (:func:`unrecorded_days`),
