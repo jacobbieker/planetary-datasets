@@ -14,7 +14,7 @@ import argparse
 import sys
 
 from planetary_datasets.common.regional_attrs import apply_fixes, plan_fixes, verify_fix
-from planetary_datasets.config import get_config
+from planetary_datasets.config import StoreMissing, get_config
 
 
 def main() -> int:
@@ -26,7 +26,12 @@ def main() -> int:
     failed = 0
     for given in args.prefixes:
         prefix = given.removeprefix("bkr/").removesuffix(".icechunk")
-        repo = get_config().icechunk_repo(f"bkr/{prefix}.icechunk")
+        try:
+            repo = get_config().icechunk_repo_existing(f"bkr/{prefix}.icechunk")
+        except StoreMissing as err:
+            print(f"{prefix}: REFUSED, {err}", flush=True)
+            failed += 1
+            continue
         if not args.apply:
             print(f"{prefix}: plan {plan_fixes(repo, prefix)}", flush=True)
             continue
