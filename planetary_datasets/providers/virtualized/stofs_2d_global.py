@@ -44,7 +44,7 @@ day folders, files of no known kind) and ``excluded_files_per_day`` (counts of t
 that are deliberately not referenced).
 
 The mesh (``x``, ``y``, ``depth``, ``element`` and the boundary tables) is in the ``mesh``
-group, loaded (not referenced) once from the version's first ``fields.cwl`` file, with a digest
+group, loaded (not referenced) once from the first file with the full mesh, with a digest
 of ``x`` and ``y`` that later runs compare against. Compact HDF5 datasets elsewhere are refused,
 since VirtualiZarr reads them as zeros. Nothing is regridded and nothing is masked: dry nodes
 keep the source's -99999 where the source writes it.
@@ -698,8 +698,18 @@ def _digest(*arrays: np.ndarray) -> str:
     return h.hexdigest()
 
 
-def write_mesh(repo, version: Version, url: str, registry) -> bool:
+#: Mesh variables a file must hold to be the mesh source: some kinds (ESTOFS v2's
+#: ``fields.cwl``) carry only node positions.
+MESH_REQUIRED = ("x", "y", "depth", "element")
+#: Kinds tried, in order, for the mesh source of a version.
+MESH_SOURCE_KINDS = ("fields.cwl.maxele", "fields.cwl", "fields.cwl.maxvel")
+
+
+def write_mesh(repo, version: Version, url: str | Sequence[str], registry) -> bool:
     """Load the mesh of ``url`` into the ``mesh`` group once; returns whether written.
+
+    ``url`` may be a list of candidates: the first holding every :data:`MESH_REQUIRED`
+    variable is used.
 
     The mesh variables are loaded, not referenced, so compact or contiguous HDF5 layouts read
     back correctly. When the store has a mesh, ``url``'s is compared with it instead (node
@@ -713,11 +723,19 @@ def write_mesh(repo, version: Version, url: str, registry) -> bool:
 
     session = repo.writable_session("main")
     held = _open_group(session, "mesh")
-    _with_retries(lambda: refuse_compact(url, "mesh"))
-    ds = _with_retries(lambda: load_mesh(url))
+    candidates = [url] if isinstance(url, str) else list(url)
+    ds = None
+    for url in candidates:
+        _with_retries(lambda: refuse_compact(url, "mesh"))
+        ds = _with_retries(lambda: load_mesh(url))
+        if all(name in ds.variables for name in MESH_REQUIRED):
+            break
+        logger.info(f"{url}: no full mesh ({sorted(ds.variables)}), trying the next file")
+    else:
+        raise StructureMismatch(f"no file of {candidates} holds the mesh {MESH_REQUIRED}")
     if int(ds.sizes["node"]) != version.nodes:
         raise StructureMismatch(f"{url}: {ds.sizes['node']} nodes, expected {version.nodes}")
-    digest = _digest(ds["x"].values, ds["y"].values)
+    digest = _digest(ds["x"].values.astype("float64"), ds["y"].values.astype("float64"))
     if held is not None:
         if held.attrs.get("mesh_xy_sha256") != digest:
             raise StructureMismatch(
@@ -862,6 +880,7 @@ def _append_runs(
                     _write_run(session, version, kind, path, parts, current["structure"], table)
                 for url in urls:
                     _with_retries(lambda: refuse_compact(url, kind))
+                _check_mesh(session, urls[0], sig)
                 current = {
                     "group": f"e{len(known) + 1}",
                     "first_init_time": str(init)[:16],
@@ -882,6 +901,30 @@ def _append_runs(
             _write_run(session, version, kind, path, parts, current["structure"], table)
         del opened
     root.attrs["encodings"] = json.dumps(known)
+
+
+def xy_digest(url: str) -> str:
+    """Digest of a file's node positions, as :func:`write_mesh` stores it."""
+    with _Source(url) as src:
+        x = src.read("x").astype("float64")
+        y = src.read("y").astype("float64")
+    return _digest(x, y)
+
+
+def _check_mesh(session, url: str, sig: dict) -> None:
+    """Compare a mesh file's node positions with the stored mesh, when both exist.
+
+    Run when a cycle starts a new encoding, so a mesh that moves while keeping its node
+    count (a new grid under the same version) is refused rather than mixed in.
+    """
+    mesh = _open_group(session, "mesh")
+    if mesh is None or "node" not in sig["dims"]:
+        return
+    with _Source(url) as src:
+        if not (src.has("x") and src.has("y")):
+            return
+    if _with_retries(lambda: xy_digest(url)) != mesh.attrs.get("mesh_xy_sha256"):
+        raise StructureMismatch(f"{url}: node positions differ from the stored mesh")
 
 
 def _ns(values) -> set[int]:
@@ -1154,9 +1197,9 @@ def run(
     listing = list_cycles(version, start, end, fs=fs)
     note_listing(repo, version, listing)
     listed, partial = listing.complete, listing.partial
-    mesh_source = listed.get("fields.cwl") or []
-    if mesh_source:
-        write_mesh(repo, version, mesh_source[0][1][0], registry)
+    candidates = [listed[k][0][1][0] for k in MESH_SOURCE_KINDS if listed.get(k)]
+    if candidates:
+        write_mesh(repo, version, candidates, registry)
     totals = {}
     for kind in kinds or version.kind_names:
         items = listed.get(kind, [])
@@ -1352,7 +1395,7 @@ def readback(
         if source_root:
             url = source_root + url.split(CONTAINER, 1)[-1] if url.startswith(CONTAINER) else url
         with _Source(url) as src:
-            for var in mesh.data_vars:
+            for var in mesh.variables:
                 dims = mesh[var].dims
                 sel, index = {}, ()
                 if "node" in dims and dims[0] == "node":

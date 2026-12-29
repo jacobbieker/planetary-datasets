@@ -540,3 +540,38 @@ def test_verify_passes_on_the_source_and_catches_a_changed_value(source, local_c
     assert bad and all(r["group"] == "fields_cwl/e1" and r["var"] == "zeta" for r in bad)
     with pytest.raises(s2.VerifyFailed):
         s2.verify(store, version, samples=2, width=NODES, source_root=f"file://{src}/")
+
+
+def test_mesh_comes_from_the_first_file_with_the_whole_mesh(source, local_config):
+    """A file with node positions only (ESTOFS v2's fields.cwl) is passed over."""
+    src, registry, config, creds = source
+    version = _version()
+    bare, full = src / "bare.nc", src / "full.nc"
+    fake_fields(full, s2.init_time(DAY, "00"), 0)
+    xr.open_dataset(full).drop_vars(["depth", "element"]).to_netcdf(bare)
+    repo = local_config.icechunk_repo("test/stofs_mf.icechunk", config=config)
+    with pytest.raises(s2.StructureMismatch, match="holds the mesh"):
+        s2.write_mesh(repo, version, [f"file://{bare}"], registry)
+    assert s2.write_mesh(repo, version, [f"file://{bare}", f"file://{full}"], registry)
+    store = _reader(local_config, "test/stofs_mf.icechunk", config, creds)
+    mesh = xr.open_zarr(store, group="mesh", consolidated=False)
+    assert mesh.attrs["mesh_source"] == f"file://{full}"
+    assert {"x", "y", "depth", "element"} <= set(mesh.variables)
+
+
+def test_a_moved_mesh_under_the_same_node_count_is_refused(source, local_config):
+    """A new encoding whose node positions differ from the stored mesh is not appended."""
+    import h5py
+
+    src, registry, config, creds = source
+    version = _version()
+    repo = local_config.icechunk_repo("test/stofs_mm.icechunk", config=config)
+    c00, c06 = _cycle_files(src, (0, 6))
+    assert s2.write_mesh(repo, version, c00[1][0], registry)
+    assert s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1) == 1
+    path = c06[1][0].removeprefix("file://")
+    fake_fields(path, c06[0], 1, steps=3)
+    with h5py.File(path, "r+") as f:
+        f["x"][0] = f["x"][0] + 1.0
+    with pytest.raises(s2.StructureMismatch, match="node positions"):
+        s2.append_cycles(repo, version, "fields.cwl", [c06], registry, workers=1)
