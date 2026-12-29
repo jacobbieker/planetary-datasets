@@ -158,7 +158,13 @@ the registry or the downloader rather than patched upstream.
 
 Fetches one hour of the pan-European OPERA radar composite from the public
 [Open Radar Data archive](https://eumetnet.github.io/openradardata-documentation/)
-and stages it as one compressed netCDF file. The processing half,
+and stages it as one compressed netCDF file. Since CloudFerro's 2026-11-11 outage the
+archive lives in one anonymous EUMETSAT bucket per month
+(`https://s3.r1.cloud.eumetsat.int/openradar-archive-YYYYMM/`, same keys), so each
+frame is read from there, falling back to the two-day cache `openradar-24h` on the
+same endpoint, ECMWF's rolling backup
+(`https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup/`) and last the
+old CloudFerro bucket. An hour is unavailable (exit 3) only when none has any frame. The processing half,
 `planetary_datasets.providers.opera`, appends the staged hour to its icechunk
 store and deletes the file.
 
