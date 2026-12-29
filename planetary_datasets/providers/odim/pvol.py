@@ -1445,6 +1445,7 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
     groups = [name for name in root.group_keys() if name.startswith("sweep_")]
     times = {name: list(root[name]["time"][:]) for name in groups}
     vtimes = {name: list(root[name]["volume_time"][:]) for name in groups}
+    scans = {name: root[name].attrs["layout"].get("series", "") for name in groups}
     mismatches: list[str] = []
     checked = 0
     for row in rows.itertuples(index=False):
@@ -1454,13 +1455,21 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
         files = [f[0] for f in row.files] if hasattr(row, "files") else [row.key]
         for file_key in files:
             checked += _readback_file(
-                root, times, vtimes, mismatches, file_key, _seconds(row.time), store, fetcher
+                (root, times, vtimes, scans),
+                mismatches,
+                file_key,
+                (_seconds(row.time), getattr(row, "series", "")),
+                store,
+                fetcher,
             )
     return {"volumes": len(rows), "quantities": checked, "mismatches": mismatches}
 
 
-def _readback_file(root, times, vtimes, mismatches, key, volume_time, store, fetcher) -> int:
+def _readback_file(held, mismatches, key, volume, store, fetcher) -> int:
     import h5py
+
+    root, times, vtimes, scans = held
+    volume_time, series = volume
 
     checked = 0
     raw = fetcher(key, store)
@@ -1470,7 +1479,7 @@ def _readback_file(root, times, vtimes, mismatches, key, volume_time, store, fet
             found = [
                 (name, i)
                 for name, values in times.items()
-                if name.split("_v")[0] == sweep.base
+                if name.split("_v")[0] == sweep.base and scans[name] == series
                 for i, t in enumerate(values)
                 if t == sweep.start and vtimes[name][i] == volume_time
             ]
