@@ -9,67 +9,142 @@ the snapshot it corrects stays in the history), then a readback: no axis problem
 axis is ascending, and sampled rows of every array equal the row they came from in the old
 snapshot. A store whose axis holds duplicated values is reported and left alone, because
 dropping a duplicate is only safe once the copies are known to be identical.
+
+The readback runs on the uncommitted session, so a failing store never reaches the branch;
+the commit is refused when ``main`` has moved since the session was opened. Only manifests
+change: chunk references (virtual ones included) are re-pointed, never read or materialised.
+A short array is taken to be end-aligned: row ``i`` of ``n`` rows on an axis of ``N`` steps
+belongs to step ``N - n + i`` (the layout out-of-order backfills leave), and the readback checks
+exactly that against the old snapshot. Arrays nested in sub-groups, which the densify does not
+move, make a store refuse.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from typing import Any
 
+import icechunk
 import numpy as np
 import zarr
 
 from planetary_datasets.common.densify import (
     DenseLayoutError,
     _axis_values,
-    axis_problems,
     densify_append_axis,
 )
 from planetary_datasets.common.store import _axis_arrays
 from planetary_datasets.config import get_config
 
 CANDIDATE_DIMS = ("init_time", "time", "valid_time")
-SAMPLES_PER_ARRAY = 6
+#: Most moved rows compared per array, besides the first and the last (chosen at random).
+MOVED_SAMPLE = 200
 
 
-def pick_dim(group: zarr.Group) -> str | None:
-    """The first candidate append axis that is not ascending, or None."""
-    for name in CANDIDATE_DIMS:
-        if name in group and group[name].ndim == 1:
-            values = _axis_values(group, name)
-            if not values.is_monotonic_increasing:
-                return name
-    return None
+def unsorted_dims(group: zarr.Group) -> list[str]:
+    """Every candidate append axis that is a 1-D coordinate and not ascending."""
+    return [
+        name
+        for name in CANDIDATE_DIMS
+        if name in group
+        and group[name].ndim == 1
+        and not _axis_values(group, name).is_monotonic_increasing
+    ]
 
 
-def spot_check(repo, before_snapshot: str, dim: str, after_snapshot: str) -> list[str]:
-    """Rows of the new snapshot against the old rows they were moved from."""
-    old = zarr.open_group(repo.readonly_session(snapshot_id=before_snapshot).store, mode="r")
-    new = zarr.open_group(repo.readonly_session(snapshot_id=after_snapshot).store, mode="r")
+def nested_arrays(group: zarr.Group, dim: str) -> list[str]:
+    """Arrays in sub-groups that span ``dim`` (the densify only moves top-level ones)."""
+    return [
+        path
+        for path, node in group.members(max_depth=None)
+        if "/" in path
+        and isinstance(node, zarr.Array)
+        and dim in (node.metadata.dimension_names or ())
+    ]
+
+
+def group_problems(group: zarr.Group, dim: str) -> list[str]:
+    """What is still wrong with the axis of an (even uncommitted) store."""
+    axis = _axis_values(group, dim)
+    problems = []
+    if not axis.is_unique:
+        problems.append(f"{dim} holds {int(axis.duplicated().sum())} duplicated value(s)")
+    if not axis.is_monotonic_increasing:
+        problems.append(f"{dim} is not ascending")
+    for path, array, position in _axis_arrays(group, dim):
+        if array.shape[position] != len(axis):
+            problems.append(f"{path} has {array.shape[position]} rows on {len(axis)} steps")
+    return problems
+
+
+def spot_check(old: zarr.Group, new: zarr.Group, dim: str) -> list[str]:
+    """Compare the new layout with the old one, row by row where it matters.
+
+    The new axis must equal the old one sorted. For every array spanning ``dim`` (coordinates
+    and auxiliary variables included) the first row, the last row and up to
+    :data:`MOVED_SAMPLE` rows that changed position are compared with the old row they came
+    from. A short array is read as end-aligned, as the densify places it.
+    """
     old_axis = _axis_values(old, dim)
     new_axis = _axis_values(new, dim)
+    if not new_axis.equals(old_axis.sort_values()):
+        return [f"{dim} is not the old axis sorted"]
     forward = new_axis.get_indexer(old_axis)
     total = len(new_axis)
     rng = np.random.default_rng(0)
     problems = []
     for path, array, position in _axis_arrays(old, dim):
+        if path == dim:
+            continue
         length = array.shape[position]
         first = total - length
-        for src in sorted(set(rng.integers(0, length, SAMPLES_PER_ARRAY).tolist())):
-            dst = int(forward[first + src])
-            index = [slice(None)] * array.ndim
+        destination = forward[first : first + length]
+        moved = np.flatnonzero(destination != np.arange(length))
+        if len(moved) > MOVED_SAMPLE:
+            moved = rng.choice(moved, MOVED_SAMPLE, replace=False)
+        for src in sorted({0, length - 1, *moved.tolist()}):
+            dst = int(destination[src])
+            index: list[Any] = [slice(None)] * array.ndim
             index[position] = src
-            a = np.asarray(array[tuple(index)])
+            before = np.asarray(array[tuple(index)])
             index[position] = dst
-            b = np.asarray(new[path][tuple(index)])
-            same = (
-                np.array_equal(a, b, equal_nan=True)
-                if a.dtype.kind in "fc"
-                else np.array_equal(a, b)
-            )
+            after = np.asarray(new[path][tuple(index)])
+            kind = before.dtype.kind
+            same = np.array_equal(before, after, equal_nan=kind in "fc")
             if not same:
                 problems.append(f"{path}: old row {src} differs from new row {dst}")
     return problems
+
+
+def densify_checked(repo: icechunk.Repository, dim: str, *, apply: bool) -> dict[str, Any]:
+    """Densify one store, verify it uncommitted, and commit only if it passes.
+
+    Returns:
+        ``status`` (``dense``, ``dry-run``, ``committed``, ``failed`` or ``refused``),
+        ``summary`` and ``problems``; ``tip`` and ``corrects`` once committed.
+    """
+    session, summary = densify_append_axis(repo, dim, commit=False)
+    result: dict[str, Any] = {"summary": summary, "problems": []}
+    if summary["dense"]:
+        return {**result, "status": "dense"}
+    corrected = summary["snapshot"]
+    old = zarr.open_group(repo.readonly_session(snapshot_id=corrected).store, mode="r")
+    new = zarr.open_group(session.store, mode="r")
+    problems = group_problems(new, dim) + spot_check(old, new, dim)
+    if problems:
+        return {**result, "status": "failed", "problems": problems}
+    if not apply:
+        return {**result, "status": "dry-run"}
+    if repo.lookup_branch("main") != corrected:
+        return {**result, "status": "refused", "problems": ["main moved since it was read"]}
+    try:
+        tip = session.commit(f"Densify {dim}: correct snapshot {corrected}")
+    except icechunk.ConflictError:
+        return {**result, "status": "refused", "problems": ["conflicting commit on main"]}
+    final = zarr.open_group(repo.readonly_session(snapshot_id=tip).store, mode="r")
+    problems = group_problems(final, dim) + spot_check(old, final, dim)
+    return {**result, "status": "committed", "tip": tip, "problems": problems}
 
 
 def main() -> int:
@@ -77,37 +152,40 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("prefixes", nargs="+")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--dim", help="append axis (default: first unsorted of init_time, time)")
+    parser.add_argument(
+        "--dim", help="append axis (init_time, time or valid_time); needed if several are unsorted"
+    )
     args = parser.parse_args()
     failed = 0
     for given in args.prefixes:
         key = given.removeprefix("bkr/").removesuffix(".icechunk")
         repo = get_config().icechunk_repo(f"bkr/{key}.icechunk")
         group = zarr.open_group(repo.readonly_session("main").store, mode="r", zarr_format=3)
-        dim = args.dim or pick_dim(group)
-        if dim is None:
+        dims = [args.dim] if args.dim else unsorted_dims(group)
+        if not dims:
             print(f"{key}: no unsorted axis, nothing to do", flush=True)
             continue
-        problems = axis_problems(repo, dim)
-        if any("duplicated" in p for p in problems):
-            print(f"{key}: SKIPPED, {problems}; resolve duplicates first", flush=True)
+        if len(dims) > 1:
+            print(f"{key}: REFUSED, several unsorted axes {dims}; pass --dim", flush=True)
+            failed += 1
+            continue
+        dim = dims[0]
+        if not _axis_values(group, dim).is_unique:
+            print(f"{key}: SKIPPED, {dim} has duplicates; resolve them first", flush=True)
+            failed += 1
+            continue
+        if nested := nested_arrays(group, dim):
+            print(f"{key}: REFUSED, arrays in sub-groups span {dim}: {nested[:5]}", flush=True)
             failed += 1
             continue
         try:
-            _, summary = densify_append_axis(repo, dim, commit=args.apply)
+            result = densify_checked(repo, dim, apply=args.apply)
         except DenseLayoutError as err:
             print(f"{key}: REFUSED {err}", flush=True)
             failed += 1
             continue
-        line = f"{key}: dim {dim} before {problems} summary {summary}"
-        if not args.apply:
-            print(f"{line} (dry run)", flush=True)
-            continue
-        tip = repo.lookup_branch("main")
-        left = axis_problems(repo, dim)
-        left += spot_check(repo, summary["snapshot"], dim, tip)
-        print(f"{line} tip {tip} readback {left or 'OK'}", flush=True)
-        failed += bool(left)
+        print(f"{key}: dim {dim} {result}", flush=True)
+        failed += result["status"] in ("failed", "refused") or bool(result["problems"])
     return 1 if failed else 0
 
 
