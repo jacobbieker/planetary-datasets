@@ -59,6 +59,23 @@ def manifest_bytes(country: str, site: str) -> int:
     return int(sum(v["size"] for v in fs.find(path, detail=True).values()))
 
 
+def sample_readback(repo, rows: pd.DataFrame, store, fetcher) -> dict:
+    """Read a sample of the stored volumes of ``rows`` back against the source files."""
+    import zarr
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    held = {str(k) for k in root["volumes"]["key"][:]}
+    volumes = ord_pvol.group_rows(rows, ord_pvol.ScanBook.load(repo))
+    volumes = volumes[volumes["key"].isin(held)]
+    sample = volumes.sample(min(READBACK_VOLUMES, len(volumes)), random_state=0)
+    check = pvol.readback(repo, sample, store, fetcher)
+    return {
+        "volumes": check["volumes"],
+        "quantities": check["quantities"],
+        "mismatches": check["mismatches"][:20],
+    }
+
+
 def do_radar(country: str, site: str, start, end, store, fetcher=ord_pvol.fetch) -> dict:
     """Backfill and read back one radar; its receipt."""
     import zarr
@@ -71,10 +88,20 @@ def do_radar(country: str, site: str, start, end, store, fetcher=ord_pvol.fetch)
         return {"radar": f"{country}/{site}", "files": 0, "note": "no PVOL files in the range"}
     repo = ord_pvol.open_site_repo(country, site)
     store_at = ord_pvol.store_start(repo) or start
+    out = {}
+    first_day = None
     with pvol.writer_claim(repo, ord_pvol.BACKFILL_WRITER):
-        out = ord_pvol.ingest(
-            rows, repo, store, fetcher, start=pd.Timestamp(store_at), workers=WORKERS
-        )
+        for day in sorted({t.date() for t in rows["time"]}):
+            of_day = rows[rows["time"].dt.date == day]
+            got = ord_pvol.ingest(
+                of_day, repo, store, fetcher, start=pd.Timestamp(store_at), workers=WORKERS
+            )
+            for key, value in got.items():
+                if isinstance(value, int):
+                    out[key] = out.get(key, 0) + value
+            if first_day is None and got.get("referenced"):
+                first_day = {"day": str(day), **sample_readback(repo, of_day, store, fetcher)}
+                logger.info(f"{country}/{site} first-day readback: {first_day}")
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     if "volumes" not in root or not root["volumes"]["key"].shape[0]:
         return {
@@ -84,24 +111,16 @@ def do_radar(country: str, site: str, start, end, store, fetcher=ord_pvol.fetch)
             "note": "no volume written (files before the store's start, late, or skipped)",
             **{k: out.get(k, 0) for k in ("late", "read_failed", "before_start")},
         }
-    book = ord_pvol.ScanBook.load(repo)
-    held = {str(k) for k in root["volumes"]["key"][:]}
-    volumes = ord_pvol.group_rows(rows, book)
-    volumes = volumes[volumes["key"].isin(held)]
-    sample = volumes.sample(min(READBACK_VOLUMES, len(volumes)), random_state=0)
-    check = pvol.readback(repo, sample, store, fetcher)
+    check = sample_readback(repo, rows, store, fetcher)
     return {
         "radar": f"{country}/{site}",
         "files": len(rows),
         **{k: out.get(k, 0) for k in ("volumes", "referenced", "refs", "late", "read_failed")},
         "problems": out.get("volumes", 0) - out.get("referenced", 0),
-        "scans": len(book.sets),
+        "scans": len(ord_pvol.ScanBook.load(repo).sets),
+        "first_day_readback": first_day,
         "manifest_bytes": manifest_bytes(country, site),
-        "readback": {
-            "volumes": check["volumes"],
-            "quantities": check["quantities"],
-            "mismatches": check["mismatches"][:20],
-        },
+        "readback": check,
         "wall_h": round((time.time() - t) / 3600, 3),
     }
 
@@ -111,6 +130,8 @@ def main() -> None:
     shard, shards = int(sys.argv[1]), int(sys.argv[2])
     logs = pathlib.Path(sys.argv[3])
     start, end = pd.Timestamp(sys.argv[4]), pd.Timestamp(sys.argv[5])
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    end = min(end, (now - ord_pvol.FORWARD_SETTLE).floor("D"))
     (logs / "receipts").mkdir(parents=True, exist_ok=True)
     logger.add(logs / f"backfill-{shard}.log", rotation="100 MB", retention=20)
     store = ord_pvol.source_store()
