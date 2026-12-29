@@ -45,6 +45,7 @@ import argparse
 import datetime as dt
 import os
 import re
+import secrets
 import socket
 import sys
 import time
@@ -441,15 +442,18 @@ def run(
     """Write every unwritten day of ``[start, end]`` oldest first; the first failure stops it.
 
     The run claims the store as its one writer (root attribute ``writer``) for its duration and
-    releases it afterwards. A claim left by a run that died stays until released with
-    ``--release-writer NAME``.
+    releases it afterwards. The claim is store-wide: it covers every satellite and product, so
+    only one run writes ``viirs_nodd_refs.icechunk`` at a time. ``writer`` is only a label; the
+    claimed name is ``label@host:pid:token`` with a random token, so two runs never share a
+    name. A claim left by a run that died stays until released with ``--release-writer NAME``.
+    Readers must combine a product's group with its ``<product>_late<n>`` groups.
 
     Raises:
         WriterError: Another writer holds the store.
     """
     _, store = source(satellite)
     repo = open_store(config, satellite)
-    name = writer or default_writer()
+    name = writer_name(writer)
     claim_writer(repo, name)
     try:
         group = group_path(satellite, product)
@@ -465,12 +469,48 @@ def run(
             logger.info(f"{group}: day {i}, {(time.monotonic() - began) / i:.0f} s/day")
         return total
     finally:
-        release_writer(repo, name)
+        try:
+            release_writer(repo, name)
+        except Exception as error:
+            logger.error(f"could not release writer claim {name!r}: {error!r}")
 
 
-def default_writer() -> str:
-    """A writer name unique to this host and process."""
-    return f"viirs_nodd_refs@{socket.gethostname()}:{os.getpid()}"
+def writer_name(label: str | None = None) -> str:
+    """A claim name ``label@host:pid:token``, unique to this run."""
+    return (
+        f"{label or 'viirs_nodd_refs'}@{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(4)}"
+    )
+
+
+def release_claim(config: Config, satellite: str, name: str) -> int:
+    """Clear a stale claim ``name``; the exit code (0 released, 1 refused).
+
+    Advisory only: it cannot prove the claiming run is dead. It refuses when ``name`` is not the
+    held claim, and when the claim names a process that is alive on this host.
+    """
+    import zarr
+
+    repo = open_store(config, satellite, create=False)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    held = root.attrs.get("writer") or ""
+    if held != name:
+        print(f"refusing: the store's writer is {held!r}, not {name!r}")
+        return 1
+    found = re.search(r"@(?P<host>[^:@]+):(?P<pid>\d+)", name)
+    if found and found["host"] == socket.gethostname():
+        try:
+            os.kill(int(found["pid"]), 0)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            print(f"refusing: process {found['pid']} is alive on this host")
+            return 1
+        else:
+            print(f"refusing: process {found['pid']} is alive on this host")
+            return 1
+    print("warning: releasing is advisory; make sure no run still writes the store")
+    release_writer(repo, name)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -481,14 +521,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start", type=dt.date.fromisoformat, default=FIRST_DAY)
     parser.add_argument("--end", type=dt.date.fromisoformat)
     parser.add_argument("--workers", type=int, default=WORKERS)
-    parser.add_argument("--writer", help="writer name to claim (default: host and process)")
+    parser.add_argument("--writer", help="label of the claim (made unique with host, pid, token)")
     parser.add_argument(
-        "--release-writer", metavar="NAME", help="clear a stale claim by NAME and exit"
+        "--release-writer", metavar="NAME", help="clear the stale claim NAME exactly and exit"
     )
     args = parser.parse_args(argv)
     if args.release_writer:
-        release_writer(open_store(get_config(), args.satellite), args.release_writer)
-        return 0
+        return release_claim(get_config(), args.satellite, args.release_writer)
     total = run(
         args.satellite, args.product, get_config(), args.start, args.end, args.workers, args.writer
     )

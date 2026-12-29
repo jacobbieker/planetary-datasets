@@ -177,26 +177,70 @@ def test_a_run_claims_the_store_and_releases_it(archive, local_config):
     with _pytest.MonkeyPatch.context() as patch:
         patch.setattr(v, "write_day", spy)
         v.run("n21", "lst", local_config, writer="me")
-    assert seen == ["me"]
+    assert len(seen) == 1 and seen[0].startswith("me@")
     root = zarr.open_group(
         v.open_store(local_config, "n21").readonly_session("main").store, mode="r"
     )
     assert root.attrs["writer"] == ""
 
 
-def test_a_second_writer_is_refused_and_a_stale_claim_can_be_released(archive, local_config):
-    from planetary_datasets.providers.odim.pvol import WriterError, claim_writer
+def test_a_second_writer_is_refused_even_with_the_same_label(archive, local_config):
+    import zarr
+
+    from planetary_datasets.providers.odim.pvol import WriterError
 
     lst_file(archive, "202612200000014")
     repo = v.open_store(local_config, "n21")
-    claim_writer(repo, "other-host:1")
-    with pytest.raises(WriterError, match="other-host:1"):
+    holder = v.writer_name("me")
+    v.claim_writer(repo, holder)
+    with pytest.raises(WriterError, match="me@"):
         v.run("n21", "lst", local_config, writer="me")
     assert v.written_days(repo, "n21/lst") == []
-    assert (
-        v.main(["--satellite", "n21", "--product", "lst", "--release-writer", "other-host:1"]) == 0
-    )
-    assert v.run("n21", "lst", local_config, writer="me") == 1
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root.attrs["writer"] == holder
+    assert v.writer_name("me") != v.writer_name("me")
+
+
+def test_release_claim_refuses_a_wrong_name_or_a_live_process_and_releases_a_stale_one(
+    archive, local_config, capsys
+):
+    import os
+    import socket
+
+    import zarr
+
+    repo = v.open_store(local_config, "n21")
+    host = socket.gethostname()
+    stale = f"old@{host}:999999999:abcd1234"
+    v.claim_writer(repo, stale)
+    assert v.release_claim(local_config, "n21", "other") == 1
+    assert "not 'other'" in capsys.readouterr().out
+    live = f"live@{host}:{os.getpid()}:abcd1234"
+    v.release_writer(repo, stale)
+    v.claim_writer(repo, live)
+    assert v.release_claim(local_config, "n21", live) == 1
+    assert "alive" in capsys.readouterr().out
+    v.release_writer(repo, live)
+    v.claim_writer(repo, stale)
+    assert v.release_claim(local_config, "n21", stale) == 0
+    assert "advisory" in capsys.readouterr().out
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root.attrs["writer"] == ""
+
+
+def test_a_failed_release_does_not_hide_the_days_exception(archive, local_config, monkeypatch):
+    lst_file(archive, "202612200000014")
+
+    def boom(*args, **kwargs):
+        raise OSError("day failed")
+
+    def bad_release(*args, **kwargs):
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(v, "write_day", boom)
+    monkeypatch.setattr(v, "release_writer", bad_release)
+    with pytest.raises(OSError, match="day failed"):
+        v.run("n21", "lst", local_config)
 
 
 def test_the_claim_is_released_when_a_day_fails(archive, local_config, monkeypatch):
