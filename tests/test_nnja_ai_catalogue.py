@@ -481,13 +481,13 @@ def test_exact_read_leaves_out_files_without_a_filter_column(source, repo, caplo
     build(source, repo, datasets=[dataset])
     cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
     assert len(nc.dataset_schemas(cat.store, dataset)) == 1  # one union subgroup
-    got = cat.read(dataset, platforms=[224])
+    got, excluded = cat.read(dataset, platforms=[224], return_excluded=True)
     assert sorted(got["ID"].to_pylist()) == list(range(100, 120))  # never over-returned
-    assert [(e["rows"], e["missing"]) for e in cat.last_excluded] == [(20, ["platform"])]
-    assert cat.last_excluded[0]["path"].endswith("b.parquet")
+    assert [(e["rows"], e["missing"]) for e in excluded] == [(20, ["platform"])]
+    assert excluded[0]["path"].endswith("b.parquet")
     assert len(cat.select(dataset, with_columns=["SAID"])) == 1
-    assert cat.read(dataset, platforms=[224], with_columns=["SAID"]).num_rows == 20
-    assert cat.last_excluded == []
+    both, excluded = cat.read(dataset, platforms=[224], with_columns=["SAID"], return_excluded=True)
+    assert both.num_rows == 20 and excluded == []
     assert cat.read(dataset).num_rows == 40  # no filter, nothing left out
 
 
@@ -562,5 +562,8 @@ def test_a_subgroup_of_the_old_layout_is_refused(source, repo):
     session.commit("old layout")
     with pytest.raises(nc.OldLayout, match="older layout"):
         build(source, repo, datasets=[dataset])
+    cat = nc.Catalogue.open("v1", repo=repo, fs=FakeGcs())
     with pytest.raises(nc.OldLayout):
-        nc.Catalogue.open("v1", repo=repo).table(dataset)
+        cat.table(dataset)
+    with pytest.raises(nc.OldLayout):
+        cat.read(dataset, "2025-03-02", "2025-03-03")

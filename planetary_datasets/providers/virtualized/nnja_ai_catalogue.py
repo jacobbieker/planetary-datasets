@@ -977,13 +977,15 @@ class Catalogue:
         exact: bool = True,
         verify: bool = True,
         with_columns: Sequence[str] | None = None,
-    ) -> pa.Table:
+        return_excluded: bool = False,
+    ) -> pa.Table | tuple[pa.Table, list[dict]]:
         """Read the matching row groups in place and return them as one Arrow table.
 
         See :meth:`select` for the selection. With ``exact`` the rows are also filtered to
         the window, box and platforms. A file without a column a filter needs cannot hold a
-        match, so it is left out (a warning, and ``self.last_excluded``, name it and its row
-        count) rather than over-returned.
+        match, so it is left out rather than over-returned: a warning names it and its row
+        count, and with ``return_excluded`` the result is ``(table, excluded)``, ``excluded``
+        being ``{"path", "rows", "missing"}`` per file left out (empty when none were).
 
         Raises:
             StaleObject: A file's generation or size differs from the catalogue.
@@ -1000,7 +1002,7 @@ class Catalogue:
         absent = missing_filters(union, window, box, plat)
         if absent:
             raise MissingFilterColumn(f"{dataset}: no file has a {', '.join(absent)} column")
-        self.last_excluded: list[dict] = []
+        excluded: list[dict] = []
         table = read_row_groups(
             self.fs,
             rows,
@@ -1010,13 +1012,13 @@ class Catalogue:
             platforms=plat,
             verify=verify,
             missing="skip",
-            excluded=self.last_excluded,
+            excluded=excluded,
         )
-        for item in self.last_excluded:
+        for item in excluded:
             logger.warning(
                 "{}: {} rows excluded, no {} column", item["path"], item["rows"], item["missing"]
             )
-        return table
+        return (table, excluded) if return_excluded else table
 
 
 def _utc(value) -> pd.Timestamp | None:
@@ -1088,7 +1090,8 @@ def _time_scalar(stamp: pd.Timestamp, kind: pa.DataType) -> pa.Scalar:
     """``stamp`` (UTC) as a scalar comparable with a time column of type ``kind``.
 
     A column coarser than the stamp rounds it up, which is exact for both ``>= start`` and
-    ``< end`` on whole units. Uses the same core as the statistics (:func:`column_to_ns`).
+    ``< end`` on whole units. Shares :func:`ns_to_column` with the statistics (which go
+    through :func:`column_to_ns` first); a stamp is already UTC nanoseconds.
     """
     if not (pa.types.is_integer(kind) or pa.types.is_timestamp(kind)):
         raise MissingFilterColumn(f"time column of type {kind} cannot be filtered")
