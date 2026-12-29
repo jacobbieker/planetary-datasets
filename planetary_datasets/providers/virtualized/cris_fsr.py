@@ -89,6 +89,7 @@ import obstore
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.ref_checksums import checksum_time, listing_time
 from planetary_datasets.config import Config, get_config
 from planetary_datasets.providers.virtualized.efire_viirs import (
     _metadata,
@@ -396,17 +397,22 @@ def available_days(store) -> list[dt.date]:
     return [d for d in all_days(store) if d >= FIRST_REAL_DAY]
 
 
-def _list(store, product: str, day: dt.date) -> list[tuple[str, int]]:
+def _list_timed(store, product: str, day: dt.date) -> list[tuple[str, int, dt.datetime]]:
+    """``(key, size, last_modified)`` of every object of ``product`` on ``day``."""
     folder = f"{product}/{day:%Y/%m/%d}/"
 
     def go():
         return [
-            (i["path"], int(i["size"]))
+            (i["path"], int(i["size"]), i["last_modified"])
             for batch in obstore.list(store, prefix=folder)
             for i in batch
         ]
 
     return retrying(go)
+
+
+def _list(store, product: str, day: dt.date) -> list[tuple[str, int]]:
+    return [(key, size) for key, size, _ in _list_timed(store, product, day)]
 
 
 def placeholder_rows(store) -> list[tuple[str, str, str, int, str]]:
@@ -457,10 +463,12 @@ def day_plan(store, day: dt.date) -> DayPlan:
     ``sdr_without_geo``, ``legacy_no_geo`` (an SDR without geolocation that is a legacy
     8-minute file), ``geo_without_sdr`` and ``unrecognised_name``.
     """
-    # rounded up to the whole second: an object listed now has an older or equal mtime
-    listed_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) + dt.timedelta(seconds=1)
-    sdr_items = _list(store, SDR_PREFIX, day)
-    geo_items = _list(store, GEO_PREFIX, day)
+    stamp = listing_time()  # just before listing; raised below to the newest object listed
+    sdr_timed = _list_timed(store, SDR_PREFIX, day)
+    geo_timed = _list_timed(store, GEO_PREFIX, day)
+    sdr_items = [(key, size) for key, size, _ in sdr_timed]
+    geo_items = [(key, size) for key, size, _ in geo_timed]
+    listed_at = checksum_time(max([stamp, *(checksum_time(m) for *_, m in sdr_timed + geo_timed)]))
     sdr, sdr_lost, sdr_odd = _group(sdr_items)
     geo, geo_lost, geo_odd = _group(geo_items)
     iso = day.isoformat()
@@ -885,6 +893,11 @@ def _open_many(url_base: str, store, items, threads: int) -> list:
         return list(pool.map(lambda g: open_granule(url_base, store, *g[1:]), items))
 
 
+def _init_worker(dim_sizes: dict[str, int]) -> None:
+    """Give a spawned worker the parent's layout, which a fresh import does not carry."""
+    DIM_SIZES.update(dim_sizes)
+
+
 def _open_slice(url_base: str, store, chunk, workers: int, pool, processes: int) -> list:
     """Open one slice of granules, spread over the worker processes of ``pool`` when given.
 
@@ -938,7 +951,14 @@ def _write_granules(
         pool = None
         if processes > 1:
             context = multiprocessing.get_context(MP_START_METHOD)
-            pool = stack.enter_context(ProcessPoolExecutor(processes, mp_context=context))
+            pool = stack.enter_context(
+                ProcessPoolExecutor(
+                    processes,
+                    mp_context=context,
+                    initializer=_init_worker,
+                    initargs=(dict(DIM_SIZES),),
+                )
+            )
         for chunk in _slices(list(granules), SLICE_GRANULES):
             opened = _open_slice(url_base, store, chunk, workers, pool, processes)
             parts = []

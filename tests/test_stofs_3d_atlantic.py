@@ -727,3 +727,21 @@ def test_listing_time_is_rounded_up_to_the_next_whole_second(monkeypatch):
     listing = s3.list_cycles(version_of(TEMPERATURE), DAY, DAY)
     assert listing.listed_at.microsecond == 0
     assert listing.listed_at > before
+
+
+def test_listing_time_covers_the_newest_listed_object():
+    """An object newer than the stamp (published while listing) raises the checksum time."""
+    v3 = s3.version_named("stofs_3d_atlantic_v3")
+    day = datetime.date(2026, 12, 20)
+    folder = f"{s3.BUCKET}/{s3.ROOT}/stofs_3d_atl.20261220"
+    newest = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=40)
+    names = [f"stofs_3d_atl.t12z.{f}" for k in v3.kinds for f in k.files]
+
+    class FS:
+        def ls(self, path, detail=False):
+            if path == folder:
+                return [{"name": f"{path}/{n}", "LastModified": newest} for n in names]
+            raise FileNotFoundError(path)
+
+    listing = s3.list_cycles(v3, day, day, fs=FS())
+    assert listing.listed_at >= newest and listing.listed_at.microsecond == 0

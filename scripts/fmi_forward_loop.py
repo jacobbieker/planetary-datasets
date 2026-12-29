@@ -116,8 +116,9 @@ def one_pass() -> dict:
     day = (now - fmi.FORWARD_SETTLE).date() - dt.timedelta(days=1)
     if not read_back(day):
         check = readback([s for s in sites if s not in failed], day, store)
-        with open(LOGS / "readback.jsonl", "a") as f:
-            f.write(json.dumps(check) + "\n")
+        if check["volumes"]:
+            with open(LOGS / "readback.jsonl", "a") as f:
+                f.write(json.dumps(check) + "\n")
         logger.info(f"readback: {check}")
     return stats
 

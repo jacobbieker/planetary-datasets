@@ -8,6 +8,7 @@ gribberish decodes a message exactly as ecCodes does. ``test_every_variable_matc
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 
 import numpy as np
@@ -42,13 +43,16 @@ def test_members_put_the_control_first():
     assert MEMBERS[0] == "c00" and MEMBERS[-1] == "p10" and len(MEMBERS) == 11
 
 
+MODIFIED = dt.datetime(2019, 1, 3, 1, 2, 3, 500, tzinfo=dt.timezone.utc)
+
+
 class _FakeFs:
     def __init__(self, keys):
         self.keys = keys
 
-    def find(self, path):
+    def find(self, path, detail=False):
         assert path == "noaa-gefs-retrospective/GEFSv12/reforecast/2019/2019010200"
-        return self.keys
+        return {key: {"LastModified": MODIFIED} for key in self.keys} if detail else self.keys
 
 
 def test_list_cycle_skips_indexes_and_orders_ranges_by_priority():
@@ -583,11 +587,14 @@ def test_list_run_names_the_reason_for_every_key_it_does_not_reference():
         f"{base}/c00/Days:1-10/notes.txt",
         f"{base}/p11/Days:1-10/tmp_2m_2019010200_p11.grib2",
         f"{base}/c00/Days:2-3/tmp_2m_2019010200_c00.grib2",
+        f"{base}/c00/Days:1-10/tmp_2m_201901200_c00.grib2",
+        f"{base}/c00/Days:1-10/tmp_2m_2019012300_p10.grib2",
+        f"{base}/c00/Days:1-10/tmp_2m_2019010200_p01.grib2",
     ]
 
     class Fs:
-        def find(self, path):
-            return keys
+        def find(self, path, detail=False):
+            return {key: {"LastModified": MODIFIED} for key in keys} if detail else keys
 
     listing = gefs.list_run(pd.Timestamp("2019-01-02"), Fs())
     assert [f.token for f in listing.files] == ["tmp_2m"]
@@ -596,6 +603,9 @@ def test_list_run_names_the_reason_for_every_key_it_does_not_reference():
         keys[3]: "not_grib2",
         keys[4]: "unknown_member",
         keys[5]: "unknown_range",
+        keys[6]: "name_not_this_run",
+        keys[7]: "name_not_this_run",
+        keys[8]: "name_not_this_run",
     }
     assert listing.digest == gefs.list_run(pd.Timestamp("2019-01-02"), Fs()).digest
 
@@ -855,3 +865,16 @@ def test_every_isentropic_level_is_referenced(tmp_path):
         float(v) for items in result.pieces.values() for *_, p, _s in items for v in p.levels[0]
     )
     assert levels == [310.0, 320.0, 350.0]
+
+
+def test_list_run_keeps_the_last_modified_time_of_every_referenced_file():
+    """Only referenced GRIB files contribute a last-modified time."""
+    base = "noaa-gefs-retrospective/GEFSv12/reforecast/2019/2019010200"
+    keys = [f"{base}/c00/Days:1-10/tmp_2m_2019010200_c00.grib2", f"{base}/c00/notes.txt"]
+
+    class Fs:
+        def find(self, path, detail=False):
+            return {key: {"LastModified": MODIFIED} for key in keys}
+
+    listing = gefs.list_run(pd.Timestamp("2019-01-02"), Fs())
+    assert listing.modified == [MODIFIED]

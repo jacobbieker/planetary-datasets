@@ -785,3 +785,22 @@ def test_fields_without_a_stored_mesh_are_refused(source, local_config):
     (c00,) = _cycle_files(src, (0,))
     with pytest.raises(s2.StructureMismatch, match="no stored mesh"):
         s2.append_cycles(repo, version, "fields.cwl", [c00], registry, workers=1)
+
+
+def test_listing_time_covers_the_newest_listed_object():
+    """An object newer than the stamp (published while listing) raises the checksum time."""
+    version = s2.version_named("estofs_global_v2")
+    newest = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=40)
+
+    class FS:
+        def ls(self, path, detail=False):
+            if path.endswith("estofs.20220101"):
+                return [
+                    {"name": f"{path}/estofs.t00z.fields.cwl.nc", "LastModified": newest},
+                    {"name": f"{path}/estofs.t00z.points.cwl.nc", "LastModified": newest},
+                ]
+            raise FileNotFoundError(path)
+
+    day = datetime.date(2022, 1, 1)
+    listing = s2.list_cycles(version, day, day, fs=FS())
+    assert listing.listed_at >= newest and listing.listed_at.microsecond == 0

@@ -84,6 +84,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.ref_checksums import checksum_time, listing_time
 from planetary_datasets.providers.virtualized.patmosx_cdr import _safe_attrs
 
 BUCKET = "noaa-nos-stofs3d-pds"
@@ -1081,9 +1082,8 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
                 "user_agent_extra": USER_AGENT,
             },
         )
-    # rounded up to the whole second: an object listed now has an older or equal mtime
-    now = datetime.datetime.now(datetime.timezone.utc)
-    listed_at = now.replace(microsecond=0) + datetime.timedelta(seconds=1)
+    stamp = listing_time()  # just before listing; raised below to the newest object listed
+    modified: list[datetime.datetime] = []
     start = max(start, version.first)
     end = min(end, version.last) if version.last else end
     pattern = re.compile(rf"^{FILE_PREFIX}\.t(?P<cycle>\d\d)z\.(?P<name>.+)$")
@@ -1093,13 +1093,14 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
     for day in pd.date_range(start, end, freq="D").date:
         folder = f"{BUCKET}/{ROOT}/{FILE_PREFIX}.{day.strftime('%Y%m%d')}"
         try:
-            keys = _with_retries(lambda f=folder: fs.ls(f, detail=False))
+            keys = _with_retries(lambda f=folder: fs.ls(f, detail=True))
         except FileNotFoundError:
             missing_days.append(day.isoformat())
             logger.warning(f"{version.name}: no folder for {day}")
             continue
         days_seen.append(day)
-        for key in keys:
+        for entry in keys:
+            key = entry["name"] if isinstance(entry, dict) else entry
             name = key.rsplit("/", 1)[-1]
             hit = pattern.match(name)
             if not hit or hit["name"] not in owner or hit["cycle"] != CYCLE:
@@ -1109,6 +1110,8 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
             init = init_time(day)
             if version.holds(init):
                 found[owner[hit["name"]].name].setdefault(init, {})[hit["name"]] = f"s3://{key}"
+                if isinstance(entry, dict) and entry.get("LastModified"):
+                    modified.append(entry["LastModified"])
     complete: dict = {}
     skipped: dict = {}
     for kind in version.kinds:
@@ -1131,6 +1134,7 @@ def list_cycles(version: Version, start: datetime.date, end: datetime.date, fs=N
             )
     if unknown:
         logger.info(f"{version.name}: unreferenced files {unknown}")
+    listed_at = checksum_time(max([stamp, *(checksum_time(m) for m in modified)]))
     return Listing(complete, skipped, missing_days, unknown, listed_at)
 
 
