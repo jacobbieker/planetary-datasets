@@ -151,12 +151,29 @@ def test_a_granule_changed_after_it_was_described_fails_to_read(provider):
         i.isel(harp2_l1b_granule=0).values
 
 
-def test_a_granule_without_a_modification_time_is_refused(provider):
-    """Every reference must be checkable, so a granule with no listing time is not written."""
-    granule = reference(provider, "a.nc", 4)
-    granule.modified = None
-    with pytest.raises(ValueError, match="last-modified"):
-        provider._write(PRODUCT, [granule])
+def test_a_granule_without_a_modification_time_is_ledgered_and_the_rest_written(provider):
+    """Every reference must be checkable: an unchecked granule is refused, not the batch."""
+    from planetary_datasets.providers.polar.pace_virtual import REFUSED_ATTR
+
+    unchecked = reference(provider, "a.nc", 4)
+    unchecked.modified = None
+    assert provider._write(PRODUCT, [unchecked, reference(provider, "b.nc", 4)]) == 1
+    ds = open_store(provider)
+    assert ds["harp2_l1b_granule_name"].values.tolist() == ["b.nc"]
+    refused = ds.attrs[REFUSED_ATTR][PRODUCT.prefix]
+    assert [(r["granule"], r["reason"]) for r in refused] == [("a.nc", "no_last_modified")]
+
+
+def test_refusals_are_recorded_once(provider):
+    """Refusing the same granule for the same reason again commits nothing."""
+    from planetary_datasets.providers.polar.pace_virtual import _refusal
+
+    refusal = _refusal("a.nc", provider.prefix + "a.nc", "unreadable", "OSError: x")
+    assert provider._record_refused(PRODUCT, [refusal]) == 1
+    repo = provider.get_icechunk_repo()
+    before = repo.lookup_branch("main")
+    assert provider._record_refused(PRODUCT, [refusal]) == 0
+    assert repo.lookup_branch("main") == before
 
 
 def test_describe_takes_the_checksums_from_the_bucket(provider, monkeypatch):
@@ -182,3 +199,46 @@ def test_describe_takes_the_checksums_from_the_bucket(provider, monkeypatch):
     monkeypatch.setattr(type(provider), "s3", property(lambda self: Earthdata()))
     granule = provider._describe("s3://ob-cumulus-prod-public/a.nc", PRODUCT)
     assert granule.modified == modified and granule.etag == '"abc"'
+
+
+def _bucket(provider, monkeypatch, info, fail=False):
+    """Serve ``_describe``'s S3 calls from a local granule; count the ``info`` calls."""
+    path = write_granule(provider.source, "a.nc", 4)
+    calls = []
+
+    class Bucket:
+        """``info`` returns ``info``; ``open`` reads the local file (or fails)."""
+
+        def info(self, url):
+            calls.append(url)
+            return info
+
+        def open(self, url, mode, block_size=None):
+            if fail:
+                raise OSError("connection reset")
+            return open(path, mode)
+
+    class Earthdata:
+        """Stands in for ``EarthdataS3``."""
+
+        def filesystem(self):
+            return Bucket()
+
+    monkeypatch.setattr(type(provider), "s3", property(lambda self: Earthdata()))
+    return calls
+
+
+def test_a_missing_last_modified_is_refused_without_retrying(provider, monkeypatch):
+    """No retry can make the metadata appear, so the granule is refused at once."""
+    calls = _bucket(provider, monkeypatch, {"ETag": '"abc"'})
+    refusal = provider._describe("s3://ob-cumulus-prod-public/a.nc", PRODUCT)
+    assert refusal["reason"] == "no_last_modified" and len(calls) == 1
+
+
+def test_an_unreadable_granule_is_refused_after_retries(provider, monkeypatch):
+    """Read errors are retried, then the granule is refused with the error."""
+    modified = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    calls = _bucket(provider, monkeypatch, {"LastModified": modified}, fail=True)
+    refusal = provider._describe("s3://ob-cumulus-prod-public/a.nc", PRODUCT)
+    assert refusal["reason"] == "unreadable" and "connection reset" in refusal["detail"]
+    assert len(calls) == 3
