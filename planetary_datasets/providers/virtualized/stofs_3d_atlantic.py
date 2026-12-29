@@ -137,7 +137,7 @@ STRUCTURE_DIMS = ("node", "face", "edge", "layer", "nele", "station", "time")
 #: Station table variables of the point and profile files (names; longitude; latitude).
 STATION_VARIABLES = ("station_name", "x", "y", "lon", "lat", "depth")
 #: Variables of a maxima file that are the grid, not maxima.
-MAXIMA_STATIC = frozenset({"x", "y", "depth", "node"})
+MAXIMA_STATIC = frozenset({"x", "y", "depth", "node", "crs", "SCHISM_hgrid"})
 #: Largest compact dataset (HDF5 stores these in the object header) loaded inline.
 COMPACT_LIMIT = 2**20
 
