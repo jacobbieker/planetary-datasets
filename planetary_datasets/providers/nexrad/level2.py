@@ -137,6 +137,7 @@ class Radial:
     azimuth_resolution: int
     blocks: dict[str, int]
     body: Any
+    block_ends: dict[str, int] = field(default_factory=dict)
 
     @property
     def epoch_ms(self) -> int:
@@ -145,16 +146,27 @@ class Radial:
 
 
 def radial(body) -> Radial:
-    """Parse the data header block of a Message 31 ``body``."""
+    """Parse the data header block of a Message 31 ``body``.
+
+    Raises:
+        SpanError: The body is shorter than its header or its block pointer table.
+    """
+    if len(body) < 32:
+        raise SpanError(f"Message 31 body of {len(body)} bytes is shorter than its header")
     collection_ms, julian_day = struct.unpack(">IH", body[4:10])
     (azimuth,) = struct.unpack(">f", body[12:16])
     (elevation,) = struct.unpack(">f", body[24:28])
     (count,) = struct.unpack(">H", body[30:32])
+    if len(body) < 32 + 4 * count:
+        raise SpanError(f"Message 31 body of {len(body)} bytes cuts its {count} block pointers")
     pointers = struct.unpack(f">{count}I", body[32 : 32 + 4 * count])
     blocks = {}
     for pointer in pointers:
         if pointer and pointer + 4 <= len(body):
             blocks[bytes(body[pointer : pointer + 4]).decode("ascii", "replace")] = pointer
+    starts = sorted(set(blocks.values()))
+    following = dict(zip(starts, [*starts[1:], len(body)], strict=True))
+    block_ends = {name: following[pointer] for name, pointer in blocks.items()}
     return Radial(
         collection_ms=collection_ms,
         julian_day=julian_day,
@@ -165,6 +177,7 @@ def radial(body) -> Radial:
         azimuth_resolution=body[20],
         blocks=blocks,
         body=body,
+        block_ends=block_ends,
     )
 
 
@@ -186,6 +199,8 @@ def moment_layout(rad: Radial, name: str) -> MomentLayout | None:
     if pointer is None:
         return None
     body = rad.body
+    if pointer + 28 > rad.block_ends.get("D" + name, len(body)):
+        raise SpanError(f"moment block {name.strip()} at {pointer} runs past its block")
     gates, first, spacing = struct.unpack(">HhH", body[pointer + 8 : pointer + 14])
     word = body[pointer + 19]
     scale, offset = struct.unpack(">ff", body[pointer + 20 : pointer + 28])
@@ -193,15 +208,38 @@ def moment_layout(rad: Radial, name: str) -> MomentLayout | None:
 
 
 def moment_codes(rad: Radial, name: str) -> np.ndarray:
-    """The raw codes of moment ``name`` in a radial (uint8 or uint16)."""
+    """The raw codes of moment ``name`` in a radial (uint8 or uint16).
+
+    Raises:
+        SpanError: The block is shorter than its gate count says, or has an odd word size.
+    """
+    start, width, word = check_codes(rad, name)
+    dtype = ">u1" if word == 8 else ">u2"
+    return np.frombuffer(bytes(rad.body[start : start + width]), dtype=dtype)
+
+
+def check_codes(rad: Radial, name: str) -> tuple[int, int, int]:
+    """``(start, bytes, word bits)`` of moment ``name``'s codes in a radial, checked.
+
+    Raises:
+        SpanError: The block is shorter than its gate count says, or has an odd word size.
+    """
     pointer = rad.blocks["D" + name]
     body = rad.body
+    end = rad.block_ends.get("D" + name, len(body))
+    if pointer + 28 > end:
+        raise SpanError(f"moment block {name.strip()} at {pointer} runs past its block")
     (gates,) = struct.unpack(">H", body[pointer + 8 : pointer + 10])
     word = body[pointer + 19]
-    dtype = ">u1" if word == 8 else ">u2"
+    if word not in (8, 16):
+        raise SpanError(f"moment {name.strip()} has a {word}-bit word")
     start = pointer + 28
     width = gates * (1 if word == 8 else 2)
-    return np.frombuffer(bytes(body[start : start + width]), dtype=dtype)
+    if start + width > end:
+        raise SpanError(
+            f"moment {name.strip()} lists {gates} gates, the block holds {end - start} bytes"
+        )
+    return start, width, word
 
 
 def span_radials(span: bytes) -> list[Radial]:
@@ -353,7 +391,15 @@ class CutDefinition:
 
 
 def parse_msg5(body) -> tuple[int, list[CutDefinition]]:
-    """The VCP number and the cut definitions of a Message 5 ``body``."""
+    """The VCP number and the cut definitions of a Message 5 ``body``.
+
+    Cuts past the end of the body are left out.
+
+    Raises:
+        SpanError: The body is shorter than the Message 5 header.
+    """
+    if len(body) < MSG5_HEADER:
+        raise SpanError(f"Message 5 body of {len(body)} bytes is shorter than its header")
     _, _, vcp, count = struct.unpack(">HHHH", body[:8])
     cuts = []
     for i in range(count):
@@ -401,11 +447,16 @@ class VolumeIndex:
     problem: str | None = None
     cuts: list[CutDefinition] = field(default_factory=list)
     msg5_vcp: int | None = None
+    unknown_blocks: list[str] = field(default_factory=list)
+
+
+#: Message 31 data block names the index reads; any other is recorded on the volume.
+KNOWN_BLOCKS = frozenset({"RVOL", "RELV", "RRAD", *("D" + name for name in MOMENTS)})
 
 
 def _vol_block(rad: Radial) -> tuple[int, float, float, float] | None:
     pointer = rad.blocks.get("RVOL")
-    if pointer is None:
+    if pointer is None or pointer + 42 > len(rad.body):
         return None
     body = rad.body
     lat, lon = struct.unpack(">ff", body[pointer + 8 : pointer + 16])
@@ -416,7 +467,7 @@ def _vol_block(rad: Radial) -> tuple[int, float, float, float] | None:
 
 def _rad_block(rad: Radial) -> tuple[float, float]:
     pointer = rad.blocks.get("RRAD")
-    if pointer is None:
+    if pointer is None or pointer + 18 > len(rad.body):
         return float("nan"), float("nan")
     body = rad.body
     (unambiguous,) = struct.unpack(">h", body[pointer + 6 : pointer + 8])
@@ -444,6 +495,7 @@ def index_volume(raw: bytes) -> VolumeIndex:
         return VolumeIndex(None, site, None, None, None, problem=str(exc))
     out = VolumeIndex(None, site, None, None, None)
     cuts: dict[int, dict[str, Any]] = {}
+    unknown: set[str] = set()
     order: list[int] = []
     previous = None
     for offset, length in records:
@@ -453,11 +505,20 @@ def index_volume(raw: bytes) -> VolumeIndex:
             out.problem = f"record at {offset}: {exc}"
             return out
         radials = []
-        for kind, body in messages(record):
-            if kind == 31:
-                radials.append(radial(body))
-            elif kind == 5 and not out.cuts:
-                out.msg5_vcp, out.cuts = parse_msg5(body)
+        try:
+            for kind, body in messages(record):
+                if kind == 31:
+                    radials.append(radial(body))
+                elif kind == 5 and not out.cuts:
+                    try:
+                        out.msg5_vcp, out.cuts = parse_msg5(body)
+                    except SpanError:
+                        pass  # no cut definitions: sweeps are filed by measured angle
+        except (SpanError, struct.error) as exc:
+            out.problem = f"record at {offset}: {exc}"
+            return out
+        for rad in radials:
+            unknown.update(name for name in rad.blocks if name not in KNOWN_BLOCKS)
         if not radials:
             continue
         numbers = {r.elevation_number for r in radials}
@@ -485,11 +546,19 @@ def index_volume(raw: bytes) -> VolumeIndex:
                 out.vcp, out.latitude, out.longitude, out.height_m = found
         layouts: dict[str, MomentLayout] = {}
         for name in MOMENTS:
-            seen = {moment_layout(r, name) for r in radials}
+            try:
+                found = [moment_layout(r, name) for r in radials]
+                for rad in radials:
+                    if "D" + name in rad.blocks:
+                        check_codes(rad, name)
+            except SpanError as exc:
+                out.problem = f"cut {number}: {exc}"
+                return out
+            seen = set(found)
             seen.discard(None)
             if not seen:
                 continue
-            if len(seen) > 1 or any(moment_layout(r, name) is None for r in radials):
+            if len(seen) > 1 or None in found:
                 out.problem = f"cut {number}: moment {name.strip()} changes within the cut"
                 return out
             layouts[name] = seen.pop()
@@ -509,6 +578,7 @@ def index_volume(raw: bytes) -> VolumeIndex:
                 cut=out.cuts[number - 1] if 0 < number <= len(out.cuts) else None,
             )
         )
+    out.unknown_blocks = sorted(unknown)
     if not out.sweeps:
         out.problem = "no Message 31 radials"
     return out

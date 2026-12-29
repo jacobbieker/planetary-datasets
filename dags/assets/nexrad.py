@@ -69,7 +69,8 @@ def nexrad_level2_sweeps(context: dg.AssetExecutionContext) -> dg.Output[int]:
     today = dt.datetime.now(dt.timezone.utc).date()
     store = ledger.source_store()
     sites = sorted(
-        set(sweeps.listed_sites(today, store)) | set(sweeps.listed_sites(today - dt.timedelta(1)))
+        set(sweeps.listed_sites(today, store))
+        | set(sweeps.listed_sites(today - dt.timedelta(1), store))
     )
     totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "bytes": 0, "late": 0}
     failed = {}

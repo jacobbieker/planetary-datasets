@@ -17,7 +17,7 @@ setup(
     url="https://github.com/jacobbieker/planetary-datasets",
     install_requires=install_requires,
     # CALIPSO files are HDF4.
-    extras_require={"calipso": ["pyhdf"]},
+    extras_require={"calipso": ["pyhdf"], "nexrad": ["xradar>=0.14,<0.15"]},
     long_description=long_description,
     long_description_content_type="text/markdown",
     # Scoped deliberately: a bare find_packages() also picks up dags/, which would put a

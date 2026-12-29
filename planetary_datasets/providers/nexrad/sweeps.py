@@ -8,8 +8,10 @@ are indexed in time order; each is read once to find its sweeps.
 
 Layout::
 
-    /volumes                      every ledger row of the site that was considered
-        time, key, size, last_modified, status, problem, sweeps   (dimension volume)
+    /volumes                      every volume considered, time ascending (dimension volume)
+        time, key, size, last_modified, status, problem, sweeps, unknown_blocks
+    /late                         volumes that arrived behind the store's newest one
+        time, key, size, last_modified, reason, arrival   (dimension late)
     /sweep_<AA.AA>_<wf>[_v<k>]    one group per commanded cut (angle, waveform) and layout
         DBZH, VRADH, WRADH, ZDR, PHIDP, RHOHV, CCORH  (time, azimuth, range[_k])
                                   virtual, one chunk per sweep, codec nexrad-msg31-sweep
@@ -41,8 +43,20 @@ New volumes come in by :func:`forward`, which lists a radar's day prefixes direc
 ledger feeds the backfill (:func:`ingest`).
 
 A volume that cannot be referenced (whole-file gzip, ``_MDM`` metadata, a record that mixes
-cuts, a moment whose layout changes within a cut, a read error after retries) is recorded in
-``/volumes`` with ``status`` 1 and the reason in ``problem``, and gets no sweep rows.
+cuts, a moment whose layout changes within a cut, a block shorter than it says, a read or
+index error, a cut past :data:`MAX_VARIANTS` layouts) is recorded in ``/volumes`` with
+``status`` 1 and the reason in ``problem``, and gets no sweep rows; it never stops a batch.
+Message 31 block names the index does not read are listed in ``unknown_blocks``. A volume
+that turns up after a newer one was indexed cannot join the time axis: it is written to
+``/late`` with the reason and its arrival time (each append sorted by time and key), and is
+never dropped. The radar's latitude, longitude and altitude are root attributes.
+
+Cost: a commit is one batch of volumes (288 by default, a day of one radar): a ``/volumes``
+append, one append to each of about 17 groups' coordinate arrays, about 20,000 virtual
+refs and 1-3 MB of chunk and manifest writes. Memory is about 0.5 GB for the libraries, one
+object and its decompressed records (about 10 and 60 MB) per worker, and the batch's ray
+geometry (about 0.15 MB a volume); measured peaks are 1.6 GB with 4 workers and 3.3 GB with
+8 workers including an xradar readback. The store grows by about 31 KB a volume.
 
 Licence: NOAA data disseminated through NODD are open to the public and can be used as desired;
 NOAA requests attribution for unaltered data and that no endorsement is implied.
@@ -169,7 +183,10 @@ def fetch(key: str, store) -> bytes:
 
 
 def index_row(row, store, fetcher: Callable = fetch) -> Indexed:
-    """Read and index one ledger row (or skip it by its suffix)."""
+    """Read and index one ledger row (or skip it by its suffix).
+
+    Nothing is raised: a read or index failure is the volume's ``problem``.
+    """
     reason = skip_reason(row.suffix)
     if reason:
         return Indexed(row, None, reason)
@@ -179,21 +196,28 @@ def index_row(row, store, fetcher: Callable = fetch) -> Indexed:
         return Indexed(row, None, f"read failed: {type(exc).__name__}: {exc}"[:500])
     if len(raw) != int(row.size):
         return Indexed(row, None, f"read {len(raw)} bytes, ledger lists {row.size}", len(raw))
-    index = l2.index_volume(raw)
+    try:
+        index = l2.index_volume(raw)
+    except Exception as exc:  # noqa: BLE001 - one malformed volume must not stop a batch
+        return Indexed(row, None, f"index failed: {type(exc).__name__}: {exc}"[:500], len(raw))
     return Indexed(row, index, index.problem, len(raw))
 
 
-def _group_name(root, base: str, layout: dict) -> str:
-    """The group of ``base`` (``VCP-212/sweep_01``) holding ``layout``, made if missing."""
+#: Layout variants of one cut a store holds (``_v2`` .. ``_v8``); a volume needing more is
+#: recorded as skipped.
+MAX_VARIANTS = 8
+
+
+def _group_name(root, base: str, layout: dict) -> str | None:
+    """The group of ``base`` holding ``layout`` (may not exist yet), or None past the cap."""
     text = json.dumps(layout, sort_keys=True)
-    variant = 1
-    while True:
+    for variant in range(1, MAX_VARIANTS + 1):
         name = base if variant == 1 else f"{base}_v{variant}"
         if name not in root:
             return name
         if json.dumps(root[name].attrs.get("layout"), sort_keys=True) == text:
             return name
-        variant += 1
+    return None
 
 
 def _create_group(root, name: str, layout: dict, index: l2.VolumeIndex, site: str):
@@ -296,6 +320,7 @@ VOLUME_ARRAYS = {
     "status": "int8",
     "problem": str,
     "sweeps": "int16",
+    "unknown_blocks": str,
 }
 
 
@@ -344,17 +369,56 @@ def _newest_time(root, name: str) -> int:
     return int(times[count - 1]) if count else TIME_FILL
 
 
-def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict:
+def _commit(session, message: str):
+    """Commit ``session``; a separate function so a lost race can be simulated in tests.
+
+    Raises:
+        icechunk.ConflictError: Another writer committed first; nothing is written.
+    """
+    return session.commit(message)
+
+
+def _seconds(value) -> int:
+    return int(pd.Timestamp(value).value // 10**9)
+
+
+def _plan(root, item: Indexed, newest: dict[str, int]):
+    """``(planned sweeps, newest starts)`` of a volume, or ``(None, problem)``."""
+    if not ledger.KEY_RE.match(item.row.key):
+        return None, "key is not a Level II volume key"
+    planned, seen = [], {}
+    for sweep in item.index.sweeps:
+        layout = layout_of(item.index, sweep)
+        base = group_base(sweep)
+        name = _group_name(root, base, layout)
+        if name is None:
+            return None, f"{base}: more than {MAX_VARIANTS} layouts"
+        start = int(sweep.time_ms.min())
+        if name not in newest:
+            newest[name] = _newest_time(root, name)
+        floor = max(newest[name], seen.get(name, TIME_FILL))
+        if start <= floor:
+            return None, f"{name}: sweep at {start} ms does not start after {floor} ms"
+        seen[name] = start
+        planned.append((sweep, layout, name))
+    return planned, seen
+
+
+def write_batch(repo, site: str, batch: Sequence[Indexed], message: str, now=None) -> dict:
     """Append one batch of indexed volumes (time ascending) in one commit.
 
+    A volume that cannot be referenced is a ``/volumes`` row with its problem; one that is
+    not after the store's newest volume goes to ``/late`` with the reason. No row raises.
+
+    Raises:
+        icechunk.ConflictError: Another writer committed first; nothing is written and a
+            rerun of the same rows writes them once.
+
     Returns:
-        ``{"volumes": n, "referenced": n, "sweeps": n, "groups": n}``.
+        ``{"volumes", "referenced", "sweeps", "refs", "groups", "late"}``.
     """
     import icechunk
     import zarr
-
-    def seconds(value) -> int:
-        return int(pd.Timestamp(value).value // 10**9)
 
     session = repo.writable_session("main")
     try:
@@ -364,62 +428,45 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
     volumes = _volumes_group(root)
     last = last_volume(repo)
     pending: dict[str, _Pending] = {}
-    sweep_counts = []
+    kept: list[Indexed] = []
+    sweep_counts: list[int] = []
+    late: list[tuple[Any, str]] = []
     newest: dict[str, int] = {}
     for item in batch:
-        vt = seconds(item.row.time)
+        vt = _seconds(item.row.time)
         if last is not None and (vt, item.row.key) <= last:
-            raise ValueError(f"{item.row.key} is not after the store's last volume {last}")
+            late.append((item.row, f"not after the store's newest volume {last[1]}"))
+            continue
         last = (vt, item.row.key)
         count = 0
         if item.problem is None and item.index is not None:
-            planned = []
-            for sweep in item.index.sweeps:
-                layout = layout_of(item.index, sweep)
-                planned.append((sweep, layout, _group_name(root, group_base(sweep), layout)))
-            seen: dict[str, int] = {}
-            for sweep, _, name in planned:
-                start = int(sweep.time_ms.min())
-                if name not in newest:
-                    newest[name] = _newest_time(root, name)
-                floor = max(newest[name], seen.get(name, TIME_FILL))
-                if start < floor:
-                    item.problem = f"{name}: sweep at {start} ms starts before {floor} ms"
-                    break
-                seen[name] = start
-            if item.problem is not None:
-                planned = []
-            newest.update(seen)
-            for sweep, layout, name in planned:
-                if name not in root:
-                    _create_group(root, name, layout, item.index, site)
-                order = np.argsort(sweep.azimuth, kind="stable")
-                start = int(sweep.time_ms.min())
-                entry = pending.setdefault(name, _Pending(*([] for _ in range(11))))
-                entry.times.append(start)
-                entry.volume_times.append(vt)
-                entry.azimuth.append(sweep.azimuth[order])
-                entry.elevation.append(sweep.elevation[order])
-                entry.ray_time.append((sweep.time_ms[order] - start).astype("int32"))
-                entry.nyquist.append(sweep.nyquist_ms)
-                entry.unambiguous.append(sweep.unambiguous_range_m)
-                entry.fixed_angle.append(
-                    sweep.cut.angle if sweep.cut else float(np.median(sweep.elevation))
-                )
-                entry.vcp.append(item.index.vcp if item.index.vcp is not None else -1)
-                entry.number.append(sweep.elevation_number)
-                entry.refs.append(
-                    (item.row.key, sweep.offset, sweep.length, item.row.last_modified)
-                )
-                count += 1
+            planned, found = _plan(root, item, newest)
+            if planned is None:
+                item.problem = found
+            else:
+                newest.update(found)
+                if "latitude" not in root.attrs and item.index.latitude is not None:
+                    root.attrs.update(
+                        {
+                            "latitude": item.index.latitude,
+                            "longitude": item.index.longitude,
+                            "altitude": item.index.height_m,
+                        }
+                    )
+                for sweep, layout, name in planned:
+                    if name not in root:
+                        _create_group(root, name, layout, item.index, site)
+                    _add_sweep(pending, name, item, sweep, vt)
+                    count += 1
+        kept.append(item)
         sweep_counts.append(count)
-    _append_volume_rows(volumes, batch, sweep_counts, seconds)
+    _append_volume_rows(volumes, kept, sweep_counts)
+    if late:
+        _append_late(root, late, _seconds(now or pd.Timestamp.now(tz="UTC").tz_localize(None)))
     refs_total = 0
     for name, entry in pending.items():
         group = root[name]
         start = int(group["time"].shape[0])
-        if start and entry.times[0] < int(group["time"][start - 1]):
-            raise ValueError(f"{name}: sweep time would decrease")
         n = len(entry.times)
         group["time"].append(np.array(entry.times, dtype="int64"))
         group["volume_time"].append(np.array(entry.volume_times, dtype="int64"))
@@ -431,8 +478,7 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
         group["fixed_angle"].append(np.array(entry.fixed_angle, dtype="float32"))
         group["vcp"].append(np.array(entry.vcp, dtype="int16"))
         group["elevation_number"].append(np.array(entry.number, dtype="int16"))
-        moments = list(group.attrs["layout"]["moments"])
-        for moment in moments:
+        for moment in group.attrs["layout"]["moments"]:
             array = group[moment]
             array.resize((start + n, *array.shape[1:]))
             specs = [
@@ -452,7 +498,9 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
                 f"{name}/{moment}", specs, validate_containers=True
             )
             if failed:
-                raise RuntimeError(f"{name}/{moment}: {len(failed)} refs outside the container")
+                # Every key was checked as a volume key under SOURCE, so this is the store's
+                # container configuration, wrong for every row alike; nothing is committed.
+                raise RuntimeError(f"{name}/{moment}: {SOURCE} is not a container of the store")
             refs_total += len(specs)
     root.attrs.update(
         {
@@ -465,30 +513,133 @@ def write_batch(repo, site: str, batch: Sequence[Indexed], message: str) -> dict
             "ledger": ledger.PREFIX,
         }
     )
-    session.commit(message)
+    _commit(session, message)
     return {
-        "volumes": len(batch),
+        "volumes": len(kept),
         "referenced": sum(1 for c in sweep_counts if c),
         "sweeps": sum(sweep_counts),
         "refs": refs_total,
         "groups": len(pending),
+        "late": len(late),
     }
 
 
-def _append_volume_rows(volumes, batch, sweep_counts, seconds) -> None:
+def _add_sweep(pending: dict, name: str, item: Indexed, sweep: l2.SweepIndex, vt: int) -> None:
+    order = np.argsort(sweep.azimuth, kind="stable")
+    start = int(sweep.time_ms.min())
+    entry = pending.setdefault(name, _Pending(*([] for _ in range(11))))
+    entry.times.append(start)
+    entry.volume_times.append(vt)
+    entry.azimuth.append(sweep.azimuth[order])
+    entry.elevation.append(sweep.elevation[order])
+    entry.ray_time.append((sweep.time_ms[order] - start).astype("int32"))
+    entry.nyquist.append(sweep.nyquist_ms)
+    entry.unambiguous.append(sweep.unambiguous_range_m)
+    entry.fixed_angle.append(sweep.cut.angle if sweep.cut else float(np.median(sweep.elevation)))
+    entry.vcp.append(item.index.vcp if item.index.vcp is not None else -1)
+    entry.number.append(sweep.elevation_number)
+    entry.refs.append((item.row.key, sweep.offset, sweep.length, item.row.last_modified))
+
+
+def _append_volume_rows(volumes, batch, sweep_counts) -> None:
     if not batch:
         return
-    volumes["time"].append(np.array([seconds(b.row.time) for b in batch], dtype="int64"))
+    volumes["time"].append(np.array([_seconds(b.row.time) for b in batch], dtype="int64"))
     volumes["key"].append(np.array([b.row.key for b in batch], dtype=object))
     volumes["size"].append(np.array([int(b.row.size) for b in batch], dtype="int64"))
     volumes["last_modified"].append(
-        np.array([seconds(b.row.last_modified) for b in batch], dtype="int64")
+        np.array([_seconds(b.row.last_modified) for b in batch], dtype="int64")
     )
     volumes["status"].append(
         np.array([STATUS_SKIPPED if b.problem else STATUS_REFERENCED for b in batch], "int8")
     )
     volumes["problem"].append(np.array([b.problem or "" for b in batch], dtype=object))
     volumes["sweeps"].append(np.array(sweep_counts, dtype="int16"))
+    volumes["unknown_blocks"].append(
+        np.array([",".join(b.index.unknown_blocks) if b.index else "" for b in batch], object)
+    )
+
+
+LATE_ARRAYS = {
+    "time": "int64",
+    "key": str,
+    "size": "int64",
+    "last_modified": "int64",
+    "reason": str,
+    "arrival": "int64",
+}
+
+
+def _late_group(root):
+    from zarr.codecs import ZstdCodec
+
+    group = root.require_group("late")
+    for name, dtype in LATE_ARRAYS.items():
+        if name in group:
+            continue
+        kwargs: dict[str, Any] = {}
+        if dtype is not str:
+            kwargs = {"compressors": ZstdCodec(level=5), "fill_value": TIME_FILL}
+        array = group.create_array(
+            name, shape=(0,), chunks=(8192,), dtype=dtype, dimension_names=["late"], **kwargs
+        )
+        if dtype is not str:
+            array.attrs["units"] = "seconds since 1970-01-01" if name != "size" else "bytes"
+    return group
+
+
+def _append_late(root, rows: Sequence[tuple[Any, str]], arrival: int) -> None:
+    """Append late volumes (row, reason), sorted by time and key, all with ``arrival``."""
+    rows = sorted(rows, key=lambda r: (_seconds(r[0].time), r[0].key))
+    group = _late_group(root)
+    group["time"].append(np.array([_seconds(r.time) for r, _ in rows], dtype="int64"))
+    group["key"].append(np.array([r.key for r, _ in rows], dtype=object))
+    group["size"].append(np.array([int(r.size) for r, _ in rows], dtype="int64"))
+    group["last_modified"].append(
+        np.array([_seconds(r.last_modified) for r, _ in rows], dtype="int64")
+    )
+    group["reason"].append(np.array([reason for _, reason in rows], dtype=object))
+    group["arrival"].append(np.full(len(rows), arrival, dtype="int64"))
+
+
+def record_late(repo, rows: Sequence[tuple[Any, str]], now=None) -> int:
+    """Append late volumes (row, reason) to ``/late`` in one new commit; returns the count."""
+    import zarr
+
+    if not rows:
+        return 0
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    _append_late(root, rows, _seconds(now or pd.Timestamp.now(tz="UTC").tz_localize(None)))
+    _commit(session, f"nexrad level2 late: {len(rows)} volumes")
+    return len(rows)
+
+
+def late_volumes(repo) -> pd.DataFrame:
+    """Every volume recorded in ``/late``, as a frame of :data:`LATE_ARRAYS`."""
+    import zarr
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    if "late" not in root:
+        return pd.DataFrame(columns=list(LATE_ARRAYS))
+    group = root["late"]
+    return pd.DataFrame({k: group[k][:] for k in LATE_ARRAYS})
+
+
+def _known_keys_since(repo, seconds: int) -> set[str]:
+    """Keys in ``/volumes`` and ``/late`` with a time at or after ``seconds``."""
+    import zarr
+
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    volumes = root["volumes"]
+    times = volumes["time"][:]
+    first = int(np.searchsorted(times, seconds, side="left"))
+    known = {str(k) for k in volumes["key"][first:]}
+    if "late" in root:
+        late_times = root["late"]["time"][:]
+        keys = root["late"]["key"][:]
+        known.update(str(k) for k in keys[late_times >= seconds])
+    return known
 
 
 def ingest(
@@ -517,6 +668,29 @@ def ingest(
     return ingest_rows(site, rows, repo, batch_volumes, workers, store, fetcher)
 
 
+def _split_late(repo, rows: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[Any, str]]]:
+    """Rows after the store's newest volume, and the late ones the store does not hold yet.
+
+    A row at or before the newest volume is either held (in ``/volumes`` or ``/late``) or
+    late: it arrived after a newer volume was indexed and cannot join the time axis.
+    """
+    last = last_volume(repo)
+    if last is None or not len(rows):
+        return rows, []
+    seconds = np.array([_seconds(t) for t in rows["time"]], dtype="int64")
+    newer = np.array(
+        [(int(t), k) > last for t, k in zip(seconds, rows["key"], strict=True)], dtype=bool
+    )
+    late = []
+    if (~newer).any():
+        known = _known_keys_since(repo, int(seconds[~newer].min()))
+        reason = f"arrived after the newer volume {last[1]} was indexed"
+        late = [
+            (row, reason) for row in rows[~newer].itertuples(index=False) if row.key not in known
+        ]
+    return rows[newer], late
+
+
 def ingest_rows(
     site: str,
     rows: pd.DataFrame,
@@ -525,23 +699,23 @@ def ingest_rows(
     workers: int = 8,
     store=None,
     fetcher: Callable = fetch,
+    now=None,
 ) -> dict:
-    """Index and reference volume rows of ``site``, skipping those up to the store's newest.
+    """Index and reference volume rows of ``site`` after the store's newest volume.
 
     ``rows`` has ``key``, ``time``, ``suffix``, ``size`` and ``last_modified``, time ascending.
+    Rows at or before the store's newest that it does not hold are written to ``/late`` (one
+    commit); the rest are read with ``workers`` threads and committed ``batch_volumes`` at a
+    time. A commit that loses a race raises ``icechunk.ConflictError`` with nothing written
+    for that batch; a rerun picks up from the store's newest volume.
 
     Returns:
-        ``{"volumes", "referenced", "sweeps", "refs", "bytes"}`` summed over the batches.
+        ``{"volumes", "referenced", "sweeps", "refs", "bytes", "late"}`` summed over batches.
     """
-    last = last_volume(repo)
-    if last is not None:
-        keep = [
-            (int(pd.Timestamp(t).value // 10**9), k) > last
-            for t, k in zip(rows["time"], rows["key"], strict=True)
-        ]
-        rows = rows[keep]
+    rows, late = _split_late(repo, rows)
+    totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "bytes": 0, "late": 0}
+    totals["late"] = record_late(repo, late, now=now)
     store = store if store is not None else ledger.source_store()
-    totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "bytes": 0}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for first in range(0, len(rows), batch_volumes):
             chunk = list(rows.iloc[first : first + batch_volumes].itertuples(index=False))
@@ -551,6 +725,7 @@ def ingest_rows(
                 site,
                 indexed,
                 f"nexrad level2 {site} {chunk[0].time}..{chunk[-1].time}: {len(chunk)} volumes",
+                now=now,
             )
             out["bytes"] = sum(item.nbytes for item in indexed)
             for k in totals:
@@ -564,16 +739,6 @@ def ingest_rows(
 FORWARD_SETTLE = dt.timedelta(hours=2)
 #: Days listed back from today when a store has no volumes yet.
 FORWARD_START_DAYS = 2
-
-
-def _stored_keys_since(repo, seconds: int) -> set[str]:
-    """Keys of the store's volumes with a time at or after ``seconds``."""
-    import zarr
-
-    volumes = zarr.open_group(repo.readonly_session("main").store, mode="r")["volumes"]
-    times = volumes["time"][:]
-    first = int(np.searchsorted(times, seconds, side="left"))
-    return {str(k) for k in volumes["key"][first:]}
 
 
 def list_site_days(site: str, days: Sequence[dt.date], store=None) -> pd.DataFrame:
@@ -637,11 +802,11 @@ def forward(
 
     Lists the site's day prefixes from the day of the store's newest volume (or the last
     :data:`FORWARD_START_DAYS` days for a new store) to today, without the ledger, and
-    indexes the volumes at least :data:`FORWARD_SETTLE` old. A volume that arrives later
-    than the newest indexed one is counted in ``late`` and left out.
+    indexes the volumes at least :data:`FORWARD_SETTLE` old. A volume that arrives behind
+    the newest indexed one is written to ``/late`` with its reason.
 
     Returns:
-        :func:`ingest_rows` totals plus ``late``.
+        :func:`ingest_rows` totals.
     """
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
@@ -655,19 +820,7 @@ def forward(
     rows = lister(site, days, store)
     cutoff = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     rows = rows[rows["time"] <= cutoff]
-    late = 0
-    if last is not None and len(rows):
-        seconds = (rows["time"].astype("int64") // 10**9).to_numpy()
-        newer = np.array(
-            [(int(t), k) > last for t, k in zip(seconds, rows["key"], strict=True)], dtype=bool
-        )
-        if (~newer).any():
-            known = _stored_keys_since(repo, int(seconds[~newer].min()))
-            late = int(sum(1 for k in rows["key"][~newer] if k not in known))
-        rows = rows[newer]
-    out = ingest_rows(site, rows, repo=repo, store=store, **kwargs)
-    out["late"] = late
-    return out
+    return ingest_rows(site, rows, repo=repo, store=store, **kwargs)
 
 
 def _volume_sweeps(root, volume_time: int) -> list[tuple[int, str, int]]:
@@ -687,60 +840,93 @@ def _volume_sweeps(root, volume_time: int) -> list[tuple[int, str, int]]:
     return sorted(found)
 
 
-def readback(repo, rows, store=None, fetcher: Callable = fetch, atol: float = 1e-4) -> dict:
-    """Compare referenced volumes, read through the store, with xradar on the same objects.
+def xradar_sweeps(raw: bytes) -> list[dict[str, np.ndarray]]:
+    """The xradar reading of one object: per sweep in file order, ``azimuth`` and moments.
 
-    Every moment of every sweep of each row (a ledger row the store referenced) is decoded
-    through the store's references and codec, scaled to physical values, and compared with
-    xradar's reader of the downloaded object; so are the sorted ray azimuths and the sweep
-    count. Needs the optional ``xradar`` package.
-
-    Returns:
-        ``{"volumes", "sweeps", "moments", "mismatches"}``, ``mismatches`` a list of strings.
+    Needs the optional ``xradar`` package.
     """
     import tempfile
 
     import xradar
+
+    with tempfile.NamedTemporaryFile(suffix="_V06") as handle:
+        handle.write(raw)
+        handle.flush()
+        tree = xradar.io.open_nexradlevel2_datatree(handle.name)
+        names = sorted(
+            (c for c in tree.children if c.startswith("sweep_")), key=lambda c: int(c[6:])
+        )
+        out = []
+        for name in names:
+            ds = tree[name].ds
+            sweep = {"azimuth": ds["azimuth"].values}
+            sweep.update({m: ds[m].values for m in l2.MOMENTS.values() if m in ds})
+            out.append(sweep)
+        return out
+
+
+def physical(group, moment: str, index: int) -> np.ndarray:
+    """One sweep of a moment read through the store, in physical units, NaN where reserved.
+
+    Codes below the moment's reserved threshold (0 below threshold and 1 range folded; 0-7
+    for CFP) are not data, as ICD 2620002 defines them; the codec already returns them as 0.
+    """
+    array = group[moment]
+    codes = array[index]
+    name = next(k for k, v in l2.MOMENTS.items() if v == moment)
+    values = codes.astype("float64") * array.attrs["scale_factor"] + array.attrs["add_offset"]
+    return np.where(codes < l2.RESERVED_BELOW.get(name, 2), np.nan, values)
+
+
+def readback(
+    repo,
+    rows,
+    store=None,
+    fetcher: Callable = fetch,
+    atol: float = 1e-4,
+    reference: Callable[[bytes], list[dict[str, np.ndarray]]] = xradar_sweeps,
+) -> dict:
+    """Compare referenced volumes, read through the store, with an independent reader.
+
+    For each row (a volume the store referenced) every moment of every sweep is decoded
+    through the store's references and codec, scaled to physical values, and compared with
+    ``reference`` (xradar's reader by default) on the downloaded object, as are the sorted ray
+    azimuths and the sweep count. A moment held by one side only is a mismatch.
+
+    Returns:
+        ``{"volumes", "sweeps", "moments", "mismatches"}``, ``mismatches`` a list of strings.
+    """
     import zarr
 
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     out: dict[str, Any] = {"volumes": 0, "sweeps": 0, "moments": 0, "mismatches": []}
     for row in rows:
-        vt = int(pd.Timestamp(row.time).value // 10**9)
-        found = _volume_sweeps(root, vt)
-        with tempfile.NamedTemporaryFile(suffix="_V06") as handle:
-            handle.write(fetcher(row.key, store))
-            handle.flush()
-            tree = xradar.io.open_nexradlevel2_datatree(handle.name)
-            names = sorted(
-                (c for c in tree.children if c.startswith("sweep_")), key=lambda c: int(c[6:])
-            )
-            if len(names) != len(found):
-                out["mismatches"].append(f"{row.key}: {len(found)} sweeps, xradar {len(names)}")
-                continue
-            for name, (_, path, index) in zip(names, found, strict=True):
-                ds = tree[name].ds
-                group = root[path]
-                azimuth = group["ray_azimuth"][index]
-                if not np.allclose(azimuth, ds["azimuth"].values, atol=1e-3):
-                    out["mismatches"].append(f"{row.key} {path}: azimuths differ")
-                for moment in group.attrs["layout"]["moments"]:
-                    array = group[moment]
-                    codes = array[index].astype("float64")
-                    scale, offset = array.attrs["scale_factor"], array.attrs["add_offset"]
-                    ours = np.where(codes == 0, np.nan, codes * scale + offset)
-                    theirs = ds[moment].values
-                    gates = min(ours.shape[1], theirs.shape[1])
-                    same = np.allclose(
-                        np.nan_to_num(ours[:, :gates], nan=-9999.0),
-                        np.nan_to_num(theirs[:, :gates], nan=-9999.0),
-                        atol=atol,
-                    )
-                    if not same:
-                        out["mismatches"].append(f"{row.key} {path}/{moment}: values differ")
-                    out["moments"] += 1
-                out["sweeps"] += 1
+        found = _volume_sweeps(root, _seconds(row.time))
+        theirs = reference(fetcher(row.key, store))
         out["volumes"] += 1
+        if len(theirs) != len(found):
+            out["mismatches"].append(f"{row.key}: {len(found)} sweeps, reference {len(theirs)}")
+            continue
+        for sweep, (_, path, index) in zip(theirs, found, strict=True):
+            group = root[path]
+            out["sweeps"] += 1
+            if not np.allclose(group["ray_azimuth"][index], sweep["azimuth"], atol=1e-3):
+                out["mismatches"].append(f"{row.key} {path}: azimuths differ")
+            ours = set(group.attrs["layout"]["moments"])
+            other = set(sweep) - {"azimuth"}
+            for moment in sorted(ours ^ other):
+                side = "store" if moment in ours else "reference"
+                out["mismatches"].append(f"{row.key} {path}/{moment}: only in the {side}")
+            for moment in sorted(ours & other):
+                mine, ref = physical(group, moment, index), sweep[moment]
+                gates = min(mine.shape[1], ref.shape[1])
+                extra = np.concatenate([mine[:, gates:].ravel(), ref[:, gates:].ravel()])
+                same = np.isnan(extra).all() and np.allclose(
+                    mine[:, :gates], ref[:, :gates], atol=atol, equal_nan=True
+                )
+                if not same:
+                    out["mismatches"].append(f"{row.key} {path}/{moment}: values differ")
+                out["moments"] += 1
     return out
 
 
