@@ -426,24 +426,75 @@ def refuse_compact(url: str, kind: str) -> None:
         raise CompactDataset(f"{url}: compact datasets {bad} cannot be referenced")
 
 
+#: HDF5 and netCDF bookkeeping attributes, not carried over to the store.
+_INTERNAL_ATTRS = frozenset(
+    "DIMENSION_LIST REFERENCE_LIST CLASS NAME _Netcdf4Dimid _Netcdf4Coordinates _nc3_strict "
+    "_FillValue".split()
+)
+
+
+def _mesh_variable(name: str, dims: list[str], values, attrs: dict, taken: set[str]):
+    """One mesh variable for the store, renamed when its name is also a dimension's."""
+    clean = name.removeprefix("_nc4_non_coord_")
+    out_name = f"{clean}_value" if clean in taken else clean
+    kept = {}
+    for key, value in attrs.items():
+        if key in _INTERNAL_ATTRS:
+            continue
+        kept[key] = value.decode("ascii", "replace") if isinstance(value, bytes) else value
+    kept = _safe_attrs(kept)
+    kept["source_name"] = name
+    if "_FillValue" in attrs:
+        fill = np.asarray(attrs["_FillValue"]).item()
+        kept["source_fill_value"] = fill if np.isfinite(fill) else str(fill)
+    return out_name, xr.Variable(dims, np.asarray(values), kept)
+
+
 def load_mesh(url: str) -> xr.Dataset:
-    """The mesh variables of ``url``, read in full with h5netcdf (or netCDF4 for classic)."""
+    """The mesh variables of ``url``, read in full with h5py (or netCDF4 for classic netCDF).
+
+    Read directly rather than through xarray, which refuses ESTOFS's scalar ``nvel`` that
+    shares a dimension's name; such a variable is stored as ``<name>_value``. Each variable's
+    ``source_name`` attribute keeps its name in the file.
+    """
+    import h5py
+
+    found: dict[str, tuple[list[str], np.ndarray, dict]] = {}
     with _fs_open(url) as f:
         hdf5 = f.read(4).startswith(b"\x89HDF")
-    if hdf5:
-        with _fs_open(url) as f:
-            with xr.open_dataset(
-                f, engine="h5netcdf", mask_and_scale=False, decode_times=False
-            ) as ds:
-                return ds[[v for v in ds.variables if v in MESH_VARIABLES]].load()
-    target = url
-    if target.startswith("s3://"):
-        bucket, key = target[5:].split("/", 1)
-        target = f"https://{bucket}.s3.amazonaws.com/{key}#mode=bytes"
-    elif target.startswith("file://"):
-        target = target[7:]
-    with xr.open_dataset(target, engine="netcdf4", mask_and_scale=False, decode_times=False) as ds:
-        return ds[[v for v in ds.variables if v in MESH_VARIABLES]].load()
+        if hdf5:
+            f.seek(0)
+            with h5py.File(f, "r") as src:
+                for name in src:
+                    data = src[name]
+                    if name not in MESH_VARIABLES or not isinstance(data, h5py.Dataset):
+                        continue
+                    dims = []
+                    for i, dim in enumerate(data.dims):
+                        scale = dim[0].name.rsplit("/", 1)[-1] if len(dim) else f"phony_dim_{i}"
+                        dims.append(scale.removeprefix("_nc4_non_coord_"))
+                    found[name] = (dims, data[...], dict(data.attrs))
+    if not hdf5:
+        import netCDF4
+
+        target = url
+        if target.startswith("s3://"):
+            bucket, key = target[5:].split("/", 1)
+            target = f"https://{bucket}.s3.amazonaws.com/{key}#mode=bytes"
+        elif target.startswith("file://"):
+            target = target[7:]
+        with netCDF4.Dataset(target) as src:
+            src.set_auto_maskandscale(False)
+            for name, var in src.variables.items():
+                if name in MESH_VARIABLES:
+                    attrs = {k: var.getncattr(k) for k in var.ncattrs()}
+                    found[name] = (list(var.dimensions), var[...], attrs)
+    taken = {d for dims, _, _ in found.values() for d in dims}
+    variables = dict(
+        _mesh_variable(name, dims, values, attrs, taken)
+        for name, (dims, values, attrs) in found.items()
+    )
+    return xr.Dataset(variables)
 
 
 def open_file(url: str, kind: str, registry) -> xr.Dataset:
@@ -673,11 +724,7 @@ def write_mesh(repo, version: Version, url: str, registry) -> bool:
                 f"{url}: mesh x/y differ from the stored mesh ({held.attrs.get('mesh_source')})"
             )
         return False
-    mesh = ds.drop_vars([v for v in ds.coords if v not in MESH_VARIABLES])
-    for node in (mesh, *mesh.variables.values()):
-        safe = _safe_attrs(node.attrs)
-        node.attrs.clear()
-        node.attrs.update(safe)
+    mesh = ds
     mesh.attrs.update(
         {
             "title": f"{version.name} native mesh",
@@ -1295,7 +1342,9 @@ def readback(
     rng = np.random.default_rng(seed)
     out: list[dict] = []
     try:
-        mesh = xr.open_zarr(store, group="mesh", consolidated=False)
+        mesh = xr.open_zarr(
+            store, group="mesh", consolidated=False, mask_and_scale=False, decode_times=False
+        )
     except (FileNotFoundError, KeyError, zarr.errors.GroupNotFoundError):
         mesh = None
     if mesh is not None:
@@ -1310,7 +1359,8 @@ def readback(
                     lo = int(rng.integers(max(mesh.sizes["node"] - width, 1)))
                     sel, index = {"node": slice(lo, lo + width)}, (slice(lo, lo + width),)
                 mine = _with_retries(lambda: mesh[var].isel(sel).values)
-                theirs = _with_retries(lambda: src.read(var, index))
+                source_name = mesh[var].attrs.get("source_name", var)
+                theirs = _with_retries(lambda: src.read(source_name, index))
                 out.append(
                     {"group": "mesh", "var": var, "file": url, "max_abs_diff": _diff(mine, theirs)}
                 )
