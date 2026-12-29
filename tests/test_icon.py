@@ -13,6 +13,8 @@ import pytest
 import xarray as xr
 
 from planetary_datasets import config as config_module
+from planetary_datasets.common.codec_level import WRITE_CLEVEL_ENV
+from planetary_datasets.common.store import split_manifests_along
 from planetary_datasets.config import MissingCredential
 from planetary_datasets.providers import icon
 
@@ -395,6 +397,31 @@ def test_ruc_provider_has_one_store_per_cadence(local_config):
         "15min": "bkr/icon/icon_d2_ruc_15min.icechunk",
         "5min": "bkr/icon/icon_d2_ruc_5min.icechunk",
     }
+
+
+@pytest.mark.parametrize("cadence, chunks", [("60min", 720), ("15min", 2880), ("5min", 8640)])
+def test_ruc_stores_split_manifests_every_30_days(local_config, cadence, chunks):
+    provider = icon.ICOND2RUCProvider(cadence, config=local_config)
+    repo = provider.get_icechunk_repo()
+    assert repr(repo.config.manifest.splitting.split_sizes) == repr(
+        split_manifests_along("time", chunks).manifest.splitting.split_sizes
+    )
+
+
+def test_ruc_appends_keep_level_3_whatever_the_variable(local_config, monkeypatch):
+    monkeypatch.setenv(WRITE_CLEVEL_ENV, "7")
+    provider = icon.ICOND2RUCProvider("60min", config=local_config)
+    assert provider.zstd_level == 3
+    repo = provider.get_icechunk_repo()
+    for hour in range(2):
+        ds = xr.Dataset(
+            {"t_2m": (("time", "values"), np.ones((1, 4), dtype="float32"))},
+            coords={"time": [np.datetime64("2026-12-01T00") + np.timedelta64(hour, "h")]},
+        )
+        assert provider.write_to_icechunk(repo, ds)
+    stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert stored.sizes["time"] == 2
+    assert stored["t_2m"].encoding["compressors"][0].clevel == 3
 
 
 def test_ruc_store_suffix(local_config):

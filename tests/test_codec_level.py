@@ -166,3 +166,31 @@ def test_sharded_array_is_relevelled_and_reads_back(tmp_path):
     inner = [c for c in sharding["configuration"]["codecs"] if c["name"] == "blosc"]
     assert inner[0]["configuration"]["clevel"] == 7
     np.testing.assert_array_equal(stored[:], values)
+
+
+def test_write_clevel_overrides_the_variable(tmp_path, monkeypatch):
+    monkeypatch.setenv(WRITE_CLEVEL_ENV, "7")
+    reference = repo_at(tmp_path / "reference")
+    for t in range(3):
+        assert write_to_icechunk(reference, step(t))
+
+    repo = repo_at(tmp_path / "level3")
+    assert write_to_icechunk(repo, step(0), clevel=3)
+    assert blosc_level(repo, "t2m") == 3
+    assert write_to_icechunk(repo, step(1), clevel=3)
+    assert blosc_level(repo, "t2m") == 3
+    assert blosc_level(repo, "wind") == 3
+
+    # A store at the variable's level moves to clevel on its next append.
+    assert blosc_level(reference, "t2m") == 7
+    moved = repo_at(tmp_path / "moved")
+    for t in range(2):
+        assert write_to_icechunk(moved, step(t))
+    assert write_to_icechunk(moved, step(2), clevel=3)
+    assert blosc_level(moved, "t2m") == 3
+    xr.testing.assert_identical(read(moved), read(reference))
+
+
+def test_write_clevel_is_checked(tmp_path):
+    with pytest.raises(ValueError):
+        write_to_icechunk(repo_at(tmp_path), step(0), clevel=12)
