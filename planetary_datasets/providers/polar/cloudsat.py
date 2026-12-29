@@ -142,6 +142,10 @@ class CloudSatGeoprofProvider(PointObservationProvider):
     store_prefix = "bkr/polar/cloudsat_2b_geoprof.icechunk"
     partition_freq = "D"
     clevel = 3
+    #: A day is not a whole number of stored chunks (57,902 rows in the live store), so an
+    #: append starts part-way through one and the 20,000-row dask chunks straddle stored
+    #: chunk boundaries: "would overlap multiple Dask chunks" from 2006-07-25 without this.
+    align_chunks = True
     short_name = "CLDSAT_2B_GEOPROF"
     version = "P_R06"
     start = "2006-06-02"

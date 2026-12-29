@@ -68,3 +68,32 @@ def test_day_clips_and_dedups(local_config, tmp_path, monkeypatch):
     # a covers 00:00:00-00:02:59 of the day, b 00:01:00-00:05:59: union is 00:00:00-00:05:59
     assert len(t) == 360
     assert not p.missing_timesteps(pd.DatetimeIndex([day]))
+
+
+def _profiles(day: str, n: int) -> xr.Dataset:
+    times = pd.Timestamp(day) + pd.to_timedelta(np.arange(n), unit="s")
+    return xr.Dataset(
+        {
+            "Radar_Reflectivity": (
+                ("time", "bin"),
+                np.arange(n * 3, dtype="float32").reshape(n, 3),
+            ),
+            "orbit": ("time", np.full(n, 7, "int32")),
+        },
+        coords={"time": ("time", times.values)},
+    )
+
+
+def test_append_part_way_through_a_stored_chunk(local_config):
+    """A day whose dask chunks straddle stored chunk boundaries still appends unchanged."""
+    from planetary_datasets.providers.observations._points import append_point_observations
+
+    p = cloudsat.CloudSatGeoprofProvider(config=local_config)
+    repo = p.get_icechunk_repo()
+    first, second = _profiles("2006-07-24", 7), _profiles("2006-07-25", 13)
+    assert append_point_observations(repo, first, chunk_rows=5)
+    assert p.write_to_icechunk(repo, second.chunk({"time": 4}))
+    ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    expected = xr.concat([first, second], dim="time")
+    np.testing.assert_array_equal(ds.time.values, expected.time.values)
+    np.testing.assert_array_equal(ds.Radar_Reflectivity.values, expected.Radar_Reflectivity.values)
