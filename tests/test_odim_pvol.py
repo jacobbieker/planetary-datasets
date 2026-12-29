@@ -468,3 +468,36 @@ def test_forward_relists_recent_days_so_late_files_are_recorded(site_repo, monke
     fmi.forward("fitst", now=now + dt.timedelta(days=1), lister=lister, **kwargs)
     assert min(seen) == dt.date(2025, 6, 15)
     assert list(pvol.late_volumes(repo)["key"]) == [_key(5)]
+
+
+def test_a_group_from_before_layout_versions_keeps_its_axis(site_repo):
+    """A held layout without ``odim_version`` matches, is stamped, then versions split."""
+    repo, root = site_repo
+    _ingest(repo, root, {_key(0): build_volume(0, sweeps=SWEEPS[:1])[0]})
+    session = repo.writable_session("main")
+    group = zarr.open_group(session.store, mode="a")["sweep_00.30_500m"]
+    legacy = dict(group.attrs["layout"])
+    legacy.pop("odim_version")
+    group.attrs["layout"] = legacy
+    session.commit("a layout from before odim_version")
+    _ingest(repo, root, {_key(5): build_volume(5, sweeps=SWEEPS[:1])[0]})
+    group = _open(repo)["sweep_00.30_500m"]
+    assert group["time"].shape == (2,)
+    assert group.attrs["layout"]["odim_version"] == "H5rad 2.3"
+    assert "sweep_00.30_500m_v2" not in _open(repo)
+    _ingest(repo, root, {_key(10): build_volume(10, sweeps=SWEEPS[:1], version=b"H5rad 2.4")[0]})
+    assert _open(repo)["sweep_00.30_500m_v2"]["time"].shape == (1,)
+
+
+def test_a_second_writer_is_refused(site_repo):
+    """The writer attribute admits one named writer at a time."""
+    repo, _ = site_repo
+    pvol.claim_writer(repo, "backfill")
+    pvol.claim_writer(repo, "backfill")
+    with pytest.raises(pvol.WriterError, match="backfill"):
+        pvol.claim_writer(repo, "forward")
+    pvol.release_writer(repo, "forward")
+    with pytest.raises(pvol.WriterError):
+        pvol.claim_writer(repo, "forward")
+    pvol.release_writer(repo, "backfill")
+    pvol.claim_writer(repo, "forward")

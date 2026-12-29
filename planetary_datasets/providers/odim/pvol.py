@@ -441,8 +441,14 @@ def late_volumes(repo) -> pd.DataFrame:
 
 
 def _compatible(layout: dict, wanted: dict) -> bool:
-    fields = ("odim_version", "nrays", "nbins", "rscale", "rstart")
-    if any(layout.get(k) != wanted.get(k) for k in fields):
+    """Whether a sweep of layout ``wanted`` can join a group of ``layout``.
+
+    A group written before layouts carried ``odim_version`` matches any version; the
+    first sweep appended to it stamps its version (:func:`_stamp_version`).
+    """
+    if any(layout[k] != wanted[k] for k in ("nrays", "nbins", "rscale", "rstart")):
+        return False
+    if "odim_version" in layout and layout["odim_version"] != wanted.get("odim_version"):
         return False
     held = layout["quantities"]
     return all(held.get(q, spec) == spec for q, spec in wanted["quantities"].items())
@@ -604,7 +610,11 @@ def write_batch(
                     break
                 entry = trial[name]
                 specs = {**entry.layout["quantities"], **sweep.layout["quantities"]}
-                entry.layout = {**entry.layout, "quantities": specs}
+                entry.layout = {
+                    "odim_version": sweep.odim_version,
+                    **entry.layout,
+                    "quantities": specs,
+                }
                 entry.sweeps.append((sweep, volume_time, row.key, row.last_modified))
                 placed.append(name)
             if problem:
@@ -632,6 +642,7 @@ def write_batch(
         if not entry.sweeps:
             continue
         group = root[name] if name in root else _create_group(root, name, entry.layout)
+        _stamp_version(group, entry.layout)
         refs_total += _append_sweeps(icechunk, session, group, name, entry, source)
     _append(_table(root, "volumes", VOLUME_ARRAYS), rows)
     _log_skipped(root, rows, now)
@@ -643,6 +654,13 @@ def write_batch(
         "refs": refs_total,
         "groups": sum(1 for e in planned.values() if e.sweeps),
     }
+
+
+def _stamp_version(group, layout: dict) -> None:
+    """Record the ODIM version in a group layout written before layouts carried it."""
+    held = dict(group.attrs["layout"])
+    if "odim_version" not in held and "odim_version" in layout:
+        group.attrs["layout"] = {"odim_version": layout["odim_version"], **held}
 
 
 def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source: str) -> int:
@@ -815,13 +833,15 @@ def retry_problem_rows(
     now=None,
     problems: bool = True,
     read_failed: bool = False,
+    exclude: set | frozenset = frozenset(),
 ):
     """Read the listed volumes recorded with an unresolved problem again, in one commit.
 
     ``problems`` retries volumes recorded with a problem, ``read_failed`` the ones skipped
     after :data:`READ_TRIES` failed reads (:func:`record_read_failures`), so a key capped by
     transient errors is recovered rather than lost. A read that fails again is a still
-    failing retry, not an error.
+    failing retry, not an error. Keys in ``exclude`` are left for the caller (files newer
+    than the time axis, which :func:`ingest_rows` puts on the axis).
 
     A volume that now indexes cannot join the time axis behind newer volumes: it is written
     to ``/late`` (unless held there already) and logged once in ``/skipped`` as
@@ -837,6 +857,7 @@ def retry_problem_rows(
     keys = (_problem_keys(repo) if problems else set()) | (
         _open_read_failed_keys(repo) if read_failed else set()
     )
+    keys -= set(exclude)
     again = rows[rows["key"].isin(keys)]
     if not len(again):
         return {"retried": 0, "still_failing": 0, "now_index": 0}
@@ -1041,6 +1062,7 @@ def ingest_rows(
         _record_before_start(repo, rows[~keep], start, now=now)
         rows = rows[keep]
     rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
+    fresh = _newer_read_failed(repo, rows) if retry_read_failed else set()
     if retry_problems or retry_read_failed:
         totals["retry"] = retry_problem_rows(
             repo,
@@ -1051,8 +1073,10 @@ def ingest_rows(
             now=now,
             problems=retry_problems,
             read_failed=retry_read_failed,
+            exclude=fresh,
         )
-    rows = rows[~rows["key"].isin(_read_failed_keys(repo))].reset_index(drop=True)
+    skip = _read_failed_keys(repo) - fresh
+    rows = rows[~rows["key"].isin(skip)].reset_index(drop=True)
     rows, late = split_late(repo, rows)
     totals["late"] = record_late(repo, late, now=now)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1079,9 +1103,80 @@ def ingest_rows(
             out = (writer or write_batch)(repo, indexed, source, message, start=start)
             for key in ("volumes", "referenced", "sweeps", "refs"):
                 totals[key] += out[key]
+            _resolve_read_failed(repo, [r for r in chunk if r.key in fresh], now=now)
             logger.info(f"{chunk[-1].time}: {out}")
     totals["before_start"] = before
     return totals
+
+
+def _newer_read_failed(repo, rows: pd.DataFrame) -> set[str]:
+    """Listed ``read_failed`` keys newer than the store's newest volume."""
+    keys = _open_read_failed_keys(repo)
+    last = last_volume(repo)
+    return {
+        key
+        for key, time in zip(rows["key"], rows["time"], strict=True)
+        if key in keys and (last is None or (_seconds(time), key) > last)
+    }
+
+
+def _resolve_read_failed(repo, rows: list, now=None) -> None:
+    """Log ``read_failed`` keys a retry put on the time axis as ``retried``."""
+    import zarr
+
+    if not rows:
+        return
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    _append(
+        _table(root, "skipped", SKIPPED_ARRAYS),
+        {
+            "time": [_seconds(r.time) for r in rows],
+            "key": [r.key for r in rows],
+            "kind": ["retried"] * len(rows),
+            "reason": ["read on retry; on the time axis"] * len(rows),
+            "seen": [_now_seconds(now)] * len(rows),
+        },
+    )
+    session.commit(f"{len(rows)} read_failed volumes read on retry")
+
+
+class WriterError(RuntimeError):
+    """Another writer holds the store."""
+
+
+def claim_writer(repo, name: str) -> None:
+    """Record ``name`` as the store's one writer (root attribute ``writer``).
+
+    Raises:
+        WriterError: Another writer's name is recorded; release it first.
+        icechunk.ConflictError: Another writer claimed it at the same time.
+    """
+    import zarr
+
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    held = root.attrs.get("writer")
+    if held and held != name:
+        raise WriterError(f"the store's writer is {held!r}, not {name!r}")
+    if held != name:
+        root.attrs["writer"] = name
+        session.commit(f"writer {name}")
+
+
+def release_writer(repo, name: str) -> None:
+    """Clear the store's writer if it is ``name``."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    session = repo.writable_session("main")
+    try:
+        root = zarr.open_group(session.store, mode="r+")
+    except GroupNotFoundError:
+        return
+    if root.attrs.get("writer") == name:
+        root.attrs["writer"] = ""
+        session.commit(f"writer {name} released")
 
 
 def _attempt(indexer, row, store, fetcher):

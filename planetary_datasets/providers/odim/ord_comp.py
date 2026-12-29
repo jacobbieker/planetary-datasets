@@ -50,6 +50,7 @@ import io
 import json
 import re
 import resource
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -571,13 +572,18 @@ def forward(
     store=None,
     lister: Callable = list_days,
     fetcher: Callable = fetch,
-    start=FORWARD_START,
+    start=None,
     workers: int = 4,
 ) -> dict:
     """Reference the settled UTC days after the store's newest composite, a commit a day.
 
+    ``start`` defaults to the store's recorded start (the backfill's
+    :data:`BACKFILL_START`), or :data:`FORWARD_START` for a new store. The store's writer
+    is claimed as ``forward`` for the run (:func:`pvol.claim_writer`).
+
     Raises:
         ValueError: The store records another start, or holds files and records none.
+        pvol.WriterError: Another writer (the backfill) holds the store.
     """
     import zarr
     from zarr.errors import GroupNotFoundError
@@ -585,10 +591,22 @@ def forward(
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.date()
     repo = repo or open_repo()
+    if start is None:
+        start = store_start(repo) or FORWARD_START
+    start = pd.Timestamp(start)
+    start = start.tz_convert(None) if start.tz is not None else start
     try:
         pvol.refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
     except GroupNotFoundError:
         pass
+    pvol.claim_writer(repo, "forward")
+    try:
+        return _forward(repo, now, today, store, lister, fetcher, start, workers)
+    finally:
+        pvol.release_writer(repo, "forward")
+
+
+def _forward(repo, now, today, store, lister, fetcher, start, workers) -> dict:
     last = pvol.last_volume(repo)
     if last is None:
         first = max(today - dt.timedelta(days=FORWARD_START_DAYS), pd.Timestamp(start).date())
@@ -602,6 +620,24 @@ def forward(
     settled = pd.Timestamp(now - FORWARD_SETTLE).tz_convert("UTC").tz_localize(None)
     rows = rows[rows["time"] < settled.floor("D")]
     return ingest(rows, repo, store, fetcher, start=start, workers=workers, now=now)
+
+
+def _max_rss_mb() -> int:
+    """Peak resident memory in MB: ``ru_maxrss`` is bytes on macOS, KB on Linux."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(peak // 2**20 if sys.platform == "darwin" else peak // 2**10)
+
+
+def store_start(repo):
+    """The start a store records, or None for a new store or one without a start."""
+    import zarr
+    from zarr.errors import GroupNotFoundError
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except GroupNotFoundError:
+        return None
+    return root.attrs.get("start") or None
 
 
 def _backfill_month(repo, store, first, month_end, start, lister, fetcher, workers) -> dict:
@@ -628,7 +664,7 @@ def _backfill_month(repo, store, first, month_end, start, lister, fetcher, worke
         "mismatches": back.get("mismatches", [])[:20],
         "wall_s": round(time.time() - began, 1),
         "cpu_s": round(time.process_time() - cpu, 1),
-        "maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024,
+        "maxrss_mb": _max_rss_mb(),
     }
 
 
@@ -650,12 +686,22 @@ def backfill(
     After each month :data:`BACKFILL_SAMPLE` referenced files are read back and a line is
     appended to ``log_path`` (JSON lines). Only days that ended :data:`FORWARD_SETTLE` ago
     are indexed; once caught up it waits an hour at a time, and it returns when it reaches
-    ``end``, where :func:`forward` (with ``start`` the store's recorded start) takes over.
+    ``end``, where :func:`forward` (which defaults to the store's recorded start) takes
+    over. The store's writer is claimed as ``backfill`` for the run.
 
     Raises:
         ValueError: The store records another start.
+        pvol.WriterError: Another writer (forward) holds the store.
     """
     repo = repo or open_repo()
+    pvol.claim_writer(repo, "backfill")
+    try:
+        return _backfill(repo, store, log_path, lister, fetcher, start, end, clock, sleep, workers)
+    finally:
+        pvol.release_writer(repo, "backfill")
+
+
+def _backfill(repo, store, log_path, lister, fetcher, start, end, clock, sleep, workers):
     store = store if store is not None else source_store()
     clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
     start, end = pd.Timestamp(start), pd.Timestamp(end)
