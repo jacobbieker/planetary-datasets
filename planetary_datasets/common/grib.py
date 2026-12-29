@@ -90,6 +90,10 @@ _UNSTRUCTURED_GRID_TEMPLATE = 101
 _MISSING_SURFACE_TYPE = 255
 
 
+class GribFramingError(ValueError):
+    """The bytes are not exactly one complete GRIB2 message: none, truncated, or more."""
+
+
 @dataclasses.dataclass(frozen=True)
 class GribFieldInfo:
     """The header of a single GRIB2 field, read without decoding its values.
@@ -142,26 +146,92 @@ def _check_single_grib2_message(message: GribMessage) -> memoryview:
         A flat byte view of ``message``.
 
     Raises:
-        ValueError: If ``message`` is not one complete GRIB2 message with nothing after.
+        GribFramingError: If ``message`` is not one complete GRIB2 message with nothing after.
     """
     view = memoryview(message).cast("B")
     size = len(view)
     if size < _GRIB2_SECTION0_LENGTH or view[:4] != b"GRIB":
-        raise ValueError(f"no GRIB message in {size} bytes")
+        raise GribFramingError(f"no GRIB message in {size} bytes")
     edition = view[7]
     if edition != 2:
-        raise ValueError(f"expected a GRIB2 message, got GRIB edition {edition}")
+        raise GribFramingError(f"expected a GRIB2 message, got GRIB edition {edition}")
     total_length = int.from_bytes(view[8:_GRIB2_SECTION0_LENGTH], "big")
     if total_length > size:
-        raise ValueError(f"truncated GRIB2 message: header says {total_length} bytes, got {size}")
+        raise GribFramingError(
+            f"truncated GRIB2 message: header says {total_length} bytes, got {size}"
+        )
     if total_length < size:
-        raise ValueError(
+        raise GribFramingError(
             f"expected exactly one GRIB2 message, but {size - total_length} bytes follow "
             f"the first {total_length}-byte message"
         )
     if view[total_length - len(_GRIB_END_MARKER) : total_length] != _GRIB_END_MARKER:
-        raise ValueError("GRIB2 message does not end with 7777")
+        raise GribFramingError("GRIB2 message does not end with 7777")
     return view
+
+
+#: The sections of a single-field GRIB2 message after section 0, in order; section 2
+#: (local use) is optional.
+_SINGLE_FIELD_SECTIONS = ((1, 2, 3, 4, 5, 6, 7), (1, 3, 4, 5, 6, 7))
+
+
+def first_message_before_junk(message: GribMessage) -> memoryview:
+    """The first GRIB2 message of ``message``, when what follows it is junk, not GRIB.
+
+    For files that hold one complete message followed by bytes that belong to no message:
+    an old mirror rewrote files in place without truncating them, or preallocated them
+    longer than the download, so a few archived ICON files end in zeros or in the tail of
+    an earlier, longer write. The first message is only returned when it is complete in
+    its own right: its section 0 length is within the bytes, its sections 1 to 7 follow
+    one another exactly up to the ``7777`` that ends it, and nothing after it starts
+    another GRIB message (a second field, or part of one, is never discarded). Whether it
+    is the field the file should hold is for the caller to check against its header.
+
+    Args:
+        message: The file's bytes.
+
+    Returns:
+        A view of the first message: all of ``message`` when nothing follows it.
+
+    Raises:
+        GribFramingError: If ``message`` does not start with a GRIB2 message, the message is
+            truncated or malformed, or another GRIB message follows it.
+    """
+    view = memoryview(message).cast("B")
+    size = len(view)
+    if size < _GRIB2_SECTION0_LENGTH or view[:4] != b"GRIB":
+        raise GribFramingError(f"no GRIB message in {size} bytes")
+    if view[7] != 2:
+        raise GribFramingError(f"expected a GRIB2 message, got GRIB edition {view[7]}")
+    total_length = int.from_bytes(view[8:_GRIB2_SECTION0_LENGTH], "big")
+    if total_length > size:
+        raise GribFramingError(
+            f"truncated GRIB2 message: header says {total_length} bytes, got {size}"
+        )
+    end = total_length - len(_GRIB_END_MARKER)
+    sections = []
+    offset = _GRIB2_SECTION0_LENGTH
+    while offset < end:
+        if offset + 5 > end:
+            raise GribFramingError(f"GRIB2 section header at byte {offset} runs past the message")
+        length = int.from_bytes(view[offset : offset + 4], "big")
+        number = view[offset + 4]
+        if length < 5 or offset + length > end:
+            raise GribFramingError(
+                f"GRIB2 section {number} at byte {offset} has length {length}, which does not "
+                f"fit the {total_length}-byte message"
+            )
+        sections.append(number)
+        offset += length
+    if offset != end or view[end:total_length] != _GRIB_END_MARKER:
+        raise GribFramingError("GRIB2 sections do not end exactly at the message's 7777")
+    if tuple(sections) not in _SINGLE_FIELD_SECTIONS:
+        raise GribFramingError(f"GRIB2 sections {sections} are not those of a single field")
+    if bytes(view[total_length:]).find(b"GRIB") >= 0:
+        raise GribFramingError(
+            f"another GRIB message follows the first {total_length}-byte message; not discarding it"
+        )
+    return view[:total_length]
 
 
 @contextlib.contextmanager

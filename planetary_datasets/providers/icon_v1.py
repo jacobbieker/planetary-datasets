@@ -174,7 +174,12 @@ from planetary_datasets.common.generations import (
     GenerationalStoreMixin,
     snap_to_stored_coords,
 )
-from planetary_datasets.common.grib import decode_grib_field, grib_field_info
+from planetary_datasets.common.grib import (
+    GribFramingError,
+    decode_grib_field,
+    first_message_before_junk,
+    grib_field_info,
+)
 from planetary_datasets.common.lazy_fields import (
     FieldVariable,
     Reader,
@@ -669,6 +674,100 @@ class RunCompleteness:
         return ", ".join(f"{param} {count:,}" for param, count in top) or "none"
 
 
+#: Path of an archived field: its level (if any), run, member (if any) and step.
+_FIELD_PATH = re.compile(
+    r"/p/[^/]+(?:/wvl1/\d+)?(?:/lvt1/(?P<level_type>\d+)/lv1/(?P<level>[^/]+))?"
+    r"/r/(?P<run>[^/]+?)(?:/e/\d+)?/s/PT(?P<step>\d+)H00M\.grib2$"
+)
+
+#: Defective archived files named at WARNING per run; the rest are only counted.
+DEFECTS_LOGGED = 5
+
+
+class _Defects:
+    """Counts a run's archived files that were not one clean GRIB2 message.
+
+    ``salvaged`` held one complete message, the right field, then junk; it was read.
+    ``unusable`` could not be read safely and is stored as NaN, like a missing file.
+    """
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+        self.salvaged = 0
+        self.unusable = 0
+        self._lock = threading.Lock()
+
+    def record(self, uri: str, salvaged: bool, reason: str) -> None:
+        """Count one defective file, naming the first few of each kind in the log."""
+        with self._lock:
+            if salvaged:
+                self.salvaged += 1
+                count = self.salvaged
+            else:
+                self.unusable += 1
+                count = self.unusable
+        if count <= DEFECTS_LOGGED:
+            verdict = "read its first message" if salvaged else "storing NaN for it"
+            logger.warning(f"{self.what}: {uri}: {reason}; {verdict}")
+        else:
+            logger.debug(f"{self.what}: {uri}: {reason}")
+
+
+def _header_mismatch(info, uri: str, grid_number: int, n_cells: int) -> str | None:
+    """Why the header of a salvaged message is not the field ``uri`` should hold, if not."""
+    match = _FIELD_PATH.search(uri)
+    if match is None:
+        return f"cannot tell which field {uri} should hold"
+    run = pd.Timestamp(match["run"].replace("%3A", ":"))
+    if info.init_time != run:
+        return f"its run is {info.init_time}, not {run}"
+    if info.step_hours != int(match["step"]):
+        return f"its step is {info.step_hours} h, not {int(match['step'])} h"
+    if info.number_of_values != n_cells:
+        return f"it has {info.number_of_values} values, not {n_cells}"
+    if info.grid_number is not None and info.grid_number != grid_number:
+        return f"it is on grid {info.grid_number}, not {grid_number}"
+    if match["level_type"] is not None:
+        if info.level_type != int(match["level_type"]):
+            return f"its level type is {info.level_type}, not {match['level_type']}"
+        if info.level is None or not np.isclose(
+            info.level, float(match["level"]), rtol=1e-6, atol=1e-9
+        ):
+            return f"its level is {info.level}, not {match['level']}"
+    return None
+
+
+def usable_archived_message(
+    data: bytes, uri: str, grid_number: int, n_cells: int
+) -> tuple[memoryview | None, str]:
+    """The GRIB2 message an archived file holds, salvaged from junk after it if safe.
+
+    For a file the decoder refused. One with bytes after its message (an old mirror
+    rewrote files in place without truncating them) is reduced to that message only if
+    :func:`~planetary_datasets.common.grib.first_message_before_junk` finds it complete,
+    with no other GRIB message after it, and its header is the field the path names: same
+    run, step, level type and level, value count and grid. Anything else (a truncated
+    file, a second message, a header for another field) is unusable.
+
+    Returns:
+        ``(message, reason)``: the first message and why it needed salvaging, or None and
+        why the file is unusable.
+    """
+    view = memoryview(data).cast("B")
+    try:
+        first = first_message_before_junk(view)
+    except GribFramingError as exc:
+        return None, str(exc)
+    try:
+        info = grib_field_info(first)
+    except ValueError as exc:
+        return None, f"its first message cannot be read: {exc}"
+    mismatch = _header_mismatch(info, uri, grid_number, n_cells)
+    if mismatch is not None:
+        return None, f"its first message is not this field: {mismatch}"
+    return first, f"{len(view) - len(first)} bytes of junk after a complete message"
+
+
 @dataclasses.dataclass
 class _RunState:
     """What :meth:`ICONV1Provider.process` learnt about a run, for the write."""
@@ -677,6 +776,7 @@ class _RunState:
     expected: int
     progress: _Progress
     listed: RunCompleteness | None = None
+    defects: "_Defects | None" = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1294,11 +1394,12 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             1 for uri in input_files if _param_of(uri) not in era_plan.schema.coordinate_params
         )
         progress = _Progress(f"{self.name} {it:%Y-%m-%dT%H}", expected)
+        defects = _Defects(f"{self.name} {it:%Y-%m-%dT%H}")
         workers = self.live_fetch_workers if source == "live" else self.fetch_workers
         ds = lazy_field_dataset(
             variables,
             coords,
-            self._reader(source, progress, era_plan.era.grid_number),
+            self._reader(source, progress, era_plan.era.grid_number, n_cells, defects),
             fetch_workers=workers,
             attrs={
                 "title": f"DWD {self.model} forecasts",
@@ -1310,7 +1411,7 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             token=f"{self.model}:{it.isoformat()}:{source}",
         )
         listed = self.completeness.get(it)
-        self._runs[it] = _RunState(source, expected, progress, listed)
+        self._runs[it] = _RunState(source, expected, progress, listed, defects)
         return ds
 
     def _uri_for(
@@ -1378,31 +1479,39 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
 
         return uri_for
 
-    def _reader(self, source: Source, progress: _Progress, grid_number: int) -> Reader:
+    def _reader(
+        self,
+        source: Source,
+        progress: _Progress,
+        grid_number: int,
+        n_cells: int | None = None,
+        defects: _Defects | None = None,
+    ) -> Reader:
         """A reader that GETs a field and decodes it into its row.
 
         The first field of each parameter also has its header checked against the run's
-        era's grid; every field's length is checked by the decoder.
+        era's grid; every field's length is checked by the decoder. An archived file that
+        is not exactly one GRIB2 message goes through :func:`usable_archived_message`: read
+        from its first message if that is safely the field, NaN (counted as unreadable)
+        otherwise, and counted in ``defects`` either way. A file from DWD's live server
+        must be exactly one message.
         """
         options = storage_options(source)
         checked: set[str] = set()
         lock = threading.Lock()
 
-        def read(uri: str, row: np.ndarray) -> bool:
-            data = read_bytes(uri, storage_options=options)
-            if data is None:
-                progress.record(False)
-                return False
+        def decode(uri: str, data: bytes | memoryview, row: np.ndarray) -> bool:
             param = _param_of(uri)
             with lock:
                 first = param not in checked
-                checked.add(param)
             if first:
                 info = grib_field_info(data)
                 if info.grid_number is not None and info.grid_number != grid_number:
                     raise ValueError(
                         f"{uri} is on grid {info.grid_number}, not the era's {grid_number}"
                     )
+                with lock:
+                    checked.add(param)
             # Decoding casts to the row's dtype; in a float16 row a value beyond float16's
             # range becomes inf, which no GRIB field holds.
             with np.errstate(over="ignore"):
@@ -1416,6 +1525,24 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
                 )
             progress.record(True)
             return True
+
+        def read(uri: str, row: np.ndarray) -> bool:
+            data = read_bytes(uri, storage_options=options)
+            if data is None:
+                progress.record(False)
+                return False
+            try:
+                return decode(uri, data, row)
+            except GribFramingError:
+                if source != "archive" or n_cells is None:
+                    raise
+                message, reason = usable_archived_message(data, uri, grid_number, n_cells)
+                if defects is not None:
+                    defects.record(uri, salvaged=message is not None, reason=reason)
+                if message is None:
+                    progress.record(False)
+                    return False
+                return decode(uri, message, row)
 
         return read
 
@@ -1761,6 +1888,7 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
             expected = listed.expected if listed is not None else read
             absent = listed.expected - listed.present if listed is not None else 0
             source = state.source if state is not None else "unknown"
+            defects = state.defects if state is not None else None
             message = (
                 f"{self.name}: {it:%Y-%m-%dT%H:%M} from {source}; {absent + total} of "
                 f"{expected if expected is not None else '?'} fields missing at the source "
@@ -1774,6 +1902,13 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
                 "fields_unreadable": total,
                 "fields_missing": absent + total,
             }
+            if defects is not None and (defects.salvaged or defects.unusable):
+                message += (
+                    f"; {defects.salvaged} defective files read from their first message, "
+                    f"{defects.unusable} unusable"
+                )
+                metadata["fields_salvaged"] = defects.salvaged
+                metadata["fields_defective"] = defects.unusable
             if self.members:
                 metadata["members"] = self.members
             try:
@@ -1788,6 +1923,12 @@ class ICONV1Provider(GenerationalStoreMixin, BaseProvider):
                 time.sleep(min(2**attempt, 30))
                 continue
             self._log_missing(it, missing, read, ds, listed)
+            if defects is not None and (defects.salvaged or defects.unusable):
+                logger.warning(
+                    f"{self.name}: run {it}: {defects.salvaged:,} archived files had junk "
+                    f"after a complete message and were read from it; {defects.unusable:,} "
+                    "were unusable and are NaN"
+                )
             return True
         raise RuntimeError("unreachable")
 

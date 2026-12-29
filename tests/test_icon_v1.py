@@ -499,6 +499,60 @@ def test_archive_gaps_are_nan_and_counted(source, local_config):
     assert commit.metadata["source"] == "archive"
 
 
+def test_defective_archive_files_are_salvaged_or_nan_and_counted(source, monkeypatch, local_config):
+    """A file with junk after a good message is read from it; an unusable one is NaN."""
+    salvageable = uri("T_2M", None, None, 1, RUN_00)
+    unusable = uri("T", 150, "2", 2, RUN_00)
+    junk = b"JUNK"
+    read_bytes, decode = source.read_bytes, source.decode
+
+    def junky_read(u, **kwargs):
+        data = read_bytes(u, **kwargs)
+        return data + junk if u in {salvageable, unusable} else data
+
+    def strict_decode(data, dtype=np.float32, out=None):
+        if bytes(data).endswith(junk):
+            raise icon_v1.GribFramingError("expected exactly one GRIB2 message, but 4 bytes follow")
+        return decode(bytes(data), dtype=dtype, out=out)
+
+    def judge(data, u, grid_number, n_cells):
+        assert n_cells == N_CELLS
+        if u == salvageable:
+            return memoryview(bytes(data)[: -len(junk)]), "4 bytes of junk after a message"
+        return None, "another GRIB message follows"
+
+    monkeypatch.setattr(icon_v1, "read_bytes", junky_read)
+    monkeypatch.setattr(icon_v1, "decode_grib_field", strict_decode)
+    monkeypatch.setattr(icon_v1, "usable_archived_message", judge)
+    provider = ICONV1Provider("eu_art")
+    assert provider.run_partition(RUN_00) is True
+    ds = open_store(local_config, provider.store_prefix)
+    np.testing.assert_array_equal(
+        ds["t_2m"].isel(init_time=0, step=1).values,
+        field_value(salvageable).astype(np.float16),
+    )
+    assert np.isnan(ds["t_ml"].isel(init_time=0, step=2, model_level=1).values).all()
+    assert np.isfinite(ds["t_ml"].isel(init_time=0, step=2, model_level=0).values).all()
+    commit = next(iter(local_config.icechunk_repo(provider.store_prefix).ancestry(branch="main")))
+    assert commit.metadata["fields_salvaged"] == 1
+    assert commit.metadata["fields_defective"] == 1
+    assert commit.metadata["fields_unreadable"] == 1
+    assert "1 defective files read from their first message, 1 unusable" in commit.message
+
+
+def test_a_live_file_must_be_exactly_one_message(source, monkeypatch):
+    def strict_decode(data, dtype=np.float32, out=None):
+        raise icon_v1.GribFramingError("expected exactly one GRIB2 message, but 4 bytes follow")
+
+    monkeypatch.setattr(icon_v1, "decode_grib_field", strict_decode)
+    provider = ICONV1Provider("eu_art")
+    grid = provider.plan_for(RUN_00).era.grid_number
+    defects = icon_v1._Defects("t")
+    read = provider._reader("live", icon_v1._Progress("t", 1), grid, N_CELLS, defects)
+    with pytest.raises(icon_v1.GribFramingError):
+        read(uri("T_2M", None, None, 1, RUN_00, src="live"), np.empty(N_CELLS, np.float32))
+
+
 def test_a_run_without_coordinates_and_no_store_fails_loudly(source):
     source.missing |= {uri("CLAT", None, None, 0, RUN_00), uri("CLON", None, None, 0, RUN_00)}
     with pytest.raises(icon_v1.MissingGridError):
