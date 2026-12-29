@@ -325,11 +325,11 @@ class ReadError(RuntimeError):
     """
 
 
-def index_row(row, store, fetcher: Callable) -> Indexed:
-    """Read and index one listed volume.
+def index_row(row, store, fetcher: Callable, index: Callable | None = None) -> Indexed:
+    """Read and index one listed file with ``index(raw)`` (default :func:`index_volume`).
 
     A file that reads whole but does not index (not HDF5, an unsupported layout or filter)
-    is the volume's ``problem``, recorded in ``/volumes`` and ``/skipped``.
+    is the file's ``problem``, recorded in ``/volumes`` and ``/skipped``.
 
     Raises:
         ReadError: The read failed after its retries or returned other than the listed size.
@@ -341,7 +341,7 @@ def index_row(row, store, fetcher: Callable) -> Indexed:
     if len(raw) != int(row.size):
         raise ReadError(f"{row.key}: read {len(raw)} bytes, listing says {row.size}")
     try:
-        return Indexed(row, index_volume(raw))
+        return Indexed(row, (index or index_volume)(raw))
     except Exception as exc:  # noqa: BLE001 - recorded on the volume row
         return Indexed(row, None, f"index failed: {type(exc).__name__}: {exc}"[:500])
 
@@ -906,6 +906,51 @@ def record_late(repo, late: pd.DataFrame, now=None) -> int:
     return len(late)
 
 
+#: Runs in which a key may fail to read whole before it is skipped as ``read_failed``.
+READ_TRIES = 5
+
+
+def _read_failed_keys(repo) -> set[str]:
+    table = skipped(repo)
+    return set(table[table["kind"] == "read_failed"]["key"])
+
+
+def record_read_failures(repo, errors: list, read_tries: int = READ_TRIES, now=None) -> set:
+    """Log one failed read of each key in ``errors``, and skip keys out of tries.
+
+    Each run in which a key fails to read whole adds a ``read_try`` row to ``/skipped``.
+    The run that brings a key to ``read_tries`` also adds ``read_failed``; later runs leave
+    the key out, so a permanently short object does not hold back the days after it.
+
+    Returns:
+        The keys that reached ``read_tries`` in this call.
+    """
+    import zarr
+
+    table = skipped(repo)
+    tries = table[table["kind"] == "read_try"].groupby("key").size().to_dict()
+    columns: dict[str, list] = {c: [] for c in SKIPPED_ARRAYS}
+    capped = set()
+    for row, exc in errors:
+        entries = [("read_try", str(exc)[:500])]
+        if tries.get(row.key, 0) + 1 >= read_tries:
+            capped.add(row.key)
+            entries.append(("read_failed", f"{read_tries} runs failed to read it whole"))
+        for kind, reason in entries:
+            columns["time"].append(_seconds(row.time))
+            columns["key"].append(row.key)
+            columns["kind"].append(kind)
+            columns["reason"].append(reason)
+            columns["seen"].append(_now_seconds(now))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    _append(_table(root, "skipped", SKIPPED_ARRAYS), columns)
+    session.commit(f"{len(errors)} failed reads, {len(capped)} skipped")
+    for key in capped:
+        logger.warning(f"{key}: skipped after {read_tries} failed reads")
+    return capped
+
+
 def ingest_rows(
     rows: pd.DataFrame,
     repo,
@@ -916,10 +961,15 @@ def ingest_rows(
     batch_volumes: int | None = 288,
     workers: int = 4,
     now=None,
+    indexer: Callable | None = None,
+    writer: Callable | None = None,
     retry_problems: bool = False,
+    read_tries: int = READ_TRIES,
 ) -> dict:
     """Index and reference listed volumes after the store's newest, one commit per batch.
 
+    ``indexer(row, store, fetcher)`` and ``writer(repo, batch, source, message, start=)``
+    default to :func:`index_row` and :func:`write_batch`; other ODIM objects pass theirs.
     With ``retry_problems`` the listed volumes recorded with a problem are read again
     (:func:`retry_problem_rows`); without it they stay skipped. Every skip is in
     ``/skipped``.
@@ -929,9 +979,14 @@ def ingest_rows(
     batch is ``batch_volumes`` volumes, or with ``batch_volumes=None`` one UTC day of
     volumes, so each commit adds a day to the manifests instead of rewriting them.
 
+    A file that cannot be read whole stops its batch, which commits nothing; after
+    ``read_tries`` such runs the file is skipped as ``read_failed``
+    (:func:`record_read_failures`) and its batch goes ahead without it.
+
     Raises:
         ValueError: ``start`` does not match the store.
-        ReadError: A file could not be read whole; that batch commits nothing.
+        ReadError: A file could not be read whole and has tries left; its batch commits
+            nothing.
         icechunk.ConflictError: A commit lost a race; a rerun picks up after the newest.
     """
     from concurrent.futures import ThreadPoolExecutor
@@ -940,6 +995,7 @@ def ingest_rows(
     from zarr.errors import GroupNotFoundError
 
     totals = {"volumes": 0, "referenced": 0, "sweeps": 0, "refs": 0, "late": 0}
+    totals["read_failed"] = 0
     before = 0
     if start is not None:
         try:
@@ -951,8 +1007,9 @@ def ingest_rows(
         _record_before_start(repo, rows[~keep], start, now=now)
         rows = rows[keep]
     rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
+    rows = rows[~rows["key"].isin(_read_failed_keys(repo))].reset_index(drop=True)
     if retry_problems:
-        totals["retry"] = retry_problem_rows(repo, rows, store, fetcher, now=now)
+        totals["retry"] = retry_problem_rows(repo, rows, store, fetcher, indexer, now=now)
     rows, late = split_late(repo, rows)
     totals["late"] = record_late(repo, late, now=now)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -963,14 +1020,32 @@ def ingest_rows(
             batches = [rows.iloc[i : i + batch_volumes] for i in range(0, len(rows), batch_volumes)]
         for batch in batches:
             chunk = list(batch.itertuples(index=False))
-            indexed = list(pool.map(lambda r: index_row(r, store, fetcher), chunk))
+            indexed = list(pool.map(lambda r: _attempt(indexer, r, store, fetcher), chunk))
+            errors = [(r, e) for r, e in zip(chunk, indexed) if isinstance(e, ReadError)]
+            if errors:
+                capped = record_read_failures(repo, errors, read_tries, now=now)
+                for row, exc in errors:
+                    if row.key not in capped:
+                        raise exc
+                totals["read_failed"] += len(capped)
+                chunk = [r for r, i in zip(chunk, indexed) if not isinstance(i, ReadError)]
+                indexed = [i for i in indexed if not isinstance(i, ReadError)]
+                if not chunk:
+                    continue
             message = f"{len(chunk)} volumes {chunk[0].time}..{chunk[-1].time}"
-            out = write_batch(repo, indexed, source, message, start=start)
+            out = (writer or write_batch)(repo, indexed, source, message, start=start)
             for key in ("volumes", "referenced", "sweeps", "refs"):
                 totals[key] += out[key]
             logger.info(f"{chunk[-1].time}: {out}")
     totals["before_start"] = before
     return totals
+
+
+def _attempt(indexer, row, store, fetcher):
+    try:
+        return (indexer or index_row)(row, store, fetcher)
+    except ReadError as exc:
+        return exc
 
 
 def physical(group, quantity: str, index: int) -> np.ndarray:
