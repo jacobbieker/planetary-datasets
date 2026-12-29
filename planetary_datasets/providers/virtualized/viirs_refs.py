@@ -55,6 +55,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import icechunk
 import pandas as pd
 from loguru import logger
 
@@ -293,6 +294,8 @@ def append_days(
                 "layout": "<year>/<month>/<day>/<shape class>/<every group>, arrays stacked on "
                 "a leading granule dimension",
                 "not_copied_attributes": ", ".join(STRUCTURAL),
+                "checksum": "each reference records the object's last-modified time; not "
+                f"enforced for HTTP containers (icechunk {icechunk.__version__})",
                 "reading": "chunks are HTTPS URLs on LAADS: open the repository with a "
                 "container store carrying your Earthdata bearer token header",
             }
@@ -352,7 +355,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - one failed batch must not abort the range
-            logger.error(f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}.. failed: {exc}")
+            logger.error(
+                f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}.. failed: "
+                f"{type(exc).__name__}: {stacked_refs.redact(exc)}"
+            )
             failed.extend(batch)
             continue
         logger.info(f"viirs refs {args.stream} {batch[0]:%Y-%m-%d}: {added}")

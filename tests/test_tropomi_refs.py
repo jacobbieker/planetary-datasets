@@ -590,7 +590,7 @@ def test_a_source_attribute_named_like_the_marker_is_refused(local_config, sourc
 def test_every_reference_carries_the_listing_last_modified_as_its_checksum(
     local_config, source, monkeypatch
 ):
-    """A source replaced after listing must fail to read: the listing time is each ref's checksum."""
+    """The listing time is each reference's checksum, so a replaced source fails to read."""
     import datetime as dt
 
     import icechunk

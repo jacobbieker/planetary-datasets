@@ -646,12 +646,27 @@ _TRANSIENT_TEXT = re.compile(
 )
 
 
+_SECRET = re.compile(r"(?i)(bearer\s+\S+|authorization\S*|\?\S*)")
+
+
+def redact(text: object) -> str:
+    """``text`` with URL query strings (signed links) and bearer or authorization values cut."""
+    return _SECRET.sub("<redacted>", str(text))
+
+
 def is_transient(error: BaseException) -> bool:
-    """True for a lost commit race or a transient network error; refused data is never."""
+    """True for a lost commit race or a transient network error; refused data is never.
+
+    An HTTP 4xx answer (not found, forbidden, an expired login) is final, bar 408 and 429.
+    """
     import icechunk
+
+    from planetary_datasets.common.earthdata import EarthdataHTTPError
 
     if isinstance(error, Unreferenceable):
         return False
+    if isinstance(error, EarthdataHTTPError):
+        return getattr(error, "status", 0) in (408, 429)
     if isinstance(error, icechunk.ConflictError | ConnectionError | TimeoutError):
         return True
     if isinstance(error, FileNotFoundError | PermissionError):
@@ -680,7 +695,10 @@ def retry(
             if attempt == tries - 1 or not is_transient(error):
                 raise
             pause = random.uniform(0, min(cap, base * 2**attempt))
-            logger.warning(f"retry {attempt + 1}/{tries - 1} in {pause:.1f}s after: {error!r}")
+            logger.warning(
+                f"retry {attempt + 1}/{tries - 1} in {pause:.1f}s after: "
+                f"{type(error).__name__}: {redact(error)}"
+            )
             sleep(pause)
     raise AssertionError("unreachable")
 
@@ -703,6 +721,7 @@ __all__ = [
     "class_name",
     "day_keys",
     "is_transient",
+    "redact",
     "retry",
     "sample_granules",
     "stage_day",

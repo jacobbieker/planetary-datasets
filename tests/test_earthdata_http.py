@@ -86,6 +86,19 @@ def test_range_read_returns_bytes(login):
         assert server.requests[0][1]["Range"] == "bytes=0-3"
 
 
+def test_head_reports_last_modified_and_ignores_a_malformed_header(login):
+    """A readable Last-Modified is returned (UTC); a malformed one is dropped, not a crash."""
+    good = {"Content-Range": "bytes 0-0/10", "Last-Modified": "Sat, 05 Jan 2018 00:30:00 GMT"}
+    with serve(lambda path, n: (206, good, b"a")) as server:
+        found = store(server.url()).head("f.nc")
+    assert found["size"] == 10
+    assert found["last_modified"].isoformat() == "2018-01-05T00:30:00+00:00"
+    bad = {"Content-Range": "bytes 0-0/10", "Last-Modified": "not a date"}
+    with serve(lambda path, n: (206, bad, b"a")) as server:
+        found = store(server.url()).head("f.nc")
+    assert found["size"] == 10 and "last_modified" not in found
+
+
 def test_401_is_final_and_names_the_path_only(login):
     with serve(lambda path, n: (401, {}, b"no")) as server:
         with pytest.raises(earthdata.EarthdataHTTPError) as error:

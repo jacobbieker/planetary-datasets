@@ -467,7 +467,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - one failed batch must not abort the range
-            logger.error(f"tropomi refs {batch[0]:%Y-%m-%d}.. failed: {exc}")
+            logger.error(
+                f"tropomi refs {batch[0]:%Y-%m-%d}.. failed: "
+                f"{type(exc).__name__}: {stacked_refs.redact(exc)}"
+            )
             failed.extend(batch)
             continue
         logger.info(f"tropomi refs {args.stream} {args.product} {batch[0]:%Y-%m-%d}: {added}")

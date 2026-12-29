@@ -187,7 +187,10 @@ class EarthdataHttpStore:
         out = {"path": path, "size": size}
         stamp = response.headers.get("Last-Modified")
         if stamp:
-            out["last_modified"] = email.utils.parsedate_to_datetime(stamp)
+            try:
+                out["last_modified"] = email.utils.parsedate_to_datetime(stamp)
+            except (TypeError, ValueError):
+                logger.warning(f"{path}: unreadable Last-Modified header, ignored")
         return out
 
     def get_range(self, path: str, *, start: int, end: int | None = None, length=None):
