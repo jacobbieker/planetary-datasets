@@ -33,6 +33,14 @@ quantity's dtype, chunking or filters differ from its group's gets the next vari
 A quantity new to a group is added with earlier times left unreferenced (fill) and their
 scale NaN.
 
+Partial volumes (ORD): a radar may send one volume as several files, one per group of
+quantities. :func:`group_partial_rows` groups files by nominal time and elevation set,
+:func:`merge_volumes` merges their sweeps (each quantity references its own file) and the
+merged sweeps go only to groups with exactly that quantity set (``exact_quantities`` in the
+layout). The volume's ``/volumes`` key is its file keys joined by ``|``; a file that
+arrives after its volume was written, or a file of another elevation set at the same time,
+is recorded in ``/late`` and never referenced.
+
 The time axis of every group only grows: a volume at or before the store's newest is late
 (``/late``, never referenced) and a volume whose sweep would not be after its group's
 newest is recorded with the problem and not referenced. Each batch is one commit; a lost
@@ -57,6 +65,8 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+#: Joins the keys of the files of one partial volume into its ``/volumes`` key.
+KEY_SEP = "|"
 SCALE_FIELDS = ("gain", "offset", "nodata", "undetect")
 MAX_VARIANTS = 8
 TIME_CHUNK = 512
@@ -103,6 +113,10 @@ class QuantityIndex:
     fill_value: Any
     scale: tuple[float, float, float, float]
     refs: list[tuple[int, int, int, int]] = field(default_factory=list)
+    #: The object holding the codes and its last-modified time, when the sweep's quantities
+    #: come from several files (:func:`merge_volumes`); empty means the volume's own file.
+    key: str = ""
+    modified: Any = None
 
     @property
     def spec(self) -> dict:
@@ -132,6 +146,8 @@ class SweepIndex:
     stopaz: np.ndarray | None
     quantities: dict[str, QuantityIndex]
     odim_version: str = ""
+    #: Whether the group takes only sweeps with exactly this quantity set.
+    exact_quantities: bool = False
 
     @property
     def base(self) -> str:
@@ -141,7 +157,7 @@ class SweepIndex:
     @property
     def layout(self) -> dict:
         """The group ``layout`` attribute this sweep needs."""
-        return {
+        layout = {
             "odim_version": self.odim_version,
             "nrays": self.nrays,
             "nbins": self.nbins,
@@ -149,6 +165,9 @@ class SweepIndex:
             "rstart": self.rstart,
             "quantities": {name: q.spec for name, q in self.quantities.items()},
         }
+        if self.exact_quantities:
+            layout["exact_quantities"] = True
+        return layout
 
 
 @dataclass
@@ -426,7 +445,7 @@ def _held_keys(repo) -> set[str]:
     keys: set[str] = set()
     for name in ("volumes", "late"):
         if name in root and root[name]["key"].shape[0]:
-            keys.update(str(k) for k in root[name]["key"][:])
+            keys.update(part for k in root[name]["key"][:] for part in str(k).split(KEY_SEP))
     return keys
 
 
@@ -450,7 +469,11 @@ def _compatible(layout: dict, wanted: dict) -> bool:
         return False
     if "odim_version" in layout and layout["odim_version"] != wanted.get("odim_version"):
         return False
+    if layout.get("exact_quantities", False) != wanted.get("exact_quantities", False):
+        return False
     held = layout["quantities"]
+    if wanted.get("exact_quantities") and set(held) != set(wanted["quantities"]):
+        return False
     return all(held.get(q, spec) == spec for q, spec in wanted["quantities"].items())
 
 
@@ -702,13 +725,13 @@ def _append_sweeps(icechunk, session, group, name: str, entry: _Pending, source:
             if held is None:
                 continue
             scales[i] = held.scale
-            checksum = pd.Timestamp(modified).tz_localize("UTC").to_pydatetime() + dt.timedelta(
-                seconds=1
-            )
+            checksum = pd.Timestamp(held.modified or modified).tz_localize(
+                "UTC"
+            ).to_pydatetime() + dt.timedelta(seconds=1)
             specs.extend(
                 icechunk.VirtualChunkSpec(
                     index=[count + i, row, col],
-                    location=f"{source}{key}",
+                    location=f"{source}{held.key or key}",
                     offset=offset,
                     length=length,
                     last_updated_at_checksum=checksum,
@@ -914,21 +937,37 @@ def retry_problem_rows(
     return {"retried": len(results), "still_failing": len(failing), "now_index": len(fixed)}
 
 
-def split_late(repo, rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Rows after the store's newest volume, and the late ones it does not hold yet."""
+def split_late(
+    repo, rows: pd.DataFrame, by_time: bool = False
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Rows after the store's newest volume, and the late ones it does not hold yet.
+
+    A row is after the newest volume by ``(time, key)``, or with ``by_time`` (partial
+    volumes, whose files share a time) by time alone: a file at the time of a volume
+    already written is late.
+    """
     last = last_volume(repo)
     if last is None or not len(rows):
         return rows, rows.iloc[:0]
     seconds = np.array([_seconds(t) for t in rows["time"]], dtype="int64")
     newer = np.array(
-        [(int(t), k) > last for t, k in zip(seconds, rows["key"], strict=True)], dtype=bool
+        [
+            int(t) > last[0] if by_time else (int(t), k) > last
+            for t, k in zip(seconds, rows["key"], strict=True)
+        ],
+        dtype=bool,
     )
     behind = rows[~newer]
     held = _held_keys(repo)
     return rows[newer], behind[~behind["key"].isin(held)]
 
 
-def record_late(repo, late: pd.DataFrame, now=None) -> int:
+def record_late(
+    repo,
+    late: pd.DataFrame,
+    now=None,
+    reason: str = "arrived after the newer volume was indexed",
+) -> int:
     """Append late rows to ``/late`` in one commit; the number written."""
     import zarr
 
@@ -945,7 +984,7 @@ def record_late(repo, late: pd.DataFrame, now=None) -> int:
             "key": list(late["key"]),
             "size": [int(s) for s in late["size"]],
             "last_modified": [_seconds(t) for t in late["last_modified"]],
-            "reason": ["arrived after the newer volume was indexed"] * len(late),
+            "reason": [reason] * len(late),
             "arrival": [_seconds(now.astimezone(dt.timezone.utc).replace(tzinfo=None))] * len(late),
         },
     )
@@ -953,6 +992,8 @@ def record_late(repo, late: pd.DataFrame, now=None) -> int:
     return len(late)
 
 
+#: Why a file of a partial volume goes to ``/late`` without a time axis position.
+EXTRA_REASON = "another elevation set at the volume's nominal time; never on its time axis"
 #: Runs in which a key may fail to read whole before it is skipped as ``read_failed``.
 READ_TRIES = 5
 
@@ -1020,8 +1061,14 @@ def ingest_rows(
     retry_problems: bool = False,
     read_tries: int = READ_TRIES,
     retry_read_failed: bool = False,
+    grouper: Callable | None = None,
 ) -> dict:
     """Index and reference listed volumes after the store's newest, one commit per batch.
+
+    With ``grouper(rows) -> (groups, extras)`` the rows are files and a volume can be
+    several of them (:func:`group_partial_rows`): ``groups`` has one row per volume (its
+    files in ``files``), ``extras`` the files left out of a volume (recorded in ``/late``).
+    Files at or before the newest volume's time are late, whatever their key.
 
     ``indexer(row, store, fetcher)`` and ``writer(repo, batch, source, message, start=)``
     default to :func:`index_row` and :func:`write_batch`; other ODIM objects pass theirs.
@@ -1062,11 +1109,12 @@ def ingest_rows(
         _record_before_start(repo, rows[~keep], start, now=now)
         rows = rows[keep]
     rows = rows.sort_values(["time", "key"]).reset_index(drop=True)
-    fresh = _newer_read_failed(repo, rows) if retry_read_failed else set()
+    volumes = grouper(rows)[0] if grouper is not None else rows
+    fresh = _newer_read_failed(repo, volumes) if retry_read_failed else set()
     if retry_problems or retry_read_failed:
         totals["retry"] = retry_problem_rows(
             repo,
-            rows,
+            volumes,
             store,
             fetcher,
             indexer,
@@ -1075,10 +1123,18 @@ def ingest_rows(
             read_failed=retry_read_failed,
             exclude=fresh,
         )
-    skip = _read_failed_keys(repo) - fresh
-    rows = rows[~rows["key"].isin(skip)].reset_index(drop=True)
-    rows, late = split_late(repo, rows)
-    totals["late"] = record_late(repo, late, now=now)
+    if grouper is not None:
+        rows, late = split_late(repo, rows, by_time=True)
+        totals["late"] = record_late(repo, late, now=now)
+        rows, extras = grouper(rows)
+        totals["late"] += record_late(repo, extras, now=now, reason=EXTRA_REASON)
+        skip = _read_failed_keys(repo) - fresh
+        rows = rows[~rows["key"].isin(skip)].reset_index(drop=True)
+    else:
+        skip = _read_failed_keys(repo) - fresh
+        rows = rows[~rows["key"].isin(skip)].reset_index(drop=True)
+        rows, late = split_late(repo, rows)
+        totals["late"] = record_late(repo, late, now=now)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if batch_volumes is None:
             days = rows["time"].dt.floor("D")
@@ -1139,6 +1195,139 @@ def _resolve_read_failed(repo, rows: list, now=None) -> None:
         },
     )
     session.commit(f"{len(rows)} read_failed volumes read on retry")
+
+
+PARTIAL_COLUMNS = ["key", "time", "size", "last_modified", "files"]
+
+
+def group_partial_rows(
+    rows: pd.DataFrame, elevations: Callable[[str], str]
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Group listed files into partial volumes by nominal time and elevation set.
+
+    A radar can publish one volume as several files (one per group of quantities), all with
+    the volume's nominal time and elevation set (``elevations(key)``, text). Files of one
+    time and elevation set are one volume; its ``/volumes`` key is their keys joined by
+    :data:`KEY_SEP`, and ``files`` holds ``(key, size, last_modified)`` of each. A time
+    with files of several elevation sets (different scans) goes to the volume with the
+    most elevations (then the smaller text); the files of the others are returned apart,
+    so two scans never share a time axis position.
+
+    Returns:
+        ``(volumes, extras)``: one row per volume (``key``, ``time``, ``size`` summed,
+        ``last_modified`` newest, ``files``), and the other files as listed.
+    """
+    if not len(rows):
+        empty = pd.DataFrame(
+            {
+                "key": pd.Series(dtype=object),
+                "time": pd.Series(dtype="datetime64[ns]"),
+                "size": pd.Series(dtype="int64"),
+                "last_modified": pd.Series(dtype="datetime64[ns]"),
+                "files": pd.Series(dtype=object),
+            }
+        )
+        return empty, rows.iloc[:0]
+    rows = rows.assign(_set=[elevations(k) for k in rows["key"]])
+    volumes, extras = [], []
+    for time, at in rows.groupby("time", sort=True):
+        sets = {name: part for name, part in at.groupby("_set")}
+        best = min(sets, key=lambda name: (-len(name.split("_")), name))
+        for name, part in sets.items():
+            if name != best:
+                extras.append(part.drop(columns="_set"))
+        part = sets[best].sort_values("key")
+        volumes.append(
+            {
+                "key": KEY_SEP.join(part["key"]),
+                "time": time,
+                "size": int(part["size"].sum()),
+                "last_modified": part["last_modified"].max(),
+                "files": [
+                    (k, int(n), m)
+                    for k, n, m in zip(
+                        part["key"], part["size"], part["last_modified"], strict=True
+                    )
+                ],
+            }
+        )
+    other = pd.concat(extras) if extras else rows.iloc[:0].drop(columns="_set")
+    return pd.DataFrame(volumes, columns=PARTIAL_COLUMNS), other.reset_index(drop=True)
+
+
+def merge_volumes(parts: Sequence[tuple[str, Any, VolumeIndex]]) -> VolumeIndex:
+    """Merge the indexes of the files of one partial volume into one volume.
+
+    Sweeps of different files that agree on elevation, range grid, ray count and times are
+    one sweep, which then holds the quantities of every file (each quantity keeps its own
+    file in ``key`` and ``modified``). The merged sweeps take only sweeps with this exact
+    quantity set (``exact_quantities``): volumes with another set start a ``_vN`` group.
+
+    Args:
+        parts: ``(key, last_modified, index)`` per file.
+
+    Raises:
+        VolumeError: The files disagree on the radar, or hold one quantity of a sweep twice.
+    """
+    first = parts[0][2]
+    merged: dict[tuple, SweepIndex] = {}
+    for key, modified, index in parts:
+        if (index.lat, index.lon, index.height) != (first.lat, first.lon, first.height):
+            raise VolumeError(f"{key}: another radar position than {parts[0][0]}")
+        for sweep in index.sweeps:
+            sig = (
+                round(sweep.elangle, 4),
+                sweep.rscale,
+                sweep.rstart,
+                sweep.nrays,
+                sweep.nbins,
+                sweep.start,
+                sweep.end,
+                sweep.a1gate,
+                sweep.odim_version,
+            )
+            for name, quantity in sweep.quantities.items():
+                quantity.key, quantity.modified = key, modified
+            if sig not in merged:
+                merged[sig] = SweepIndex(
+                    **{**sweep.__dict__, "quantities": dict(sweep.quantities)}
+                )
+                continue
+            held = merged[sig]
+            twice = sorted(set(held.quantities) & set(sweep.quantities))
+            if twice:
+                raise VolumeError(f"{key}: {twice} already in another file at {sweep.dataset}")
+            held.quantities.update(sweep.quantities)
+    sweeps = sorted(merged.values(), key=lambda s: (s.start, s.elangle))
+    for sweep in sweeps:
+        sweep.exact_quantities = True
+    return VolumeIndex(first.version, first.source, first.lat, first.lon, first.height, sweeps)
+
+
+def index_partial(row, store, fetcher: Callable) -> Indexed:
+    """Read and index every file of a partial volume row, merged (:func:`merge_volumes`).
+
+    A file that does not index, or files that do not merge, are the volume's ``problem``.
+
+    Raises:
+        ReadError: A file could not be read whole.
+    """
+    from types import SimpleNamespace
+
+    parts = []
+    for key, size, modified in row.files:
+        got = index_row(
+            SimpleNamespace(key=key, size=size, last_modified=modified, time=row.time),
+            store,
+            fetcher,
+        )
+        if got.problem:
+            return Indexed(row, None, f"{key}: {got.problem}"[:500])
+        parts.append((key, modified, got.index))
+    try:
+        return Indexed(row, merge_volumes(parts))
+    except VolumeError as exc:
+        return Indexed(row, None, f"merge failed: {exc}"[:500])
 
 
 class WriterError(RuntimeError):
@@ -1203,10 +1392,11 @@ def physical(group, quantity: str, index: int) -> np.ndarray:
 def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
     """Compare the store's codes and scales of ``rows`` with h5py reads of the source files.
 
+    Rows from :func:`group_partial_rows` are read file by file (their ``files``).
+
     Returns:
         ``{"volumes", "quantities", "mismatches": [...]}``.
     """
-    import h5py
     import zarr
 
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
@@ -1220,35 +1410,47 @@ def readback(repo, rows: pd.DataFrame, store, fetcher: Callable) -> dict:
         if row.key not in keys:
             mismatches.append(f"{row.key}: not in /volumes")
             continue
-        raw = fetcher(row.key, store)
-        index = index_volume(raw)
-        with h5py.File(io.BytesIO(raw), "r") as h5:
-            for sweep in index.sweeps:
-                found = [
-                    (name, i)
-                    for name, values in times.items()
-                    if name.split("_v")[0] == sweep.base
-                    for i, t in enumerate(values)
-                    if t == sweep.start and vtimes[name][i] == _seconds(row.time)
-                ]
-                if len(found) != 1:
-                    mismatches.append(f"{row.key} {sweep.dataset}: {len(found)} store sweeps")
-                    continue
-                name, i = found[0]
-                group = root[name]
-                for quantity, held in sweep.quantities.items():
-                    data_name = next(
-                        k
-                        for k in h5[sweep.dataset]
-                        if k.startswith("data")
-                        and _text(h5[sweep.dataset][k]["what"].attrs["quantity"]) == quantity
-                    )
-                    expected = h5[sweep.dataset][data_name]["data"][:]
-                    got = group[quantity][i]
-                    checked += 1
-                    if got.dtype != expected.dtype or not np.array_equal(got, expected):
-                        mismatches.append(f"{row.key} {sweep.dataset} {quantity}: codes differ")
-                    scale = group[f"{quantity}_scale"][i]
-                    if not np.array_equal(scale, np.asarray(held.scale), equal_nan=True):
-                        mismatches.append(f"{row.key} {sweep.dataset} {quantity}: scale differs")
+        files = [f[0] for f in row.files] if hasattr(row, "files") else [row.key]
+        for file_key in files:
+            checked += _readback_file(
+                root, times, vtimes, mismatches, file_key, _seconds(row.time), store, fetcher
+            )
     return {"volumes": len(rows), "quantities": checked, "mismatches": mismatches}
+
+
+def _readback_file(root, times, vtimes, mismatches, key, volume_time, store, fetcher) -> int:
+    import h5py
+
+    checked = 0
+    raw = fetcher(key, store)
+    index = index_volume(raw)
+    with h5py.File(io.BytesIO(raw), "r") as h5:
+        for sweep in index.sweeps:
+            found = [
+                (name, i)
+                for name, values in times.items()
+                if name.split("_v")[0] == sweep.base
+                for i, t in enumerate(values)
+                if t == sweep.start and vtimes[name][i] == volume_time
+            ]
+            if len(found) != 1:
+                mismatches.append(f"{key} {sweep.dataset}: {len(found)} store sweeps")
+                continue
+            name, i = found[0]
+            group = root[name]
+            for quantity, held in sweep.quantities.items():
+                data_name = next(
+                    k
+                    for k in h5[sweep.dataset]
+                    if k.startswith("data")
+                    and _text(h5[sweep.dataset][k]["what"].attrs["quantity"]) == quantity
+                )
+                expected = h5[sweep.dataset][data_name]["data"][:]
+                got = group[quantity][i]
+                checked += 1
+                if got.dtype != expected.dtype or not np.array_equal(got, expected):
+                    mismatches.append(f"{key} {sweep.dataset} {quantity}: codes differ")
+                scale = group[f"{quantity}_scale"][i]
+                if not np.array_equal(scale, np.asarray(held.scale), equal_nan=True):
+                    mismatches.append(f"{key} {sweep.dataset} {quantity}: scale differs")
+    return checked
