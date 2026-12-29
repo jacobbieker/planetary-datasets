@@ -63,6 +63,8 @@ CDC = "https://opendata.dwd.de/climate_environment/CDC/grids_germany/hourly/rado
 #: Composites written per commit.
 BATCH = 48
 WORKERS = 4
+#: Passes that may fail to read one source file before it is given up on and reported.
+MAX_READ_FAILURES = 5
 TIME_CHUNK = 4096
 
 
@@ -307,28 +309,99 @@ def conflict_files(repo) -> set[str]:
     return set(root.attrs.get("conflict_files", []))
 
 
-def record_conflicts(repo, names: list[str]) -> None:
-    """Remember conflicting source files so they are neither re-fetched nor re-reported."""
+def _update_attr(repo, key: str, update, message: str) -> None:
+    """Apply ``update(old value) -> new value`` to a root attribute, retrying a raced commit."""
     import icechunk
     import zarr
 
-    if not names:
-        return
     for _ in range(5):
         session = repo.writable_session("main")
         root = zarr.open_group(session.store, mode="a")
-        known = set(root.attrs.get("conflict_files", []))
-        if set(names) <= known:
+        old = root.attrs.get(key)
+        new = update(old)
+        if new == old:
             return
-        root.attrs["conflict_files"] = sorted(known | set(names))
+        root.attrs[key] = new
         try:
-            session.commit(
-                f"{len(names)} conflicting source file(s)", rebase_with=icechunk.ConflictDetector()
-            )
+            session.commit(message, rebase_with=icechunk.ConflictDetector())
             return
         except (icechunk.ConflictError, icechunk.RebaseFailedError):
             continue
-    raise WriteError("could not record conflicting files")
+    raise WriteError(f"could not record {key}")
+
+
+def record_conflicts(repo, names: list[str]) -> None:
+    """Remember conflicting source files so they are neither re-fetched nor re-reported."""
+    if names:
+        _update_attr(
+            repo,
+            "conflict_files",
+            lambda old: sorted(set(old or []) | set(names)),
+            f"{len(names)} conflicting source file(s)",
+        )
+
+
+def read_failures(repo) -> dict[str, int]:
+    """Source file name -> how many passes failed to read it."""
+    import zarr
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except NOT_FOUND:
+        return {}
+    return dict(root.attrs.get("read_failures", {}))
+
+
+def keep_unreadable(spec: Spec, name: str, blob: bytes) -> str:
+    """Write the bytes of a source file that did not decode to the kept ``unreadable`` tree.
+
+    The directory is ``$RADOLAN_UNREADABLE_DIR`` (default ``radolan-unreadable``) and the file
+    ``<dir>/<spec>/<name>``; DWD rotates its files, so corrupt bytes are never lost.
+    """
+    import os
+    import pathlib
+
+    path = pathlib.Path(os.environ.get("RADOLAN_UNREADABLE_DIR", "radolan-unreadable"))
+    path = path.resolve() / spec.name / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(blob)
+    return str(path)
+
+
+def unreadable_paths(repo) -> dict[str, str]:
+    """Source file name -> where its bytes are kept."""
+    import zarr
+
+    try:
+        root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    except NOT_FOUND:
+        return {}
+    return dict(root.attrs.get("unreadable_paths", {}))
+
+
+def record_read_failures(repo, names: list[str], paths: dict[str, str] | None = None) -> None:
+    """Count one more failed read for each of ``names``; ``paths`` say where the bytes are kept.
+
+    Only failures to decode bytes that were fetched belong here. A failure to fetch raises
+    out of :func:`forward` before this is reached and is never counted.
+    """
+    if paths:
+        _update_attr(
+            repo,
+            "unreadable_paths",
+            lambda old: {**(old or {}), **paths},
+            f"{len(paths)} unreadable source file(s) kept",
+        )
+    if names:
+        _update_attr(
+            repo,
+            "read_failures",
+            lambda old: {
+                **(old or {}),
+                **{n: (old or {}).get(n, 0) + 1 for n in names},
+            },
+            f"{len(names)} source file(s) failed to read",
+        )
 
 
 def to_dataset(frames: list[decode.Frame], group: str) -> xr.Dataset:
@@ -547,7 +620,9 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
         listing = rotating_names(spec.rotating)
         read = lambda n: http_get(f"{ROTATING}/{spec.rotating}/{n}")  # noqa: E731
     have = stored_files(repo) | conflict_files(repo)
-    names = [n for n in listing if n not in have]
+    counts = read_failures(repo)
+    gave_up = sorted(n for n in listing if counts.get(n, 0) >= MAX_READ_FAILURES)
+    names = [n for n in listing if n not in have and n not in gave_up]
     out = {
         "listed": len(listing),
         "to_copy": len(names),
@@ -555,6 +630,7 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
         "late": 0,
         "duplicate": 0,
         "failed": {},
+        "gave_up": gave_up,
         "conflicts": [],
     }
     for i in range(0, len(names), BATCH):
@@ -563,6 +639,9 @@ def forward(spec: Spec, source_dir: str | None = None, repo=None) -> dict:
             files = list(zip(part, pool.map(read, part)))
         frames, failed = decode_files(files)
         out["failed"].update(failed)
+        blobs = dict(files)
+        paths = {n: keep_unreadable(spec, n, blobs[n]) for n in failed if blobs.get(n)}
+        record_read_failures(repo, sorted(failed), paths)
         got = write_frames(spec, frames, repo)
         for key in ("new", "late", "duplicate"):
             out[key] += got[key]

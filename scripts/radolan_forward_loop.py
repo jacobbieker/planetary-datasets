@@ -68,7 +68,9 @@ def one_pass(logs: pathlib.Path, mirror: str | None) -> bool:
             "wall_s": round(time.time() - started),
             **out,
         }
-        ok &= not (line.get("error") or line.get("failed") or line.get("mismatches"))
+        # Files that fail to read are retried a capped number of passes (store.MAX_READ_FAILURES)
+        # and then reported as gave_up; they do not keep the loop in retry or mirror mode.
+        ok &= not (line.get("error") or line.get("mismatches"))
         with open(logs / "stats.jsonl", "a") as f:
             f.write(json.dumps(line, default=str) + "\n")
         if check is not None:
