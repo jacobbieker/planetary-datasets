@@ -41,6 +41,10 @@ def mirror(monkeypatch):
     m = mod.ArchiveMirror("icon-art", FakeBucket(), archive_root="s3://bucket/bkr/icon")
     m.fields = [Field("T_2M", STEPS), Field("T/lvt1/150/lv1/40", STEPS[:2])]
     m.unpublished = unpublished
+    #: What the server lists under a run directory; every step unless set per directory.
+    m.listings = {}
+    m.list_dir = lambda relative: m.listings.get(relative.strip("/"), list(STEPS))
+    m.now = lambda: RUN + pd.Timedelta(2, "D")
     return m
 
 
@@ -79,3 +83,26 @@ def test_an_ensemble_member_keeps_its_member_level_in_the_archive(mirror):
     key = "bucket/bkr/icon/icon-art/p/T_2M/r/2026-10-22T06:00/e/07/s/PT000H00M.grib2"
     assert mirror.fs.objects[key].endswith(b"/T_2M/r/2026-10-22T06%3A00/e/07/s/PT000H00M.grib2")
     assert mirror.mirror_run(RUN) == (0, 0)
+
+
+def test_a_settled_run_expects_only_the_steps_the_server_lists(mirror):
+    # A 06/18Z run stops earlier than the 00/12Z runs the steps were discovered from.
+    mirror.listings["T_2M/r/2026-10-22T06%3A00/s"] = list(STEPS[:2])
+    assert mirror.mirror_run(RUN) == (4, 0)
+    assert RUN in mirror.complete
+    assert mirror.url(mirror.fields[0], RUN, STEPS[-1]).encode() not in mirror.fs.objects.values()
+
+
+def test_a_field_the_settled_run_does_not_publish_is_not_missing(mirror):
+    mirror.listings["T/lvt1/150/lv1/40/r/2026-10-22T06%3A00/s"] = []
+    assert mirror.mirror_run(RUN) == (3, 0)
+    assert RUN in mirror.complete
+
+
+def test_a_recent_run_still_expects_every_discovered_step(mirror):
+    mirror.now = lambda: RUN + pd.Timedelta(3, "h")
+    mirror.listings["T_2M/r/2026-10-22T06%3A00/s"] = list(STEPS[:2])
+    late = mirror.url(mirror.fields[0], RUN, STEPS[-1])
+    mirror.unpublished.add(late)
+    assert mirror.mirror_run(RUN) == (4, 1)
+    assert RUN not in mirror.complete

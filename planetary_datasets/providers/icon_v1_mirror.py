@@ -41,7 +41,7 @@ from loguru import logger
 
 from planetary_datasets.common.download import read_bytes
 from planetary_datasets.config import get_config
-from planetary_datasets.providers.icon_d2_ruc_mirror import Field, Mirror
+from planetary_datasets.providers.icon_d2_ruc_mirror import Field, Mirror, run_url_name
 from planetary_datasets.providers.icon_v1_catalog import ARCHIVE_ROOT, LIVE_ROOT, ListingError
 
 #: Mirror every step: no lead time is beyond this.
@@ -50,6 +50,11 @@ DEFAULT_MODELS = ("icon-art", "icon-art-eu")
 #: Log a run's progress every this many files.
 PROGRESS_EVERY = 5000
 _RUN_FORMAT = "%Y-%m-%dT%H:%M"
+#: Time after a run's start by which DWD has published all of it. From then on a field is
+#: expected to have only the steps the server lists for that run: the 06/18Z runs stop
+#: earlier than the 00/12Z ones a field's steps are discovered from (ICON-EPS V_10M has
+#: 21 steps at 06Z against 111 at 00Z), so asking for the rest only ever gets a 404.
+SETTLED_AFTER = pd.Timedelta(12, "h")
 
 
 class ArchiveMirror(Mirror):
@@ -74,6 +79,8 @@ class ArchiveMirror(Mirror):
         self.label = model
         self.fs = fs
         self.dest = str(self.root)
+        #: Current time, naive UTC; replaceable in tests.
+        self.now = lambda: pd.Timestamp.now("UTC").tz_localize(None)
 
     def key(self, field: Field, run: pd.Timestamp, step: str) -> str:
         """Archive key of one file."""
@@ -87,15 +94,30 @@ class ArchiveMirror(Mirror):
         except FileNotFoundError:
             return set()
 
+    def expected(self, field: Field, run: pd.Timestamp) -> Tuple[str, ...]:
+        """Steps of ``field`` that ``run`` should have.
+
+        Until the run has settled these are the field's discovered steps, as some may not
+        be published yet. Once it has, only those the server lists for the run count.
+        """
+        if self.now() - run < SETTLED_AFTER:
+            return field.steps
+        listed = set(self.list_dir(field.run_dir(run_url_name(run))))
+        return tuple(step for step in field.steps if step in listed)
+
     def missing(self, run: pd.Timestamp) -> List[Tuple[str, str]]:
         """``(url, key)`` of every file of ``run`` the archive lacks."""
+
+        def lacking(field: Field) -> List[str]:
+            have = self.present(field, run)
+            return [step for step in self.expected(field, run) if step not in have]
+
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            present = list(pool.map(lambda field: self.present(field, run), self.fields))
+            todo = list(pool.map(lacking, self.fields))
         return [
             (self.url(field, run, step), self.key(field, run, step))
-            for field, have in zip(self.fields, present)
-            for step in field.steps
-            if step not in have
+            for field, steps in zip(self.fields, todo)
+            for step in steps
         ]
 
     def copy(self, url: str, key: str) -> bool:
