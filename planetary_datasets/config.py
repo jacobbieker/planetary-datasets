@@ -366,6 +366,31 @@ class Config:
         handle = bounded_handle_config(config, cached_chunk_refs_for(prefix))
         return icechunk.Repository.open(storage, config=handle)
 
+    def icechunk_repo_existing(self, prefix: str, config=None):
+        """Open the repository of a store that must already exist; never create one.
+
+        For maintenance scripts that modify existing stores, so a mistyped prefix fails
+        instead of leaving an empty repository behind.
+
+        Args:
+            prefix: Store prefix.
+            config: Optional ``icechunk.RepositoryConfig`` for this handle.
+
+        Raises:
+            StoreMissing: No repository exists at ``prefix``.
+        """
+        import icechunk
+
+        storage = self.icechunk_storage(prefix)
+        if not icechunk.Repository.exists(storage):
+            raise StoreMissing(f"no Icechunk repository at {prefix!r}")
+        handle = bounded_handle_config(config, cached_chunk_refs_for(prefix))
+        return icechunk.Repository.open(storage, config=handle)
+
+
+class StoreMissing(FileNotFoundError):
+    """An Icechunk store prefix that holds no repository."""
+
 
 class NotAnIcechunkPrefix(ValueError):
     """An Icechunk store prefix that does not end in ``.icechunk``."""

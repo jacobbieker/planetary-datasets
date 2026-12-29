@@ -169,3 +169,79 @@ def test_virtual_references_are_repointed_not_copied(tmp_path):
     assert set(after.all_virtual_chunk_locations()) == locations  # same files, none copied
     new = zarr.open_group(after.store, mode="r", zarr_format=3)
     assert new["v"][:, 0].tolist() == [1.0, 3.0, 0.0, 2.0]  # rows follow their times
+
+
+def _small(path, days):
+    """A store with a ``time`` axis of ``days`` and a float array whose row i holds i."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    t = root.create_array(
+        "time", shape=(len(days),), chunks=(1,), dtype="int64", dimension_names=("time",)
+    )
+    t.attrs.update({"units": "days since 1970-01-01", "calendar": "proleptic_gregorian"})
+    t[:] = days
+    v = root.create_array(
+        "v",
+        shape=(len(days), 2),
+        chunks=(1, 2),
+        dtype="float32",
+        fill_value=np.nan,
+        dimension_names=("time", "x"),
+    )
+    v[:] = np.repeat(np.arange(len(days), dtype="float32")[:, None], 2, axis=1)
+    session.commit("initial")
+    return repo
+
+
+def test_unmoved_rows_stay_and_moved_rows_follow(tmp_path):
+    """Rows already in place are untouched; only the out-of-order ones change place."""
+    repo = _small(tmp_path / "s", [0, 2, 1, 3, 4])
+    result = script.densify_checked(repo, "time", apply=True)
+    assert result["status"] == "committed" and result["problems"] == []
+    new = root_of(repo)
+    assert new["time"][:].tolist() == [0, 1, 2, 3, 4]
+    assert new["v"][:, 0].tolist() == [0.0, 2.0, 1.0, 3.0, 4.0]
+
+
+def test_spot_check_treats_nat_as_equal(tmp_path):
+    """Missing datetimes on both sides are not reported as a difference."""
+    repo = _small(tmp_path / "s", [0, 2, 1, 3])
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    stamp = root.create_array(
+        "stamp", shape=(4,), chunks=(1,), dtype="datetime64[ns]", dimension_names=("time",)
+    )
+    stamp[:] = np.array(["NaT", "2020-01-02", "NaT", "2020-01-04"], dtype="datetime64[ns]")
+    session.commit("stamp")
+    result = script.densify_checked(repo, "time", apply=True)
+    assert result["status"] == "committed" and result["problems"] == []
+
+
+def _run_main(monkeypatch, repo, capsys):
+    from types import SimpleNamespace
+
+    fake = SimpleNamespace(icechunk_repo=lambda p: repo, icechunk_repo_existing=lambda p: repo)
+    monkeypatch.setattr(script, "get_config", lambda: fake)
+    monkeypatch.setattr("sys.argv", ["densify_stores.py", "--apply", "dmi/x"])
+    code = script.main()
+    return code, capsys.readouterr().out
+
+
+def test_main_skips_duplicates_and_refuses_two_unsorted_axes(tmp_path, monkeypatch, capsys):
+    """Both refusals go through main(): they print, return 1 and leave the branch alone."""
+    dup = _small(tmp_path / "d", [0, 2, 1, 1])
+    before = dup.lookup_branch("main")
+    code, out = _run_main(monkeypatch, dup, capsys)
+    assert code == 1 and "SKIPPED" in out and dup.lookup_branch("main") == before
+    two = _small(tmp_path / "t", [0, 2, 1, 3])
+    session = two.writable_session("main")
+    group = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    valid = group.create_array(
+        "valid_time", shape=(4,), chunks=(1,), dtype="int64", dimension_names=("valid_time",)
+    )
+    valid[:] = [3, 2, 1, 0]
+    session.commit("second axis")
+    before = two.lookup_branch("main")
+    code, out = _run_main(monkeypatch, two, capsys)
+    assert code == 1 and "several unsorted axes" in out and two.lookup_branch("main") == before

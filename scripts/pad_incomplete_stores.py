@@ -21,7 +21,7 @@ import zarr
 
 from planetary_datasets.common.densify import axis_problems
 from planetary_datasets.common.pad_incomplete import COMPLETE, check_padding, pad_incomplete_axis
-from planetary_datasets.config import get_config
+from planetary_datasets.config import StoreMissing, get_config
 
 
 def readback(
@@ -60,7 +60,12 @@ def main() -> int:
                 icechunk.local_filesystem_storage(f"{args.dir}/{prefix}")
             )
         else:
-            repo = get_config().icechunk_repo(prefix)
+            try:
+                repo = get_config().icechunk_repo_existing(prefix)
+            except StoreMissing as err:
+                print(f"{prefix}: REFUSED, {err}", flush=True)
+                failed += 1
+                continue
         _, summary = pad_incomplete_axis(
             repo, args.append_dim, commit=args.apply, branch=args.branch, values=not args.dir
         )
