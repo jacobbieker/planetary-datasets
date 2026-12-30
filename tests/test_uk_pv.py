@@ -278,3 +278,44 @@ def test_missing_local_root_raises_without_hub_guidance(tmp_path):
     with pytest.raises(uk_pv.HubAccessError) as info:
         uk_pv.partitions("30_minutely", root=str(tmp_path / "absent"))
     assert "hf auth login" not in str(info.value)
+
+
+def _agg_inputs(n_cell_a=3, n_cell_b=1):
+    times = pd.date_range("2020-06-01 00:30", periods=2, freq="30min")
+    ids = list(range(1, n_cell_a + 1)) + list(range(100, 100 + n_cell_b))
+    meta = pd.DataFrame(
+        {
+            "latitude_rounded": [51.5] * n_cell_a + [56.2] * n_cell_b,
+            "longitude_rounded": [-1.2] * n_cell_a + [-3.1] * n_cell_b,
+            "kWp": [2.0] * (n_cell_a + n_cell_b),
+        },
+        index=pd.Index(ids, name="ss_id"),
+    )
+    frame = pd.DataFrame(
+        [(i, t, 100.0) for i in ids for t in times],
+        columns=["ss_id", "datetime_GMT", "generation_Wh"],
+    )
+    return frame, meta
+
+
+def test_aggregate_has_no_ids_and_applies_minimum():
+    """Cell sums, yield and counts are right and no system id survives."""
+    frame, meta = _agg_inputs()
+    out = uk_pv.aggregate(frame, meta, min_systems=3)
+    assert "ss_id" not in out.variables and "ss_id" not in out.dims
+    assert out.sizes["cell"] == 1
+    assert float(out["cell_lat"][0]) == 51.0 and float(out["cell_lon"][0]) == -2.0
+    assert out["n_systems"].values.tolist() == [[3], [3]]
+    assert float(out["generation_Wh"][0, 0]) == 300.0
+    assert float(out["yield_Wh_per_kWp"][0, 0]) == 50.0
+
+
+def test_aggregate_drops_small_cells_and_validates():
+    """Cells under the minimum are dropped and bad arguments raise."""
+    frame, meta = _agg_inputs()
+    out = uk_pv.aggregate(frame, meta, min_systems=5)
+    assert out.sizes["cell"] == 0
+    with pytest.raises(ValueError):
+        uk_pv.aggregate(frame, meta, resolution="hourly")
+    with pytest.raises(ValueError):
+        uk_pv.aggregate(frame, meta, cell_degrees=0)

@@ -408,3 +408,94 @@ def drop_implausible(
     cap = frame["ss_id"].map(meta["kWp"]) * max_wh_per_kwp
     keep = ~(frame["generation_Wh"] < 0) & ~(frame["generation_Wh"] > cap)
     return frame[keep].reset_index(drop=True)
+
+
+def aggregate(
+    frame: pd.DataFrame,
+    meta: pd.DataFrame,
+    *,
+    resolution: str = "30_minutely",
+    cell_degrees: float = 1.0,
+    min_systems: int = 20,
+) -> xr.Dataset:
+    """Fleet aggregates by grid cell with no system identifiers or locations in the output.
+
+    Systems are grouped by the ``cell_degrees`` cell that contains their rounded location.
+    Per cell and time the output has the sum of ``generation_Wh``, the summed ``kWp`` of the
+    systems that reported, their count, and the capacity-normalised yield
+    ``yield_Wh_per_kWp`` (sum of energy over summed ``kWp``). Cells with fewer than
+    ``min_systems`` distinct systems in the whole frame are left out, so no output can be
+    traced to a single roof. Systems missing from ``meta`` or with ``kWp <= 0`` are skipped.
+    Cell coordinates are the cell lower-left corners, not system positions.
+
+    Args:
+        frame: Rows from :func:`read`.
+        meta: :func:`metadata` table.
+        resolution: ``30_minutely`` or ``5_minutely``.
+        cell_degrees: Cell size in degrees.
+        min_systems: Minimum distinct systems per cell.
+
+    Raises:
+        ValueError: on an unknown resolution or non-positive ``cell_degrees``.
+    """
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"resolution must be one of {sorted(RESOLUTIONS)}, got {resolution!r}")
+    if cell_degrees <= 0:
+        raise ValueError("cell_degrees must be positive")
+    info = meta[["latitude_rounded", "longitude_rounded", "kWp"]].dropna()
+    info = info[info["kWp"] > 0]
+    cell_lat = np.floor(info["latitude_rounded"] / cell_degrees) * cell_degrees
+    cell_lon = np.floor(info["longitude_rounded"] / cell_degrees) * cell_degrees
+    cell_of = pd.Series(
+        [f"{la:.6f},{lo:.6f}" for la, lo in zip(cell_lat, cell_lon)], index=info.index
+    )
+    work = frame.drop_duplicates(["ss_id", "datetime_GMT"], keep="last")
+    work = work[work["ss_id"].isin(info.index) & work["generation_Wh"].notna()]
+    work = work.assign(cell=work["ss_id"].map(cell_of), kWp=work["ss_id"].map(info["kWp"]))
+    counts = work.groupby("cell")["ss_id"].nunique()
+    work = work[work["cell"].isin(counts[counts >= min_systems].index)]
+    grouped = work.groupby(["datetime_GMT", "cell"]).agg(
+        energy=("generation_Wh", "sum"), capacity=("kWp", "sum"), n=("ss_id", "size")
+    )
+    if grouped.empty:
+        times = pd.DatetimeIndex([])
+        cells: list[str] = []
+        energy = capacity = np.empty((0, 0), "float64")
+        number = np.empty((0, 0), "int32")
+    else:
+        wide = grouped.unstack("cell").sort_index()
+        times = wide.index
+        cells = sorted(wide["energy"].columns)
+        energy = wide["energy"].reindex(columns=cells).to_numpy("float64")
+        capacity = wide["capacity"].reindex(columns=cells).to_numpy("float64")
+        number = wide["n"].reindex(columns=cells).fillna(0).to_numpy("int32")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        yield_wh = np.where(capacity > 0, energy / capacity, np.nan)
+    dims = ("time", "cell")
+    out = xr.Dataset(
+        {
+            "generation_Wh": (dims, energy, {"units": "Wh"}),
+            "capacity_kWp": (dims, capacity, {"units": "kW"}),
+            "n_systems": (dims, number),
+            "yield_Wh_per_kWp": (dims, yield_wh, {"units": "Wh kW-1"}),
+        },
+        coords={
+            "time": ("time", times.to_numpy().astype("datetime64[ns]")),
+            "cell_lat": ("cell", np.array([float(c.split(",")[0]) for c in cells])),
+            "cell_lon": ("cell", np.array([float(c.split(",")[1]) for c in cells])),
+        },
+        attrs={
+            "title": "UK domestic PV generation, fleet aggregates by grid cell",
+            "source": SOURCE_URL,
+            "license": LICENSE,
+            "citation": CITATION,
+            "attribution": CITATION,
+            "time_zone": "UTC (datetime_GMT)",
+            "time_convention": "timestamps mark the end of the accumulation period",
+            "temporal_resolution_minutes": RESOLUTIONS[resolution],
+            "cell_degrees": cell_degrees,
+            "min_systems_per_cell": min_systems,
+            "privacy": "aggregates only; no system identifiers or system locations",
+        },
+    )
+    return out
