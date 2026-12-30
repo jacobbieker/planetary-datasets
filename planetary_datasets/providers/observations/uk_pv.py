@@ -410,82 +410,93 @@ def drop_implausible(
     return frame[keep].reset_index(drop=True)
 
 
+#: Hard floor on the number of reporting systems behind any published aggregate value.
+MIN_SYSTEMS_FLOOR = 20
+
+
 def aggregate(
     frame: pd.DataFrame,
     meta: pd.DataFrame,
     *,
     resolution: str = "30_minutely",
     cell_degrees: float = 1.0,
-    min_systems: int = 20,
+    min_systems: int = MIN_SYSTEMS_FLOOR,
+    clean: bool = True,
 ) -> xr.Dataset:
-    """Fleet aggregates by grid cell with no system identifiers or locations in the output.
+    """Capacity-normalised yield per grid cell, published only where enough systems report.
 
-    Systems are grouped by the ``cell_degrees`` cell that contains their rounded location.
-    Per cell and time the output has the sum of ``generation_Wh``, the summed ``kWp`` of the
-    systems that reported, their count, and the capacity-normalised yield
-    ``yield_Wh_per_kWp`` (sum of energy over summed ``kWp``). Cells with fewer than
-    ``min_systems`` distinct systems in the whole frame are left out, so no output can be
-    traced to a single roof. Systems missing from ``meta`` or with ``kWp <= 0`` are skipped.
-    Cell coordinates are the cell lower-left corners, not system positions.
+    Systems are grouped by the ``cell_degrees`` cell that contains their rounded location
+    (integer cell index ``floor(coordinate / cell_degrees)``). For each ``(time, cell)`` the
+    output is ``yield_Wh_per_kWp``: summed energy over summed ``kWp`` of the distinct systems
+    that reported at that time. The value is set to NaN where fewer than ``min_systems``
+    distinct systems reported at that time, and cells with no remaining valid time are
+    dropped. Only that one variable is published: system counts, summed energy and summed
+    capacity are not, because their changes over time would reveal single systems joining or
+    leaving. The output has no system identifiers, and its cell coordinates are cell
+    lower-left corners, not system positions. Re-identification is not otherwise ruled out;
+    the guarantee is the per-time minimum number of reporting systems behind each value.
 
     Args:
         frame: Rows from :func:`read`.
-        meta: :func:`metadata` table.
+        meta: :func:`metadata` table, indexed by ``ss_id``.
         resolution: ``30_minutely`` or ``5_minutely``.
-        cell_degrees: Cell size in degrees.
-        min_systems: Minimum distinct systems per cell.
+        cell_degrees: Cell size in degrees (any positive value).
+        min_systems: Minimum distinct reporting systems per ``(time, cell)``; must be at
+            least :data:`MIN_SYSTEMS_FLOOR`.
+        clean: Apply :func:`drop_implausible` to the rows first (default). Rows of systems
+            missing from ``meta`` or with ``kWp <= 0``, NaN values and duplicates are always
+            dropped.
 
     Raises:
-        ValueError: on an unknown resolution or non-positive ``cell_degrees``.
+        ValueError: on an unknown resolution, non-positive ``cell_degrees`` or
+            ``min_systems`` below the floor.
     """
     if resolution not in RESOLUTIONS:
         raise ValueError(f"resolution must be one of {sorted(RESOLUTIONS)}, got {resolution!r}")
-    if cell_degrees <= 0:
+    if not cell_degrees > 0:
         raise ValueError("cell_degrees must be positive")
+    if min_systems < MIN_SYSTEMS_FLOOR:
+        raise ValueError(f"min_systems must be at least {MIN_SYSTEMS_FLOOR}, got {min_systems}")
     info = meta[["latitude_rounded", "longitude_rounded", "kWp"]].dropna()
     info = info[info["kWp"] > 0]
-    cell_lat = np.floor(info["latitude_rounded"] / cell_degrees) * cell_degrees
-    cell_lon = np.floor(info["longitude_rounded"] / cell_degrees) * cell_degrees
-    cell_of = pd.Series(
-        [f"{la:.6f},{lo:.6f}" for la, lo in zip(cell_lat, cell_lon)], index=info.index
-    )
     work = frame.drop_duplicates(["ss_id", "datetime_GMT"], keep="last")
-    work = work[work["ss_id"].isin(info.index) & work["generation_Wh"].notna()]
-    work = work.assign(cell=work["ss_id"].map(cell_of), kWp=work["ss_id"].map(info["kWp"]))
-    counts = work.groupby("cell")["ss_id"].nunique()
-    work = work[work["cell"].isin(counts[counts >= min_systems].index)]
-    grouped = work.groupby(["datetime_GMT", "cell"]).agg(
+    work = work[work["generation_Wh"].notna()]
+    if clean:
+        work = drop_implausible(work, meta)
+    work = work[work["ss_id"].isin(info.index)]
+    ilat = np.floor(info["latitude_rounded"] / cell_degrees).astype("int64")
+    ilon = np.floor(info["longitude_rounded"] / cell_degrees).astype("int64")
+    work = work.assign(
+        ilat=work["ss_id"].map(ilat),
+        ilon=work["ss_id"].map(ilon),
+        kWp=work["ss_id"].map(info["kWp"]),
+    )
+    grouped = work.groupby(["datetime_GMT", "ilat", "ilon"]).agg(
         energy=("generation_Wh", "sum"), capacity=("kWp", "sum"), n=("ss_id", "size")
     )
-    if grouped.empty:
-        times = pd.DatetimeIndex([])
-        cells: list[str] = []
-        energy = capacity = np.empty((0, 0), "float64")
-        number = np.empty((0, 0), "int32")
-    else:
-        wide = grouped.unstack("cell").sort_index()
-        times = wide.index
-        cells = sorted(wide["energy"].columns)
-        energy = wide["energy"].reindex(columns=cells).to_numpy("float64")
-        capacity = wide["capacity"].reindex(columns=cells).to_numpy("float64")
-        number = wide["n"].reindex(columns=cells).fillna(0).to_numpy("int32")
-    with np.errstate(invalid="ignore", divide="ignore"):
-        yield_wh = np.where(capacity > 0, energy / capacity, np.nan)
-    dims = ("time", "cell")
+    grouped = grouped[grouped["n"] >= min_systems]
+    yield_series = grouped["energy"] / grouped["capacity"]
+    wide = yield_series.unstack(["ilat", "ilon"]).sort_index()
+    wide = wide.sort_index(axis=1)
+    cells = list(wide.columns)
     out = xr.Dataset(
         {
-            "generation_Wh": (dims, energy, {"units": "Wh"}),
-            "capacity_kWp": (dims, capacity, {"units": "kW"}),
-            "n_systems": (dims, number),
-            "yield_Wh_per_kWp": (dims, yield_wh, {"units": "Wh kW-1"}),
+            "yield_Wh_per_kWp": (
+                ("time", "cell"),
+                wide.to_numpy("float64").reshape(len(wide), len(cells)),
+                {
+                    "units": "Wh kW-1",
+                    "long_name": "energy per installed kWp over the period ending at time",
+                },
+            )
         },
         coords={
-            "time": ("time", times.to_numpy().astype("datetime64[ns]")),
-            "cell_lat": ("cell", np.array([float(c.split(",")[0]) for c in cells])),
-            "cell_lon": ("cell", np.array([float(c.split(",")[1]) for c in cells])),
+            "time": ("time", wide.index.to_numpy().astype("datetime64[ns]")),
+            "cell_lat": ("cell", np.array([c[0] * cell_degrees for c in cells], "float64")),
+            "cell_lon": ("cell", np.array([c[1] * cell_degrees for c in cells], "float64")),
         },
         attrs={
-            "title": "UK domestic PV generation, fleet aggregates by grid cell",
+            "title": "UK domestic PV generation, capacity-normalised yield by grid cell",
             "source": SOURCE_URL,
             "license": LICENSE,
             "citation": CITATION,
@@ -494,8 +505,13 @@ def aggregate(
             "time_convention": "timestamps mark the end of the accumulation period",
             "temporal_resolution_minutes": RESOLUTIONS[resolution],
             "cell_degrees": cell_degrees,
-            "min_systems_per_cell": min_systems,
-            "privacy": "aggregates only; no system identifiers or system locations",
+            "min_systems_per_cell_and_time": min_systems,
+            "privacy": (
+                "no system identifiers or locations; values are NaN unless at least "
+                "min_systems_per_cell_and_time distinct systems reported"
+            ),
         },
     )
+    out["cell_lat"].attrs["units"] = "degrees_north"
+    out["cell_lon"].attrs["units"] = "degrees_east"
     return out
