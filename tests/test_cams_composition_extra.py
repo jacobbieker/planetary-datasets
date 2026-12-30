@@ -311,6 +311,28 @@ def test_fields_are_bitrounded_and_say_so(provider, monkeypatch):
     assert bool(stored["ozone"].isnull().all())
 
 
+def test_a_store_begun_unrounded_gains_the_attributes(
+    provider, monkeypatch, local_config, tmp_path
+):
+    _stub_fetch(provider, monkeypatch, {DAY: [_bundle(provider, "single", SL)]})
+    monkeypatch.setattr(type(provider), "keepbits", None)
+    monkeypatch.setattr(type(provider), "keepbits_by_variable", {})
+    assert provider.run_partition(DAY) is True
+    monkeypatch.undo()
+
+    fresh = extra.CAMSCompositionExtraProvider(
+        config=local_config, archive_dir=tmp_path / "archive", constraints=_constraints()
+    )
+    assert KEEPBITS_ATTR not in read_store(fresh)["total_column_ammonia"].attrs
+    changed = fresh.record_rounding(["2025-03-01"])
+    assert "total_column_ammonia" in changed
+    stored = read_store(fresh)
+    keep = fresh.keepbits_for("total_column_ammonia")
+    assert stored["total_column_ammonia"].attrs[KEEPBITS_ATTR] == keep
+    assert stored.attrs["bitround_unrounded_days"] == "2025-03-01"
+    assert fresh.record_rounding(["2025-03-01"]) == []
+
+
 def test_every_variable_has_a_keepbits_entry_or_the_floor():
     names = set(extra.store_variables())
     assert set(EXTRA_KEEPBITS) <= names
