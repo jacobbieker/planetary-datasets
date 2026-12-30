@@ -765,6 +765,7 @@ def test_epct_providers_also_write_the_obs_store(ascat, local_config):
 def test_metimage_writes_only_the_polar_store(local_config, tmp_path):
     metimage = MetopSgMetimageProvider(config=local_config)
     assert metimage.obs_store_prefix is None
+    assert MetopSgRoProvider(config=local_config).obs_store_prefix is None
     assert metimage.store_prefix == "bkr/polar/metop_sg_metimage.icechunk"
     orbit = xr.Dataset(
         {"vii_443": (("time", "y", "x"), np.ones((1, 4, 3), dtype="float32"))},
@@ -971,8 +972,9 @@ def test_metop_sg_granules_stay_on_disk_until_the_write(local_config, tmp_path, 
     assert list(ds["time"].values) == sorted(ds["time"].values)
 
 
-def test_metop_sg_mws_granules_are_padded_and_written_to_both_stores(local_config, tmp_path):
+def test_metop_sg_mws_granules_are_padded_and_written_to_the_polar_store(local_config, tmp_path):
     provider = MetopSgMwsProvider(config=local_config)
+    assert provider.obs_store_prefix is None
     archives = [
         mws_product(tmp_path, "2026-09-27T12:00", scans=80),
         mws_product(tmp_path, "2026-09-27T12:03", scans=78),
@@ -985,13 +987,9 @@ def test_metop_sg_mws_granules_are_padded_and_written_to_both_stores(local_confi
 
     assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds) is True
     assert provider.partition_stored(pd.Timestamp("2026-09-27"))
-    obs = local_config.icechunk_repo("bkr/obs/metop_sg_mws.icechunk")
-    assert (
-        xr.open_zarr(
-            obs.readonly_session("main").store, consolidated=False, decode_timedelta=True
-        ).sizes["time"]
-        == 2
-    )
+    stores = tmp_path / "stores"
+    assert (stores / "bkr/polar/metop_sg_mws.icechunk").exists()
+    assert not (stores / "bkr/obs/metop_sg_mws.icechunk").exists()
 
 
 def test_jpss_atms_pair_worker_returns_none_for_a_bad_granule(jpss, monkeypatch):
