@@ -316,6 +316,37 @@ def test_every_time_dim_array_has_one_length_per_group(source, local_config, fou
     assert {"time", "valid", "ghi", "wind_speed_10m", "cld_opd_dcomp"} <= set(root)
 
 
+def test_store_with_a_layout_group_opens_as_one_datatree(source, local_config, four_years):
+    """The layout group's time axis is ``layout_time``, so it is not aligned against the root's."""
+    import xarray as xr
+
+    run(source)
+    repo = nsrdb.open_repo(KEY, source=source, config=local_config, create=False)
+    tree = xr.open_datatree(repo.readonly_session("main").store, engine="zarr", consolidated=False)
+    assert tree.sizes["time"] == 3 * 371
+    layout = tree["layout_8x9"].to_dataset(inherit=False)
+    assert set(layout.sizes) == {nsrdb.LAYOUT_TIME, "gid"}
+    times = layout[nsrdb.LAYOUT_TIME].values
+    assert times[0] == np.datetime64("2004-01-01T00:00") and np.isnat(times[366:]).all()
+    assert layout["valid"].values[:366].all()
+
+
+def test_a_second_year_of_the_layout_appends_to_its_group(bucket, source, local_config):
+    write_year(bucket, 2001)
+    write_year(bucket, 2004, chunks=LEAP_CHUNKS)
+    write_year(bucket, 2008, chunks=LEAP_CHUNKS)
+    run(source, years=[2001, 2004])
+    report = run(source, years=[2008])
+    assert report.layouts == {2008: "layout_8x9"}
+    assert set(time_dim_lengths(source, local_config, "layout_8x9").values()) == {2 * 368}
+    ds = nsrdb.open_nsrdb(KEY, source=source)
+    assert ds.sizes["time"] == 365 + 366 + 366
+    np.testing.assert_array_equal(
+        ds["ghi"].isel(time=year_slice(ds, 2008)).values,
+        h5_physical(bucket, 2008, "irradiance", "ghi"),
+    )
+
+
 def test_virtual_arrays_carry_no_compressor_and_reference_the_source(
     bucket, source, local_config, four_years
 ):
@@ -379,18 +410,19 @@ def test_migrate_time_float64_converts_an_int64_time_axis(source, local_config, 
     expected = {}
     for path in ["", "layout_8x9"]:
         group = root if not path else root[path]
-        old = group["time"]
+        time_dim = nsrdb._time_name(path)
+        old = group[time_dim]
         times = nsrdb._decode_time(old[:])
         expected[path] = times
         attrs, chunks = dict(old.attrs), old.chunks
-        del group["time"]
+        del group[time_dim]
         legacy = group.create_array(
-            "time",
+            time_dim,
             shape=times.shape,
             chunks=chunks,
             dtype=np.int64,
             fill_value=np.iinfo(np.int64).min,
-            dimension_names=("time",),
+            dimension_names=(time_dim,),
             attributes=attrs,
         )
         legacy[:] = nsrdb._encode_time(times, np.int64)
@@ -403,8 +435,9 @@ def test_migrate_time_float64_converts_an_int64_time_axis(source, local_config, 
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     for path, times in expected.items():
         group = root if not path else root[path]
-        assert group["time"].dtype == np.float64
-        np.testing.assert_array_equal(nsrdb._decode_time(group["time"][:]), times)
+        time_arr = group[nsrdb._time_name(path)]
+        assert time_arr.dtype == np.float64
+        np.testing.assert_array_equal(nsrdb._decode_time(time_arr[:]), times)
     after = nsrdb.open_nsrdb(KEY, source=source, config=local_config)
     np.testing.assert_array_equal(after["time"].values, before["time"].values)
     assert run(source).written == []
