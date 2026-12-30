@@ -37,6 +37,8 @@ Usage:
 from __future__ import annotations
 
 import datetime
+import os
+import threading
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +47,7 @@ import obstore as obs
 import xarray as xr
 from loguru import logger
 from obspec_utils.registry import ObjectStoreRegistry
+from virtualizarr.manifests import ChunkManifest, ManifestArray
 
 from planetary_datasets.config import Config
 from planetary_datasets.providers.virtualized import virtual_repo
@@ -91,6 +94,55 @@ _MAX_T_VS_SLOT_DRIFT = np.timedelta64(20, "m")
 #: image and cannot share a Zarr array with the Zlib-compressed majority.
 #: Measured separation is wide — compressed files run 56-59% of raw.
 _UNCOMPRESSED_SIZE_FRACTION = 0.90
+
+#: Chunk shape of the Zlib-compressed majority's image array, for every band.
+IMAGE_CHUNK = 1375
+
+#: DN-to-radiance gain and offset per band. Constant across every file sampled from
+#: 2023-02-16 to 2026-12-15 (days 1 and 15 of each month, all 16 bands), so they are
+#: written as CF ``scale_factor`` / ``add_offset`` on ``image_pixel_values`` and a plain
+#: ``xr.open_zarr`` returns radiance. A file whose coefficients differ is refused (see
+#: :func:`add_cf_calibration`) rather than silently mis-scaled.
+BAND_CALIBRATION: dict[str, tuple[float, float]] = {
+    "vi004": (0.363545805215835, -7.27090454101562),
+    "vi005": (0.343625485897064, -6.87249755859375),
+    "vi006": (0.154856294393539, -6.19424438476562),
+    "vi008": (0.045724172145128, -3.65792846679687),
+    "nr013": (0.03468780964613, -1.38751220703125),
+    "nr016": (0.049800798296928, -0.996017456054687),
+    "sw038": (-0.00108296517282724, 17.699987411499),
+    "wv063": (-0.0108914673328399, 44.1777038574218),
+    "wv069": (-0.00818779878318309, 66.7480773925781),
+    "wv073": (-0.0096982717514038, 79.0608520507812),
+    "ir087": (-0.0144806550815701, 118.050903320312),
+    "ir096": (-0.0178435463458299, 145.464874267578),
+    "ir105": (-0.0198196955025196, 161.580139160156),
+    "ir112": (-0.0216744858771562, 176.713439941406),
+    "ir123": (-0.023379972204566, 190.649627685546),
+    "ir133": (-0.0243037566542625, 198.224365234375),
+}
+
+#: Central wavelengths (um) for the radiance-to-brightness-temperature inversion, as in
+#: satpy's ``ami_l1b`` reader. The files' ``channel_center_wavelength`` is the rounded band
+#: name ("10.5" for ir105, whose centre is 10.35 um), which puts the result ~1.7 K off.
+CENTRAL_WAVELENGTH_UM: dict[str, float] = {
+    "sw038": 3.83, "wv063": 6.21, "wv069": 6.94, "wv073": 7.33, "ir087": 8.59,
+    "ir096": 9.62, "ir105": 10.35, "ir112": 11.23, "ir123": 12.36, "ir133": 13.29,
+}
+
+#: The pixel values a reader must not scale: 32768 is the "outside the viewing area" flag
+#: (the only flagged value seen in the archive), 0 and 65535 the HDF5 fill values of older
+#: and newer files. One constant list, because a per-file list would differ between files
+#: and be dropped as a conflicting attribute when a batch is combined.
+_FLAGGED_COUNTS = (0, 32768, 65535)
+
+#: Global attributes copied onto ``image_pixel_values`` so the radiance can be taken on
+#: to brightness temperature or reflectance without the source files.
+_CALIBRATION_ATTRS = (
+    "channel_center_wavelength", "Radiance_to_Albedo_c", "Teff_to_Tbb_c0",
+    "Teff_to_Tbb_c1", "Teff_to_Tbb_c2", "light_speed", "Plank_constant_h",
+    "Boltzmann_constant_k",
+)
 
 BAND_RESOLUTION: dict[str, str] = {
     "vi006": "005",
@@ -288,6 +340,11 @@ def add_time_and_navigation(ds: xr.Dataset) -> xr.Dataset:
         expanded.encoding = dict(da.encoding)
         new_data_vars[name] = expanded
 
+    if "image_pixel_values" in new_data_vars and "DN_to_Radiance_Gain" in attrs:
+        new_data_vars["image_pixel_values"] = add_cf_calibration(
+            new_data_vars["image_pixel_values"], attrs
+        )
+
     def scalar(value: float | int, **var_attrs: Any) -> xr.DataArray:
         arr = xr.DataArray(np.asarray([value]), dims=("t",), attrs=var_attrs)
         arr.encoding["_FillValue"] = None
@@ -349,6 +406,7 @@ def add_time_and_navigation(ds: xr.Dataset) -> xr.Dataset:
 
 def _preprocess(ds: xr.Dataset, check_codecs: bool = True) -> xr.Dataset:
     try:
+        ds = defer_uncompressed_image(ds)
         if check_codecs:
             ds = _check_codecs(ds)
         else:
@@ -373,6 +431,194 @@ def preprocess(ds: xr.Dataset) -> xr.Dataset:
 def preprocess_no_codec_check(ds: xr.Dataset) -> xr.Dataset:
     """Permissive preprocess used once an era has been probe-validated."""
     return _preprocess(ds, check_codecs=False)
+
+
+# =============================================================================
+# CF calibration
+# =============================================================================
+class CalibrationChanged(ValueError):
+    """A file's DN-to-radiance coefficients differ from the band's."""
+
+
+def add_cf_calibration(da: xr.DataArray, file_attrs: dict[str, Any]) -> xr.DataArray:
+    """Give ``image_pixel_values`` CF attributes that decode it to radiance.
+
+    ``scale_factor``/``add_offset`` are the band's DN-to-radiance gain and offset, and
+    ``missing_value`` lists both HDF5 fill values and the off-disk flag, so
+    ``xr.open_zarr`` yields radiance (mW m-2 sr-1 (cm-1)-1) with off-disk pixels as NaN, as
+    satpy's ``ami_l1b`` reader does. ``mask_and_scale=False`` gives the raw counts.
+
+    Raises:
+        CalibrationChanged: the file's coefficients are not the band's.
+    """
+    band = str(file_attrs.get("file_name", "")).split("_")[3:4]
+    band = band[0] if band else None
+    gain = float(np.ravel(file_attrs["DN_to_Radiance_Gain"])[0])
+    offset = float(np.ravel(file_attrs["DN_to_Radiance_Offset"])[0])
+    expected = BAND_CALIBRATION.get(band) if band else None
+    if expected is not None and not np.allclose((gain, offset), expected, rtol=1e-9, atol=0):
+        raise CalibrationChanged(
+            f"{band}: DN_to_Radiance gain/offset {gain}/{offset} differ from the band's "
+            f"{expected[0]}/{expected[1]}; the store's scale_factor/add_offset would mis-scale "
+            "this file. Update BAND_CALIBRATION and start a new store generation."
+        )
+    out = da.copy()
+    out.attrs.update(
+        {
+            "scale_factor": gain,
+            "add_offset": offset,
+            "missing_value": list(_FLAGGED_COUNTS),
+            "units": "mW m-2 sr-1 (cm-1)-1",
+            "long_name": "spectral radiance (decoded from counts via scale_factor/add_offset)",
+            "comment": "Raw counts: open with mask_and_scale=False. Top two bits are the "
+            "data-quality flag; only 32768 (outside the viewing area) occurs in the archive.",
+        }
+    )
+    if band in CENTRAL_WAVELENGTH_UM:
+        out.attrs["central_wavelength_um"] = CENTRAL_WAVELENGTH_UM[band]
+    for key in _CALIBRATION_ATTRS:
+        if key in file_attrs:
+            value = file_attrs[key]
+            if isinstance(value, bytes):
+                value = value.decode()
+            elif np.ndim(value):
+                value = float(np.ravel(value)[0])
+            out.attrs[key] = value
+    out.encoding = dict(da.encoding)
+    return out
+
+
+def brightness_temperature(radiance: xr.DataArray) -> xr.DataArray:
+    """Infrared radiance from the store (decoded ``image_pixel_values``) to kelvin.
+
+    The in-file Teff-to-Tbb method of satpy's ``ami_l1b`` reader, from the coefficients
+    carried as attributes. Only for the IR/WV/SW bands.
+    """
+    a = radiance.attrs
+    c, h, k = float(a["light_speed"]), float(a["Plank_constant_h"]), float(a["Boltzmann_constant_k"])
+    wn = (10000.0 / float(a["central_wavelength_um"])) * 100.0
+    e1 = 2.0 * h * c * c * wn**3
+    t_eff = (h * c / k) * wn / np.log(e1 / (radiance * 1e-5) + 1.0)
+    tb = float(a["Teff_to_Tbb_c0"]) + float(a["Teff_to_Tbb_c1"]) * t_eff + float(
+        a["Teff_to_Tbb_c2"]
+    ) * t_eff**2
+    return tb.assign_attrs(units="K", long_name="brightness temperature")
+
+
+def reflectance(radiance: xr.DataArray) -> xr.DataArray:
+    """Visible/near-IR radiance from the store to reflectance in percent (satpy ``ami_l1b``)."""
+    return (radiance * float(radiance.attrs["Radiance_to_Albedo_c"]) * 100.0).assign_attrs(
+        units="%", long_name="reflectance"
+    )
+
+
+# =============================================================================
+# Uncompressed files: materialised, not dropped
+# =============================================================================
+def materialise_uncompressed() -> bool:
+    """Whether uncompressed files are kept and materialised (``GK2A_MATERIALISE_UNCOMPRESSED``).
+
+    On by default. About 0.1-1.8% of files per band-year (measured over every file from
+    2023-02-16 to 2026-12-29) store the image uncompressed and contiguous, which cannot
+    share an array with the Zlib-chunked majority. Rather than drop those timesteps for
+    good, they are written as native chunks (~0.58 of the raw size: ~35 MB a 2 km scan,
+    ~140 MB 1 km, ~560 MB for ``vi006``). ``0`` restores the old behaviour of skipping them.
+    """
+    return os.environ.get("GK2A_MATERIALISE_UNCOMPRESSED", "1").strip() not in ("0", "false", "no")
+
+
+#: Uncompressed images awaiting materialisation, by `t`: (url, offset, length, endian).
+#: Filled by the preprocess, drained by :func:`materialise_pending` before the commit.
+_PENDING: dict[np.datetime64, tuple[str, int, int, str]] = {}
+_PENDING_LOCK = threading.Lock()
+
+
+def _is_uncompressed(ma: ManifestArray) -> bool:
+    names = {type(c).__name__.lower() for c in ma.metadata.codecs}
+    return not any("zlib" in n or "gzip" in n for n in names)
+
+
+def defer_uncompressed_image(ds: xr.Dataset) -> xr.Dataset:
+    """Swap an uncompressed file's image for an empty, majority-shaped virtual array.
+
+    The empty array concatenates with the compressed files; the real pixels are queued by
+    `t` and written as native chunks by :func:`materialise_pending`. Files that are already
+    compressed, and every file when :func:`materialise_uncompressed` is off, pass through.
+    """
+    if "image_pixel_values" not in ds or not materialise_uncompressed():
+        return ds
+    ma = ds["image_pixel_values"].data
+    if not isinstance(ma, ManifestArray) or not _is_uncompressed(ma):
+        return ds
+    from virtualizarr.manifests.utils import create_v3_array_metadata
+
+    manifest = ma.manifest
+    entries = list(manifest.dict().values())
+    if len(entries) != 1:
+        raise ValueError(f"uncompressed image in {len(entries)} pieces; expected one contiguous block")
+    entry = entries[0]
+    endian = "little"
+    for codec in ma.metadata.codecs:
+        value = getattr(codec, "endian", None)
+        if value is not None:
+            endian = str(getattr(value, "value", value))
+    shape = tuple(ma.shape)
+    metadata = create_v3_array_metadata(
+        shape,
+        np.dtype("uint16"),
+        (IMAGE_CHUNK, IMAGE_CHUNK),
+        fill_value=int(ma.metadata.fill_value),
+        codecs=[
+            {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": "numcodecs.zlib", "configuration": {"level": 1}},
+        ],
+        attributes=dict(ma.metadata.attributes),
+        dimension_names=ma.metadata.dimension_names,
+    )
+    grid = tuple(-(-n // IMAGE_CHUNK) for n in shape)
+    empty = ManifestArray(metadata=metadata, chunkmanifest=ChunkManifest(entries={}, shape=grid))
+    t = _seconds_to_datetime64(ds.attrs["observation_start_time"])
+    with _PENDING_LOCK:
+        _PENDING[t] = (entry["path"], int(entry["offset"]), int(entry["length"]), endian)
+    out = ds.copy()
+    out["image_pixel_values"] = ds["image_pixel_values"].copy(data=empty)
+    logger.info(f"{_filename(entry['path'])}: uncompressed image, materialising at commit")
+    return out
+
+
+def _read_contiguous(url: str, offset: int, length: int, endian: str, shape) -> np.ndarray:
+    import obstore
+
+    bucket, _, key = url.split("://", 1)[1].partition("/")
+    store = common.make_store(f"s3://{bucket}")
+    raw = bytes(obstore.get_range(store, key, start=offset, length=length))
+    dtype = np.dtype("<u2" if endian == "little" else ">u2")
+    return np.frombuffer(raw, dtype=dtype).reshape(shape).astype("<u2")
+
+
+def materialise_pending(session: Any, group: str | None, vds: xr.Dataset, reader=None) -> int:
+    """Write the batch's queued uncompressed images as native chunks; returns how many.
+
+    Used as ``post_write_fn``: runs after the virtual write, so the batch's timesteps exist,
+    and before the commit, so the pixels land in the same snapshot. The chunks are encoded
+    with the array's own codecs (bytes + Zlib level 1), so readers see one ordinary array.
+    """
+    import zarr
+
+    reader = reader or _read_contiguous
+    times = vds.indexes["t"]
+    with _PENDING_LOCK:
+        todo = {t: _PENDING.pop(t) for t in list(_PENDING) if t in times}
+    if not todo:
+        return 0
+    path = f"{group}/image_pixel_values" if group else "image_pixel_values"
+    arr = zarr.open_array(session.store, path=path, mode="r+")
+    first = arr.shape[0] - len(times)
+    for t, (url, offset, length, endian) in sorted(todo.items()):
+        index = first + times.get_loc(t)
+        arr[index] = reader(url, offset, length, endian, arr.shape[1:])
+        logger.info(f"materialised {_filename(url)} at t index {index}")
+    return len(todo)
 
 
 # =============================================================================
@@ -472,7 +718,7 @@ def _list_band_files(
                     continue
                 if not _filename(path).startswith(stem):
                     continue
-                if o["size"] >= size_cutoff:
+                if o["size"] >= size_cutoff and not materialise_uncompressed():
                     oversized.append(_filename(path))
                     continue
                 urls.append(f"{bucket}/{path}")
@@ -776,6 +1022,7 @@ def ingest_all_days(
         # GK-2A filenames carry no GOES `_s<token>`; the default parser raises
         # on them, which only bites on resume and silently truncates eras.
         scan_start_fn=parse_slot_to_datetime,
+        post_write_fn=materialise_pending,
         **kwargs,
     )
 
@@ -830,6 +1077,7 @@ def ingest_backwards(
         era_preprocess_fn=preprocess_no_codec_check,
         batch_repair_fn=drop_codec_outliers,
         scan_start_fn=parse_slot_to_datetime,
+        post_write_fn=materialise_pending,
     )
 
 
