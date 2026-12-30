@@ -83,6 +83,19 @@ mkdir -p "$LOGS"
 # lane name -> command. Threads are per lane, sized for ~20 lanes on 96 cores (m7i.24xlarge);
 # the box is CPU-bound, so halve them on a 48-core machine.
 declare -A LANES=(
+  # Per-resolution virtual stores (geo_res; one store per satellite, resolution and
+  # generation, every band of the resolution a variable on shared t/y/x): bkr/geo/
+  # virtualized/<sat>_<abi_radf|ami_fd|ahi_fldk_hsd>_<500m|1km|2km>[_<gen start>].icechunk.
+  # The live lanes write the live generation (head first, then its history) on the live
+  # box; the _hist and GOES-16/17 lanes the frozen generations on the bulk box (2026-12-30).
+  [geo_res_goes16]="-m planetary_datasets.providers.virtualized.geo_res --mission goes16 --backfill"
+  [geo_res_goes17]="-m planetary_datasets.providers.virtualized.geo_res --mission goes17 --backfill"
+  [geo_res_goes18_hist]="-m planetary_datasets.providers.virtualized.geo_res --mission goes18 --backfill --generations _2022-07-28 _2023-03-27 _2026-07-09"
+  [geo_res_goes19_hist]="-m planetary_datasets.providers.virtualized.geo_res --mission goes19 --backfill --generations _2024-10-10 _2025-04-01 _2026-07-09"
+  [geo_res_goes18]="-m planetary_datasets.providers.virtualized.geo_res --mission goes18 --live --backfill --generations live"
+  [geo_res_goes19]="-m planetary_datasets.providers.virtualized.geo_res --mission goes19 --live --backfill --generations live"
+  [geo_res_gk2a]="-m planetary_datasets.providers.virtualized.geo_res --mission gk2a --live --backfill"
+  [geo_res_himawari9]="-m planetary_datasets.providers.virtualized.geo_res --mission himawari9 --live --backfill"
   [metoffice_global_deterministic_10km]="_backfill_lanes.py metoffice_global_deterministic_10km --threads 8"
   [metoffice_global_deterministic_10km_6hourly_24hr]="_backfill_lanes.py metoffice_global_deterministic_10km_6hourly_24hr --threads 8"
   [metoffice_uk_deterministic_2km]="_backfill_lanes.py metoffice_uk_deterministic_2km --threads 8"
@@ -317,6 +330,15 @@ ARENA_ENV=${LANE_ARENAS:+MALLOC_ARENA_MAX=$LANE_ARENAS}
 # lane name -> NAME=value words set for that lane's python only (via env), after
 # ARENA_ENV, so a lane's own MALLOC_ARENA_MAX wins.
 declare -A LANE_ENV=(
+  # geo_res: parse workers (each ~250 MB, 6 files at a time) and their scratch.
+  [geo_res_goes16]="GEO_VIRTUAL_OPEN_PROCESSES=3 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
+  [geo_res_goes17]="GEO_VIRTUAL_OPEN_PROCESSES=3 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
+  [geo_res_goes18_hist]="GEO_VIRTUAL_OPEN_PROCESSES=3 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
+  [geo_res_goes19_hist]="GEO_VIRTUAL_OPEN_PROCESSES=3 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
+  [geo_res_goes18]="GEO_VIRTUAL_OPEN_PROCESSES=4 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
+  [geo_res_goes19]="GEO_VIRTUAL_OPEN_PROCESSES=4 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
+  [geo_res_gk2a]="GEO_VIRTUAL_OPEN_PROCESSES=4 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
+  [geo_res_himawari9]="GEO_VIRTUAL_OPEN_PROCESSES=4 GEO_RES_SCRATCH=$HOME/geo_res_scratch"
   # Fewer glibc arenas: 0.40 GB after 300 commits against 1.10 GB, at the same speed.
   [ncep_upper_air]="MALLOC_ARENA_MAX=2"
   # GOES L2 runs ~250 threads, each with an arena. Trial 2026-11-27/28 on the bulk box, 23.5 h:
@@ -459,6 +481,7 @@ ROTATE_LANES=${ROTATE_LANES-"mtg_1000m mtg_500m mtg_highres_1000m mtg_2000m_arch
 # everything ("all"), as one box did before. A lane runs on one host only: stop it on the
 # host losing it before setting the role on the host gaining it.
 LIVE_LANES="wis2_archive kenda icon_v1_global icon_v1_global_art icon_v1_eu_art
+  geo_res_goes18 geo_res_goes19 geo_res_gk2a geo_res_himawari9
   icon_v1_mirror icon_v1_mirror_global icon_v1_mirror_eps icon_v1_mirror_art_eps
   icon_v1_mirror_art_eu_eps icon_d2_ruc_mirror icon_d2_ruc_60min icon_d2_ruc_15min icon_d2_ruc_5min
   uk_marine uk_radar nordic_radar mars_pipeline
