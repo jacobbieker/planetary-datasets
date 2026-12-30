@@ -328,10 +328,13 @@ LANES: dict[str, Lane] = {
     # CAMS global composition fields no other store holds (bkr/cams/
     # cams_global_composition_extra.icechunk): three ADS requests a day, two at a time. The
     # ADS keeps the last 30 days on disk and the rest on tape, so the recent days go first
-    # (minutes each) and the tape backlog follows; the 12Z run is in by ~22Z.
+    # (~30 min each) and the tape backlog follows; the 12Z run is in by ~22Z. From
+    # 2019-07-09, the first 137-level forecast (one lowest model level throughout, nitrate
+    # and ammonium served): ~5.4 GB a day stored, ~2 TB a year. 2015-01-01 is where the
+    # ADS starts, should the earlier years be wanted.
     "cams_composition_extra": Lane(
         _provider("cams_composition_extra", "CAMSCompositionExtraProvider"),
-        "2015-01-01",
+        "2019-07-09",
         "1D",
         30,
         recent_days=30,
