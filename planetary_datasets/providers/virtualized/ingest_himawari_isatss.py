@@ -29,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import sys
 
+import numpy as np
 from loguru import logger
 
 from planetary_datasets.providers.virtualized import himawari_isatss as mod
@@ -103,6 +105,116 @@ def ingest_band(args: argparse.Namespace, band: str) -> list[str | None]:
     return suffixes
 
 
+def _utcnow() -> datetime.datetime:
+    """The current time as naive UTC."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def last_complete_day(now: datetime.datetime, settle_hours: float) -> datetime.date:
+    """The newest UTC day that ended at least ``settle_hours`` before ``now``.
+
+    A day's last scenes are still uploading for a while after midnight, and
+    :func:`~planetary_datasets.providers.virtualized.himawari_isatss.ingest_day`
+    skips any day the store already holds, so a day ingested early could never
+    be completed.
+    """
+    return (now - datetime.timedelta(hours=settle_hours)).date() - datetime.timedelta(days=1)
+
+
+def days_to_append(
+    stored: np.ndarray, until: datetime.date, start_date: datetime.date | None = None
+) -> list[datetime.date]:
+    """The days after the store's newest one, through ``until``.
+
+    Args:
+        stored: The store's committed times (any order), empty for a new store.
+        until: The last day to append.
+        start_date: First day for a store with nothing in it.
+
+    Raises:
+        ValueError: when the store is empty and no ``start_date`` is given, so a
+            follow run cannot start a store at an arbitrary day.
+    """
+    if stored.size:
+        first = stored.max().astype("datetime64[D]").item() + datetime.timedelta(days=1)
+    elif start_date is not None:
+        first = start_date
+    else:
+        raise ValueError("the store is empty; pass --start-date to start it")
+    n = (until - first).days + 1
+    return [first + datetime.timedelta(days=i) for i in range(max(0, n))]
+
+
+def append_days_band(args: argparse.Namespace, band: str) -> dict:
+    """Ingest every complete day after a band's newest stored day, oldest first.
+
+    One commit per day. A day that commits nothing stops the band, since every
+    later day would push it out of reach for good; the next run retries it.
+    Top-level so ``ProcessPoolExecutor`` can pickle it.
+
+    Returns ``{"appended": days, "last": "<newest day>"}``.
+    """
+    prefix = mod.store_prefix_for(args.satellite, band, None, args.store_base)
+    try:
+        virtual_repo.open_virtual_repo(
+            prefix, virtual_buckets=mod.SATELLITE_BUCKET.values(),
+            split_size=mod.SLOTS_PER_DAY, create=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - absence is reported below
+        if args.start_date is None:
+            raise ValueError(f"{prefix}: no live store ({type(exc).__name__})") from exc
+    repo = mod.open_repo(args.satellite, band, base=args.store_base)
+    stored = virtual_repo.committed_times(repo, branch=args.branch, group="")
+    until = last_complete_day(_utcnow(), args.settle_hours)
+    days = days_to_append(stored, until, args.start_date)
+    if not days:
+        logger.info(f"{band}: up to date through {until.isoformat()}")
+    done = 0
+    last = None if not stored.size else str(stored.max().astype("datetime64[D]"))
+    for day in days:
+        n = mod.ingest_day(args.satellite, day, band, repo=repo, branch=args.branch, group="")
+        logger.info(f"{band}: {day.isoformat()} holds {n} scene(s)")
+        done += 1
+        last = day.isoformat()
+    return {"appended": done, "last": last}
+
+
+def append_days(args: argparse.Namespace) -> int:
+    """Run ``--append-days`` over every selected band and print the JSON summary.
+
+    The exit status is non-zero only when every band failed; the summary is the
+    last line of stdout.
+    """
+    band_list = selected_bands(args)
+    results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+
+    def record(band: str, fn) -> None:
+        try:
+            results[band] = fn()
+        except Exception as exc:  # noqa: BLE001 - one band must not stop the rest
+            message = f"{type(exc).__name__}: {exc}"
+            logger.error(f"{band}: FAILED — {message}")
+            errors[band] = message
+            results[band] = {"appended": 0, "last": None, "error": message}
+
+    if args.parallel and len(band_list) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+
+        max_workers = args.max_workers or len(band_list)
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            futures = {band: executor.submit(append_days_band, args, band) for band in band_list}
+            for band, future in futures.items():
+                record(band, future.result)
+    else:
+        for band in band_list:
+            record(band, lambda b=band: append_days_band(args, b))
+    sys.stdout.flush()
+    print(json.dumps({"satellite": args.satellite, "channels": results, "errors": errors}),
+          flush=True)
+    return 1 if band_list and len(errors) == len(band_list) else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
     p = argparse.ArgumentParser(
@@ -158,6 +270,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--smoke-test", action="store_true",
         help="Stitch a single scene and exit.",
     )
+    p.add_argument(
+        "--append-days", action="store_true",
+        help="Follow the live stores: ingest, per band, every complete day after "
+             "the newest one stored, one commit per day, and print a JSON summary "
+             "as the last line. --start-date starts an empty store.",
+    )
+    p.add_argument(
+        "--settle-hours", type=float, default=3,
+        help="With --append-days: a day counts as complete this long after it "
+             "ends (default: 3).",
+    )
     return p
 
 
@@ -203,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.smoke_test:
         logger.info(mod.smoke_test(satellite=args.satellite, band=args.band or "C13"))
         return 0
+
+    if args.append_days:
+        return append_days(args)
 
     band_list = selected_bands(args)
     logger.info(

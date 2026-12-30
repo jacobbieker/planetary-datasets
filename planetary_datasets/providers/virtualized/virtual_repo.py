@@ -20,7 +20,7 @@ filesystem exactly as it does for every other provider.
 from __future__ import annotations
 
 import datetime
-from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 from loguru import logger
@@ -80,6 +80,65 @@ def store_prefix(
         base = base[: -len(suffix)]
     tail = "".join(f"_{p}" for p in parts if p)
     return f"{base}{tail}{suffix}"
+
+
+def stepped_append(
+    append_window: Callable[[datetime.datetime, float], dict],
+    *,
+    last_time: datetime.datetime | None,
+    now: datetime.datetime,
+    lookback_minutes: float,
+    step_hours: float | None,
+) -> dict:
+    """Run a live append as a series of windows of at most ``step_hours`` each.
+
+    A live append lists and commits everything between the store's last time
+    and ``now`` at once. After a long outage that is weeks of scans in one
+    commit, held in memory together. This walks the same span forwards
+    instead, calling ``append_window(window_end, lookback_minutes)`` once per
+    window. Each window keeps the run's floor (``now - lookback_minutes``), so
+    nothing older is reached than in a single call, and each one commits
+    before the next starts, so a run cut short keeps its progress.
+
+    Args:
+        append_window: Appends scans up to its first argument, looking back as
+            far as its second (in minutes). Returns the append's summary,
+            ``{"appended": n, "last": ...}``.
+        last_time: The store's newest time (naive UTC), or None when empty.
+        now: The run's end (naive UTC).
+        lookback_minutes: How far before ``now`` the run may reach.
+        step_hours: Window length. None makes this one ordinary call.
+
+    Returns:
+        The last window's summary, with ``appended`` summed over all windows
+        and ``windows`` set when there was more than one.
+
+    Raises:
+        ValueError: when ``step_hours`` is not positive.
+    """
+    if step_hours is None:
+        return append_window(now, lookback_minutes)
+    if step_hours <= 0:
+        raise ValueError(f"step_hours must be positive, got {step_hours}")
+    floor = now - datetime.timedelta(minutes=lookback_minutes)
+    step = datetime.timedelta(hours=step_hours)
+    cursor = floor if last_time is None else max(floor, last_time)
+    appended = 0
+    windows = 0
+    while True:
+        end = min(now, cursor + step)
+        result = append_window(end, (end - floor).total_seconds() / 60)
+        appended += int(result.get("appended") or 0)
+        windows += 1
+        cursor = end
+        if end >= now:
+            break
+        logger.info(f"catch-up window to {end:%Y-%m-%dT%H:%M} done, {appended} appended so far")
+    out = dict(result)
+    out["appended"] = appended
+    if windows > 1:
+        out["windows"] = windows
+    return out
 
 
 def live_store_suffix(window_end: datetime.date, anchor: datetime.date) -> str:

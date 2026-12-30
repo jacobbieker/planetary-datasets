@@ -275,10 +275,17 @@ declare -A LANES=(
   [goes18_fdc]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 18 --products FDC --sectors F,C,M1,M2 --follow --workers 2"
   [goes19_fdc]="-m planetary_datasets.providers.virtualized.goes_l2 --satellite 19 --products FDC --sectors F,C,M1,M2 --follow --workers 2"
   # Full-disk L1b radiance, all 16 channels: each pass appends every scan since the
-  # live store's last commit, one commit per channel. The three-day lookback only
-  # matters when the lane has been down; a current store lists from its last scan.
-  [goes18_radf]="-m planetary_datasets.providers.virtualized.ingest_goes_radf --satellite goes18 --channels all --append-latest --lookback-minutes 4320"
-  [goes19_radf]="-m planetary_datasets.providers.virtualized.ingest_goes_radf --satellite goes19 --channels all --append-latest --lookback-minutes 4320"
+  # live store's last commit, one commit per channel. On the live box since 2026-12-30
+  # (the us-east-1 Batch appends are off). A 60-day lookback walked a day per commit
+  # (--step-hours 24) catches up after an outage without holding weeks of scans in one
+  # commit; a current store is one short window.
+  [goes18_radf]="-m planetary_datasets.providers.virtualized.ingest_goes_radf --satellite goes18 --channels all --append-latest --lookback-minutes 86400 --step-hours 24 --parallel --max-workers 10"
+  [goes19_radf]="-m planetary_datasets.providers.virtualized.ingest_goes_radf --satellite goes19 --channels all --append-latest --lookback-minutes 86400 --step-hours 24 --parallel --max-workers 10"
+  # GK-2A AMI full disk, all 16 bands (bkr/geo/virtualized/gk2a_ami_fd_<band>.icechunk), the same way.
+  [gk2a_fd]="-m planetary_datasets.providers.virtualized.ingest_gk2a_fd --append-latest --bands all --lookback-minutes 86400 --step-hours 24 --parallel --max-workers 8"
+  # Himawari-9 AHI ISatSS (bkr/geo/virtualized/himawari9_isatss_<band>.icechunk): no
+  # sub-day append, so each pass ingests the complete days after each store's last one.
+  [himawari9_isatss]="-m planetary_datasets.providers.virtualized.ingest_himawari_isatss --satellite himawari9 --append-days --bands C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12 C13 C14 C15 C16 --parallel --max-workers 16"
   # Derived motion winds and GLM lightning, materialised (bkr/geo/goes{NN}_l2_points.icechunk).
   [goes16_l2_points]="-m planetary_datasets.providers.goes_l2_points --satellite 16 --follow --workers 2"
   [goes17_l2_points]="-m planetary_datasets.providers.goes_l2_points --satellite 17 --follow --workers 2"
@@ -324,6 +331,8 @@ declare -A LANE_ENV=(
   # ~180 threads: two hours in 1370 s at a 4.94 GB peak, against 1445 s and 5.65 GB.
   [mtg_irs_l1]="MALLOC_ARENA_MAX=4"
   [mtg_li_l2]="MALLOC_ARENA_MAX=4"
+  # Himawari ISatSS: a scene is 88 tile opens, latency-bound (24 s a scene at 16 threads).
+  [himawari9_isatss]="HIMAWARI_TILE_THREADS=48"
 )
 
 # Jobs with launchers of their own, which do their own restarting: the MARS archive (stops
@@ -452,7 +461,8 @@ ROTATE_LANES=${ROTATE_LANES-"mtg_1000m mtg_500m mtg_highres_1000m mtg_2000m_arch
 LIVE_LANES="wis2_archive kenda icon_v1_global icon_v1_global_art icon_v1_eu_art
   icon_v1_mirror icon_v1_mirror_global icon_v1_mirror_eps icon_v1_mirror_art_eps
   icon_v1_mirror_art_eu_eps icon_d2_ruc_mirror icon_d2_ruc_60min icon_d2_ruc_15min icon_d2_ruc_5min
-  uk_marine uk_radar nordic_radar mars_pipeline"
+  uk_marine uk_radar nordic_radar mars_pipeline
+  goes18_radf goes19_radf gk2a_fd himawari9_isatss"
 #
 # pb, aero and the Mac stand in when the boxes are down, with role "backup": they run only
 # the lanes and noon stores (as noon_<store>) listed in BACKUP_LANES, and nothing at all
