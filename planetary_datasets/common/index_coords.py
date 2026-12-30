@@ -69,8 +69,13 @@ def _describe(array: zarr.Array) -> dict[str, Any]:
     return meta
 
 
-def check_rewrite(old: zarr.Array, new: zarr.Array, chunk: int) -> list[str]:
-    """Differences between ``old`` and its rewrite ``new``, empty when only chunks differ."""
+def check_rewrite(
+    old: zarr.Array, new: zarr.Array, chunk: int, old_values: np.ndarray | None = None
+) -> list[str]:
+    """Differences between ``old`` and its rewrite ``new``, empty when only chunks differ.
+
+    ``old_values`` are ``old``'s values when already read (they are read here otherwise).
+    """
     problems = []
     if new.shape != old.shape:
         problems.append(f"shape {new.shape} != {old.shape}")
@@ -78,7 +83,7 @@ def check_rewrite(old: zarr.Array, new: zarr.Array, chunk: int) -> list[str]:
         problems.append(f"chunks {new.chunks} != {(chunk,)}")
     if _describe(new) != _describe(old):
         problems.append("metadata other than chunks differs")
-    if not _same(old[...], new[...]):
+    if not _same(old[...] if old_values is None else old_values, new[...]):
         problems.append("values differ")
     return problems
 
@@ -136,9 +141,12 @@ def rechunk_index_coords(
     pinned = zarr.open_group(
         repo.readonly_session(snapshot_id=before).store, mode="r", zarr_format=3
     )
+    originals = {}
     for path in paths:
         old = root[path]
-        values = old[...]
+        # Read once, from the pinned snapshot; the check below compares against these values,
+        # so a large store is read once rather than twice (each value is its own request).
+        values = originals[path] = pinned[path][...]
         parent_path, _, name = path.rpartition("/")
         parent = root[parent_path] if parent_path else root
         new = parent.create_array(
@@ -158,7 +166,8 @@ def rechunk_index_coords(
         logger.info(f"{path}: {plan[path][0]} values, {plan[path][1]} -> {chunk} per chunk")
     problems = []
     for path in paths:
-        problems += [f"{path}: {p}" for p in check_rewrite(pinned[path], root[path], chunk)]
+        found = check_rewrite(pinned[path], root[path], chunk, old_values=originals[path])
+        problems += [f"{path}: {p}" for p in found]
     if problems:
         raise IndexCoordError("; ".join(problems[:5]))
     change = (
