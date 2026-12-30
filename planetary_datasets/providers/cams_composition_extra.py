@@ -58,6 +58,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.store import KEEPBITS_ATTR
 from planetary_datasets.config import Config, MissingCredential
 from planetary_datasets.providers.cams import (
     CAMS_PRESSURE_LEVELS,
@@ -66,6 +67,12 @@ from planetary_datasets.providers.cams import (
     cds_client,
     extract_zip_to_dir,
     finalise,
+)
+from planetary_datasets.providers.cams_composition_extra_keepbits import (
+    EXTRA_KEEPBITS,
+    KEEPBITS_FLOOR,
+    KEEPBITS_NOTE,
+    KEEPBITS_NOTE_ATTR,
 )
 
 STORE_PREFIX = "bkr/cams/cams_global_composition_extra.icechunk"
@@ -595,6 +602,10 @@ class CAMSCompositionExtraProvider(_CAMSProvider):
     max_parallel_requests: int = 3
     #: Raw downloads are deleted once their day is written (~6 GB a day zipped).
     keep_downloads: bool = False
+    #: Mantissa bits kept: the floor, and more where the bit information asks for it
+    #: (:mod:`~planetary_datasets.providers.cams_composition_extra_keepbits`).
+    keepbits = KEEPBITS_FLOOR
+    keepbits_by_variable = EXTRA_KEEPBITS
 
     def __init__(
         self,
@@ -793,11 +804,23 @@ class CAMSCompositionExtraProvider(_CAMSProvider):
             "references": "Inness et al. (2019), Atmos. Chem. Phys. 19, 3515-3556",
         }
 
+    def prepare_for_write(self, processed: xr.Dataset) -> xr.Dataset:
+        """Round as :attr:`keepbits_by_variable` says and note how on each variable."""
+        rounded = super().prepare_for_write(processed)
+        for name in rounded.data_vars:
+            if KEEPBITS_ATTR in rounded[name].attrs:
+                rounded[name].attrs[KEEPBITS_NOTE_ATTR] = KEEPBITS_NOTE
+        return rounded
+
     def write_to_icechunk(self, repo, processed: xr.Dataset) -> bool:
         """Write the day, then delete its downloads unless :attr:`keep_downloads`."""
         written = super().write_to_icechunk(repo, processed)
         if written and not self.keep_downloads:
             day = pd.Timestamp(processed["time"].values[0]).normalize()
-            for level_type in LEVEL_TYPES:
-                self.target_path(day, level_type).unlink(missing_ok=True)
+            for key in self.download_keys():
+                self.target_path(day, key).unlink(missing_ok=True)
         return written
+
+    def download_keys(self) -> tuple[str, ...]:
+        """The per-request keys a day's downloads are named by (see :meth:`target_path`)."""
+        return tuple(LEVEL_TYPES)
