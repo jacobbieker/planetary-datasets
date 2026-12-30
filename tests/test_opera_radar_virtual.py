@@ -272,3 +272,95 @@ def test_command_line_writes_a_local_store(bucket, local_config):
     assert r.main(args) == 0
     repo = r.open_writer("BE", o.Source.local(str(root)))
     assert r.open_sweep(repo, "deasb", "0.5").sizes["time"] == 6
+
+
+@pytest.fixture
+def deny(monkeypatch):
+    """Answer 403 for the keys put in the returned set, as EUMETSAT does; counts every get."""
+    from obstore.exceptions import PermissionDeniedError
+
+    denied: set[str] = set()
+    gets: list[str] = []
+    real = r._get
+
+    async def get(source, file):
+        gets.append(file.key)
+        if any(file.key.startswith(d) for d in denied):
+            raise PermissionDeniedError(f"403 Forbidden: AccessDenied for {file.key}")
+        return await real(source, file)
+
+    monkeypatch.setattr(r, "_get", get)
+    return denied, gets
+
+
+def _ledger(repo):
+    return dict(zarr.open_group(repo.readonly_session("main").store, mode="r").attrs["forbidden"])
+
+
+def test_a_forbidden_day_is_skipped_whole_and_ledgered(bucket, repo, deny):
+    """A day whose files all answer 403 is skipped after a few probes; the next is written."""
+    source, *_ = bucket
+    denied, gets = deny
+    denied.add(f"{DAY1:%Y/%m/%d}/")
+    stats = run(repo, source)
+    assert (stats.forbidden, stats.forbidden_days) == (8, 1)
+    assert sum(k.startswith(f"{DAY1:%Y/%m/%d}/") for k in gets) <= r.PROBE_FILES
+    assert r.open_sweep(repo, "bejab", "0.5").sizes["time"] == 3  # DAY2 only
+    assert _ledger(repo) == {DAY1.isoformat(): {"files": 8, "listed": 8, "checked": "2026-12-29"}}
+
+
+def test_forbidden_files_of_a_readable_day_are_skipped(bucket, repo, deny):
+    """Single forbidden files are skipped and counted; the rest of the day is written."""
+    source, *_ = bucket
+    denied, _ = deny
+    denied.add(f"{DAY2:%Y/%m/%d}/BE/deasb/SCAN/deasb@{DAY2:%Y%m%d}T1205@0.5@VRADH")
+    stats = run(repo, source)
+    assert (stats.forbidden, stats.forbidden_days) == (1, 1)
+    de = r.open_sweep(repo, "deasb", "0.5")
+    assert de.sizes["time"] == 6 and int(de.VRADH.isel(time=4).isnull().all()) == 1
+    assert _ledger(repo)[DAY2.isoformat()]["files"] == 1
+
+
+def test_network_errors_still_fail(bucket, repo, monkeypatch):
+    """A file that keeps failing for another reason than 403 still stops the pass."""
+    source, *_ = bucket
+
+    async def get(source, file):
+        raise OSError("connection reset")
+
+    async def no_wait(seconds):
+        return None
+
+    monkeypatch.setattr(r, "_get", get)
+    monkeypatch.setattr(r.asyncio, "sleep", no_wait)
+    with pytest.raises(RuntimeError, match="unreadable"):
+        run(repo, source)
+
+
+def test_a_ledgered_day_is_tried_again_and_filled_in(bucket, repo, deny):
+    """Following, a ledgered day is tried weekly; once readable its rows are appended."""
+    source, _, truth = bucket
+    denied, _ = deny
+    denied.add(f"{DAY1:%Y/%m/%d}/")
+    run(repo, source)
+    week = datetime.timedelta(days=7)
+    soon = r.run_pass(repo, source, "BE", DAY1, DAY2, now=NOW + week / 2, recheck=week)
+    assert soon.refilled == 0 and DAY1.isoformat() in _ledger(repo)  # not due yet
+    later = NOW + week + datetime.timedelta(days=1)
+    still = r.run_pass(repo, source, "BE", DAY1, DAY2, now=later, recheck=week)
+    assert still.refilled == 0 and _ledger(repo)[DAY1.isoformat()]["checked"] == "2027-01-06"
+    denied.clear()
+    again = later + week
+    stats = r.run_pass(repo, source, "BE", DAY1, DAY2, now=again, recheck=week)
+    assert stats.refilled > 0 and _ledger(repo) == {}
+    ds = r.open_sweep(repo, "bejab", "1.5", decode=False)
+    stamps = sorted(t for k, t, *rest in truth if k == "bejab")
+    np.testing.assert_array_equal(ds.time.values, np.array(stamps, dtype="datetime64[ns]"))
+    for i, stamp in enumerate(stamps):
+        np.testing.assert_array_equal(
+            ds.DBZH.isel(time=i).values, truth[("bejab", stamp)][("1.5", "DBZH")]
+        )
+    assert r.open_sweep(repo, "deasb", "0.5").sizes["time"] == 6
+    # Neither a later pass nor another recheck appends anything again.
+    more = r.run_pass(repo, source, "BE", DAY1, DAY2, now=again + 2 * week, recheck=week)
+    assert (more.rows, more.refilled) == (0, 0)

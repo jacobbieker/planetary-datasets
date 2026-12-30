@@ -48,7 +48,17 @@ with h5py in memory and writes the chunk references. Resume as in
 :mod:`~planetary_datasets.providers.virtualized.opera`: the store root's ``listed_through``
 day is listed again and only rows newer than each group's newest are appended. A file that
 cannot be referenced (compact datasets, filters other than deflate and shuffle) is recorded
-in the root ``refused`` attribute. ::
+in the root ``refused`` attribute.
+
+Forbidden files. Some objects list but answer ``403 AccessDenied`` to anonymous reads (in
+2026-12: 2024-01-01 to 2024-06-04 and 2026-01-01 to 2026-11-10, every country). Before
+downloading a country-day, a few of its files are fetched; when all of them are forbidden the
+day is skipped without fetching the rest, otherwise forbidden files are skipped one by one.
+Either way the day goes into the root ``forbidden`` attribute, ``{day: {"files": forbidden,
+"listed": listed, "checked": day checked}}``. When following, ledgered days are tried again
+weekly; files that have become readable are appended then, out of time order, and the group
+is marked ``unsorted`` (:func:`open_sweep` sorts it). A day's rows already in the store are
+not touched, so a stamp that was written with some of its files missing stays incomplete. ::
 
     python -m planetary_datasets.providers.virtualized.opera_radar --countries DE \
         --start 2026-01-01 [--end ...] [--batch-days 1] [--follow]
@@ -98,6 +108,12 @@ MOMENT_FIELDS = ("gain", "offset", "nodata", "undetect")
 ROW_CHUNK = 288
 FIELD_CHUNK = 64
 LEDGER_CAP = 1000
+#: Files fetched to tell whether a country-day is forbidden as a whole.
+PROBE_FILES = 5
+#: How often a forbidden day is tried again when following.
+RECHECK = datetime.timedelta(days=7)
+#: Forbidden days tried again in one pass over a country, at most.
+RECHECK_DAYS = 31
 EPOCH_UNITS = "seconds since 1970-01-01T00:00:00"
 #: HDF5 filter ids.
 _DEFLATE, _SHUFFLE = 1, 2
@@ -162,6 +178,15 @@ class Sweep:
     def geometry(self) -> tuple:
         """What a group's rays and gates must agree on."""
         return (self.nrays, self.nbins, self.rscale, self.rstart)
+
+
+def forbidden(exc: BaseException) -> bool:
+    """Whether a read failed because the object is not readable anonymously (403)."""
+    from obstore.exceptions import PermissionDeniedError
+
+    return isinstance(exc, PermissionError | PermissionDeniedError) or (
+        "403" in str(exc) and "AccessDenied" in str(exc)
+    )
 
 
 def store_prefix(country: str) -> str:
@@ -332,12 +357,21 @@ def parse_file(data: bytes, file: RadarFile) -> tuple[list[Sweep], list[str]]:
     return sweeps, refused
 
 
+async def _get(source: Source, file: RadarFile) -> bytes:
+    """One file, whole."""
+    import obstore
+
+    result = await obstore.get_async(source.store(file.bucket), file.key)
+    return bytes(await result.bytes_async())
+
+
 async def fetch_files(
     source: Source, files: Sequence[RadarFile], concurrency: int = 128
 ) -> list[bytes | Exception]:
-    """Download ``files`` whole, a few at a time, retrying network errors."""
-    import obstore
+    """Download ``files`` whole, a few at a time, retrying network errors.
 
+    A missing or forbidden file is returned as its exception at once, not retried.
+    """
     gate = asyncio.Semaphore(concurrency)
 
     async def one(file: RadarFile) -> bytes | Exception:
@@ -345,11 +379,12 @@ async def fetch_files(
             last: Exception | None = None
             for attempt in range(5):
                 try:
-                    result = await obstore.get_async(source.store(file.bucket), file.key)
-                    return bytes(await result.bytes_async())
+                    return await _get(source, file)
                 except FileNotFoundError as exc:
                     return exc
                 except Exception as exc:  # noqa: BLE001 - network errors are retried
+                    if forbidden(exc):
+                        return exc
                     last = exc
                     await asyncio.sleep(2**attempt)
             assert last is not None
@@ -599,6 +634,10 @@ class DayResult:
     late: int = 0
     duplicates: int = 0
     skipped: int = 0
+    listed: int = 0
+    #: Files not readable anonymously (403); all of the day's when ``whole``.
+    forbidden: int = 0
+    whole: bool = False
 
 
 def _by_stamp(files: Sequence[RadarFile]) -> list[list[RadarFile]]:
@@ -612,12 +651,20 @@ def _by_stamp(files: Sequence[RadarFile]) -> list[list[RadarFile]]:
     return out
 
 
+def _newest_of(group: Any) -> int | None:
+    """A group's newest row (epoch seconds), or None when it has no rows."""
+    times = group["time"]
+    if not times.shape[0]:
+        return None
+    return int(np.max(times[:])) if group.attrs.get("unsorted") else int(times[-1])
+
+
 def _group_newest(root: Any, path: str) -> np.datetime64 | None:
     """A group's newest row, or None when the group is absent or empty."""
     if path not in root:
         return None
-    times = root[path]["time"]
-    return np.datetime64(int(times[-1]), "s") if times.shape[0] else None
+    last = _newest_of(root[path])
+    return None if last is None else np.datetime64(last, "s")
 
 
 def _radar_newest(root: Any, radar: str, newest: dict[str, np.datetime64]) -> np.datetime64 | None:
@@ -625,12 +672,34 @@ def _radar_newest(root: Any, radar: str, newest: dict[str, np.datetime64]) -> np
     mark = f"@{radar}"
     if mark not in newest:
         times = [
-            int(group["time"][-1])
+            t
             for _, group in (root[radar].groups() if radar in root else [])
-            if group["time"].shape[0]
+            if (t := _newest_of(group)) is not None
         ]
         newest[mark] = np.datetime64(max(times), "s") if times else None
     return newest[mark]
+
+
+def _radar_times(root: Any, radar: str) -> set[np.datetime64]:
+    """Every stamp any of a radar's groups has a row for."""
+    if radar not in root:
+        return set()
+    return {
+        np.datetime64(int(t), "s") for _, group in root[radar].groups() for t in group["time"][:]
+    }
+
+
+def _probe(source: Source, files: Sequence[RadarFile], concurrency: int) -> bool:
+    """Whether every one of a few of ``files``, spread over the day, is forbidden."""
+    if not files:
+        return False
+    n = len(files)
+    sample = [
+        files[i]
+        for i in sorted({round(k * (n - 1) / (PROBE_FILES - 1)) for k in range(PROBE_FILES)})
+    ]
+    payloads = asyncio.run(fetch_files(source, sample, concurrency))
+    return all(isinstance(p, Exception) and forbidden(p) for p in payloads)
 
 
 def reference_day(
@@ -646,6 +715,8 @@ def reference_day(
     newest: dict[str, np.datetime64] | None = None,
     signatures: dict[str, dict[str, Any]] | None = None,
     handles: _Handles | None = None,
+    refill: bool = False,
+    today: datetime.date | None = None,
 ) -> DayResult:
     """Reference one country's new files of ``day`` into an open writable session.
 
@@ -661,6 +732,9 @@ def reference_day(
         newest: Each group's newest stored row, kept up to date here.
         signatures: Each group's signature (see :func:`generation_path`), kept here.
         handles: The session's open groups; a new set when not given.
+        refill: Try a ledgered forbidden day again: reference the files of stamps the
+            radar has no row for, older than its newest or not, instead of only newer ones.
+        today: The date written to the ``forbidden`` ledger as checked (default today).
     """
     newest = {} if newest is None else newest
     signatures = {} if signatures is None else signatures
@@ -676,21 +750,57 @@ def reference_day(
         by_radar.setdefault(f.radar, []).append(f)
     # Days are referenced whole and in order, so a file no newer than its radar's newest row
     # was handled by an earlier commit (or was published late): it is not downloaded again.
+    # A refill instead skips the stamps the radar already has.
+    present: dict[str, set[np.datetime64]] = {}
     for radar in list(by_radar):
-        last = _radar_newest(root, radar, newest)
-        if last is not None:
-            keep = [f for f in by_radar[radar] if f.time > last]
-            result.skipped += len(by_radar[radar]) - len(keep)
-            by_radar[radar] = keep
+        if refill:
+            present[radar] = _radar_times(root, radar)
+            keep = [f for f in by_radar[radar] if f.time not in present[radar]]
+        else:
+            last = _radar_newest(root, radar, newest)
+            keep = (
+                by_radar[radar] if last is None else [f for f in by_radar[radar] if f.time > last]
+            )
+        result.skipped += len(by_radar[radar]) - len(keep)
+        by_radar[radar] = keep
     refused: dict[str, str] = dict(root.attrs.get("refused", {}))
+    ledger: dict[str, dict[str, Any]] = dict(root.attrs.get("forbidden", {}))
+    todo = [f for radar_files in by_radar.values() for f in radar_files]
+    result.listed = len(todo)
     pending: list[RadarFile] = []
+
+    def record() -> None:
+        # A refill saw every file of the day the store lacks, so its count replaces the
+        # entry; a normal listing (a resumed day listed again) only sees the newer files.
+        key = day.isoformat()
+        entry = None if refill else ledger.get(key)
+        if result.forbidden:
+            checked = (today or datetime.date.today()).isoformat()
+            ledger[key] = {
+                "files": max(result.forbidden, entry["files"] if entry else 0),
+                "listed": max(result.listed, entry["listed"] if entry else 0),
+                "checked": checked,
+            }
+        elif refill:
+            ledger.pop(key, None)
+        if ledger != dict(root.attrs.get("forbidden", {})):
+            root.attrs["forbidden"] = ledger
+
+    if _probe(source, todo, concurrency):
+        result.forbidden, result.whole = len(todo), True
+        record()
+        return result
 
     def flush(batch: list[RadarFile]) -> None:
         payloads = asyncio.run(fetch_files(source, batch, concurrency))
+        denied = sum(isinstance(p, Exception) and forbidden(p) for p in payloads)
+        result.forbidden += denied
         network = [
             (f, p)
             for f, p in zip(batch, payloads)
-            if isinstance(p, Exception) and not isinstance(p, FileNotFoundError)
+            if isinstance(p, Exception)
+            and not isinstance(p, FileNotFoundError)
+            and not forbidden(p)
         ]
         if network:
             f, exc = network[0]
@@ -719,7 +829,11 @@ def reference_day(
                 if path not in newest:
                     newest[path] = _group_newest(root, path)
                 last = newest[path]
-                if last is not None and file.time <= last:
+                if refill:
+                    if file.time in present.get(file.radar, ()):
+                        result.late += 1
+                        continue
+                elif last is not None and file.time <= last:
                     result.late += 1
                     continue
                 row = rows.setdefault(path, {}).get(file.time)
@@ -735,10 +849,16 @@ def reference_day(
         for path, by_time in rows.items():
             ordered = [by_time[t] for t in sorted(by_time)]
             radar = path.split("/")[0]
+            if newest[path] is not None and ordered[0].time < newest[path]:
+                group, _, attrs = handles.get(path, radar, ordered[0].sweep)
+                if not attrs.get("unsorted"):
+                    attrs["unsorted"] = True
+                    group.attrs["unsorted"] = True
             result.rows += append_rows(session, handles, path, radar, ordered)
-            newest[path] = ordered[-1].time
+            last = newest[path]
+            newest[path] = ordered[-1].time if last is None else max(last, ordered[-1].time)
             mark = f"@{radar}"
-            prev = newest.get(mark)
+            prev = _radar_newest(root, radar, newest)
             newest[mark] = ordered[-1].time if prev is None else max(prev, ordered[-1].time)
 
     # A batch never splits the files of one stamp of a radar, so its rows are complete.
@@ -752,6 +872,8 @@ def reference_day(
         flush(pending)
     if refused != dict(root.attrs.get("refused", {})):
         root.attrs["refused"] = refused
+    if result.forbidden or day.isoformat() in ledger:
+        record()
     return result
 
 
@@ -811,6 +933,8 @@ def open_sweep(
         mask_and_scale=False,
     )
     ds["time"] = ("time", ds["time"].values.astype("datetime64[s]").astype("datetime64[ns]"))
+    if ds.attrs.get("unsorted"):  # rows of a forbidden day appended later
+        ds = ds.sortby("time")
     fields = list(ds.attrs["fields"])
     meta = ds["meta"].assign_coords(field=fields)
     if not decode:
@@ -864,8 +988,86 @@ class PassStats:
     late: int = 0
     duplicates: int = 0
     skipped: int = 0
+    #: Files not readable anonymously, and the days with any.
+    forbidden: int = 0
+    forbidden_days: int = 0
+    #: Rows appended to ledgered days that were tried again.
+    refilled: int = 0
     commits: int = 0
     seconds: float = 0.0
+
+
+def _warn_forbidden(country: str, day: datetime.date, result: DayResult, again: bool) -> None:
+    how = "the whole day skipped" if result.whole else "skipped, the rest referenced"
+    logger.warning(
+        f"opera_radar {country} {day}: {result.forbidden:,} of {result.listed:,} file(s) "
+        f"forbidden (403 AccessDenied), {how}; {'still ' if again else ''}ledgered in the "
+        f"store's forbidden attribute"
+    )
+
+
+def recheck_forbidden(
+    repo: "icechunk.Repository",
+    source: Source,
+    country: str,
+    stats: PassStats,
+    *,
+    every: datetime.timedelta = RECHECK,
+    limit: int = RECHECK_DAYS,
+    concurrency: int = 128,
+    today: datetime.date | None = None,
+    newest: dict[str, np.datetime64] | None = None,
+    signatures: dict[str, dict[str, Any]] | None = None,
+    branch: str = "main",
+) -> None:
+    """Try ledgered forbidden days again, the longest unchecked first, one commit a day.
+
+    Files that have become readable are referenced; days whose files all are readable now
+    leave the ledger, the others are marked checked ``today``.
+    """
+    import icechunk
+    import zarr
+
+    today = today or datetime.date.today()
+    root = _read_root(repo, branch)
+    ledger = dict(root.attrs.get("forbidden", {})) if root is not None else {}
+    due = sorted(
+        (entry["checked"], day)
+        for day, entry in ledger.items()
+        if datetime.date.fromisoformat(entry["checked"]) + every <= today
+    )[:limit]
+    for _, key in due:
+        day = datetime.date.fromisoformat(key)
+        session = repo.writable_session(branch)
+        root = zarr.open_group(session.store, mode="a")
+        result = reference_day(
+            session,
+            root,
+            source,
+            day,
+            country,
+            concurrency=concurrency,
+            newest=newest,
+            signatures=signatures,
+            refill=True,
+            today=today,
+        )
+        stats.refilled += result.rows
+        if result.forbidden:
+            _warn_forbidden(country, day, result, again=True)
+        else:
+            logger.warning(
+                f"opera_radar {country} {day}: readable now, {result.rows:,} row(s) from "
+                f"{result.files:,} file(s) appended out of time order; day left the ledger"
+            )
+        if session.has_uncommitted_changes:
+            session.commit(
+                f"OPERA {country}: {day} tried again, {result.rows} row(s), "
+                f"{result.forbidden} file(s) still forbidden",
+                rebase_with=icechunk.ConflictDetector(),
+                rebase_tries=5,
+            )
+            stats.commits += 1
 
 
 def run_pass(
@@ -880,11 +1082,14 @@ def run_pass(
     concurrency: int = 128,
     now: datetime.datetime | None = None,
     branch: str = "main",
+    recheck: datetime.timedelta | None = None,
 ) -> PassStats:
     """Reference a country's files from ``start`` to ``end`` that are not stored yet.
 
     Days outside :data:`COVERAGE` are skipped without listing. Resumes from the store's
-    ``listed_through`` day when that is later than ``start``.
+    ``listed_through`` day when that is later than ``start``. Forbidden files are skipped and
+    ledgered (see the module docstring); with ``recheck``, ledgered days last checked that
+    long ago are tried again first (:func:`recheck_forbidden`).
     """
     import icechunk
     import zarr
@@ -898,6 +1103,19 @@ def run_pass(
     day = max(start, done) if done else start
     newest: dict[str, np.datetime64] = {}
     signatures: dict[str, dict[str, Any]] = {}
+    if recheck is not None:
+        recheck_forbidden(
+            repo,
+            source,
+            country,
+            stats,
+            every=recheck,
+            concurrency=concurrency,
+            today=now.date(),
+            newest=newest,
+            signatures=signatures,
+            branch=branch,
+        )
     while day <= end:
         session = repo.writable_session(branch)
         root = zarr.open_group(session.store, mode="a")
@@ -918,7 +1136,12 @@ def run_pass(
                     newest=newest,
                     signatures=signatures,
                     handles=handles,
+                    today=now.date(),
                 )
+                if result.forbidden:
+                    _warn_forbidden(country, day, result, again=False)
+                    stats.forbidden += result.forbidden
+                    stats.forbidden_days += 1
                 files += result.files
                 rows += result.rows
                 stats.refused += result.refused
@@ -968,7 +1191,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--settle-hours", type=float, default=3.0)
     parser.add_argument("--follow", action="store_true", help="keep passing")
     parser.add_argument("--pause", type=int, default=900, help="seconds between passes")
+    parser.add_argument(
+        "--recheck-days",
+        type=float,
+        default=RECHECK.days,
+        help="when following, try ledgered forbidden days again after this many days",
+    )
     args = parser.parse_args(argv)
+    recheck = datetime.timedelta(days=args.recheck_days) if args.follow else None
 
     source = Source.local(args.source_dir) if args.source_dir else Source.eumetsat()
     logger.info(f"opera_radar: {get_config().store_path(STORE_BASE)}, {args.countries}")
@@ -986,11 +1216,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     batch_days=args.batch_days,
                     concurrency=args.concurrency,
                     settle=datetime.timedelta(hours=args.settle_hours),
+                    recheck=recheck,
                 )
                 logger.info(
                     f"opera_radar {country}: pass done: {stats.files:,} file(s), "
                     f"{stats.rows:,} row(s), {stats.refused} refused, {stats.late} late, "
-                    f"{stats.duplicates} duplicate(s), {stats.commits} commit(s), "
+                    f"{stats.duplicates} duplicate(s), {stats.forbidden:,} forbidden on "
+                    f"{stats.forbidden_days} day(s), {stats.refilled:,} row(s) refilled, "
+                    f"{stats.commits} commit(s), "
                     f"{stats.seconds:.0f} s"
                 )
             except Exception as exc:  # noqa: BLE001 - following: retry at the next pass
