@@ -288,3 +288,16 @@ def test_readback_detects_a_wrong_value_in_late_group(archive, local_config):
 
     with pytest.raises(AssertionError):
         aw.readback(repo, SET, sources[1:], tampered)
+
+
+def test_missing_year_is_not_retried(monkeypatch):
+    """A listing that finds no such year is skipped at once, not retried."""
+    slept = []
+    monkeypatch.setattr(aw.time, "sleep", slept.append)
+
+    class FS:
+        def find(self, path):
+            raise FileNotFoundError(path)
+
+    assert aw.list_files([SET], date(2019, 1, 1), date(2019, 12, 31), fs=FS()) == {SET: []}
+    assert slept == []

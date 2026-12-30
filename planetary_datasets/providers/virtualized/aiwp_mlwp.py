@@ -102,7 +102,9 @@ class SkippedFiles(RuntimeError):
 
 
 def with_retries(call: Callable[[], T], what: str, pause: float | None = None) -> T:
-    """Call ``call``, retrying a failure up to :data:`RETRIES` times with doubling pauses.
+    """Call ``call``, retrying a transient failure up to :data:`RETRIES` times, pauses doubling.
+
+    FileNotFoundError is raised at once, not retried.
 
     Args:
         call: The operation; any exception counts as a failure.
@@ -116,6 +118,8 @@ def with_retries(call: Callable[[], T], what: str, pause: float | None = None) -
     for attempt in range(RETRIES + 1):
         try:
             return call()
+        except FileNotFoundError:
+            raise
         except Exception as exc:  # noqa: BLE001 - retried, then raised
             if attempt == RETRIES:
                 raise
