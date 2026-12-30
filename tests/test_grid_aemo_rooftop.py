@@ -64,13 +64,13 @@ def test_dataset_cube_sources_and_latest_revision(tmp_path):
         ["INTERVAL_DATETIME", "REGIONID", "POWER", "LASTCHANGED", "TYPE", "QI"],
     )
     ds = rooftop.rooftop_dataset(START, END, frame)
-    assert ds["power_mw"].dims == ("time", "region", "source")
+    assert ds["power_mw"].dims == ("time_30min", "region", "source")
     assert list(ds["source"].values) == ["measurement", "satellite"]
-    assert float(ds["power_mw"].sel(region="NSW1", source="measurement").isel(time=0)) == 9.0
+    assert float(ds["power_mw"].sel(region="NSW1", source="measurement").isel(time_30min=0)) == 9.0
     assert float(
-        ds["quality_indicator"].sel(region="NSW1", source="measurement").isel(time=0)
+        ds["quality_indicator"].sel(region="NSW1", source="measurement").isel(time_30min=0)
     ) == pytest.approx(0.7)
-    assert float(ds["power_mw"].sel(region="SA1", source="satellite").isel(time=5)) == 2.0
+    assert float(ds["power_mw"].sel(region="SA1", source="satellite").isel(time_30min=5)) == 2.0
 
 
 def test_short_month_refused_and_group_written_beside_root(tmp_path, local_config):
@@ -87,8 +87,33 @@ def test_short_month_refused_and_group_written_beside_root(tmp_path, local_confi
     stored = xr.open_zarr(
         repo.readonly_session("main").store, group="rooftop_pv", consolidated=False
     )
-    assert stored.sizes["time"] == 29 * 48
+    assert stored.sizes["time_30min"] == 29 * 48
     assert np.isfinite(stored["power_mw"].values).all()
+
+
+def test_store_with_dispatch_root_opens_as_one_datatree(tmp_path, local_config):
+    """The 5-minute root ``time`` and the group's ``time_30min`` coexist in a datatree."""
+    provider = rooftop.AemoRooftopProvider()
+    repo = provider.get_icechunk_repo()
+    root = xr.Dataset(
+        {"rrp": (("time", "region"), np.ones((12, len(rooftop.REGIONS)), dtype="float32"))},
+        coords={
+            "time": pd.date_range(START, periods=12, freq="5min").to_numpy("datetime64[ns]"),
+            "region": np.array(rooftop.REGIONS, dtype="<U8"),
+        },
+    )
+    session = repo.writable_session("main")
+    root.to_zarr(session.store, mode="w", consolidated=False)
+    session.commit("dispatch")
+    assert provider.write_to_icechunk(
+        repo, provider.process([archive(tmp_path / "f.zip", all_rows())], START)
+    )
+    tree = xr.open_datatree(repo.readonly_session("main").store, engine="zarr", consolidated=False)
+    assert tree.sizes["time"] == 12
+    group = tree[rooftop.GROUP].to_dataset()
+    assert group.sizes[rooftop.TIME] == 29 * 48
+    assert group.indexes[rooftop.TIME][0] == rooftop.half_hour_axis(START, END)[0]
+    assert np.isfinite(group["power_mw"].values).all()
 
 
 def test_thin_measurement_in_one_region_refused_but_thin_satellite_only_warns(tmp_path):
@@ -162,8 +187,8 @@ def test_months_written_out_of_order_are_sorted_within_the_group(tmp_path, local
     stored = xr.open_zarr(
         repo.readonly_session("main").store, group="rooftop_pv", consolidated=False
     )
-    assert stored.indexes["time"].is_monotonic_increasing
-    first, last = stored.isel(time=0), stored.isel(time=-1)
+    assert stored.indexes["time_30min"].is_monotonic_increasing
+    first, last = stored.isel(time_30min=0), stored.isel(time_30min=-1)
     assert float(first["power_mw"].sel(region="NSW1", source="measurement")) == 2.0
     assert float(last["power_mw"].sel(region="NSW1", source="measurement")) == 5.0
     assert provider.sort_axis() is False
