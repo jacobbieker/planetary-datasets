@@ -83,7 +83,8 @@ def published_day() -> xr.Dataset:
     )
     session = icechunk.Repository.open(storage).readonly_session("main")
     ds = xr.open_zarr(session.store, consolidated=False)
-    return ds.sel(time=slice(DEC_DAY, f"{DEC_DAY}T23:59"))
+    day = ds["time"].dt.floor("D") == np.datetime64(DEC_DAY)
+    return ds.isel(time=np.flatnonzero(day.values)).sortby("time")
 
 
 def choose(samples: pathlib.Path, workdir: pathlib.Path, december: xr.Dataset) -> dict:
