@@ -20,10 +20,16 @@ per index level. A file whose layout cannot be referenced by the band's array (a
 uncompressed GK-2A file, a GOES file with the other codec) is read and written as native
 chunks instead (``materialise``), so no scan is dropped for its encoding.
 
-A change that the shared arrays cannot absorb -- a different grid, scaling or navigation --
-belongs in a new generation: each mission lists its generations by date, and each is its
-own set of stores (``<name>_<res>_<generation>.icechunk``). A file that does not match its
-generation is not written; it is logged to the lane's ledger.
+Each scan's own position and projection (projection origin, perspective height, the
+satellite's sub-point and distance as the files give them) are 1-D arrays along ``t``
+(``Mission.orbit_attrs``), so a satellite move stays in one store. The grid mapping
+variable holds the newest scan's position; :func:`scan_projection` gives any scan's own.
+
+A change that the shared arrays cannot absorb -- a different grid, chunk shape or codec
+chain, or the reprocessed against the operational archive -- belongs in a new generation:
+each mission lists its generations by date, and each is its own set of stores
+(``<name>_<res>_<generation>.icechunk``). A file that does not match its generation's
+grid is not written; it is logged to the lane's ledger.
 
 Appends are not ordered: the live head is written first, history after it, so a live
 generation's stores are not sorted along ``t`` (sorting is a separate, manual step).
@@ -123,8 +129,10 @@ class Parsed:
     virtual: dict[str, VirtualVar] = dataclasses.field(default_factory=dict)
     scalars: dict[str, float] = dataclasses.field(default_factory=dict)
     scalar_attrs: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
-    #: What every scan of a generation must share (navigation, grid, scaling).
+    #: The file's navigation; ``Mission.grid_of`` of it must match the store's.
     navigation: dict[str, Any] = dataclasses.field(default_factory=dict)
+    #: The scan's position and projection (``Mission.orbit_attrs``), one value per name.
+    orbit: dict[str, float] = dataclasses.field(default_factory=dict)
     error: str | None = None
 
 
@@ -257,6 +265,8 @@ class Mission:
     grace = dt.timedelta(hours=2)
     #: Native per-scan scalars, by variable name in the source file.
     scalar_names: tuple[str, ...] = ()
+    #: Per-scan position and projection arrays along ``t``: name -> CF attributes.
+    orbit_attrs: dict[str, dict[str, Any]] = {}
     region = "us-east-1"
 
     # -- naming
@@ -363,6 +373,94 @@ class Mission:
     def band_long_name(self, band: str) -> str:
         return band
 
+    # -- navigation and position
+    def grid_of(self, navigation: dict[str, Any] | None) -> dict[str, Any]:
+        """The part of a file's navigation every scan of a store must share (its grid).
+
+        The satellite's position is not part of it: that is kept per scan.
+        """
+        return dict(navigation or {})
+
+    def read_orbit(self, store: Any, info: FileInfo) -> dict[str, float]:
+        """The scan's position and projection from one of its files' metadata."""
+        raise NotImplementedError
+
+
+#: Grid-mapping parameters kept per scan; the grid mapping variable has the newest scan's.
+GRID_MAPPING_KEYS = (
+    "longitude_of_projection_origin",
+    "latitude_of_projection_origin",
+    "perspective_point_height",
+    "semi_major_axis",
+    "semi_minor_axis",
+)
+_PER_SCAN = "per scan; the grid mapping variable holds the newest scan's value"
+_PROJECTION_ORBIT = {
+    "longitude_of_projection_origin": {
+        "units": "degrees_east",
+        "long_name": "longitude of the projection origin of the scan's fixed grid",
+        "comment": _PER_SCAN,
+    },
+    "perspective_point_height": {
+        "units": "m",
+        "long_name": "satellite height above the ellipsoid for the scan's fixed grid",
+        "comment": _PER_SCAN,
+    },
+    "semi_major_axis": {
+        "units": "m",
+        "long_name": "ellipsoid semi-major axis of the scan's fixed grid",
+        "comment": _PER_SCAN,
+    },
+    "semi_minor_axis": {
+        "units": "m",
+        "long_name": "ellipsoid semi-minor axis of the scan's fixed grid",
+        "comment": _PER_SCAN,
+    },
+}
+
+
+def scan_projection(ds: Any, index: int, grid_mapping: str | None = None) -> dict[str, Any]:
+    """The CF grid mapping of one scan of an opened store.
+
+    The store's grid mapping variable has the newest scan's position; this returns its
+    attributes with scan ``index``'s own per-scan values, e.g. for
+    ``pyproj.CRS.from_cf(scan_projection(ds, i))`` or a satpy/pyresample area.
+
+    Args:
+        ds: The store opened with xarray.
+        index: Position along ``t``.
+        grid_mapping: The grid mapping variable; by default the one the bands name.
+
+    Returns:
+        The grid mapping attributes for that scan.
+    """
+    if grid_mapping is None:
+        named = [ds[v].attrs.get("grid_mapping") for v in ds.data_vars]
+        named = [n for n in named if n and n in ds.variables]
+        grid_mapping = named[0] if named else None
+    name = grid_mapping or next(v for v in ds.variables if "grid_mapping_name" in ds[v].attrs)
+    attrs = {
+        k: v
+        for k, v in ds[name].attrs.items()
+        if k not in ("comment", "usage", "position_of_scan", "position_slot")
+    }
+    for key in GRID_MAPPING_KEYS:
+        if key in ds.variables:
+            value = float(ds[key].values[index])
+            if np.isfinite(value):
+                attrs[key] = value
+    return attrs
+
+
+def _scalar(f: Any, name: str) -> float | None:
+    if name not in f or f[name].shape != ():
+        return None
+    value = float(f[name][()])
+    fill = f[name].attrs.get("_FillValue")
+    if fill is not None and value == float(np.ravel(fill)[0]):
+        return float("nan")
+    return value
+
 
 # -----------------------------------------------------------------------------
 # GOES ABI L1b RadF
@@ -386,10 +484,43 @@ GOES_SCALARS = (
 )
 
 
+_GOES_POSITION = {
+    "nominal_satellite_subpoint_lon": {
+        "units": "degrees_east",
+        "long_name": "nominal satellite sub-point longitude",
+        "comment": "per scan, from the L1b file",
+    },
+    "nominal_satellite_subpoint_lat": {
+        "units": "degrees_north",
+        "long_name": "nominal satellite sub-point latitude",
+        "comment": "per scan, from the L1b file",
+    },
+    "nominal_satellite_height": {
+        "units": "km",
+        "long_name": "nominal satellite height above the GRS80 ellipsoid",
+        "comment": "per scan, from the L1b file",
+    },
+}
+
+
+def _goes_orbit(f: Any) -> dict[str, float]:
+    out: dict[str, float] = {}
+    proj = f["goes_imager_projection"].attrs
+    for key in _PROJECTION_ORBIT:
+        if key in proj:
+            out[key] = float(np.ravel(proj[key])[0])
+    for key in _GOES_POSITION:
+        value = _scalar(f, key)
+        if value is not None:
+            out[key] = value
+    return out
+
+
 class GoesMission(Mission):
     projection_name = "goes_imager_projection"
     grace = dt.timedelta(hours=1)
     scalar_names = GOES_SCALARS
+    orbit_attrs = {**_PROJECTION_ORBIT, **_GOES_POSITION}
 
     def __init__(self, sat: int, generations: tuple[Generation, ...]) -> None:
         self.sat = sat
@@ -452,14 +583,12 @@ class GoesMission(Mission):
                     vv = virtual_var(raw, ds, url, attrs)
                 out.virtual[name] = vv
             for s in self.scalar_names:
-                if s in f and f[s].shape == ():
+                value = _scalar(f, s)  # NaN for a fill, e.g. kappa0 on the infrared bands
+                if value is not None:
                     key = "time" if s == "t" else s
-                    value = float(f[s][()])
-                    fill = f[s].attrs.get("_FillValue")
-                    if fill is not None and value == float(np.ravel(fill)[0]):
-                        value = float("nan")  # e.g. kappa0 on the infrared bands
                     out.scalars[key] = value
                     out.scalar_attrs[key] = dataset_attrs(f[s])
+            out.orbit = _goes_orbit(f)
             proj = dataset_attrs(f["goes_imager_projection"])
             out.navigation = {
                 "projection": {
@@ -480,6 +609,21 @@ class GoesMission(Mission):
         finally:
             f.close()
         return out
+
+    def grid_of(self, navigation: dict[str, Any] | None) -> dict[str, Any]:
+        nav = navigation or {}
+        return {
+            "x": nav.get("x"),
+            "y": nav.get("y"),
+            "sweep_angle_axis": (nav.get("projection") or {}).get("sweep_angle_axis"),
+        }
+
+    def read_orbit(self, store: Any, info: FileInfo) -> dict[str, float]:
+        from planetary_datasets.providers.virtualized import h5_refs
+
+        _raw, f = h5_refs.open_remote(store, info.path, info.size)
+        with f:
+            return _goes_orbit(f)
 
     def coords(self, res: str, parsed: Parsed, store: Any) -> dict[str, Any]:
         import obstore
@@ -516,6 +660,33 @@ _GK2A_NAME = re.compile(
     r"gk2a_ami_le1b_(?P<band>[a-z]{2}\d{3})_fd(?P<res>\d{3})ge_(?P<ts>\d{12})\.nc$"
 )
 _GK2A_NAV = ("cfac", "coff", "lfac", "loff")
+_GK2A_POSITION = {
+    "nominal_satellite_height": {
+        "units": "m",
+        "long_name": "nominal satellite distance from the Earth's centre",
+        "comment": "per scan, the file's nominal_satellite_height attribute",
+    },
+}
+
+
+def _gk2a_orbit(g: dict[str, Any]) -> dict[str, float]:
+    def one(key: str) -> float | None:
+        return float(np.ravel(g[key])[0]) if key in g else None
+
+    lon, height = one("sub_longitude"), one("nominal_satellite_height")
+    a, b = one("earth_equatorial_radius"), one("earth_polar_radius")
+    out: dict[str, float] = {}
+    if lon is not None:
+        out["longitude_of_projection_origin"] = float(np.degrees(lon))
+    if height is not None:
+        out["nominal_satellite_height"] = height
+        if a is not None:
+            out["perspective_point_height"] = height - a
+    if a is not None:
+        out["semi_major_axis"] = a
+    if b is not None:
+        out["semi_minor_axis"] = b
+    return out
 
 
 class Gk2aMission(Mission):
@@ -524,6 +695,7 @@ class Gk2aMission(Mission):
     store_name = "gk2a_ami_fd"
     title = "GK-2A AMI L1B full disk"
     projection_name = "gk2a_imager_projection"
+    orbit_attrs = {**_PROJECTION_ORBIT, **_GK2A_POSITION}
     resolutions = {
         "500m": ("vi006",),
         "1km": ("vi004", "vi005", "vi008"),
@@ -604,9 +776,20 @@ class Gk2aMission(Mission):
                     "earth_polar_radius",
                 )
             } | {"n": int(ds.shape[0])}
+            out.orbit = _gk2a_orbit(g)
         finally:
             f.close()
         return out
+
+    def grid_of(self, navigation: dict[str, Any] | None) -> dict[str, Any]:
+        return {"n": (navigation or {}).get("n")}
+
+    def read_orbit(self, store: Any, info: FileInfo) -> dict[str, float]:
+        from planetary_datasets.providers.virtualized import h5_refs
+
+        _raw, f = h5_refs.open_remote(store, info.path, info.size)
+        with f:
+            return _gk2a_orbit({k: _clean(v) for k, v in f.attrs.items()})
 
     def coords(self, res: str, parsed: Parsed, store: Any) -> dict[str, Any]:
         s = parsed.scalars
@@ -672,8 +855,100 @@ def calibration_attrs_gk2a(band: str, file_attrs: dict[str, Any]) -> dict[str, A
 # -----------------------------------------------------------------------------
 # Himawari AHI HSD full disk (no worker: the references are whole segment files)
 # -----------------------------------------------------------------------------
+_HSD_POSITION = {
+    "satellite_subpoint_lon": {
+        "units": "degrees_east",
+        "long_name": "satellite sub-point longitude at the scan's navigation time",
+        "comment": "per scan, HSD block 4 (navigation information)",
+    },
+    "satellite_subpoint_lat": {
+        "units": "degrees_north",
+        "long_name": "satellite sub-point latitude at the scan's navigation time",
+        "comment": "per scan, HSD block 4 (navigation information)",
+    },
+    "satellite_distance_from_earth_center": {
+        "units": "m",
+        "long_name": "satellite distance from the Earth's centre at the navigation time",
+        "comment": "per scan, HSD block 4 (navigation information)",
+    },
+    "nadir_lon": {
+        "units": "degrees_east",
+        "long_name": "longitude of the scan's nadir",
+        "comment": "per scan, HSD block 4 (navigation information)",
+    },
+    "nadir_lat": {
+        "units": "degrees_north",
+        "long_name": "latitude of the scan's nadir",
+        "comment": "per scan, HSD block 4 (navigation information)",
+    },
+}
+#: Bytes fetched at a time while decompressing an HSD file's header.
+_HSD_HEADER_STEP = 1 << 20
+
+
+def hsd_orbit(raw: bytes) -> dict[str, float]:
+    """Position and projection from an HSD header (blocks 3 and 4), in metres/degrees."""
+    import struct
+
+    from planetary_datasets.providers.virtualized import himawari_hsd as hh
+
+    _blocks = hh._codec()._blocks
+    endian = ">" if raw[5] == 1 else "<"
+    blocks = _blocks(raw, endian)
+    out: dict[str, float] = {}
+    if 3 in blocks:
+        b3 = blocks[3][0]
+        (sub_lon,) = struct.unpack_from(endian + "d", raw, b3 + 3)
+        dist, req, rpol = struct.unpack_from(endian + "ddd", raw, b3 + 27)
+        out["longitude_of_projection_origin"] = sub_lon
+        if dist > 0 and req > 0:
+            out["perspective_point_height"] = (dist - req) * 1000.0
+        if req > 0 and rpol > 0:
+            out["semi_major_axis"] = req * 1000.0
+            out["semi_minor_axis"] = rpol * 1000.0
+    if 4 in blocks:
+        b4 = blocks[4][0]
+        ssp_lon, ssp_lat, dist, nadir_lon, nadir_lat = struct.unpack_from(
+            endian + "ddddd", raw, b4 + 11
+        )
+        if dist > 0:  # an all-zero block is no navigation, not a position
+            out["satellite_subpoint_lon"] = ssp_lon
+            out["satellite_subpoint_lat"] = ssp_lat
+            out["satellite_distance_from_earth_center"] = dist * 1000.0
+            out["nadir_lon"] = nadir_lon
+            out["nadir_lat"] = nadir_lat
+    return out
+
+
+def hsd_header(store: Any, path: str, size: int) -> bytes:
+    """The (decompressed) header of an HSD segment file, read in ranges from its start."""
+    import bz2
+    import struct
+
+    import obstore
+
+    dec = bz2.BZ2Decompressor() if path.endswith(".bz2") else None
+    out, pos = b"", 0
+    while pos < size:
+        end = min(size, pos + _HSD_HEADER_STEP)
+        chunk = bytes(obstore.get_range(store, path, start=pos, end=end))
+        pos = end
+        out += dec.decompress(chunk) if dec is not None else chunk
+        if len(out) >= 74:
+            endian = ">" if out[5] == 1 else "<"
+            if len(out) >= struct.unpack_from(endian + "I", out, 70)[0]:
+                return out
+        if dec is not None and dec.eof:
+            break
+    return out
+
+
 class HimawariMission(Mission):
     projection_name = "himawari_imager_projection"
+    orbit_attrs = {**_PROJECTION_ORBIT, **_HSD_POSITION}
+
+    def read_orbit(self, store: Any, info: FileInfo) -> dict[str, float]:
+        return hsd_orbit(hsd_header(store, info.path, info.size))
 
     def __init__(self, satellite: str, generations: tuple[Generation, ...]) -> None:
         from planetary_datasets.providers.virtualized import himawari_hsd as hh
@@ -979,6 +1254,32 @@ class ResStore:
             self.mission.projection_name, shape=(), dtype="int32", fill_value=0
         )
         proj.attrs.update(c["projection"])
+        if self.mission.orbit_attrs:
+            proj.attrs.update(self._projection_note(None))
+
+    def _projection_note(self, slot: int | None) -> dict[str, Any]:
+        when = from_seconds(slot).isoformat() if slot is not None else "the first scan"
+        names = ", ".join(k for k in self.mission.orbit_attrs)
+        return {
+            "position_of_scan": when,
+            "comment": f"projection parameters of the newest scan written ({when}). Every "
+            f"scan's own position and projection are the 1-D arrays along t: {names}.",
+            "usage": "geo_res.scan_projection(ds, i) gives scan i's grid mapping, e.g. "
+            "pyproj.CRS.from_cf(geo_res.scan_projection(ds, i))",
+        }
+
+    def _write_projection(self, root: Any, slot: int, orbit: dict[str, float]) -> None:
+        """Point the grid mapping at ``slot``'s position if it is the newest so far."""
+        if not self.mission.orbit_attrs or not orbit:
+            return
+        proj = root[self.mission.projection_name]
+        current = proj.attrs.get("position_slot")
+        if current is not None and int(current) > slot:
+            return
+        values = {
+            k: float(orbit[k]) for k in GRID_MAPPING_KEYS if k in orbit and np.isfinite(orbit[k])
+        }
+        proj.attrs.update(values | self._projection_note(slot) | {"position_slot": int(slot)})
 
     def _create_var(self, root: Any, name: str, vv: VirtualVar, n_t: int) -> Any:
         layout = vv.layout
@@ -1033,6 +1334,56 @@ class ResStore:
                 return p
         return ok[0] if ok else ps[0]
 
+    # -- per-scan position of rows written before it was kept
+    def missing_orbits(self) -> set[int]:
+        """Slots whose position is not in the store yet (all of them in an older store)."""
+        import zarr
+
+        names = list(self.mission.orbit_attrs)
+        if not names:
+            return set()
+        try:
+            root = zarr.open_group(self.repo.readonly_session("main").store, mode="r")
+            t = root["t"][:]
+        except (KeyError, FileNotFoundError, ValueError, zarr.errors.GroupNotFoundError):
+            return set()
+        keys = set(root.array_keys())
+        have = np.zeros(len(t), bool)
+        for name in names:
+            if name in keys:
+                have |= np.isfinite(root[name][:])
+        return {int(s) for s in t[~have]}
+
+    def write_orbits(self, orbits: dict[int, dict[str, float]]) -> int:
+        """Fill the position arrays of rows already written, in one commit."""
+        import zarr
+
+        if not orbits:
+            return 0
+        session = self.repo.writable_session("main")
+        root = zarr.open_group(session.store, mode="r+")
+        t = root["t"][:]
+        index = {int(s): i for i, s in enumerate(t)}
+        rows = {index[s]: o for s, o in orbits.items() if s in index}
+        if not rows:
+            return 0
+        keys = set(root.array_keys())
+        for name, attrs in self.mission.orbit_attrs.items():
+            if name in keys:
+                arr = root[name]
+                values = arr[:]
+            else:
+                arr = self._create_scalar(root, name, attrs, len(t))
+                values = np.full(len(t), np.nan)
+            for i, orbit in rows.items():
+                if name in orbit:
+                    values[i] = orbit[name]
+            arr[:] = values
+        newest = max(rows, key=lambda i: int(t[i]))
+        self._write_projection(root, int(t[newest]), rows[newest])
+        session.commit(f"{self.prefix.rsplit('/', 1)[-1]}: position of {len(rows)} scan(s)")
+        return len(rows)
+
     def _log(self, slot: int, band: str, url: str, reason: str) -> None:
         logger.warning(f"{self.prefix}: {from_seconds(slot)} {band} skipped: {reason}")
         if self.ledger is not None:
@@ -1073,6 +1424,10 @@ class ResStore:
             first = next(p for s in todo for ps in scans[s].values() for p in ps if p.error is None)
             self._create_root(root, first, source)
         nav = root.attrs.get("navigation")
+        store_grid = self.mission.grid_of(nav)
+        end = self.gen.end.isoformat() if self.gen.end else None
+        if root.attrs.get("generation_end") != end:  # a generation since merged with the next
+            root.attrs["generation_end"] = end
         n0 = root["t"].shape[0]
         n = n0 + len(todo)
         root["t"].resize((n,))
@@ -1080,6 +1435,7 @@ class ResStore:
         members = set(root.array_keys())
         scalars: dict[str, np.ndarray] = {}
         scalar_attrs: dict[str, dict[str, Any]] = {}
+        orbits: dict[int, dict[str, float]] = {}
         written = 0
         recoded = 0
         mismatched = 0
@@ -1089,7 +1445,7 @@ class ResStore:
                 if p.error is not None:
                     self._log(slot, band, p.url, p.error)
                     continue
-                if p.navigation != nav:
+                if self.mission.grid_of(p.navigation) != store_grid:
                     self._log(slot, band, p.url, f"navigation {p.navigation} != store {nav}")
                     mismatched += 1
                     continue
@@ -1156,12 +1512,30 @@ class ResStore:
                         scalars[name] = np.full(len(todo), np.nan)
                         scalar_attrs[name] = p.scalar_attrs.get(key, {})
                     scalars[name][i] = value
+                if p.orbit and slot not in orbits:
+                    orbits[slot] = p.orbit
                 written += 1
         if mismatched and not written:
             raise GenerationMismatch(
                 f"{self.prefix}: no file at {from_seconds(todo[0])} .. {from_seconds(todo[-1])} "
                 f"matches the store's navigation; is the generation table right?"
             )
+        for slot, orbit in orbits.items():
+            i = todo.index(slot)
+            for key, value in orbit.items():
+                if key not in self.mission.orbit_attrs:
+                    continue
+                if key not in scalars:
+                    scalars[key] = np.full(len(todo), np.nan)
+                    scalar_attrs[key] = self.mission.orbit_attrs[key]
+                scalars[key][i] = value
+        for name in self.mission.orbit_attrs:  # every store has them, even all-NaN
+            if name not in scalars and name not in members:
+                scalars[name] = np.full(len(todo), np.nan)
+                scalar_attrs[name] = self.mission.orbit_attrs[name]
+        if orbits:
+            newest = max(orbits)
+            self._write_projection(root, newest, orbits[newest])
         for name in sorted(members | set(scalars)):
             if name in ("t", "x", "y", self.mission.projection_name):
                 continue
@@ -1234,6 +1608,7 @@ class Lane:
         ledger_dir: Path | None = None,
         generations: list[Generation] | None = None,
         repo_opener=None,
+        orbit_threads: int = 8,
     ) -> None:
         self.mission = mission
         self.source = mission.source_store()
@@ -1243,7 +1618,27 @@ class Lane:
         self.repo_opener = repo_opener
         self.ledger_dir = ledger_dir
         self.generations = generations or list(mission.generations)
+        self.orbit_threads = orbit_threads
         self._stores: dict[tuple[str, str], ResStore] = {}
+
+    def has_stores(self, gen: Generation) -> bool:
+        """Whether any of the generation's stores exists (opening one would create it)."""
+        if any(key[1] == gen.suffix for key in self._stores) or self.repo_opener is not None:
+            return True
+        import icechunk
+
+        from planetary_datasets.config import get_config
+
+        for res in self.mission.resolutions:
+            prefix = self.mission.store_prefix(res, gen, self.root)
+            storage = (
+                self.storage_for(prefix)
+                if self.storage_for
+                else get_config().icechunk_storage(prefix)
+            )
+            if icechunk.Repository.exists(storage):
+                return True
+        return False
 
     def store(self, res: str, gen: Generation) -> ResStore:
         key = (res, gen.suffix)
@@ -1284,6 +1679,7 @@ class Lane:
         t0 = time.perf_counter()
         everything = [f for group in todo.values() for f in group]
         parsed = self.parser.parse(everything)
+        self._add_orbits(parsed, everything)
         t_parse = time.perf_counter() - t0
         by_res_parsed: dict[str, list[Parsed]] = defaultdict(list)
         for p in parsed:
@@ -1302,6 +1698,67 @@ class Lane:
             f"{dt_s:.0f}s (parse {t_parse:.0f}s, {n_files / max(dt_s, 1e-9):.1f} files/s)"
         )
         return out
+
+    def _read_orbits(self, files: Iterable[FileInfo]) -> dict[int, dict[str, float]]:
+        """One file's position per slot (the smallest file listed for it), read in threads."""
+        best: dict[int, FileInfo] = {}
+        for f in files:
+            if f.slot not in best or f.size < best[f.slot].size:
+                best[f.slot] = f
+
+        def one(info: FileInfo) -> dict[str, float]:
+            try:
+                return self.mission.read_orbit(self.source, info)
+            except Exception as exc:  # noqa: BLE001 - a missing position is NaN, not a stop
+                logger.warning(f"{info.path}: no position read: {type(exc).__name__}: {exc}")
+                return {}
+
+        with cf.ThreadPoolExecutor(max(1, self.orbit_threads)) as pool:
+            return dict(zip(best, pool.map(one, best.values())))
+
+    def _add_orbits(self, parsed: list[Parsed], files: list[FileInfo]) -> None:
+        """Give every scan a position: from its parsed files, else read from one file."""
+        if not self.mission.orbit_attrs:
+            return
+        have = {p.slot for p in parsed if p.orbit and p.error is None}
+        need = {p.slot for p in parsed} - have
+        if not need:
+            return
+        orbits = self._read_orbits(f for f in files if f.slot in need)
+        for p in parsed:
+            if not p.orbit and orbits.get(p.slot):
+                p.orbit = orbits[p.slot]
+
+    def fill_orbits(self, gen: Generation, batch_days: int = 30) -> int:
+        """Fill the position arrays of the generation's rows written without them."""
+        if not self.mission.orbit_attrs:
+            return 0
+        stores = [self.store(res, gen) for res in self.mission.resolutions]
+        missing = {rs.res: rs.missing_orbits() for rs in stores}
+        slots = sorted(set().union(*missing.values()))
+        if not slots:
+            return 0
+        logger.info(
+            f"{self.mission.store_name}{gen.suffix}: reading the position of {len(slots)} scan(s)"
+        )
+        by_day: dict[dt.date, set[int]] = defaultdict(set)
+        for s in slots:
+            by_day[from_seconds(s).date()].add(s)
+        days = sorted(by_day)
+        done = 0
+        for k in range(0, len(days), batch_days):
+            orbits: dict[int, dict[str, float]] = {}
+            for day in days[k : k + batch_days]:
+                files = self.mission.list_files(self.source, self.mission.day_prefixes(day, gen))
+                orbits.update(self._read_orbits(f for f in files if f.slot in by_day[day]))
+            orbits = {s: o for s, o in orbits.items() if o}
+            for rs in stores:
+                done += rs.write_orbits({s: o for s, o in orbits.items() if s in missing[rs.res]})
+            logger.info(
+                f"{self.mission.store_name}{gen.suffix}: position of {len(orbits)} "
+                f"scan(s) up to {days[min(k + batch_days, len(days)) - 1]}"
+            )
+        return done
 
     def _ready(self, group: list[FileInfo], res: str, now_s: int) -> list[FileInfo]:
         """Live: a scan is written once every band of the resolution is listed (every
@@ -1418,6 +1875,16 @@ def run(args: argparse.Namespace) -> int:
     )
     live = args.live and mission.live in gens
     try:
+        if not args.no_fill_orbits:
+            for gen in gens:
+                if lane.has_stores(gen):
+                    n = lane.fill_orbits(gen)
+                    if n:
+                        logger.info(
+                            f"{mission.name} {gen.suffix or 'live'}: position of {n} row(s)"
+                        )
+        if args.fill_orbits_only:
+            return 0
         while True:
             did = 0
             if live:
@@ -1465,17 +1932,18 @@ def _gen(
     )
 
 
-#: Generations, from the era probe of 2026-12-30: each boundary is the first scan in the
-#: new layout or navigation (codec, chunking, projection origin).
+#: Generations, from the era probe of 2026-12-30: each boundary is the first scan with
+#: another chunk shape or codec chain, or the switch between the reprocessed and the
+#: operational archive. A move of the satellite is not one: the position is kept per scan
+#: (the GOES-16/17/19 89.5 W checkouts share their stores with the first operational slot).
 REPROC = "ABI-L1b-RadF-Reproc/"
 
 MISSIONS: dict[str, Any] = {
     "goes16": _goes(
         16,
-        # 89.5 W checkout, until the drift (no files 2017-12-01 .. 12-13).
-        _gen("2017-02-28", "2017-12-01"),
-        # 75.2 W, the three days before the reprocessed archive starts.
-        _gen("2017-12-14", "2017-12-17"),
+        # Operational files (226 x 226, deflate 1): the 89.5 W checkout, the drift (no
+        # files 2017-12-01 .. 12-13), then 75.2 W until the reprocessed archive starts.
+        _gen("2017-02-28", "2017-12-17"),
         # The reprocessed archive (RP_ files, 250 x 250 chunks), 2017-12-17 .. 2024-12-31.
         _gen("2017-12-17", "2025-01-01", REPROC),
         # Operational files again until GOES-16 stopped (2025-04-07).
@@ -1483,10 +1951,9 @@ MISSIONS: dict[str, Any] = {
     ),
     "goes17": _goes(
         17,
-        # 89.5 W checkout, until the drift (no files 2018-10-25 .. 11-12).
-        _gen("2018-08-28", "2018-11-13"),
-        # 137.2 W, until the reprocessed archive starts.
-        _gen("2018-11-13", "2019-02-14"),
+        # Operational files (226 x 226, deflate 1): the 89.5 W checkout, the drift (no
+        # files 2018-10-25 .. 11-12), then 137.2 W until the reprocessed archive starts.
+        _gen("2018-08-28", "2019-02-14"),
         # The reprocessed archive, 2019-02-14 .. 2021-12-31.
         _gen("2019-02-14", "2022-01-01", REPROC),
         # Operational files until GOES-17 stopped (2023-01-10).
@@ -1505,10 +1972,9 @@ MISSIONS: dict[str, Any] = {
     ),
     "goes19": _goes(
         19,
-        # 89.5 W checkout, until the drift (no files 2025-03-21 .. 03-31).
-        _gen("2024-10-10", "2025-04-01"),
-        # 75.2 W (projection origin -75.0), 226 x 226 chunks, deflate 1.
-        _gen("2025-04-01", "2026-07-09T17:00"),
+        # 226 x 226 chunks, shuffle + deflate 1: the 89.5 W checkout, the drift (no files
+        # 2025-03-21 .. 03-31), then 75.2 W (projection origin -75.0).
+        _gen("2024-10-10", "2026-07-09T17:00"),
         # Row-strip chunks, deflate 5. The 17:00 scan exists in both layouts.
         _gen("2026-07-09T17:00", "2026-11-18T20:20"),
         # Back to 226 x 226 at deflate 1.
@@ -1557,9 +2023,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--local-root", help="write the stores under this local directory")
     p.add_argument("--ledger-dir", default=str(Path.home() / "backfill-logs" / "geo_res"))
     p.add_argument("--once", action="store_true", help="one pass, then exit")
+    p.add_argument(
+        "--fill-orbits-only",
+        action="store_true",
+        help="fill the per-scan position arrays of rows already written, then exit",
+    )
+    p.add_argument(
+        "--no-fill-orbits",
+        action="store_true",
+        help="do not fill missing per-scan positions at start",
+    )
     args = p.parse_args(argv)
-    if not (args.live or args.backfill):
-        p.error("give --live and/or --backfill")
+    if not (args.live or args.backfill or args.fill_orbits_only):
+        p.error("give --live and/or --backfill, or --fill-orbits-only")
     return run(args)
 
 
