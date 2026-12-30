@@ -81,6 +81,10 @@ NS_DATETIME = "datetime64[ns]"
 
 GRANULE_TIME_ENCODING = {"units": "microseconds since 1970-01-01", "dtype": "int64"}
 
+#: Granule ids per chunk of a new group's granule axis. xarray reads the axis whole on every
+#: open, so it must not take the first partition's handful of granules as its chunk.
+GRANULE_AXIS_CHUNK = 32768
+
 #: Chunk reads in flight while reading a group's granule axis: it is stored in chunks of
 #: tens of granules, so the ATMS group's 7.6M are ~250k chunks, read ~4x faster at 256
 #: than at zarr's default.
@@ -677,9 +681,12 @@ class JpssProductProvider(JpssGranuleProvider):
         """Encoding applied when the group is created, by source variable name.
 
         :attr:`granule_chunk` granules per chunk for every variable on the granule axis,
-        and microseconds since the epoch for the granule times. Subclasses add packing.
+        :data:`GRANULE_AXIS_CHUNK` for the granule axis itself, and microseconds since the
+        epoch for the granule times. Subclasses add packing.
         """
         out: Dict[str, Dict[str, Any]] = {}
+        if self.append_dim in ds.variables:
+            out[self.append_dim] = {"chunks": (GRANULE_AXIS_CHUNK,)}
         if self.granule_chunk is not None:
             for name, var in ds.data_vars.items():
                 if self.append_dim in var.dims:
