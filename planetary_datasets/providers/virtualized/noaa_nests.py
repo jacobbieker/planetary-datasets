@@ -44,6 +44,11 @@ from planetary_datasets.common.generations import prefix_for_date
 from planetary_datasets.config import Config, get_config
 from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
+#: Values per chunk of a new group's ``init_time``: the coordinate grows a run per append
+#: and xarray reads it whole on every open, so it must not be one value per chunk
+#: (:data:`planetary_datasets.common.index_coords.INDEX_COORD_CHUNK`).
+INIT_TIME_CHUNK = 65536
+
 LEDGER_ATTR = "ingested_runs"
 STORE_BASE = "bkr/dmi/virtualized"
 SPATIAL = ("y", "x")
@@ -586,6 +591,7 @@ class NestVirtualProvider:
                 if g == group:
                     ds = ds.assign_coords({dim: (dim, values)})
             if group not in known_groups:
+                ds["init_time"].encoding["chunks"] = (INIT_TIME_CHUNK,)
                 ds = ds.assign_coords(step=("step", pd.to_timedelta(steps, unit="h").values))
                 if group in coords:
                     extra = coords[group].drop_vars(
@@ -678,6 +684,9 @@ class NestVirtualProvider:
                 coords={"init_time": [np.datetime64(it, "ns")]},
             )
             if first:
+                # One run per append: without this init_time is one value per chunk, and
+                # opening the store reads every value of every group separately.
+                ds["init_time"].encoding["chunks"] = (INIT_TIME_CHUNK,)
                 ds = ds.assign_coords(step=("step", pd.to_timedelta(steps, unit="h").values))
                 for (g, dim), values in schema.levels.items():
                     if g == group:
