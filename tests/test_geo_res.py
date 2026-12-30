@@ -1,0 +1,389 @@
+"""Offline tests for the per-resolution geostationary virtual stores (geo_res, h5_refs)."""
+
+from __future__ import annotations
+
+import bz2
+import datetime as dt
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import xarray as xr
+
+h5py = pytest.importorskip("h5py")
+icechunk = pytest.importorskip("icechunk")
+from obstore.store import LocalStore  # noqa: E402
+
+from planetary_datasets.providers.virtualized import geo_res, h5_refs  # noqa: E402
+
+N, C = 8, 4  # an 8x8 "full disk" in 4x4 chunks
+SCALE, OFFSET = 0.5, -10.0
+DAY = dt.datetime(2026, 12, 26, 12, 0)
+
+
+def _goes_file(
+    path: Path,
+    rad: np.ndarray,
+    *,
+    contiguous: bool = False,
+    skip_chunk=False,
+    kappa0: float = 0.002,
+    chunks=(C, C),
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    kw = (
+        {}
+        if contiguous
+        else {"chunks": chunks, "shuffle": True, "compression": "gzip", "compression_opts": 1}
+    )
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset("Rad", shape=(N, N), dtype="i2", fillvalue=4095, **kw)
+        if skip_chunk:
+            d[:C, C:] = rad[:C, C:]
+            d[C:, :] = rad[C:, :]  # the top-left chunk is never written
+        else:
+            d[:] = rad
+        d.attrs.update(
+            {
+                "scale_factor": np.float32(SCALE),
+                "add_offset": np.float32(OFFSET),
+                "_Unsigned": "true",
+                "units": "mW m-2 sr-1 (cm-1)-1",
+            }
+        )
+        q = f.create_dataset("DQF", shape=(N, N), dtype="i1", fillvalue=-1, **kw)
+        q[:] = (rad % 3).astype("i1")
+        t = f.create_dataset("t", data=np.float64(851558706.97))
+        t.attrs["units"] = "seconds since 2000-01-01 12:00:00"
+        f.create_dataset("kappa0", data=np.float32(kappa0))
+        f.create_dataset("nominal_satellite_subpoint_lon", data=np.float32(-75.2))
+        p = f.create_dataset("goes_imager_projection", data=np.int32(-2147483647))
+        p.attrs.update(
+            {
+                "longitude_of_projection_origin": -75.0,
+                "perspective_point_height": 35786023.0,
+                "semi_major_axis": 6378137.0,
+                "semi_minor_axis": 6356752.31414,
+                "sweep_angle_axis": "x",
+            }
+        )
+        for name in ("x", "y"):
+            v = f.create_dataset(name, data=np.arange(N, dtype="i2"))
+            v.attrs.update({"scale_factor": np.float32(1e-3), "add_offset": np.float32(-0.004)})
+
+
+def _name(band: str, when: dt.datetime) -> str:
+    s = f"{when:%Y%j%H%M}210"
+    return (
+        f"ABI-L1b-RadF/{when:%Y/%j/%H}/OR_ABI-L1b-RadF-M6{band}_G19_s{s}_e{when:%Y%j%H}"
+        f"{when.minute + 9:02d}5290_c{when:%Y%j%H}{when.minute + 9:02d}5600.nc"
+    )
+
+
+class TinyGoes(geo_res.GoesMission):
+    def __init__(self, src: Path) -> None:
+        super().__init__(
+            19, (geo_res.Generation(dt.datetime(2026, 1, 1), product="ABI-L1b-RadF/"),)
+        )
+        self.resolutions = {"2km": ("C13", "C14")}
+        self.src = src
+        self._url_prefix = f"file://{src}/"
+
+    def source_store(self):
+        return LocalStore(str(self.src))
+
+
+def _opener(tmp_path: Path, src: Path):
+    def open_(prefix: str):
+        config = icechunk.RepositoryConfig.default()
+        config.set_virtual_chunk_container(
+            icechunk.VirtualChunkContainer(
+                f"file://{src}/", icechunk.local_filesystem_store(str(src))
+            )
+        )
+        storage = icechunk.local_filesystem_storage(str(tmp_path / prefix.rsplit("/", 1)[-1]))
+        return icechunk.Repository.open_or_create(
+            storage, config, authorize_virtual_chunk_access={f"file://{src}/": None}
+        )
+
+    return open_
+
+
+def _decode(rad: np.ndarray) -> np.ndarray:
+    out = rad.astype("u2").astype("f8") * SCALE + OFFSET
+    return np.where(rad == 4095, np.nan, out)
+
+
+def test_chunk_refs_match_h5py_and_prefetch_the_index(tmp_path):
+    rng = np.random.default_rng(1)
+    path = tmp_path / "b" / "f.nc"
+    big = 256
+    path.parent.mkdir()
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset(
+            "v",
+            shape=(big, big),
+            dtype="i2",
+            chunks=(8, 8),
+            shuffle=True,
+            compression="gzip",
+            fillvalue=-1,
+        )
+        d[:128] = rng.integers(0, 4000, (128, big))  # half the chunks are never written
+    store = LocalStore(str(tmp_path / "b"))
+    raw, f = h5_refs.open_remote(store, "f.nc", path.stat().st_size, head=4096, block=4096)
+    with f:
+        assert h5_refs.prefetch_chunk_index(raw, f["v"]) >= 2  # a multi-level B-tree
+        refs = h5_refs.chunk_refs(raw, f["v"], prefetch=False)
+        sig = h5_refs.signature(f["v"])
+    with h5py.File(path, "r") as g:
+        seen = {}
+        g["v"].id.chunk_iter(lambda c: seen.__setitem__(c.chunk_offset, (c.byte_offset, c.size)))
+    grid = big // 8
+    assert refs.grid == (grid, grid) and refs.stored == len(seen) == grid * grid // 2
+    for (r, c), (off, size) in seen.items():
+        i = (r // 8) * grid + c // 8
+        assert (refs.offsets[i], refs.lengths[i]) == (off, size)
+    assert sig["filters"] == [[2, [2]], [1, [4]]] and sig["chunks"] == [8, 8]
+
+
+def test_a_dataset_with_no_chunk_written_has_no_refs(tmp_path):
+    # GK-2A publishes such files (ir087, 2026-12-28 17:40): the B-tree address is undefined.
+    path = tmp_path / "b" / "f.nc"
+    path.parent.mkdir()
+    with h5py.File(path, "w") as f:
+        f.create_dataset("v", shape=(64, 64), dtype="i2", chunks=(8, 8), compression="gzip")
+    store = LocalStore(str(tmp_path / "b"))
+    raw, f = h5_refs.open_remote(store, "f.nc", path.stat().st_size)
+    with f:
+        refs = h5_refs.chunk_refs(raw, f["v"])
+    assert refs.grid == (8, 8) and refs.stored == 0
+
+
+def test_remote_file_cache_reads_like_the_bytes_under_any_fetch_order(tmp_path):
+    rng = np.random.default_rng(3)
+    data = rng.integers(0, 256, 300_000, dtype=np.uint8).tobytes()
+    (tmp_path / "f").write_bytes(data)
+    raw = h5_refs.RemoteFile(LocalStore(str(tmp_path)), "f", len(data), head=1000, block=700)
+    for _ in range(200):
+        a = int(rng.integers(0, len(data) - 1))
+        b = min(len(data), a + int(rng.integers(1, 20_000)))
+        if rng.random() < 0.5:
+            raw.fetch([(a, b), (max(0, a - 500), a + 10)])
+        pos = int(rng.integers(0, len(data) - 1))
+        n = int(rng.integers(1, 5000))
+        raw.seek(pos)
+        assert raw.read(n) == data[pos : pos + n]
+    ends = [s + len(g) for s, g in zip(raw._starts, raw._segments)]
+    assert all(e < s for e, s in zip(ends, raw._starts[1:]))  # disjoint, merged segments
+
+
+def test_goes_scans_share_t_and_decode_like_the_source(tmp_path):
+    src = tmp_path / "bucket"
+    rng = np.random.default_rng(0)
+    rads = {}
+    slots = [DAY, DAY + dt.timedelta(minutes=10)]
+    for i, when in enumerate(slots):
+        for band in ("C13", "C14"):
+            if band == "C14" and i == 1:
+                continue  # C14 missing from the second scan
+            rad = rng.integers(0, 4000, (N, N)).astype("i2")
+            _goes_file(src / _name(band, when), rad, skip_chunk=(band == "C13" and i == 0))
+            if band == "C13" and i == 0:
+                rad[:C, :C] = 4095
+            rads[(band, i)] = rad
+    mission = TinyGoes(src)
+    lane = geo_res.Lane(
+        mission,
+        processes=0,
+        threads=2,
+        scratch=str(tmp_path / "scr"),
+        repo_opener=_opener(tmp_path / "stores", src),
+        ledger_dir=tmp_path / "ledger",
+    )
+    gen = mission.live
+    assert lane.backfill_day(gen, DAY.date()) == 2
+    assert lane.backfill_day(gen, DAY.date()) == 0  # nothing new: resumes cleanly
+    repo = lane.store("2km", gen).repo
+    ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    assert list(ds.t.values) == [np.datetime64(s, "ns") for s in slots]
+    np.testing.assert_allclose(ds.C13.isel(t=0).values, _decode(rads[("C13", 0)]))
+    np.testing.assert_allclose(ds.C13.isel(t=1).values, _decode(rads[("C13", 1)]))
+    np.testing.assert_allclose(ds.C14.isel(t=0).values, _decode(rads[("C14", 0)]))
+    assert np.isnan(ds.C14.isel(t=1).values).all()
+    np.testing.assert_array_equal(ds.C13_DQF.isel(t=1).values, rads[("C13", 1)] % 3)
+    assert ds.C13_time.values[0] == np.datetime64("2026-12-26T12:05:06.970", "ms")
+    assert np.isnan(ds.C14_kappa0.values[1])
+    np.testing.assert_allclose(ds.x.values, np.arange(N) * 1e-3 - 0.004, rtol=1e-6)
+    assert ds.C13.attrs["grid_mapping"] == "goes_imager_projection"
+    lane.close()
+
+
+def test_uncompressed_or_recoded_files_are_written_natively(tmp_path):
+    src = tmp_path / "bucket"
+    rng = np.random.default_rng(3)
+    a = rng.integers(0, 4000, (N, N)).astype("i2")
+    b = rng.integers(0, 4000, (N, N)).astype("i2")
+    _goes_file(src / _name("C13", DAY), a)
+    _goes_file(src / _name("C13", DAY + dt.timedelta(minutes=10)), b, contiguous=True)
+    mission = TinyGoes(src)
+    mission.resolutions = {"2km": ("C13",)}
+    lane = geo_res.Lane(
+        mission,
+        processes=0,
+        threads=1,
+        scratch=str(tmp_path / "scr"),
+        repo_opener=_opener(tmp_path / "stores", src),
+    )
+    assert lane.backfill_day(mission.live, DAY.date()) == 2
+    ds = xr.open_zarr(
+        lane.store("2km", mission.live).repo.readonly_session("main").store, consolidated=False
+    )
+    np.testing.assert_allclose(ds.C13.isel(t=1).values, _decode(b))
+    np.testing.assert_allclose(ds.C13.isel(t=0).values, _decode(a))
+    assert not list((tmp_path / "scr").glob("*.npy"))
+    lane.close()
+
+
+def test_of_two_copies_of_a_file_the_one_the_store_can_reference_is_written(tmp_path):
+    import os
+
+    src = tmp_path / "bucket"
+    rng = np.random.default_rng(4)
+    a, b, b2 = (rng.integers(0, 4000, (N, N)).astype("i2") for _ in range(3))
+    later = DAY + dt.timedelta(minutes=10)
+    _goes_file(src / _name("C13", DAY), a)
+    _goes_file(src / _name("C13", later), b)
+    copy = src / _name("C13", later).replace("_c2026", "_c2027")
+    _goes_file(copy, b2, chunks=(2, N))  # the newer copy, in another chunking
+    os.utime(copy, (2e9, 2e9))
+    mission = TinyGoes(src)
+    mission.resolutions = {"2km": ("C13",)}
+    lane = geo_res.Lane(
+        mission,
+        processes=0,
+        threads=1,
+        scratch=str(tmp_path / "scr"),
+        repo_opener=_opener(tmp_path / "stores", src),
+    )
+    assert lane.backfill_day(mission.live, DAY.date()) == 2
+    ds = xr.open_zarr(
+        lane.store("2km", mission.live).repo.readonly_session("main").store, consolidated=False
+    )
+    np.testing.assert_allclose(ds.C13.isel(t=1).values, _decode(b))
+    lane.close()
+
+
+def test_a_scan_with_other_navigation_is_skipped_and_ledgered(tmp_path):
+    src = tmp_path / "bucket"
+    _goes_file(src / _name("C13", DAY), np.ones((N, N), "i2"))
+    other = src / _name("C14", DAY)
+    _goes_file(other, np.ones((N, N), "i2"))
+    with h5py.File(other, "r+") as f:
+        f["goes_imager_projection"].attrs["longitude_of_projection_origin"] = -137.0
+    mission = TinyGoes(src)
+    lane = geo_res.Lane(
+        mission,
+        processes=0,
+        threads=1,
+        scratch=str(tmp_path / "scr"),
+        repo_opener=_opener(tmp_path / "stores", src),
+        ledger_dir=tmp_path / "ledger",
+    )
+    lane.backfill_day(mission.live, DAY.date())
+    rows = (tmp_path / "ledger" / "goes19_abi_radf_2km.icechunk.skipped.tsv").read_text()
+    # Whichever band started the store, the other one is the one left out.
+    assert "navigation" in rows and rows.count("\n") == 1
+    lane.close()
+
+
+def test_live_waits_for_every_band_until_the_grace(tmp_path):
+    src = tmp_path / "bucket"
+    src.mkdir()
+    mission = TinyGoes(src)
+    lane = geo_res.Lane(
+        mission,
+        processes=0,
+        threads=1,
+        scratch=str(tmp_path / "scr"),
+        repo_opener=_opener(tmp_path / "stores", src),
+    )
+    files = [
+        geo_res.FileInfo("C13", geo_res.to_seconds(DAY), "a", 1),
+        geo_res.FileInfo("C13", geo_res.to_seconds(DAY) + 600, "b", 1),
+        geo_res.FileInfo("C14", geo_res.to_seconds(DAY) + 600, "c", 1),
+    ]
+    now = geo_res.to_seconds(DAY) + 1200
+    # The first scan still lacks C14, so neither is written yet ...
+    assert lane._ready(files, "2km", now) == []
+    # ... until it is an hour old.
+    assert len(lane._ready(files, "2km", now + 3600)) == 3
+
+
+def test_goes_names_give_the_scan_minute():
+    m = geo_res.GoesMission(19, ())
+    band, slot, _ = m.parse_name(_name("C02", DAY + dt.timedelta(minutes=20)))
+    assert band == "C02" and geo_res.from_seconds(slot) == DAY + dt.timedelta(minutes=20)
+    assert m.parse_name(_name("C02", DAY).replace("_G19_", "_G18_")) is None
+    g = geo_res.Gk2aMission()
+    band, slot, _ = g.parse_name(
+        "AMI/L1B/FD/202612/28/12/gk2a_ami_le1b_vi006_fd005ge_202612281210.nc"
+    )
+    assert band == "vi006" and geo_res.from_seconds(slot) == dt.datetime(2026, 12, 28, 12, 10)
+    assert g.res_of("vi006") == "500m" and g.res_of("ir105") == "2km"
+    assert g.store_prefix("2km", g.live) == "bkr/geo/virtualized/gk2a_ami_fd_2km.icechunk"
+
+
+def test_himawari_bands_of_one_resolution_share_a_store(tmp_path, monkeypatch):
+    from planetary_datasets.providers.virtualized import himawari_hsd as hh
+
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[1] / "packages" / "himawari-hsd" / "tests")
+    )
+    from hsd_fixtures import INFRARED, hsd
+
+    grid = 20
+    for b in (13, 14):
+        monkeypatch.setitem(hh.BAND_GRID, b, grid)
+    monkeypatch.setitem(hh._CFAC, grid, 20466275)
+    src = tmp_path / "bucket"
+    lines = grid // hh.SEGMENTS
+    rng = np.random.default_rng(5)
+    expected = {}
+    for band in (13, 14):
+        slot = src / hh.PRODUCT / f"{DAY:%Y/%m/%d/%H%M}"
+        slot.mkdir(parents=True, exist_ok=True)
+        counts_all = []
+        for seg in range(1, 11):
+            if band == 14 and seg == 3:
+                counts_all.append(None)
+                continue  # one segment never arrived
+            counts = rng.integers(100, 4000, (lines, grid)).astype("u2")
+            counts_all.append(counts)
+            raw = hsd(counts, INFRARED, segment=seg, first_line=1 + (seg - 1) * lines)
+            name = f"HS_H09_{DAY:%Y%m%d_%H%M}_B{band:02d}_FLDK_R20_S{seg:02d}10.DAT.bz2"
+            (slot / name).write_bytes(bz2.compress(raw))
+        expected[band] = counts_all
+    mission = geo_res.HimawariMission(
+        "himawari9", (geo_res.Generation(dt.datetime(2026, 1, 1), product=hh.PRODUCT),)
+    )
+    mission.resolutions = {"2km": ("B13", "B14")}
+    mission._url_prefix = f"file://{src}/"
+    monkeypatch.setattr(mission, "source_store", lambda: LocalStore(str(src)))
+    lane = geo_res.Lane(
+        mission,
+        processes=0,
+        threads=1,
+        scratch=str(tmp_path / "scr"),
+        repo_opener=_opener(tmp_path / "stores", src),
+    )
+    assert lane.backfill_day(mission.live, DAY.date()) == 1
+    ds = xr.open_zarr(
+        lane.store("2km", mission.live).repo.readonly_session("main").store, consolidated=False
+    )
+    assert ds.B13.shape == (1, grid, grid) and ds.B13.attrs["units"] == "K"
+    b13 = ds.B13.isel(t=0).values
+    assert np.isfinite(b13).all() and 150 < np.nanmin(b13) < np.nanmax(b13) < 400
+    b14 = ds.B14.isel(t=0).values
+    assert np.isnan(b14[2 * lines : 3 * lines]).all() and np.isfinite(b14[: 2 * lines]).all()
