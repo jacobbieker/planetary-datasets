@@ -309,6 +309,101 @@ def _group_attrs(repo, group: str) -> dict:
         return {}
 
 
+def ragged_arrays(store, group: str) -> dict[str, int]:
+    """Arrays of ``group`` whose length along ``granule`` differs from ``granule``'s."""
+    import zarr
+
+    node = zarr.open_group(store, path=group, mode="r")
+    total = node["granule"].shape[0]
+    out = {}
+    for name, array in node.arrays():
+        dims = tuple(array.metadata.dimension_names or ())
+        if "granule" in dims and array.shape[dims.index("granule")] != total:
+            out[name] = int(array.shape[dims.index("granule")])
+    return out
+
+
+def rebuild_granule_created(repo, groups: Sequence[str]) -> dict[str, dict[str, int]]:
+    """Give ``granule_created`` one entry per granule again, from ``granule_name``'s ``_c``.
+
+    In the ``lst`` groups the first days were written without ``granule_created``, so it
+    starts late and every later append kept it misaligned with ``granule``. The creation time
+    is also the ``_c`` field of the granule's file name, so the missing rows are recovered
+    exactly. Every stored row must equal the name's field at its granule, or nothing is
+    written. Each group's array is rewritten whole (same chunks, codecs, attributes and
+    dimension), in one commit with a ``revisions`` entry in the group's attributes; the old
+    array stays in the snapshot history. Only those groups change, so the commit rebases past
+    writers of other groups.
+
+    Returns:
+        Group -> ``granules`` (rows now) and ``recovered`` (rows rebuilt from names).
+
+    Raises:
+        RuntimeError: A stored row does not match the name, or the array is longer than
+            ``granule``.
+    """
+    import json
+
+    import icechunk
+    import zarr
+
+    session = repo.writable_session("main")
+    before = session.snapshot_id
+    out: dict[str, dict[str, int]] = {}
+    for group in groups:
+        node = zarr.open_group(session.store, path=group, mode="r+")
+        names = [str(n) for n in node["granule_name"][...].tolist()]
+        old = node["granule_created"]
+        stored = [str(c) for c in old[...].tolist()]
+        full = []
+        for name in names:
+            match = _NAME.search(name)
+            if match is None:
+                raise RuntimeError(f"{group}: {name!r} has no _c field")
+            full.append(match["created"])
+        late = len(full) - len(stored)
+        if late < 0:
+            raise RuntimeError(f"{group}: granule_created is longer than granule")
+        if full[late:] != stored:
+            raise RuntimeError(f"{group}: stored granule_created does not match the names")
+        out[group] = {"granules": len(full), "recovered": late}
+        if not late:
+            continue
+        new = node.create_array(
+            "granule_created",
+            shape=(len(full),),
+            chunks=old.chunks,
+            dtype=old.dtype,
+            fill_value=old.fill_value,
+            dimension_names=old.metadata.dimension_names,
+            attributes=dict(old.attrs),
+            compressors=old.compressors,
+            filters=old.filters,
+            serializer=old.serializer,
+            overwrite=True,
+        )
+        new[...] = np.asarray(full, dtype=old.dtype)
+        if [str(c) for c in node["granule_created"][...].tolist()] != full:
+            raise RuntimeError(f"{group}: rebuilt granule_created does not read back")
+        stored_revisions = node.attrs.get("revisions", "[]")
+        revisions = json.loads(stored_revisions) if isinstance(stored_revisions, str) else []
+        revisions.append(
+            {
+                "date": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
+                "change": f"granule_created rebuilt to all {len(full)} granules; the first "
+                f"{late}, never written, recovered from granule_name's _c field",
+                "from_snapshot": before,
+            }
+        )
+        node.attrs["revisions"] = json.dumps(revisions)
+    if any(v["recovered"] for v in out.values()):
+        session.commit(
+            f"granule_created rebuilt from granule_name in {sorted(out)}",
+            rebase_with=icechunk.ConflictDetector(),
+        )
+    return out
+
+
 def written_days(repo, group: str) -> list[str]:
     """Days the group's ledger lists, ascending."""
     return sorted(_group_attrs(repo, group).get(LEDGER_ATTR, []))
@@ -404,6 +499,12 @@ def write_day(
     if day.isoformat() in all_written_days(repo, main_group):
         raise RuntimeError(f"{main_group}: {day} is already written")
     session = repo.writable_session("main")
+    if done:
+        short = ragged_arrays(session.store, group)
+        if short:
+            # An append grows every array by the day's granules, so a short array would stay
+            # misaligned with ``granule`` for good (as granule_created once was in lst).
+            raise RuntimeError(f"{group}: arrays shorter than granule, not appending: {short}")
     ds.vz.to_icechunk(session.store, group=group, **({"append_dim": "granule"} if done else {}))
     root = zarr.open_group(session.store, path=group, mode="a")
     root.attrs.update(
