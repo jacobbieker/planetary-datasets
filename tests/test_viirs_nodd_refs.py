@@ -335,3 +335,60 @@ def test_aerosol_products_are_known_and_their_names_parse(product, folder):
     name = f"{folder[5:]}_v3r2_n21_s202612200027204_e202612200028450_c202612200054175.nc"
     match = v._NAME.match(name)
     assert match["prod"] == folder[5:] and match["version"] == "v3r2" and match["sat"] == "n21"
+
+
+def _shorten_created(repo, group, rows):
+    """Make ``granule_created`` start ``rows`` granules late, as the lst groups once did."""
+    import zarr
+
+    session = repo.writable_session("main")
+    node = zarr.open_group(session.store, path=group, mode="r+")
+    old = node["granule_created"]
+    values = old[...][rows:]
+    new = node.create_array(
+        "granule_created",
+        shape=(len(values),),
+        chunks=old.chunks,
+        dtype=old.dtype,
+        fill_value=old.fill_value,
+        dimension_names=old.metadata.dimension_names,
+        attributes=dict(old.attrs),
+        overwrite=True,
+    )
+    new[...] = values
+    session.commit("shorten")
+
+
+def test_append_refused_while_an_array_is_short(archive, local_config):
+    """A ragged group is not appended to: the append would keep it misaligned."""
+    lst_file(archive, "202612200000014", seed=1)
+    lst_file(archive, "202612210000014", seed=2)
+    v.write_day("n21", "lst", DAY, local_config)
+    repo = v.open_store(local_config, "n21")
+    _shorten_created(repo, "n21/lst", 1)
+    assert v.ragged_arrays(repo.readonly_session("main").store, "n21/lst") == {"granule_created": 0}
+    with pytest.raises(RuntimeError, match="shorter than granule"):
+        v.write_day("n21", "lst", dt.date(2026, 12, 21), local_config)
+
+
+def test_rebuild_granule_created_from_names(archive, local_config):
+    """A late-starting granule_created is rebuilt full length from granule_name's _c field."""
+    lst_file(archive, "202612200000014", seed=1)
+    lst_file(archive, "202612200001271", seed=2)
+    lst_file(archive, "202612210000014", seed=3)
+    v.run("n21", "lst", local_config)
+    repo = v.open_store(local_config, "n21")
+    store = repo.readonly_session("main").store
+    import zarr
+
+    want = zarr.open_group(store, path="n21/lst", mode="r")["granule_created"][...].tolist()
+    _shorten_created(repo, "n21/lst", 2)
+    summary = v.rebuild_granule_created(repo, ["n21/lst"])
+    assert summary["n21/lst"] == {"granules": 3, "recovered": 2}
+    node = zarr.open_group(repo.readonly_session("main").store, path="n21/lst", mode="r")
+    assert node["granule_created"][...].tolist() == want
+    assert v.ragged_arrays(repo.readonly_session("main").store, "n21/lst") == {}
+    assert "granule_created" in node.attrs["revisions"]
+    # Appends work again afterwards.
+    lst_file(archive, "202612220000014", seed=4)
+    assert v.write_day("n21", "lst", dt.date(2026, 12, 22), local_config) == 1
