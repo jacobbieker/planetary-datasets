@@ -11,8 +11,9 @@ It is written as the group ``rooftop_pv`` of the existing ``bkr/obs/grid/aemo.ic
 axis: interval end, UTC (AEMO market time, UTC+10, minus 10 h). It is not called ``time``: the
 root's 5-minute ``time`` is inherited by the group in ``xr.open_datatree``, which refuses a child
 whose ``time`` differs from its parent's. Variables ``power_mw`` and ``quality_indicator`` have
-dims ``(time_30min, region, source)``, ``source`` being ``measurement`` and ``satellite``. NaN where a source gave no value. Values are as first published in the monthly
-archive; the store keeps the month as ingested. The archive has the table from 2019 on; earlier
+dims ``(time_30min, region, source)``, ``source`` being ``measurement`` and ``satellite``. NaN
+where a source gave no value. Values are as first published in the monthly archive; the store
+keeps the month as ingested. The archive has the table from 2019 on; earlier
 months are skipped.
 
 Licence: AEMO Copyright Permissions Notice (see :mod:`planetary_datasets.providers.grid.aemo`).
