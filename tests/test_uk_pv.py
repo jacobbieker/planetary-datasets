@@ -278,3 +278,85 @@ def test_missing_local_root_raises_without_hub_guidance(tmp_path):
     with pytest.raises(uk_pv.HubAccessError) as info:
         uk_pv.partitions("30_minutely", root=str(tmp_path / "absent"))
     assert "hf auth login" not in str(info.value)
+
+
+MIN = uk_pv.MIN_SYSTEMS_FLOOR
+
+
+def _agg_inputs(n_systems=MIN, lat=51.5, lon=-1.2, n_times=2, first_id=1):
+    times = pd.date_range("2020-06-01 00:30", periods=n_times, freq="30min")
+    ids = list(range(first_id, first_id + n_systems))
+    meta = pd.DataFrame(
+        {"latitude_rounded": lat, "longitude_rounded": lon, "kWp": 2.0},
+        index=pd.Index(ids, name="ss_id", dtype="int32"),
+    )
+    frame = pd.DataFrame(
+        [(i, t, 100.0) for i in ids for t in times],
+        columns=["ss_id", "datetime_GMT", "generation_Wh"],
+    )
+    frame["ss_id"] = frame["ss_id"].astype("int32")
+    return frame, meta
+
+
+def test_aggregate_yield_and_no_ids_anywhere():
+    """Yield is right and no id, count or capacity appears in variables, coords or attrs."""
+    frame, meta = _agg_inputs()
+    out = uk_pv.aggregate(frame, meta)
+    assert list(out.data_vars) == ["yield_Wh_per_kWp"]
+    assert set(out.coords) == {"time", "cell_lat", "cell_lon"}
+    assert out["yield_Wh_per_kWp"].values.tolist() == [[50.0], [50.0]]
+    assert float(out["cell_lat"][0]) == 51.0 and float(out["cell_lon"][0]) == -2.0
+    assert "ss_id" not in str(out) and "ss_id" not in " ".join(map(str, out.attrs.values()))
+
+
+def test_aggregate_boundary_per_time_and_cell():
+    """Exactly min systems is kept; one fewer at a timestamp, or in a cell, is dropped."""
+    frame, meta = _agg_inputs(MIN)
+    last = frame["datetime_GMT"].max()
+    frame = frame[~((frame["datetime_GMT"] == last) & (frame["ss_id"] == 1))]
+    out = uk_pv.aggregate(frame, meta)
+    assert out.sizes["time"] == 1 and out["time"].values[0] == frame["datetime_GMT"].min()
+    assert np.isfinite(out["yield_Wh_per_kWp"].values[0, 0])
+    small, small_meta = _agg_inputs(MIN - 1)
+    assert uk_pv.aggregate(small, small_meta).sizes["cell"] == 0
+
+
+def test_aggregate_floor_and_arguments():
+    """min_systems below the floor and bad arguments raise."""
+    frame, meta = _agg_inputs()
+    with pytest.raises(ValueError):
+        uk_pv.aggregate(frame, meta, min_systems=MIN - 1)
+    with pytest.raises(ValueError):
+        uk_pv.aggregate(frame, meta, resolution="hourly")
+    with pytest.raises(ValueError):
+        uk_pv.aggregate(frame, meta, cell_degrees=0)
+
+
+def test_aggregate_drops_nan_duplicates_bad_capacity_and_implausible():
+    """NaN, duplicate, kWp <= 0 and implausible rows do not count towards the minimum."""
+    frame, meta = _agg_inputs(MIN)
+    extra_meta = pd.DataFrame(
+        {"latitude_rounded": 51.5, "longitude_rounded": -1.2, "kWp": [0.0, -1.0]},
+        index=pd.Index([900, 901], name="ss_id", dtype="int32"),
+    )
+    meta = pd.concat([meta, extra_meta])
+    t0 = frame["datetime_GMT"].iloc[0]
+    extra = pd.DataFrame(
+        {"ss_id": np.array([900, 901, 1], "int32"), "datetime_GMT": t0, "generation_Wh": 5.0}
+    )
+    frame = pd.concat([frame, extra])
+    frame.loc[(frame["ss_id"] == 2) & (frame["datetime_GMT"] == t0), "generation_Wh"] = np.nan
+    out = uk_pv.aggregate(frame, meta)
+    assert out.sizes["time"] == 1 and out["time"].values[0] == frame["datetime_GMT"].max()
+    assert np.isfinite(out["yield_Wh_per_kWp"].values[0, 0])
+    huge, huge_meta = _agg_inputs(MIN)
+    huge.loc[huge["ss_id"] == 1, "generation_Wh"] = 1e6
+    assert uk_pv.aggregate(huge, huge_meta).sizes["cell"] == 0
+    assert np.isfinite(uk_pv.aggregate(huge, huge_meta, clean=False)["yield_Wh_per_kWp"]).all()
+
+
+def test_aggregate_fractional_cells_and_negative_longitude():
+    """Cells use floor on an integer index, so negative and fractional sizes land correctly."""
+    frame, meta = _agg_inputs(MIN, lat=55.97, lon=-3.19)
+    out = uk_pv.aggregate(frame, meta, cell_degrees=0.25)
+    assert float(out["cell_lat"][0]) == 55.75 and float(out["cell_lon"][0]) == -3.25
