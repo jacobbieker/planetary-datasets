@@ -459,6 +459,7 @@ def run(
                 total["late"] += got["late"]
             logger.info(f"{variable}: {total}")
         total["checked"] = readback(repo, product, freq, files, opener)
+        logger.info(f"readback ok: {total}")
     return total
 
 
