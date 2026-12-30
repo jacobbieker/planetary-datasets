@@ -30,6 +30,7 @@ def _goes_file(
     skip_chunk=False,
     kappa0: float = 0.002,
     chunks=(C, C),
+    lon: float = -75.0,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     kw = (
@@ -57,11 +58,13 @@ def _goes_file(
         t = f.create_dataset("t", data=np.float64(851558706.97))
         t.attrs["units"] = "seconds since 2000-01-01 12:00:00"
         f.create_dataset("kappa0", data=np.float32(kappa0))
-        f.create_dataset("nominal_satellite_subpoint_lon", data=np.float32(-75.2))
+        f.create_dataset("nominal_satellite_subpoint_lon", data=np.float32(lon - 0.2))
+        f.create_dataset("nominal_satellite_subpoint_lat", data=np.float32(0.01))
+        f.create_dataset("nominal_satellite_height", data=np.float32(35786.023))
         p = f.create_dataset("goes_imager_projection", data=np.int32(-2147483647))
         p.attrs.update(
             {
-                "longitude_of_projection_origin": -75.0,
+                "longitude_of_projection_origin": lon,
                 "perspective_point_height": 35786023.0,
                 "semi_major_axis": 6378137.0,
                 "semi_minor_axis": 6356752.31414,
@@ -275,13 +278,13 @@ def test_of_two_copies_of_a_file_the_one_the_store_can_reference_is_written(tmp_
     lane.close()
 
 
-def test_a_scan_with_other_navigation_is_skipped_and_ledgered(tmp_path):
+def test_a_scan_on_another_grid_is_skipped_and_ledgered(tmp_path):
     src = tmp_path / "bucket"
     _goes_file(src / _name("C13", DAY), np.ones((N, N), "i2"))
     other = src / _name("C14", DAY)
     _goes_file(other, np.ones((N, N), "i2"))
     with h5py.File(other, "r+") as f:
-        f["goes_imager_projection"].attrs["longitude_of_projection_origin"] = -137.0
+        f["x"].attrs["scale_factor"] = np.float32(2e-3)
     mission = TinyGoes(src)
     lane = geo_res.Lane(
         mission,
@@ -387,3 +390,125 @@ def test_himawari_bands_of_one_resolution_share_a_store(tmp_path, monkeypatch):
     assert np.isfinite(b13).all() and 150 < np.nanmin(b13) < np.nanmax(b13) < 400
     b14 = ds.B14.isel(t=0).values
     assert np.isnan(b14[2 * lines : 3 * lines]).all() and np.isfinite(b14[: 2 * lines]).all()
+    # The position comes from one segment's header (the fixture fills only block 3's origin).
+    assert ds.longitude_of_projection_origin.values.tolist() == [140.7]
+
+
+def _lane(mission, tmp_path, src, **kw):
+    return geo_res.Lane(
+        mission,
+        processes=0,
+        threads=1,
+        scratch=str(tmp_path / "scr"),
+        repo_opener=_opener(tmp_path / "stores", src),
+        **kw,
+    )
+
+
+def test_a_move_of_the_satellite_stays_in_one_store_with_each_scans_position(tmp_path):
+    src = tmp_path / "bucket"
+    rng = np.random.default_rng(6)
+    later = DAY + dt.timedelta(minutes=10)
+    for when, lon in ((DAY, -89.5), (later, -75.0)):
+        for band in ("C13", "C14"):
+            _goes_file(src / _name(band, when), rng.integers(0, 4000, (N, N)).astype("i2"), lon=lon)
+    mission = TinyGoes(src)
+    lane = _lane(mission, tmp_path, src, ledger_dir=tmp_path / "ledger")
+    assert lane.backfill_day(mission.live, DAY.date()) == 2
+    assert not (tmp_path / "ledger").exists()  # nothing skipped for the move
+    ds = xr.open_zarr(
+        lane.store("2km", mission.live).repo.readonly_session("main").store, consolidated=False
+    )
+    np.testing.assert_array_equal(ds.longitude_of_projection_origin.values, [-89.5, -75.0])
+    np.testing.assert_allclose(ds.nominal_satellite_subpoint_lon.values, [-89.7, -75.2], atol=1e-5)
+    np.testing.assert_allclose(ds.nominal_satellite_height.values, 35786.023, rtol=1e-6)
+    assert ds.perspective_point_height.dims == ("t",)
+    assert ds.longitude_of_projection_origin.attrs["units"] == "degrees_east"
+    proj = ds.goes_imager_projection.attrs
+    assert proj["longitude_of_projection_origin"] == -75.0  # the newest scan's
+    assert "per-scan" not in proj["comment"] and "longitude_of_projection_origin" in proj["comment"]
+    assert geo_res.scan_projection(ds, 0)["longitude_of_projection_origin"] == -89.5
+    assert geo_res.scan_projection(ds, 1)["sweep_angle_axis"] == "x"
+    lane.close()
+
+
+def test_rows_written_without_a_position_get_it_filled_from_their_files(tmp_path):
+    src = tmp_path / "bucket"
+    for when, lon in ((DAY, -89.5), (DAY + dt.timedelta(minutes=10), -75.0)):
+        for band in ("C13", "C14"):
+            _goes_file(src / _name(band, when), np.ones((N, N), "i2"), lon=lon)
+
+    class Older(TinyGoes):  # the code before positions were kept
+        orbit_attrs = {}
+
+    old = _lane(Older(src), tmp_path, src)
+    assert old.backfill_day(old.mission.live, DAY.date()) == 2
+    old.close()
+    mission = TinyGoes(src)
+    lane = _lane(mission, tmp_path, src)
+    assert lane.store("2km", mission.live).missing_orbits() == {
+        geo_res.to_seconds(DAY),
+        geo_res.to_seconds(DAY) + 600,
+    }
+    assert lane.fill_orbits(mission.live) == 2
+    assert lane.fill_orbits(mission.live) == 0
+    ds = xr.open_zarr(
+        lane.store("2km", mission.live).repo.readonly_session("main").store, consolidated=False
+    )
+    np.testing.assert_array_equal(ds.longitude_of_projection_origin.values, [-89.5, -75.0])
+    assert ds.goes_imager_projection.attrs["longitude_of_projection_origin"] == -75.0
+    lane.close()
+
+
+def test_a_codec_change_still_needs_its_own_generation(tmp_path):
+    src = tmp_path / "bucket"
+    rng = np.random.default_rng(7)
+    for k in range(geo_res.MAX_RECODED + 2):
+        when = DAY + dt.timedelta(minutes=10 * k)
+        _goes_file(
+            src / _name("C13", when),
+            rng.integers(0, 4000, (N, N)).astype("i2"),
+            chunks=(C, C) if k == 0 else (2, N),
+        )
+    mission = TinyGoes(src)
+    mission.resolutions = {"2km": ("C13",)}
+    lane = _lane(mission, tmp_path, src)
+    with pytest.raises(geo_res.GenerationMismatch):
+        lane.backfill_day(mission.live, DAY.date())
+    lane.close()
+    # The archive's own splits: codecs, chunk shapes and Reproc stay; position-only ones went.
+    suffixes = {
+        name: [g.suffix for g in geo_res.MISSIONS[name]().generations]
+        for name in ("goes16", "goes17", "goes18", "goes19")
+    }
+    assert suffixes == {
+        "goes16": ["_2017-02-28", "_2017-12-17", "_2025-01-01"],
+        "goes17": ["_2018-08-28", "_2019-02-14", "_2022-01-01"],
+        "goes18": ["_2022-07-28", "_2023-03-27", "_2026-07-09", ""],
+        "goes19": ["_2024-10-10", "_2026-07-09", ""],
+    }
+
+
+def test_hsd_headers_give_the_scan_position():
+    import struct
+
+    from planetary_datasets.providers.virtualized import himawari_hsd as hh
+
+    _blocks = hh._codec()._blocks
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[1] / "packages" / "himawari-hsd" / "tests")
+    )
+    from hsd_fixtures import INFRARED, hsd
+
+    raw = bytearray(hsd(np.ones((2, 4), "u2"), INFRARED, segment=1, first_line=1))
+    endian = ">" if raw[5] == 1 else "<"
+    blocks = _blocks(bytes(raw), endian)
+    struct.pack_into(endian + "ddd", raw, blocks[3][0] + 27, 42164.0, 6378.137, 6356.7523)
+    struct.pack_into(endian + "ddddd", raw, blocks[4][0] + 11, 140.69, 0.02, 42165.5, 140.68, 0.03)
+    orbit = geo_res.hsd_orbit(bytes(raw))
+    assert orbit["longitude_of_projection_origin"] == 140.7
+    assert orbit["perspective_point_height"] == pytest.approx(35785863.0)
+    assert orbit["semi_minor_axis"] == pytest.approx(6356752.3)
+    assert orbit["satellite_subpoint_lon"] == 140.69
+    assert orbit["satellite_distance_from_earth_center"] == pytest.approx(42165500.0)
+    assert orbit["nadir_lat"] == 0.03
