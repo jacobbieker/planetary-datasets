@@ -265,9 +265,7 @@ HRES_LICENCE = {
 }
 
 
-def check_level_order(
-    ds: xr.Dataset, level_dim: str = "pressure_level", points: int = 64
-) -> None:
+def check_level_order(ds: xr.Dataset, level_dim: str = "pressure_level", points: int = 64) -> None:
     """Raise when geopotential does not fall with pressure along ``level_dim``.
 
     A pressure-level axis can arrive in either order and a descending slab appended under
@@ -435,8 +433,8 @@ class IFSAnalysisProvider(BaseProvider):
             self.store_prefix = store_prefix
         self.suffix = suffix
         self.grid = list(grid) if grid is not None else None
-        self.surface_suffix = surface_suffix if surface_suffix is not None else (
-            "_sfc" if suffix == "grb" else ""
+        self.surface_suffix = (
+            surface_suffix if surface_suffix is not None else ("_sfc" if suffix == "grb" else "")
         )
         self.float16 = float16
         self.hours = tuple(hours)
@@ -462,9 +460,7 @@ class IFSAnalysisProvider(BaseProvider):
 
     def urls(self, it: pd.Timestamp) -> list[str]:
         """Every source URL needed for one day, surface first then pressure levels."""
-        urls = [
-            surface_url(it, code, var, suffix=self.suffix) for code, var in SURFACE_VAR_CODES
-        ]
+        urls = [surface_url(it, code, var, suffix=self.suffix) for code, var in SURFACE_VAR_CODES]
         for hour in self.hours:
             urls.extend(
                 atmosphere_url(it, hour, code, var, suffix=self.suffix)
@@ -472,9 +468,7 @@ class IFSAnalysisProvider(BaseProvider):
             )
         return urls
 
-    def fetch(
-        self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs
-    ) -> List[str]:
+    def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Download (and optionally regrid) a day of analysis files.
 
         Returns an empty list when the archive genuinely does not hold a file for this
@@ -600,92 +594,3 @@ class IFSAnalysisProvider(BaseProvider):
         if len(hour_datasets) == 1:
             return hour_datasets[0]
         return xr.concat(hour_datasets, dim="time")
-
-
-class IFSRegriddedAnalysisProvider(IFSAnalysisProvider):
-    """IFS HRES analysis interpolated to a regular lat/lon grid.
-
-    The regridded stores sit beside the native one on source.coop (``bkr/ifs/``), in the
-    configured bucket; ``bucket``/``region`` redirect a run elsewhere.
-    """
-
-    name = "ifs_analysis_regrid"
-    store_prefix = ""
-    drop_unused = False
-
-    #: Store of each supported grid spacing, in degrees.
-    STORES = {
-        1.0: "bkr/ifs/hres_analysis_1deg.icechunk",
-        0.25: "bkr/ifs/hres_analysis_025deg.icechunk",
-    }
-
-    def __init__(
-        self,
-        config: Config | None = None,
-        *,
-        grid: Iterable[float] = (1.0, 1.0),
-        bucket: str | None = None,
-        region: str | None = None,
-        **kwargs,
-    ):
-        """Default to GRIB input, writing to the store that matches ``grid``.
-
-        The regridded stores on Source Coop hold float32, so float16 is refused: an append
-        cannot change an array's dtype. The store follows the grid spacing, so a 0.25
-        degree run cannot land in the 1 degree store; ``store_prefix`` overrides it.
-
-        Raises:
-            ValueError: ``float16`` is requested, or the grid has no store and no
-                ``store_prefix`` is given.
-        """
-        if kwargs.pop("float16", False):
-            raise ValueError("the regridded stores are float32; float16 would be refused")
-        grid = list(grid)
-        if kwargs.get("store_prefix") is None:
-            if len(set(grid)) != 1 or grid[0] not in self.STORES:
-                raise ValueError(f"no store for grid {grid}; pass store_prefix")
-            kwargs["store_prefix"] = self.STORES[grid[0]]
-        super().__init__(
-            config,
-            suffix=kwargs.pop("suffix", "grb"),
-            grid=grid,
-            bucket=bucket,
-            region=region,
-            float16=False,
-            **kwargs,
-        )
-
-    def preflight(self, processed: xr.Dataset | None = None) -> list[str]:
-        """What would stop an append to the store, without writing; empty when it fits.
-
-        Every stored variable must be float32. Given ``processed``, a day's dataset as
-        :meth:`process` returns it, its variable names (after the store's naming tables) and
-        the dtype of each are compared with the store's. Without it only the number of
-        variables is compared, against the provider's code tables. Meant to be run on the
-        backfill host before the first append, since a mismatch is refused at write time.
-        """
-        repo = self.get_icechunk_repo()
-        stored = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
-        problems = [
-            f"{name} is {var.dtype}, not float32"
-            for name, var in stored.data_vars.items()
-            if var.dtype != np.float32
-        ]
-        if processed is None:
-            expected = len(SURFACE_VAR_CODES) + len(ATMOSPHERE_VAR_CODES)
-            if len(stored.data_vars) != expected:
-                problems.append(
-                    f"store has {len(stored.data_vars)} variables, provider writes {expected}"
-                )
-            return problems
-        named = self.prepare_names(processed, repo)
-        missing = sorted(set(stored.data_vars) - set(named.data_vars))
-        extra = sorted(set(named.data_vars) - set(stored.data_vars))
-        if missing:
-            problems.append(f"in the store but not in the data: {missing[:6]}")
-        if extra:
-            problems.append(f"in the data but not in the store: {extra[:6]}")
-        for name in sorted(set(stored.data_vars) & set(named.data_vars)):
-            if named[name].dtype != stored[name].dtype:
-                problems.append(f"{name}: data is {named[name].dtype}, store {stored[name].dtype}")
-        return problems

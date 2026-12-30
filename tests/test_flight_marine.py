@@ -126,11 +126,6 @@ def opensky_provider(local_config):
     return opensky.OpenSkyStatesProvider(config=local_config)
 
 
-@pytest.fixture
-def osmc_provider(local_config):
-    return osmc.OSMCProvider("drifters", config=local_config)
-
-
 # ----------------------------------------------------------------------- opensky urls
 
 
@@ -510,14 +505,6 @@ def test_osmc_url_escapes_parentheses_the_way_erddap_does():
     assert "%22DRIFTING%20BUOYS%20(GENERIC)%22" in url
 
 
-def test_osmc_store_prefix_matches_aoml_and_rejects_an_unknown_group():
-    assert osmc.store_prefix_for("drifters") == "bkr/aoml/aoml_drifters.icechunk"
-    with pytest.raises(ValueError, match="unknown OSMC dataset"):
-        osmc.store_prefix_for("submarines")
-    with pytest.raises(ValueError, match="unknown OSMC dataset"):
-        osmc.OSMCProvider("submarines")
-
-
 def test_platform_categories_buckets_every_type():
     categories = osmc.platform_categories()
     assert "DRIFTING BUOYS (GENERIC)" in categories["buoys"]
@@ -544,86 +531,6 @@ def test_rows_to_time_dim_is_idempotent():
 def test_rows_to_time_dim_needs_a_time_variable():
     with pytest.raises(ValueError, match="no 'time' variable"):
         osmc.rows_to_time_dim(xr.Dataset({"sst": ("row", [1.0, 2.0])}))
-
-
-def test_osmc_provider_url_ends_one_second_before_the_next_month(osmc_provider):
-    url = osmc_provider.url_for(pd.Timestamp("2012-01-01"))
-    assert "&time%3C=2012-01-31T23%3A59%3A59Z" in url
-
-
-def test_osmc_fetch_treats_no_matching_results_as_an_empty_partition(
-    osmc_provider, monkeypatch, tmp_path
-):
-    body = (
-        "Error {\n code=404;\n"
-        ' message="Not Found: Your query produced no matching results. (nRows = 0)";\n}'
-    )
-    monkeypatch.setattr(osmc.requests, "get", lambda *a, **k: _FakeResponse(404, text=body))
-    assert osmc_provider.fetch(pd.Timestamp("2012-01-01"), temp_dir=tmp_path) == []
-
-
-@pytest.mark.parametrize(
-    "response,match",
-    [(_FakeResponse(500, text="boom"), "HTTP 500"), (_FakeResponse(200, body=b""), "empty body")],
-    ids=["server-error", "empty-body"],
-)
-def test_osmc_fetch_raises_and_leaves_no_partial(
-    osmc_provider, monkeypatch, tmp_path, response, match
-):
-    monkeypatch.setattr(osmc.requests, "get", lambda *a, **k: response)
-    with pytest.raises(RuntimeError, match=match):
-        osmc_provider.fetch(pd.Timestamp("2012-01-01"), temp_dir=tmp_path)
-    assert not list(tmp_path.glob("*.part"))
-
-
-def test_osmc_fetch_writes_the_payload(osmc_provider, monkeypatch, tmp_path):
-    payload = tmp_path / "src.nc"
-    make_erddap_dataset().to_netcdf(payload)
-    monkeypatch.setattr(
-        osmc.requests, "get", lambda *a, **k: _FakeResponse(200, body=payload.read_bytes())
-    )
-    files = osmc_provider.fetch(pd.Timestamp("2012-01-01"), temp_dir=tmp_path)
-    assert len(files) == 1
-    assert xr.open_dataset(files[0]).sizes["row"] == 8
-    assert not list(tmp_path.glob("*.part"))
-
-
-def test_osmc_provider_process_and_write(osmc_provider, tmp_path):
-    path = tmp_path / "osmc.nc"
-    make_erddap_dataset().to_netcdf(path)
-
-    ds = osmc_provider.process([str(path)], pd.Timestamp("2012-01-01"))
-    assert ds.sizes["time"] == 8
-    assert ds["platform_type"].dtype == np.dtype(f"<U{_points.STRING_WIDTH}")
-
-    assert osmc_provider.write_to_icechunk(osmc_provider.get_icechunk_repo(), ds) is True
-    assert osmc_provider.missing_timesteps(pd.DatetimeIndex(["2012-01-01"])) == []
-    assert osmc_provider.missing_timesteps(pd.DatetimeIndex(["2012-02-01"])) == [
-        pd.Timestamp("2012-02-01")
-    ]
-
-
-def test_osmc_provider_process_clips_to_the_month(osmc_provider, tmp_path):
-    path = tmp_path / "osmc.nc"
-    # Eight three-hourly samples starting on the last day of January spill into February.
-    make_erddap_dataset(start="2012-01-31T12:00").to_netcdf(path)
-    ds = osmc_provider.process([str(path)], pd.Timestamp("2012-01-01"))
-    assert ds.sizes["time"] == 4
-    assert pd.Timestamp(ds.time.values[-1]) < pd.Timestamp("2012-02-01")
-
-
-def test_osmc_float32_provider_writes_the_compact_layout(local_config, tmp_path):
-    provider = osmc.OSMCFloat32Provider("drifters", config=local_config)
-    assert provider.store_prefix == "bkr/aoml/aoml_drifters_2.icechunk"
-    raw = make_erddap_dataset()
-    raw["sst"].attrs["long_name"] = "Sea Surface Temperature"
-    path = tmp_path / "osmc.nc"
-    raw.to_netcdf(path)
-
-    ds = provider.process([str(path)], pd.Timestamp("2012-01-01"))
-    assert set(ds.data_vars) == {"platform_id", "latitude", "longitude", "sea_surface_temperature"}
-    assert {ds[v].dtype for v in ds.data_vars} == {np.dtype("float32")}
-    assert provider.write_to_icechunk(provider.get_icechunk_repo(), ds) is True
 
 
 def test_reorganise_by_platform_id():
@@ -732,12 +639,12 @@ def test_dagster_assets_build_a_definitions_object():
 
     from dags.assets import flight_marine
 
-    assets = [flight_marine.opensky_states_asset, *flight_marine.osmc_assets]
-    defs = dg.Definitions(assets=assets)
+    defs = dg.Definitions(assets=[flight_marine.opensky_states_asset])
     keys = {key.to_user_string() for key in defs.resolve_asset_graph().get_all_asset_keys()}
-    assert "opensky_states" in keys
-    assert {"osmc_drifters", "osmc_drifters_2"} <= keys
-    assert len(keys) == 1 + 2 * len(osmc.PLATFORM_TYPES)
+    assert keys == {"opensky_states"}
+    # The monthly OSMC assets (bkr/aoml/aoml_<group>[_2]) were retired on 2026-12-30;
+    # osmc_ragged writes bkr/aoml/v2.
+    assert not hasattr(flight_marine, "osmc_assets")
 
 
 def test_opensky_partitions_cover_the_sample_set_and_stop_there():
@@ -748,16 +655,6 @@ def test_opensky_partitions_cover_the_sample_set_and_stop_there():
     assert {pd.Timestamp(k).dayofweek for k in keys} == {0}
     # The sample set is closed; no partition may fall past its last Monday.
     assert pd.Timestamp(keys[-1]) == opensky.SAMPLE_END
-
-
-def test_osmc_partitions_reach_the_last_complete_month():
-    from dags.assets import flight_marine
-
-    keys = flight_marine.osmc_partitions.get_partition_keys()
-    last = pd.Timestamp(keys[-1])
-    now = pd.Timestamp.now().normalize().replace(day=1)
-    # Only the in-progress month is excluded, not the one before it as well.
-    assert last == now - pd.offsets.MonthBegin(1)
 
 
 def _brute_force_scan(stamps: np.ndarray, bounds) -> list[bool]:

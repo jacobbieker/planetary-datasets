@@ -328,10 +328,10 @@ def pool_name_for(asset: dg.AssetsDefinition, family: str) -> str | None:
     Otherwise the pool is ``<family>_<declared key>`` when the asset declares
     ``dagster/concurrency_key`` in its **asset** tags, and ``<family>_<asset name>`` when
     it declares nothing. Both are qualified by the module the asset comes from, because a
-    store is written from one module: that groups everything writing to one store — all
-    three MRMS assets, both GEOS-CF assets — without merging modules that merely picked
-    the same generic word (``silam.py`` and ``imerg.py`` both say ``download``, and they
-    share no store).
+    store is written from one module: that groups everything writing to one store —
+    both MRMS assets and both GEOS-CF assets — without merging modules that merely picked
+    the same generic word (``era5_land.py`` and ``glofas.py`` both say
+    ``copernicus-cds``, and they share no store).
 
     An asset tag is the spelling that does *nothing* today: Dagster reads concurrency from
     the op, and ``@dg.asset(tags=...)`` sets neither a pool nor an op tag. That is the bug

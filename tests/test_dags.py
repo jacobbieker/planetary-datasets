@@ -84,8 +84,10 @@ def test_memory_class_boundaries(memory_gb, expected):
 
 
 def test_concurrency_limits_shrink_as_memory_need_grows_but_never_below_one():
-    limits = {name: concurrency_limit_for(name, budget_gb=64.0) for name in
-              ("small", "medium", "large", "xlarge")}
+    limits = {
+        name: concurrency_limit_for(name, budget_gb=64.0)
+        for name in ("small", "medium", "large", "xlarge")
+    }
     assert limits == {"small": 16, "medium": 4, "large": 1, "xlarge": 1}
     assert concurrency_limit_for("large", budget_gb=2.0) == 1, "on a small host"
 
@@ -136,8 +138,10 @@ def test_factory_rejects_bad_arguments(provider, kwargs, error):
 def test_make_provider_assets_builds_one_asset_per_variant():
     assets = make_provider_assets(
         TinyProvider,
-        {"tiny-a": {"provider_kwargs": {"store_prefix": "test/a.icechunk"}},
-         "tiny-b": {"provider_kwargs": {"store_prefix": "test/b.icechunk"}}},
+        {
+            "tiny-a": {"provider_kwargs": {"store_prefix": "test/a.icechunk"}},
+            "tiny-b": {"provider_kwargs": {"store_prefix": "test/b.icechunk"}},
+        },
         freq="1D",
         memory_gb=2,
     )
@@ -221,9 +225,7 @@ def test_an_unavailable_timestep_is_skipped_rather_than_failed(local_config):
         def fetch(self, it, temp_dir=None, **kwargs):
             return []
 
-    asset = make_provider_asset(
-        NothingAvailableProvider, name="nothing", freq="12h", memory_gb=2
-    )
+    asset = make_provider_asset(NothingAvailableProvider, name="nothing", freq="12h", memory_gb=2)
 
     result = dg.materialize([asset], partition_key=PARTITION)
     assert result.success
@@ -544,8 +546,7 @@ def test_a_schedule_tick_is_one_run_per_linked_component():
     run_requests = list(resolved.evaluate_tick(context).run_requests or [])
 
     selections = sorted(
-        sorted(key.to_user_string() for key in request.asset_selection)
-        for request in run_requests
+        sorted(key.to_user_string() for key in request.asset_selection) for request in run_requests
     )
     assert selections == [["alone"], ["download", "publish"]]
     assert {request.partition_key for request in run_requests} == {"2026-05-31"}
@@ -758,9 +759,8 @@ def test_executor_parallelism_is_bounded_by_the_memory_budget(budget_gb):
 
 
 def test_dagster_yaml_is_valid_instance_config(tmp_path, monkeypatch):
-    from dagster import DagsterInstance
-
     import yaml
+    from dagster import DagsterInstance
 
     from dags.fleet.launcher import FleetRunLauncher
 
@@ -798,8 +798,7 @@ def test_dagster_yaml_is_valid_instance_config(tmp_path, monkeypatch):
         }
         # Larger memory classes must never be allowed more concurrency than smaller ones.
         ordered = [
-            limits[(MEMORY_CLASS_TAG, name)]
-            for name in ("small", "medium", "large", "xlarge")
+            limits[(MEMORY_CLASS_TAG, name)] for name in ("small", "medium", "large", "xlarge")
         ]
         assert ordered == sorted(ordered, reverse=True)
         assert instance.run_launcher is not None
@@ -835,8 +834,9 @@ def _reorder_result(prefix: str, **config):
     assert result.success
     return {
         key: entry.value
-        for key, entry in result.asset_materializations_for_node("reorder_store")[0]
-        .metadata.items()
+        for key, entry in result.asset_materializations_for_node("reorder_store")[
+            0
+        ].metadata.items()
     }
 
 
@@ -946,7 +946,7 @@ def test_assets_sharing_a_store_share_a_pool():
         for key in keys:
             by_key[key] = concurrency_key
 
-    # All three MRMS assets write into the bkr/mrms family; GEOS-CF v1 and v2 are one source.
+    # Both MRMS assets write into the bkr/mrms family; GEOS-CF v1 and v2 are one source.
     mrms = {by_key[k] for k in by_key if k.startswith("mrms/mrms_")}
     assert len(mrms) == 1, f"MRMS assets landed in {mrms}"
     geos = {by_key[k] for k in by_key if "geos_cf_v" in k}
@@ -956,14 +956,14 @@ def test_assets_sharing_a_store_share_a_pool():
 def test_unrelated_sources_are_not_merged_into_one_pool():
     """A generic concurrency key must not serialise modules that share no store.
 
-    `silam.py` and `imerg.py` both declare `download`; pooling on that word alone would
-    have made two unrelated ingests wait on each other.
+    `era5_land.py` and `glofas.py` both declare `copernicus-cds`; pooling on that word
+    alone would have made two unrelated ingests wait on each other.
     """
     by_key = {key: pool for keys, pool in _executable_ops() for key in keys}
-    silam = {p for k, p in by_key.items() if k.startswith("silam/")}
-    imerg = {p for k, p in by_key.items() if k.startswith("imerg/")}
-    assert silam and imerg
-    assert not (silam & imerg), f"silam and imerg share pool(s) {silam & imerg}"
+    era5_land = {p for k, p in by_key.items() if k.startswith("reanalysis/era5_land")}
+    glofas = {p for k, p in by_key.items() if k.startswith("river/glofas_")}
+    assert era5_land and glofas
+    assert not (era5_land & glofas), f"era5_land and glofas share pool(s) {era5_land & glofas}"
 
 
 # --- the 06:00 priority batch -------------------------------------------------------------

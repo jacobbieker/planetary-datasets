@@ -9,14 +9,13 @@ import pandas as pd
 import pytest
 import requests
 import xarray as xr
-
 from helpers import read_store
+
 from planetary_datasets.providers import ifs
 from planetary_datasets.providers.ifs import (
     ATMOSPHERE_VAR_CODES,
     SURFACE_VAR_CODES,
     IFSAnalysisProvider,
-    IFSRegriddedAnalysisProvider,
     _analysis_stamp,
     _regridded_path,
     atmosphere_url,
@@ -82,7 +81,10 @@ def merged(analysis_pair):
     ("url", "fragment"),
     [
         # 100 m winds live in table 228, not 128.
-        (surface_url(DAY, "246", "100u"), "ec.oper.an.sfc/202601/ec.oper.an.sfc.228_246_100u.regn1280sc.20260102.nc"),
+        (
+            surface_url(DAY, "246", "100u"),
+            "ec.oper.an.sfc/202601/ec.oper.an.sfc.228_246_100u.regn1280sc.20260102.nc",
+        ),
         (surface_url(DAY, "167", "2t"), "128_167_2t"),
         # Winds are on the vector grid, everything else on the scalar one.
         (
@@ -203,7 +205,9 @@ def test_fetch_skips_a_day_the_archive_does_not_have(monkeypatch, tmp_path, loca
     assert IFSAnalysisProvider(config=local_config).fetch(DAY, temp_dir=tmp_path) == []
 
 
-def test_fetch_raises_when_a_download_fails_but_the_file_exists(monkeypatch, tmp_path, local_config):
+def test_fetch_raises_when_a_download_fails_but_the_file_exists(
+    monkeypatch, tmp_path, local_config
+):
     _fail_downloads(monkeypatch, absent=False)
     with pytest.raises(RuntimeError, match="failed to download"):
         IFSAnalysisProvider(config=local_config).fetch(DAY, temp_dir=tmp_path)
@@ -259,36 +263,6 @@ def test_appends_follow_the_axis_order_of_the_old_scripts_store(merged, local_co
     xr.testing.assert_equal(stored.temperature.sel(time=later.time.values).load(), expected.load())
 
 
-def test_regrid_provider_bucket_can_be_overridden(local_config):
-    provider = IFSRegriddedAnalysisProvider(
-        config=local_config, bucket="some-other-bucket", region="eu-west-1"
-    )
-    assert provider.config.bucket == "some-other-bucket"
-    assert provider.config.region == "eu-west-1"
-    assert provider.suffix == "grb"
-    assert provider.grid == [1.0, 1.0]
-    assert provider.surface_suffix == "_sfc"
-    assert provider.float16 is False
-    assert provider.store_prefix == "bkr/ifs/hres_analysis_1deg.icechunk"
-    assert provider.drop_unused is False
-
-
-def test_regrid_provider_store_follows_the_grid(local_config):
-    quarter = IFSRegriddedAnalysisProvider(config=local_config, grid=(0.25, 0.25))
-    assert quarter.store_prefix == "bkr/ifs/hres_analysis_025deg.icechunk"
-    with pytest.raises(ValueError, match="no store for grid"):
-        IFSRegriddedAnalysisProvider(config=local_config, grid=(0.5, 0.5))
-    odd = IFSRegriddedAnalysisProvider(
-        config=local_config, grid=(0.5, 0.5), store_prefix="x/y.icechunk"
-    )
-    assert odd.store_prefix == "x/y.icechunk"
-
-
-def test_regrid_provider_refuses_float16(local_config):
-    with pytest.raises(ValueError, match="float32"):
-        IFSRegriddedAnalysisProvider(config=local_config, float16=True)
-
-
 def test_unused_fields_are_kept_when_asked():
     t = pd.date_range("2026-01-02", periods=1)
     surface = xr.Dataset({"chnk": _grid("Charnock", t, 1.0)})
@@ -296,11 +270,6 @@ def test_unused_fields_are_kept_when_asked():
     kept = merge_surface_and_atmosphere(surface, atmos, surface_suffix="", drop_unused=False)
     assert "charnock" in kept
     assert "charnock" not in merge_surface_and_atmosphere(surface, atmos, surface_suffix="")
-
-
-def test_regrid_provider_falls_back_to_the_configured_bucket(local_config):
-    provider = IFSRegriddedAnalysisProvider(config=local_config)
-    assert provider.config.bucket == local_config.bucket
 
 
 def test_provider_rejects_regridding_netcdf():

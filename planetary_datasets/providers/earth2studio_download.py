@@ -511,11 +511,14 @@ _DATASETS: list[Dataset] = [
     _nnja_sat("iasi", "2008-01-01"),
     _nnja_sat("cris", "2018-01-01"),
     # --- Geostationary imagers, gridded ------------------------------------------------
+    # The NOAA-bucket CONUS/PACUS sectors (goes_east_conus, goes_west_pacus) are retired:
+    # their one-day stores were deleted on 2026-12-30.
     *[
         _goes(b, s, m)
         for b in ("GOES", "PlanetaryComputerGOES")
         for s in ("east", "west")
         for m in ("F", "C")
+        if not (b == "GOES" and m == "C")
     ],
     *[
         Dataset(
@@ -561,23 +564,8 @@ _DATASETS: list[Dataset] = [
         memory_gb=16.0,
         scheduled=False,
     ),
-    Dataset(
-        name="mrms_conus",
-        source="MRMS",
-        kind="grid",
-        freq="1h",
-        start="2020-10-14",
-        variables=("refc", "refc_base"),
-        # A missing frame would otherwise be filled silently from a neighbour.
-        kwargs={"max_offset_minutes": 1},
-        # MRMS encodes missing (-999) and no coverage (-99) in-band; earth2studio passes
-        # them through.
-        valid_min=-90.0,
-        step="2min",
-        frames_per_call=10,
-        description="MRMS CONUS composite and base reflectivity, 2-minute frames.",
-        memory_gb=16.0,
-    ),
+    # mrms_conus (bkr/obs/mrms_conus.icechunk) is retired: dynamical.org archives MRMS
+    # CONUS, and the stub store was deleted on 2026-12-30.
     Dataset(
         name="nclimgrid_daily",
         source="NClimGridDaily",
