@@ -35,7 +35,9 @@ class MetopSgProvider(EumdacProvider):
 
     append_dim = "time"
     product_suffix = ".nc"
-    obs_store = True
+    # Only the polar stores. The bkr/obs copies doubled every partition's write time and
+    # were deleted on 2026-12-30 (METimage stopped writing its copy on 2026-12-29).
+    obs_store = False
     decode_times = True
     groups: Dict[str, Sequence[str]] = {}
     dim_renames: Dict[str, str] = {}
@@ -135,9 +137,6 @@ class MetopSgMetimageProvider(MetopSgProvider):
 
     name = "metop_sg_metimage"
     store_prefix = "bkr/polar/metop_sg_metimage.icechunk"
-    # Only the polar store. The bkr/obs copy it also wrote until 2026-12-29 doubled every
-    # partition's write time and is no longer appended to.
-    obs_store = False
     collection_id = "EO:EUM:DAT:0464"
     window = pd.Timedelta(10, "min")
     decode_times = False
