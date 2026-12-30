@@ -589,9 +589,10 @@ class CAMSCompositionExtraProvider(_CAMSProvider):
     #: A day is ~12 GB as float32 but stays dask-backed from the extracted NetCDFs, and
     #: the writer streams it chunk by chunk; the up-front size check would refuse it.
     guard_memory = False
-    #: Requests sent to the ADS at once. ECMWF asks for sequential requests; a day's
-    #: three go out two at a time.
-    max_parallel_requests: int = 2
+    #: Requests sent to the ADS at once: a day's three together, and no more. A request
+    #: for a date on tape waits ~1 h whatever its size (58 min for 8 fields on
+    #: 2026-12-30), so sequential requests would make a day take three hours.
+    max_parallel_requests: int = 3
     #: Raw downloads are deleted once their day is written (~6 GB a day zipped).
     keep_downloads: bool = False
 

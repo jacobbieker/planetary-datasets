@@ -326,7 +326,7 @@ LANES: dict[str, Lane] = {
     # retried at the next pass, so a day's lag keeps the store a day behind rather than two.
     "silam_aerosol": Lane(_provider("silam", "SILAMAerosolProvider"), "2025-04-26", "1D", 24),
     # CAMS global composition fields no other store holds (bkr/cams/
-    # cams_global_composition_extra.icechunk): three ADS requests a day, two at a time. The
+    # cams_global_composition_extra.icechunk): three ADS requests a day, sent together. The
     # ADS keeps the last 30 days on disk and the rest on tape, so the recent days go first
     # (~30 min each) and the tape backlog follows; the 12Z run is in by ~22Z. From
     # 2019-07-09, the first 137-level forecast (one lowest model level throughout, nitrate
