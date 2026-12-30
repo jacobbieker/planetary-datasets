@@ -96,13 +96,17 @@ def rechunk_index_coords(
     commit: bool = True,
     branch: str = "main",
     message: str | None = None,
+    rebase: bool = False,
 ) -> dict[str, Any]:
     """Rewrite index coordinates into ``chunk`` values per chunk, in one commit.
 
     Every rewritten array is compared with the snapshot it came from (values, dtype, fill
     value, codecs, attributes and dimension names) before the commit; any difference raises
-    and nothing is committed. The commit does not rebase: if anything committed to the
-    branch meanwhile, it fails and nothing changes.
+    and nothing is committed. By default the commit does not rebase: if anything committed
+    to the branch meanwhile, it fails and nothing changes. With ``rebase`` (a store whose other
+    groups keep being written) it rebases with icechunk's ``ConflictDetector``, which fails it
+    if any of those commits touched the same nodes, and the ``revisions`` entry goes on each
+    top-level group rewritten instead of the root, which other writers may update.
 
     Args:
         repo: The store. Nothing may be writing to the groups that hold ``paths``.
@@ -111,6 +115,7 @@ def rechunk_index_coords(
         commit: With False, only the plan is returned (a dry run).
         branch: Branch to read and commit to.
         message: Commit message.
+        rebase: Rebase past commits to other groups (see above).
 
     Returns:
         ``snapshot`` (the one rewritten), ``paths`` (path -> (length, old chunk)),
@@ -174,7 +179,19 @@ def rechunk_index_coords(
         f"rewrote {len(paths)} index coordinate(s) with {chunk} values per chunk (values "
         f"unchanged; {summary['chunks_before']} -> {summary['chunks_after']} chunks to open)"
     )
-    add_revision(root, change, before)
-    summary["snapshot_after"] = session.commit(message or f"Rechunk index coordinates: {change}")
+    if rebase:
+        for top in sorted({p.split("/", 1)[0] for p in paths if "/" in p}):
+            add_revision(root[top], change, before)
+        if any("/" not in p for p in paths):
+            add_revision(root, change, before)
+        summary["snapshot_after"] = session.commit(
+            message or f"Rechunk index coordinates: {change}",
+            rebase_with=icechunk.ConflictDetector(),
+        )
+    else:
+        add_revision(root, change, before)
+        summary["snapshot_after"] = session.commit(
+            message or f"Rechunk index coordinates: {change}"
+        )
     logger.info(change)
     return summary
