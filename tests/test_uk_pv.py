@@ -310,7 +310,7 @@ def test_aggregate_yield_and_no_ids_anywhere():
 
 
 def test_aggregate_boundary_per_time_and_cell():
-    """Exactly min systems is kept, one fewer at a timestamp is dropped, and empty cells are dropped."""
+    """Exactly min systems is kept; one fewer at a timestamp, or in a cell, is dropped."""
     frame, meta = _agg_inputs(MIN)
     last = frame["datetime_GMT"].max()
     frame = frame[~((frame["datetime_GMT"] == last) & (frame["ss_id"] == 1))]
