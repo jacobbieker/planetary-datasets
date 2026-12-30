@@ -285,7 +285,7 @@ declare -A LANES=(
   [gk2a_fd]="-m planetary_datasets.providers.virtualized.ingest_gk2a_fd --append-latest --bands all --lookback-minutes 86400 --step-hours 24 --parallel --max-workers 8"
   # Himawari-9 AHI ISatSS (bkr/geo/virtualized/himawari9_isatss_<band>.icechunk): no
   # sub-day append, so each pass ingests the complete days after each store's last one.
-  [himawari9_isatss]="-m planetary_datasets.providers.virtualized.ingest_himawari_isatss --satellite himawari9 --append-days --bands C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12 C13 C14 C15 C16 --parallel --max-workers 12"
+  [himawari9_isatss]="-m planetary_datasets.providers.virtualized.ingest_himawari_isatss --satellite himawari9 --append-days --bands C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12 C13 C14 C15 C16 --parallel --max-workers 16"
   # Derived motion winds and GLM lightning, materialised (bkr/geo/goes{NN}_l2_points.icechunk).
   [goes16_l2_points]="-m planetary_datasets.providers.goes_l2_points --satellite 16 --follow --workers 2"
   [goes17_l2_points]="-m planetary_datasets.providers.goes_l2_points --satellite 17 --follow --workers 2"
@@ -331,6 +331,8 @@ declare -A LANE_ENV=(
   # ~180 threads: two hours in 1370 s at a 4.94 GB peak, against 1445 s and 5.65 GB.
   [mtg_irs_l1]="MALLOC_ARENA_MAX=4"
   [mtg_li_l2]="MALLOC_ARENA_MAX=4"
+  # Himawari ISatSS: a scene is 88 tile opens, latency-bound (24 s a scene at 16 threads).
+  [himawari9_isatss]="HIMAWARI_TILE_THREADS=48"
 )
 
 # Jobs with launchers of their own, which do their own restarting: the MARS archive (stops
