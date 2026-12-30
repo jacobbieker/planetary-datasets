@@ -1,8 +1,9 @@
 """Choose and check bit-rounding keepbits for the two CAMS composition-extra stores.
 
-    python scripts/cams_extra_keepbits.py SAMPLES_DIR OUT_DIR [--measure]
+    cd SCRATCH && python /path/to/scripts/cams_extra_keepbits.py [--measure]
 
-SAMPLES_DIR holds the ADS bundles fetched for the analysis (00Z analyses, lead 0):
+It reads ``samples/`` and writes ``keepbits/`` in the working directory. ``samples/``
+holds the ADS bundles fetched for the analysis (00Z analyses, lead 0):
 ``season_sl``/``season_pl``/``season_ml`` for 2025-03-15, 2025-06-15 and 2025-09-15 and
 ``dec_ml`` for 2026-12-20, the model-level ones on every tenth level and level 137. The
 December single- and pressure-level fields are read from the published store
@@ -20,7 +21,7 @@ area-weighted global mean and of the vertical integral, and that NaN and zero st
 the stored size of each.
 
 Writes ``keepbits.json``, ``check.json`` and ``keepbits_module.py`` (the source of
-:mod:`planetary_datasets.providers.cams_composition_extra_keepbits`) to OUT_DIR.
+:mod:`planetary_datasets.providers.cams_composition_extra_keepbits`) to ``keepbits/``.
 """
 
 from __future__ import annotations
@@ -40,14 +41,20 @@ from planetary_datasets.providers import cams_composition_extra as extra
 from planetary_datasets.providers.cams import float16_unsafe
 
 FLOOR = 7
+SAMPLES_DIR = "samples"
+OUT_DIR = "keepbits"
+BUNDLES = ("season_sl", "season_pl", "season_ml", "dec_ml")
 PUBLISHED = "bkr/cams/cams_global_composition_extra.icechunk"
 DEC_DAY = "2026-12-29"
 
 
-def _open_bundle(path: pathlib.Path, workdir: pathlib.Path) -> xr.Dataset:
-    with zipfile.ZipFile(path) as archive:
+def _open_bundle(samples: pathlib.Path, key: str, workdir: pathlib.Path) -> xr.Dataset:
+    """The NetCDF inside sample bundle ``key`` (one of :data:`BUNDLES`)."""
+    if key not in BUNDLES:
+        raise ValueError(f"unknown sample {key!r}")
+    with zipfile.ZipFile(samples / f"{key}.nc.zip") as archive:
         member = [n for n in archive.namelist() if n.endswith(".nc")][0]
-        target = workdir / f"{path.name}.nc"
+        target = workdir / f"{key}.nc"
         target.write_bytes(archive.read(member))
     return xr.open_dataset(target, decode_timedelta=True)
 
@@ -85,9 +92,7 @@ def choose(samples: pathlib.Path, workdir: pathlib.Path, december: xr.Dataset) -
     Bundles missing from ``samples`` are skipped, so a first pass can run on December alone.
     """
     bundles = {
-        k: _open_bundle(samples / f"{k}.nc.zip", workdir)
-        for k in ("season_sl", "season_pl", "season_ml", "dec_ml")
-        if (samples / f"{k}.nc.zip").exists()
+        k: _open_bundle(samples, k, workdir) for k in BUNDLES if (samples / f"{k}.nc.zip").exists()
     }
     dec0 = december.isel(time=0)
     found: dict[str, dict[str, list[int]]] = {"extra": {}, "ml": {}}
@@ -171,10 +176,9 @@ def check(step: xr.Dataset, bits: dict[str, int]) -> dict:
 
 def ml_step(samples: pathlib.Path, workdir: pathlib.Path) -> xr.Dataset | None:
     """The December model-level sample under the model-level store's variable names."""
-    path = samples / "dec_ml.nc.zip"
-    if not path.exists():
+    if not (samples / "dec_ml.nc.zip").exists():
         return None
-    arrays = _by_name(_open_bundle(path, workdir), extra.MODEL_LEVEL)
+    arrays = _by_name(_open_bundle(samples, "dec_ml", workdir), extra.MODEL_LEVEL)
     renamed = {extra.store_name(n, "pressure"): a.squeeze(drop=True) for n, a in arrays.items()}
     return xr.Dataset(renamed).load()
 
@@ -248,7 +252,7 @@ def render_module(bits: dict) -> str:
 
 def main(argv) -> int:
     """Run the analysis; see the module docstring for the arguments."""
-    samples, out = pathlib.Path(argv[0]), pathlib.Path(argv[1])
+    samples, out = pathlib.Path(SAMPLES_DIR), pathlib.Path(OUT_DIR)
     out.mkdir(parents=True, exist_ok=True)
     december = published_day()
     with tempfile.TemporaryDirectory(dir=out) as tmp:
