@@ -69,8 +69,13 @@ def _describe(array: zarr.Array) -> dict[str, Any]:
     return meta
 
 
-def check_rewrite(old: zarr.Array, new: zarr.Array, chunk: int) -> list[str]:
-    """Differences between ``old`` and its rewrite ``new``, empty when only chunks differ."""
+def check_rewrite(
+    old: zarr.Array, new: zarr.Array, chunk: int, old_values: np.ndarray | None = None
+) -> list[str]:
+    """Differences between ``old`` and its rewrite ``new``, empty when only chunks differ.
+
+    ``old_values`` are ``old``'s values when already read (they are read here otherwise).
+    """
     problems = []
     if new.shape != old.shape:
         problems.append(f"shape {new.shape} != {old.shape}")
@@ -78,7 +83,7 @@ def check_rewrite(old: zarr.Array, new: zarr.Array, chunk: int) -> list[str]:
         problems.append(f"chunks {new.chunks} != {(chunk,)}")
     if _describe(new) != _describe(old):
         problems.append("metadata other than chunks differs")
-    if not _same(old[...], new[...]):
+    if not _same(old[...] if old_values is None else old_values, new[...]):
         problems.append("values differ")
     return problems
 
@@ -91,13 +96,17 @@ def rechunk_index_coords(
     commit: bool = True,
     branch: str = "main",
     message: str | None = None,
+    rebase: bool = False,
 ) -> dict[str, Any]:
     """Rewrite index coordinates into ``chunk`` values per chunk, in one commit.
 
     Every rewritten array is compared with the snapshot it came from (values, dtype, fill
     value, codecs, attributes and dimension names) before the commit; any difference raises
-    and nothing is committed. The commit does not rebase: if anything committed to the
-    branch meanwhile, it fails and nothing changes.
+    and nothing is committed. By default the commit does not rebase: if anything committed
+    to the branch meanwhile, it fails and nothing changes. With ``rebase`` (a store whose other
+    groups keep being written) it rebases with icechunk's ``ConflictDetector``, which fails it
+    if any of those commits touched the same nodes, and the ``revisions`` entry goes on each
+    top-level group rewritten instead of the root, which other writers may update.
 
     Args:
         repo: The store. Nothing may be writing to the groups that hold ``paths``.
@@ -106,6 +115,7 @@ def rechunk_index_coords(
         commit: With False, only the plan is returned (a dry run).
         branch: Branch to read and commit to.
         message: Commit message.
+        rebase: Rebase past commits to other groups (see above).
 
     Returns:
         ``snapshot`` (the one rewritten), ``paths`` (path -> (length, old chunk)),
@@ -136,9 +146,12 @@ def rechunk_index_coords(
     pinned = zarr.open_group(
         repo.readonly_session(snapshot_id=before).store, mode="r", zarr_format=3
     )
+    originals = {}
     for path in paths:
         old = root[path]
-        values = old[...]
+        # Read once, from the pinned snapshot; the check below compares against these values,
+        # so a large store is read once rather than twice (each value is its own request).
+        values = originals[path] = pinned[path][...]
         parent_path, _, name = path.rpartition("/")
         parent = root[parent_path] if parent_path else root
         new = parent.create_array(
@@ -158,14 +171,27 @@ def rechunk_index_coords(
         logger.info(f"{path}: {plan[path][0]} values, {plan[path][1]} -> {chunk} per chunk")
     problems = []
     for path in paths:
-        problems += [f"{path}: {p}" for p in check_rewrite(pinned[path], root[path], chunk)]
+        found = check_rewrite(pinned[path], root[path], chunk, old_values=originals[path])
+        problems += [f"{path}: {p}" for p in found]
     if problems:
         raise IndexCoordError("; ".join(problems[:5]))
     change = (
         f"rewrote {len(paths)} index coordinate(s) with {chunk} values per chunk (values "
         f"unchanged; {summary['chunks_before']} -> {summary['chunks_after']} chunks to open)"
     )
-    add_revision(root, change, before)
-    summary["snapshot_after"] = session.commit(message or f"Rechunk index coordinates: {change}")
+    if rebase:
+        for top in sorted({p.split("/", 1)[0] for p in paths if "/" in p}):
+            add_revision(root[top], change, before)
+        if any("/" not in p for p in paths):
+            add_revision(root, change, before)
+        summary["snapshot_after"] = session.commit(
+            message or f"Rechunk index coordinates: {change}",
+            rebase_with=icechunk.ConflictDetector(),
+        )
+    else:
+        add_revision(root, change, before)
+        summary["snapshot_after"] = session.commit(
+            message or f"Rechunk index coordinates: {change}"
+        )
     logger.info(change)
     return summary

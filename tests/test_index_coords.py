@@ -118,3 +118,26 @@ def test_a_racing_commit_fails_the_rewrite(tmp_path, monkeypatch):
         rechunk_index_coords(repo)
     root = zarr.open_group(repo.readonly_session("main").store, mode="r")
     assert root["a/instant/init_time"].chunks == (1,)
+
+
+def test_rebase_passes_commits_to_other_groups(tmp_path, monkeypatch):
+    """With rebase, a commit to another group meanwhile does not stop the rewrite."""
+    from planetary_datasets.common import index_coords as module
+
+    repo = build(tmp_path / "s")
+    real = module.check_rewrite
+
+    def race(*args, **kwargs):
+        session = repo.writable_session("main")
+        g = zarr.open_group(session.store, mode="r+")["b/max"]
+        g["v"][0] = [99.0, 99.0]
+        session.commit("other group's writer")
+        module.check_rewrite = real
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "check_rewrite", race)
+    rechunk_index_coords(repo, paths=["a/instant/init_time"], rebase=True)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root["a/instant/init_time"].chunks[0] > 1
+    assert root["b/max/v"][0].tolist() == [99.0, 99.0]
+    assert "revisions" in root["a"].attrs and "revisions" not in root.attrs

@@ -6,7 +6,8 @@ Without ``--apply`` the plan is printed and nothing is written. With it, each st
 commit (see :mod:`planetary_datasets.common.index_coords`), then an independent readback
 compares every rewritten coordinate with the snapshot before it. ``--group`` limits the
 rewrite to coordinates under those groups (for a store whose groups have different writers:
-pause only the writers of the groups named). Run only while nothing writes to those groups.
+pause only the writers of the groups named, and add ``--rebase`` so the commit rebases past
+the other groups' writers). Run only while nothing writes to those groups.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--group", action="append", default=[])
     parser.add_argument("--chunk", type=int, default=INDEX_COORD_CHUNK)
+    parser.add_argument("--rebase", action="store_true", help="rebase past commits to other groups")
     args = parser.parse_args()
     failed = 0
     for prefix in args.prefixes:
@@ -49,7 +51,9 @@ def main() -> int:
             if not args.group or any(p.startswith(f"{g.strip('/')}/") for g in args.group)
         ]
         try:
-            summary = rechunk_index_coords(repo, paths=paths, chunk=args.chunk, commit=args.apply)
+            summary = rechunk_index_coords(
+                repo, paths=paths, chunk=args.chunk, commit=args.apply, rebase=args.rebase
+            )
         except IndexCoordError as err:
             print(f"{prefix}: REFUSED, {err}", flush=True)
             failed += 1
