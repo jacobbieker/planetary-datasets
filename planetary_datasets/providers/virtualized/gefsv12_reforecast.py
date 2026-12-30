@@ -81,6 +81,8 @@ SKIPPED_ATTR = "skipped_files"
 RUN_FILES_ATTR = "run_files"
 PARTIAL_ATTR = "partial_runs"
 SKIPPED_ARRAYS = ("skipped_files_key", "skipped_files_reason")
+#: Dimension of the two sidecar arrays (without it xarray cannot open the store).
+SKIPPED_DIM = "skipped_file"
 #: The ``skipped_files`` attribute keeps this many example keys; the sidecar arrays hold all.
 SKIPPED_EXAMPLES = 20
 UNPARSED_ATTR = "unparsed_files"
@@ -928,7 +930,9 @@ def _note_skipped(root, entries: Sequence[Tuple[str, str]]) -> None:
     key_name, reason_name = SKIPPED_ARRAYS
     if key_name not in root:
         for name in SKIPPED_ARRAYS:
-            root.create_array(name, shape=(0,), chunks=(4096,), dtype=str)
+            root.create_array(
+                name, shape=(0,), chunks=(4096,), dtype=str, dimension_names=(SKIPPED_DIM,)
+            )
     held = set(zip(root[key_name][:].tolist(), root[reason_name][:].tolist()))
     fresh = sorted({(k.removeprefix(f"{BUCKET}/{ROOT}/"), r) for k, r in entries} - held)
     if fresh:

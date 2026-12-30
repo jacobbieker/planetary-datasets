@@ -246,6 +246,7 @@ def write_raw(group: zarr.Group, path: Path, entry: dict) -> None:
         shape=(size,),
         chunks=(max(1, min(size, ARRAY_CHUNK)),),
         dtype="uint8",
+        dimension_names=(f"{_safe(entry['key'])}_byte",),
     )
     with open(path, "rb") as handle:
         offset = 0

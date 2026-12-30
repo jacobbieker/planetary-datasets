@@ -34,6 +34,63 @@ You will need to set the EUMETSAT API key and secret, and Hugging Face token for
 
 ### Using the datasets
 
+#### Opening a store
+
+Every store is an [Icechunk](https://icechunk.io) repository in the public
+`us-west-2.opendata.source.coop` bucket and opens anonymously with plain xarray:
+
+```python
+import icechunk
+import xarray as xr
+
+storage = icechunk.s3_storage(
+    bucket="us-west-2.opendata.source.coop",
+    prefix="bkr/geo/goes-east_1000m.icechunk",
+    region="us-west-2",
+    anonymous=True,
+)
+repo = icechunk.Repository.open(storage)
+store = repo.readonly_session("main").store
+ds = xr.open_zarr(store, consolidated=False)
+# A store with groups (several models, levels or products) opens as a tree:
+# tree = xr.open_datatree(store, engine="zarr", consolidated=False)
+```
+
+A virtual store (references into the upstream files) also needs read access to those files.
+They are public, so anonymous credentials do:
+
+```python
+containers = repo.config.virtual_chunk_containers or {}
+credentials = icechunk.containers_credentials(
+    {c.url_prefix: icechunk.s3_credentials(anonymous=True) for c in containers.values()}
+)
+repo = icechunk.Repository.open(storage, authorize_virtual_chunk_access=credentials)
+```
+
+Where a store needs more than this, its root `usage` attribute says how to open it
+(`zarr.open_group(store, mode="r").attrs.get("usage")`). The cases so far:
+
+- **Very many chunks (GOES RadF `bkr/geo/goes1*_radf_C*`, `bkr/geo/virtualized/goes1*_radf_*`).**
+  The radiances are stored one scan by 226x226 pixels per chunk, about 10^8 chunks per array.
+  xarray's default dask chunks follow the stored ones, so the first compute builds a graph of
+  that many tasks and runs out of memory, even for a single pixel. Open with
+  `chunks=None` (lazy indexing, no dask), or give dask bigger chunks:
+  `chunks={"time": 1, "y_geostationary": -1, "x_geostationary": -1}` (one scan per task) or
+  `chunks="auto"`. The chunk shape comes from the stored arrays, so no metadata change can
+  make the default open use bigger dask chunks.
+- **One group per source file (`bkr/polar/tropomi_*_virtual.icechunk`).** Open one file's tree,
+  `xr.open_datatree(store, engine="zarr", group="2019/03/07425", consolidated=False, chunks=None)`,
+  or use the day-stacked `bkr/polar/tropomi_*_stacked.icechunk` store that holds the same
+  references along one axis.
+- **Index coordinates one value per chunk (`bkr/dmi/virtualized/*`, `bkr/polar/jpss.icechunk`).**
+  xarray reads each group's index coordinates (`init_time`, `granule`) when it opens, one small
+  read per value, so a whole-tree open reads 10^5 to 10^6 of them. Open one group,
+  `xr.open_dataset(store, engine="zarr", group="isobar/instant", consolidated=False, chunks=None)`,
+  or raise zarr's concurrency before opening the tree: `zarr.config.set({"async.concurrency": 128})`.
+- **A `complete` variable.** The store was repaired after an append stopped part-way
+  (`scripts/pad_incomplete_stores.py`). `complete` is False at the steps where some variable was
+  never written. That variable reads as NaN, NaT, an empty string or its masked `_FillValue` there.
+
 #### Non-commercial opt-in stores
 
 Some stores carry a non-commercial licence and are never part of a default reader or bundle:

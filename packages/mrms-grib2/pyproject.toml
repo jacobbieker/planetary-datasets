@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mrms-grib2-codec"
+dynamic = ["version"]
+description = "Read-only zarr v3 codec that decodes gzipped NOAA MRMS GRIB2 files as virtual chunks"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jacob Bieker" }]
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24", "pillow>=9", "zarr>=3.0"]
+keywords = ["zarr", "codec", "grib2", "mrms", "icechunk", "virtual"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+]
+
+[project.urls]
+Source = "https://github.com/jacobbieker/planetary-datasets/tree/main/packages/mrms-grib2"
+
+# zarr loads codecs named in array metadata from this group, so installing the package is
+# all a reader needs.
+[project.entry-points."zarr.codecs"]
+mrms_grib2 = "mrms_grib2_codec:MrmsGrib2Codec"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mrms_grib2_codec.__version__" }

@@ -68,13 +68,16 @@ def _axis_values(group: zarr.Group, append_dim: str) -> pd.Index:
 def _marks_absence(array: zarr.Array) -> bool:
     """True when an unwritten position of ``array`` cannot be mistaken for a value.
 
-    A float array must have a NaN fill value. Any other dtype needs a ``_FillValue`` attribute
-    naming its sentinel *and* a zarr fill value equal to it: a zarr fill of 0 under a declared
-    ``_FillValue`` of -9999 would read empty positions back as 0, a real value.
+    A float array must have a NaN fill value, a datetime or timedelta array a NaT one. Any
+    other dtype needs a ``_FillValue`` attribute naming its sentinel *and* a zarr fill value
+    equal to it: a zarr fill of 0 under a declared ``_FillValue`` of -9999 would read empty
+    positions back as 0, a real value.
     """
     fill = array.fill_value
     if np.issubdtype(array.dtype, np.floating):
         return bool(np.isnan(fill))
+    if np.issubdtype(array.dtype, np.datetime64) or np.issubdtype(array.dtype, np.timedelta64):
+        return bool(np.isnat(fill))
     if "_FillValue" not in array.attrs:
         return False
     declared = array.attrs["_FillValue"]

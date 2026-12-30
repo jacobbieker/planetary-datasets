@@ -30,8 +30,11 @@ Why the store looks the way it does:
 * **A year with a different chunk shape goes into a layout group.** Himawari-7
   leap years are chunked ``(1348, 742)`` instead of ``(1344, 745)``, which
   cannot share an array with the other years. Such a year is written to a
-  subgroup ``layout_<t>x<g>`` with its own ``time``, ``valid`` and variables;
-  :func:`open_nsrdb` stitches the groups back together.
+  subgroup ``layout_<t>x<g>`` with its own ``valid`` and variables on its own
+  time axis ``layout_time`` (dimension and coordinate); :func:`open_nsrdb`
+  renames it to ``time`` and stitches the groups back together. It is not
+  called ``time`` because ``xr.open_datatree`` gives every group its parent's
+  ``time`` and refuses a group whose ``time`` differs.
 * **Variables are float32 arrays over integer chunks.** NREL stores scaled
   integers with ``physical = stored / scale_factor``, the inverse of CF. A CF
   ``scale_factor`` attribute cannot fix that well: Zarr attributes are JSON, so
@@ -188,6 +191,11 @@ TIME_UNITS = "seconds since 1970-01-01"
 _NAT_INT64 = np.iinfo(np.int64).min
 
 LAYOUT_PREFIX = "layout_"
+#: Time dimension (and coordinate) of the root group.
+TIME = "time"
+#: Time dimension (and coordinate) of a layout group: shared with the root's name, the group
+#: would not open in ``xr.open_datatree`` (its ``time`` is not aligned with the root's).
+LAYOUT_TIME = "layout_time"
 SCRATCH_BRANCH = "ingest-{year}"
 
 #: Root attributes recording provenance, keyed by year as a string.
@@ -948,6 +956,11 @@ def index_variables(
 # =============================================================================
 # Virtual arrays
 # =============================================================================
+def _time_name(path: str) -> str:
+    """The time dimension and coordinate of the group at ``path`` (``""`` is the root)."""
+    return LAYOUT_TIME if path else TIME
+
+
 def _array_attrs(var: VarInfo) -> dict[str, Any]:
     """Zarr attributes of a data variable: NREL's, minus what the codec now applies."""
     attrs = {k: v for k, v in var.attrs.items() if k not in ("scale_factor", "_FillValue")}
@@ -957,7 +970,7 @@ def _array_attrs(var: VarInfo) -> dict[str, Any]:
     return attrs
 
 
-def _manifest_array(var: VarInfo, n_rows: int, index: Any | None) -> Any:
+def _manifest_array(var: VarInfo, n_rows: int, index: Any | None, time_dim: str = TIME) -> Any:
     """A ManifestArray of ``n_rows`` rows, referencing ``index`` (or nothing)."""
     from virtualizarr.manifests import ChunkManifest, ManifestArray
     from virtualizarr.manifests.utils import create_v3_array_metadata
@@ -992,21 +1005,30 @@ def _manifest_array(var: VarInfo, n_rows: int, index: Any | None) -> Any:
             _scale_codec(var.dtype, var.scale_factor),
             {"name": "bytes", "configuration": {"endian": "little"}},
         ],
-        dimension_names=("time", "gid"),
+        dimension_names=(time_dim, "gid"),
     )
     return ManifestArray(metadata=metadata, chunkmanifest=manifest)
 
 
-def _virtual_variable(var: VarInfo, n_rows: int, index: Any | None) -> xr.Variable:
+def _virtual_variable(
+    var: VarInfo, n_rows: int, index: Any | None, time_dim: str = TIME
+) -> xr.Variable:
     return xr.Variable(
-        ("time", "gid"), _manifest_array(var, n_rows, index), attrs=_array_attrs(var)
+        (time_dim, "gid"),
+        _manifest_array(var, n_rows, index, time_dim),
+        attrs=_array_attrs(var),
     )
 
 
-def _year_dataset(plan: YearPlan, names: Sequence[str], indexes: Mapping[str, Any]) -> xr.Dataset:
+def _year_dataset(
+    plan: YearPlan, names: Sequence[str], indexes: Mapping[str, Any], time_dim: str = TIME
+) -> xr.Dataset:
     """The virtual dataset for one batch of a year's variables."""
     return xr.Dataset(
-        {name: _virtual_variable(plan.variables[name], plan.n_pad, indexes[name]) for name in names}
+        {
+            name: _virtual_variable(plan.variables[name], plan.n_pad, indexes[name], time_dim)
+            for name in names
+        }
     )
 
 
@@ -1022,16 +1044,17 @@ def _write_time(store: Any, path: str, plan: YearPlan, old_len: int) -> None:
     import zarr
 
     group = zarr.open_group(store, path=path, mode="a", zarr_format=3)
+    time_dim = _time_name(path)
     times, valid = plan.padded_times()
     new_len = old_len + plan.n_pad
     if old_len == 0:
         time_arr = group.create_array(
-            "time",
+            time_dim,
             shape=(new_len,),
             chunks=(plan.t_chunk,),
             dtype=np.float64,
             fill_value=np.nan,
-            dimension_names=("time",),
+            dimension_names=(time_dim,),
             attributes={
                 "standard_name": "time",
                 "long_name": "time (UTC); NaT on pad rows",
@@ -1045,11 +1068,11 @@ def _write_time(store: Any, path: str, plan: YearPlan, old_len: int) -> None:
             chunks=(plan.t_chunk,),
             dtype=bool,
             fill_value=False,
-            dimension_names=("time",),
+            dimension_names=(time_dim,),
             attributes={"long_name": "row holds a real time step; False on padding"},
         )
     else:
-        time_arr, valid_arr = group["time"], group["valid"]
+        time_arr, valid_arr = group[time_dim], group["valid"]
         time_arr.resize((new_len,))
         valid_arr.resize((new_len,))
     time_arr[old_len:new_len] = _encode_time(times, time_arr.dtype)
@@ -1117,17 +1140,17 @@ def _decode_time(raw: np.ndarray) -> np.ndarray:
 
 
 def _time_arrays(group: "zarr.Group") -> dict[str, "zarr.Array"]:
-    """Every array in ``group`` whose first dimension is ``time``."""
+    """Every array in ``group`` whose first dimension is its time axis."""
     out = {}
     for name, arr in group.arrays():
         dims = arr.metadata.dimension_names or ()
-        if dims and dims[0] == "time":
+        if dims and dims[0] in (TIME, LAYOUT_TIME):
             out[name] = arr
     return out
 
 
 def _group_state(group: "zarr.Group", path: str) -> _GroupState:
-    time_arr = group["time"]
+    time_arr = group[_time_name(path)]
     if time_arr.attrs.get("units") != TIME_UNITS:
         raise NSRDBError(f"{path or '/'}: time units {time_arr.attrs.get('units')!r}")
     times = _decode_time(np.asarray(time_arr[:]))
@@ -1416,7 +1439,8 @@ def _create_absent(
     new = [n for n in names if n not in existing]
     if not new or rows == 0:
         return
-    ds = xr.Dataset({n: _virtual_variable(plan.variables[n], rows, None) for n in new})
+    time_dim = _time_name(path)
+    ds = xr.Dataset({n: _virtual_variable(plan.variables[n], rows, None, time_dim) for n in new})
     ds.vz.to_icechunk(store, group=path or None, mode="a", validate_containers=False)
     logger.info(f"{path or '/'}: new variable(s) {new}; earlier years read as fill")
 
@@ -1503,11 +1527,11 @@ def _write_new_year(
                 _create_absent(store, path, plan, batch, existing, old_len)
             if i == 0:
                 _write_time(store, path, plan, old_len)
-            ds = _year_dataset(plan, batch, indexes)
+            ds = _year_dataset(plan, batch, indexes, _time_name(path))
             ds.vz.to_icechunk(
                 store,
                 group=path or None,
-                append_dim="time" if group is not None else None,
+                append_dim=_time_name(path) if group is not None else None,
                 mode=None if group is not None else "a",
                 validate_containers=False,
                 last_updated_at=checksum,
@@ -1578,14 +1602,14 @@ def _backfill_year(
             f"{plan.year}: the time_index of {plan.groups} ({plan.n_time} steps) differs from "
             f"the stored year's ({row1 - row0} steps); they cannot share rows"
         )
-    region = {"time": slice(row0, row0 + plan.n_pad)}
+    region = {_time_name(path): slice(row0, row0 + plan.n_pad)}
     checksum = plan.last_modified()
     existing = set(group.signatures)
 
     def step(batch: list[str]) -> Callable[[Any], None]:
         def run(store: Any) -> None:
             _create_absent(store, path, plan, batch, existing, group.length)
-            ds = _year_dataset(plan, batch, indexes)
+            ds = _year_dataset(plan, batch, indexes, _time_name(path))
             ds.vz.to_icechunk(
                 store,
                 group=path or None,
@@ -1646,9 +1670,9 @@ def open_repo(
     repo = virtual_repo.open_virtual_repo(
         store_prefix_for(key),
         virtual_buckets=BUCKET,
-        split_dim="time",
+        split_dim=TIME,
         split_size=per_year,
-        extra_splits={"gid": max(1, MAX_REFS_PER_MANIFEST // per_year)},
+        extra_splits={LAYOUT_TIME: per_year, "gid": max(1, MAX_REFS_PER_MANIFEST // per_year)},
         source_region=SOURCE_REGION,
         config=config,
         create=create,
@@ -1914,13 +1938,15 @@ def _open_group(store: Any, path: str, chunks: Mapping[str, int] | None) -> xr.D
     import zarr
 
     group = zarr.open_group(store, path=path, mode="r", zarr_format=3)
-    if "time" not in group:
+    time_dim = _time_name(path)
+    if time_dim not in group:
         raise NSRDBError(f"{path or '/'}: no time axis; the store holds no years yet")
     if chunks is None:
         data = [a for a in _time_arrays(group).values() if a.ndim == 2]
-        t_chunk = int(group["time"].chunks[0])
+        t_chunk = int(group[time_dim].chunks[0])
         g_chunk = max((int(a.chunks[1]) for a in data), default=META_SLICE_ROWS)
         chunks = {"time": t_chunk, "gid": g_chunk * 16}
+    chunks = {time_dim if k == TIME else k: v for k, v in chunks.items()}
     # Times are decoded here rather than by xarray, so a store still in the
     # earlier int64 encoding opens too; see the module docstring.
     ds = xr.open_zarr(
@@ -1932,6 +1958,8 @@ def _open_group(store: Any, path: str, chunks: Mapping[str, int] | None) -> xr.D
         mask_and_scale=False,
         decode_times=False,
     )
+    if time_dim != TIME:
+        ds = ds.rename({time_dim: TIME})
     units = ds["time"].attrs.get("units")
     if units != TIME_UNITS:
         raise NSRDBError(f"{path or '/'}: time units {units!r}, expected {TIME_UNITS!r}")
@@ -2154,19 +2182,20 @@ def migrate_time_float64(
     rewritten = 0
     for path in ["", *_layout_groups(session.store)]:
         group = root if not path else root[path]
-        if "time" not in group or group["time"].dtype.kind == "f":
+        time_dim = _time_name(path)
+        if time_dim not in group or group[time_dim].dtype.kind == "f":
             continue
-        old = group["time"]
+        old = group[time_dim]
         times = _decode_time(np.asarray(old[:]))
         attrs, chunks = dict(old.attrs), old.chunks
-        del group["time"]
+        del group[time_dim]
         new = group.create_array(
-            "time",
+            time_dim,
             shape=times.shape,
             chunks=chunks,
             dtype=np.float64,
             fill_value=np.nan,
-            dimension_names=("time",),
+            dimension_names=(time_dim,),
             attributes=attrs,
         )
         new[:] = _encode_time(times, np.float64)

@@ -363,16 +363,138 @@ def test_row_without_a_chunk_is_not_a_failure(tmp_path):
     assert summary["padded"]
 
 
-def test_string_array_refused(tmp_path):
-    """A string array is refused with a message, not a TypeError."""
-    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+def _strings_store(path, fill=""):
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="w", zarr_format=3)
     root.create_array("time", shape=(3,), chunks=(1,), dtype="int64", dimension_names=("time",))
-    root.create_array("name", shape=(2,), chunks=(1,), dtype="str", dimension_names=("time",))
+    root["time"][:] = [0, 1, 2]
+    for name, dtype in (("fixed", "<U8"), ("vlen", "str")):
+        array = root.create_array(
+            name, shape=(2,), chunks=(1,), dtype=dtype, fill_value=fill, dimension_names=("time",)
+        )
+        array[:] = ["ab", "cd"]
     session.commit("x")
+    return repo
+
+
+def test_string_arrays_padded_with_empty_string(tmp_path):
+    """Fixed and variable-length string arrays are padded with '' and the step flagged."""
+    repo = _strings_store(tmp_path / "s")
+    _, summary = pad_incomplete_axis(repo)
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    for name in ("fixed", "vlen"):
+        assert root[name][:].tolist() == ["ab", "cd", ""]
+    assert root["complete"][:].tolist() == [True, True, False]
+    assert axis_problems(repo) == []
+    assert summary["padded"]
+
+
+def test_late_string_array_moves_to_its_step(tmp_path):
+    """A string array first written by the last append is moved there and compared."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "s")))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    root.create_array("time", shape=(2,), chunks=(1,), dtype="int64", dimension_names=("time",))
+    root["time"][:] = [0, 1]
+    session.commit("first")
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    _time(root, 1)
+    late = root.create_array(
+        "instrument", shape=(1,), chunks=(1,), dtype="<U8", dimension_names=("time",)
+    )
+    late[:] = ["abi"]
+    session.commit("second")
+    _, summary = pad_incomplete_axis(repo)
+    assert summary["late"] == {"instrument": 2}
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root["instrument"][:].tolist() == ["", "", "abi"]
+
+
+def test_string_array_with_other_fill_refused(tmp_path):
+    """A string array whose fill is not empty is refused with a message."""
+    repo = _strings_store(tmp_path / "s", fill="x")
     with pytest.raises(PadError, match="string"):
         pad_incomplete_axis(repo)
+
+
+def test_datetime_nat_fill_padded(tmp_path):
+    """A datetime64 array with a NaT fill marks absence and is padded with NaT."""
+    repo = _single(tmp_path / "s", 2, "datetime64[ns]", np.datetime64("NaT", "ns"))
+    pad_incomplete_axis(repo)
+    short = zarr.open_group(repo.readonly_session("main").store, mode="r")["short"][:]
+    assert np.isnat(short[2]).all() and not np.isnat(short[:2]).any()
+
+
+def _int_time_store(path, values, steps=3):
+    """``t`` holds integer times (fill 0, which a value can take) one step short."""
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(path)))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3)
+    root.create_array("time", shape=(steps,), chunks=(1,), dtype="int64", dimension_names=("time",))
+    root["time"][:] = np.arange(steps)
+    array = root.create_array(
+        "t",
+        shape=(len(values), X),
+        chunks=(1, 1),
+        dtype="int64",
+        fill_value=0,
+        dimension_names=("time", "x"),
+    )
+    array[:] = np.asarray(values, dtype="int64")
+    array.attrs.update({"units": "days since 2026-10-06", "calendar": "proleptic_gregorian"})
+    session.commit("x")
+    return repo
+
+
+def test_sentinel_fill_refused_by_default(tmp_path):
+    """Without sentinel=True an integer array with fill 0 is still refused."""
+    repo = _int_time_store(tmp_path / "s", [[0, 1], [2, 3]])
+    with pytest.raises(PadError, match="fill value"):
+        pad_incomplete_axis(repo)
+
+
+def test_sentinel_fill_keeps_values_and_masks_padding(tmp_path):
+    """Real zeros (which zarr stores as no chunk) still read 0; padded steps decode as NaT."""
+    import xarray as xr
+
+    repo = _int_time_store(tmp_path / "s", [[0, 1], [2, 0]])
+    tip = repo.lookup_branch("main")
+    _, summary = pad_incomplete_axis(repo, sentinel=True)
+    sentinel = np.iinfo("int64").min
+    assert summary["sentinel"] == {"t": sentinel}
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    t = root["t"]
+    assert t.fill_value == sentinel and t.attrs["_FillValue"] == sentinel
+    assert t[:2].tolist() == [[0, 1], [2, 0]]
+    assert (t[2] == sentinel).all()
+    before = zarr.open_group(repo.readonly_session(snapshot_id=tip).store, mode="r")
+    assert before["t"].fill_value == 0 and before["t"][:].tolist() == [[0, 1], [2, 0]]
+    ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)
+    decoded = ds["t"].values
+    assert decoded[0, 0] == np.datetime64("2026-10-06")
+    assert np.isnat(decoded[2]).all() and not np.isnat(decoded[:2]).any()
+
+
+def test_sentinel_fill_refused_when_data_holds_it(tmp_path):
+    """Data already holding the dtype minimum cannot take it as a fill."""
+    low = int(np.iinfo("int64").min)
+    repo = _int_time_store(tmp_path / "s", [[low, 1], [2, 3]])
+    with pytest.raises(PadError, match="holds the sentinel"):
+        pad_incomplete_axis(repo, sentinel=True)
+
+
+def test_script_sentinel_flag_and_refusal(tmp_path, monkeypatch, capsys):
+    """The script reports a refusal per store and pads with --sentinel-fill."""
+    _int_time_store(tmp_path / "copy" / "store", [[0, 1], [2, 3]])
+    argv = ["x", "--apply", "--dir", str(tmp_path / "copy"), "store"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert _script().main() == 1
+    assert "REFUSED" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*argv, "--sentinel-fill"])
+    assert _script().main() == 0
+    assert "readback OK" in capsys.readouterr().out
 
 
 def test_metadata_only_copy_passes_positions(tmp_path, monkeypatch):

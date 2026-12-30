@@ -46,3 +46,43 @@ def test_store_exists_never_creates_a_store(local_config):
     assert not (stores / "absent.icechunk").exists()
     _write(local_config, BASE)
     assert store_exists(local_config, BASE) is True
+
+
+def test_padded_store_is_readable_but_never_appended_to(local_config):
+    """A half-finished append is DAMAGED; once padded it reads, but takes no new partition.
+
+    Padding adds the ``complete`` flag, so the store's fingerprint no longer matches any
+    partition: an append there would leave ``complete`` short and the store ragged again.
+    """
+    import zarr
+
+    from planetary_datasets.common.generations import (
+        DAMAGED,
+        inspect_generation,
+        resolve_generation,
+    )
+    from planetary_datasets.common.pad_incomplete import pad_incomplete_axis
+
+    def partition(day):
+        return xr.Dataset(
+            {n: (("time",), np.zeros(1, "float32")) for n in ("v", "w")},
+            coords={"time": pd.DatetimeIndex([day])},
+        )
+
+    repo = local_config.icechunk_repo(BASE)
+    write_to_icechunk(repo, partition("2026-01-01"), append_dim="time", message="x")
+    write_to_icechunk(repo, partition("2026-01-02"), append_dim="time", message="y")
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+", zarr_format=3)
+    root["time"].resize((3,))
+    root["time"][2] = root["time"][1] + 1
+    root["v"].resize((3,))
+    session.commit("half-finished append: w never grew")
+    assert inspect_generation(local_config, BASE, "time")[0] == DAMAGED
+
+    pad_incomplete_axis(repo)
+    state, _ = inspect_generation(local_config, BASE, "time")
+    assert state == "ok"
+    assert store_exists(local_config, BASE)
+    chosen = resolve_generation(local_config, BASE, partition("2026-01-04"), "time")
+    assert chosen != BASE
