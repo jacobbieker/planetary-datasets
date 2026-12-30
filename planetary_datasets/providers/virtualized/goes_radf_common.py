@@ -8,14 +8,14 @@ operational dates, codec eras, and a handful of loadable variables differ.
 from __future__ import annotations
 
 import contextlib
-import sys
 import dataclasses
-import functools
 import datetime
+import functools
 import gc
 import json
 import os
 import pathlib
+import sys
 import time
 import traceback
 import warnings
@@ -33,6 +33,7 @@ from virtualizarr.manifests import ManifestArray
 from planetary_datasets.config import get_config
 from planetary_datasets.memory import configure_malloc_arenas, process_tree_rss_gb
 from planetary_datasets.memory import malloc_trim as _malloc_trim
+from planetary_datasets.providers.virtualized import fast_open
 
 if TYPE_CHECKING:
     import icechunk
@@ -1375,6 +1376,7 @@ def ingest_all_days(
     scan_start_fn: Callable[[str], np.datetime64] = parse_scan_start_to_datetime,
     store_suffix: str = "",
     rename_store_fn: Callable[[str, str], None] | None = None,
+    open_processes: int | None = None,
 ) -> None:
     """Ingest every selected day for a single channel into repo, in batches
     of batch_size days per commit.
@@ -1385,6 +1387,13 @@ def ingest_all_days(
     `channel` is an ABI channel number by default. Instruments whose channels
     are named rather than numbered (GK-2A AMI bands, say) pass `channel_label`
     and `grid_size` instead, which also skips the ABI 1-16 range check.
+
+    Without an ``open_batch_fn``, files are opened in a pool of
+    ``open_processes`` worker processes (default ``GEO_VIRTUAL_OPEN_PROCESSES``,
+    else :data:`fast_open.DEFAULT_OPEN_PROCESSES`) when the registry is built
+    here from ``bucket``; 0 or 1 opens them in this process. A caller-supplied
+    ``registry`` is honoured by opening in-process unless ``open_processes``
+    is passed explicitly. See :mod:`fast_open` for the measurements.
     """
     if channel_label is None:
         if not isinstance(channel, int) or channel < 1 or channel > 16:
@@ -1393,11 +1402,15 @@ def ingest_all_days(
     if grid_size is None:
         grid_size = _grid_size(channel)
 
+    opener: fast_open.ProcessOpener | None = None
     if registry is None:
         if bucket is None:
             raise ValueError("Must provide registry or bucket")
-        store = make_store(bucket)
-        registry = ObjectStoreRegistry({bucket: store})
+        registry = fast_open.make_registry(bucket, make_store(bucket))
+        if open_batch_fn is None:
+            opener = fast_open.shared_opener(bucket, open_processes)
+    elif open_batch_fn is None and bucket is not None and open_processes is not None:
+        opener = fast_open.shared_opener(bucket, open_processes)
 
     if zarr_async_concurrency is not None:
         import zarr
@@ -1408,7 +1421,7 @@ def ingest_all_days(
             flush=True,
         )
 
-    parser = vz.parsers.HDFParser()
+    parser = fast_open.make_parser()
     loadable_variables = list(loadable_variables)
 
     grid = grid_size
@@ -1568,13 +1581,20 @@ def ingest_all_days(
                         preprocess_fn=preprocess_fn,
                         loadable_variables=loadable_variables,
                     )
+                if opener is not None:
+                    return opener.open_batch(
+                        urls,
+                        preprocess_fn=preprocess_fn,
+                        loadable_variables=loadable_variables,
+                    )
+                # h5py serialises threads, so a thread or dask pool here only adds
+                # overhead; see fast_open.
                 return vz.open_virtual_mfdataset(
                     urls,
                     registry=registry,
                     parser=parser,
                     preprocess=preprocess_fn,
                     loadable_variables=loadable_variables,
-                    parallel="dask",
                     **_COMBINE_KWARGS,
                 )
 
@@ -1625,7 +1645,9 @@ def ingest_all_days(
                         ):
                             raise
                         repair = batch_repair_fn
-                    elif open_batch_fn is not None:
+                    elif open_batch_fn is not None and not getattr(
+                        open_batch_fn, "per_file", False
+                    ):
                         # Tile-based missions (Himawari): one URL is not one dataset, so
                         # the per-file content check below cannot apply. Their transient
                         # case is handled by the retry above instead — see
@@ -2863,6 +2885,81 @@ def split_at_era_change(
                 ds.close()
 
 
+class _ScanCache:
+    """Per-scan virtual datasets shared by the live era check and the write after it.
+
+    Each new scan is opened once — in :mod:`fast_open` worker processes when
+    ``opener`` is set — preprocessed, and handed to both. Calling the cache is an
+    ``open_batch_fn``: it combines cached scans along ``t`` and opens any it does
+    not hold. ``per_file`` tells :func:`ingest_all_days` that one URL is one
+    dataset, so the GOES missing-variable repair still applies.
+
+    At most ``max_entries`` scans are kept, which bounds memory on a long
+    catch-up; scans beyond that are opened again when written.
+    """
+
+    per_file = True
+
+    def __init__(
+        self,
+        *,
+        registry: ObjectStoreRegistry,
+        parser: Any,
+        preprocess_fn: Callable[[xr.Dataset], xr.Dataset],
+        loadable_variables: Iterable[str],
+        opener: fast_open.ProcessOpener | None,
+        max_entries: int = 1000,
+    ) -> None:
+        self._registry = registry
+        self._parser = parser
+        self._preprocess = preprocess_fn
+        self._loadable = list(loadable_variables)
+        self._opener = opener
+        self._max = max_entries
+        self._datasets: dict[str, xr.Dataset] = {}
+
+    def __contains__(self, url: str) -> bool:
+        return url in self._datasets
+
+    def _keep(self, url: str, ds: xr.Dataset) -> None:
+        if len(self._datasets) < self._max:
+            self._datasets[url] = ds
+
+    def prefetch(self, urls: Iterable[str]) -> None:
+        """Open ``urls`` in the worker pool. Failures are left for :meth:`open_one`,
+        which repeats them in this process so the caller sees the real error."""
+        if self._opener is None:
+            return
+        room = self._max - len(self._datasets)
+        todo = [u for u in dict.fromkeys(urls) if u not in self._datasets][: max(room, 0)]
+        if not todo:
+            return
+        for url, opened in zip(todo, self._opener.open_many(todo, self._loadable)):
+            if isinstance(opened, BaseException):
+                continue
+            try:
+                self._keep(url, self._preprocess(opened))
+            except Exception:  # noqa: BLE001 - re-raised by open_one
+                continue
+
+    def open_one(self, url: str) -> xr.Dataset:
+        """The preprocessed single-scan dataset for ``url``."""
+        ds = self._datasets.get(url)
+        if ds is None:
+            ds = self._preprocess(
+                fast_open.open_one(
+                    url, registry=self._registry, parser=self._parser,
+                    loadable_variables=self._loadable,
+                )
+            )
+            self._keep(url, ds)
+        return ds
+
+    def __call__(self, urls: list[str], **_ignored: Any) -> xr.Dataset:
+        self.prefetch(urls)
+        return fast_open.combine_along_t([self.open_one(u) for u in urls])
+
+
 def append_latest_scans(
     channel: int | str,
     *,
@@ -2920,7 +3017,7 @@ def append_latest_scans(
     if channel_label is None:
         channel_label = _ch(channel)  # type: ignore[arg-type]
     if registry is None:
-        registry = ObjectStoreRegistry({bucket: store})
+        registry = fast_open.make_registry(bucket, store)
     if list_files_fn is None:
         def list_files_fn(prefixes: list[str]) -> list[str]:
             return list_prefix_files(store, bucket, prefixes, channel)  # type: ignore[arg-type]
@@ -2977,6 +3074,7 @@ def append_latest_scans(
         return result
     print(f"  {channel_label}: {len(candidates)} new scan(s).", flush=True)
 
+    scan_cache: _ScanCache | None = None
     split = _EraSplit(candidates, [], [], [])
     if resumed is not None:
         split = _EraSplit([], candidates, [], [])
@@ -2995,18 +3093,34 @@ def append_latest_scans(
                 flush=True,
             )
         else:
-            parser = vz.parsers.HDFParser()
-            opener = open_batch_fn or open_virtual_batch
-
-            def open_one(url: str) -> xr.Dataset:
-                return open_with_unreadable_retry(
-                    lambda u: opener(
-                        u, registry=registry, parser=parser,
-                        preprocess_fn=preprocess_fn,
-                        loadable_variables=loadable_variables,
-                    ),
-                    [url],
+            parser = fast_open.make_parser()
+            if open_batch_fn is None:
+                # Open every scan once, in worker processes, and keep it for the
+                # write: the era check and the append used to open each new scan
+                # separately, one at a time behind h5py's lock.
+                scan_cache = _ScanCache(
+                    registry=registry,
+                    parser=parser,
+                    preprocess_fn=preprocess_fn,
+                    loadable_variables=loadable_variables,
+                    opener=fast_open.shared_opener(bucket),
                 )
+                scan_cache.prefetch([reference, *candidates])
+
+                def open_one(url: str) -> xr.Dataset:
+                    return open_with_unreadable_retry(
+                        lambda u: scan_cache.open_one(u[0]), [url]
+                    )
+            else:
+                def open_one(url: str) -> xr.Dataset:
+                    return open_with_unreadable_retry(
+                        lambda u: open_batch_fn(
+                            u, registry=registry, parser=parser,
+                            preprocess_fn=preprocess_fn,
+                            loadable_variables=loadable_variables,
+                        ),
+                        [url],
+                    )
 
             split = split_at_era_change(reference, candidates, open_fn=open_one)
 
@@ -3050,8 +3164,9 @@ def append_latest_scans(
             keep_data_vars=keep_data_vars,
             channel_label=channel_label,
             grid_size=grid_size,
-            open_batch_fn=open_batch_fn,
+            open_batch_fn=open_batch_fn if scan_cache is None else scan_cache,
             scan_start_fn=scan_start_fn,
+            open_processes=fast_open.open_processes(),
         )
 
     del repo
