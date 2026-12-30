@@ -509,9 +509,35 @@ def append_latest(
 
 
 def append_channel_from_args(args: argparse.Namespace, channel: int) -> dict:
-    """:func:`append_latest` for one channel. Top-level so a process pool can pickle it."""
-    return append_latest(
-        args.satellite, channel, lookback_minutes=args.lookback_minutes, args=args
+    """:func:`append_latest` for one channel. Top-level so a process pool can pickle it.
+
+    With ``args.step_hours`` the span since the live store's last scan is appended a
+    window at a time (see :func:`virtual_repo.stepped_append`),
+    so a catch-up after an outage commits as it goes instead of holding weeks of
+    scans in one commit.
+    """
+    from planetary_datasets.providers.virtualized import virtual_repo
+
+    step_hours = getattr(args, "step_hours", None)
+    now = common._utc_naive(datetime.datetime.now(datetime.timezone.utc))
+    last_time = None
+    if step_hours is not None:
+        last_t = common.last_committed_time(
+            _open_repo(args, channel=channel, date_suffix=""), args.branch, ""
+        )
+        last_time = None if last_t is None else common._to_datetime(last_t)
+
+    def window(end: datetime.datetime, lookback: float) -> dict:
+        return append_latest(
+            args.satellite, channel, lookback_minutes=lookback, now=end, args=args
+        )
+
+    return virtual_repo.stepped_append(
+        window,
+        last_time=last_time,
+        now=now,
+        lookback_minutes=args.lookback_minutes,
+        step_hours=step_hours,
     )
 
 
@@ -658,6 +684,12 @@ def main() -> None:
     ingest.add_argument("--lookback-minutes", type=float, default=180,
                         help="With --append-latest: never reach further back "
                              "than this (default: 180).")
+    ingest.add_argument("--step-hours", type=float, default=None,
+                        help="With --append-latest: append the span since the "
+                             "store's last scan this many hours at a time, one "
+                             "commit per window, so a long catch-up keeps its "
+                             "progress and its memory bounded (default: one "
+                             "commit for the whole span).")
 
     args = p.parse_args()
 
@@ -711,6 +743,8 @@ def main() -> None:
     channel_list = list(dict.fromkeys(channel_list))
     if args.lookback_minutes <= 0:
         p.error(f"--lookback-minutes must be > 0, got {args.lookback_minutes}")
+    if args.step_hours is not None and args.step_hours <= 0:
+        p.error(f"--step-hours must be > 0, got {args.step_hours}")
 
     if args.log_dir is None:
         args.log_dir = str(common.default_log_dir())
@@ -803,6 +837,7 @@ def build_args(
     max_eras: int | None = None,
     forward: bool = False,
     lookback_minutes: float = 180,
+    step_hours: float | None = None,
 ) -> argparse.Namespace:
     """Build the options :func:`ingest_channel_from_args` takes.
 
@@ -829,6 +864,7 @@ def build_args(
         max_eras=max_eras,
         forward=forward,
         lookback_minutes=lookback_minutes,
+        step_hours=step_hours,
     )
 
 

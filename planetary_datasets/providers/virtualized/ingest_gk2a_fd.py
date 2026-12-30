@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import sys
 
 from loguru import logger
@@ -148,6 +149,12 @@ def build_parser() -> argparse.ArgumentParser:
              f"(default {mod.DEFAULT_APPEND_LOOKBACK_MINUTES}).",
     )
     p.add_argument(
+        "--step-hours", type=float, default=None,
+        help="With --append-latest: append the span since the store's last scan "
+             "this many hours at a time, one commit per window (default: one "
+             "commit for the whole span).",
+    )
+    p.add_argument(
         "--create-missing", action="store_true",
         help="With --append-latest: start a band's live store if it does not "
              "exist, instead of failing that band.",
@@ -229,6 +236,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error(str(exc))
     if args.lookback_minutes < 1:
         p.error(f"--lookback-minutes must be >= 1, got {args.lookback_minutes}")
+    if args.step_hours is not None and args.step_hours <= 0:
+        p.error(f"--step-hours must be > 0, got {args.step_hours}")
     return args
 
 
@@ -264,15 +273,41 @@ def selected_bands(args: argparse.Namespace) -> list[str]:
 
 
 def append_band(args: argparse.Namespace, band: str) -> dict:
-    """Append one band's newest scans. Top-level so ``ProcessPoolExecutor`` can pickle it."""
-    return mod.append_latest(
-        band,
+    """Append one band's newest scans. Top-level so ``ProcessPoolExecutor`` can pickle it.
+
+    With ``args.step_hours`` the span since the store's last scan is appended a window
+    at a time (see :func:`virtual_repo.stepped_append`), one commit per window.
+    """
+    step_hours = getattr(args, "step_hours", None)
+    now = mod._utcnow()
+    last_time = None
+    if step_hours is not None:
+        try:
+            repo = mod.open_repo(band, base=args.store_base, create=False)
+        except Exception as exc:  # noqa: BLE001 - a missing store is append_latest's to report
+            logger.debug(f"{band}: no live store to step from ({type(exc).__name__}: {exc})")
+        else:
+            last = mod.last_committed_time(repo, branch=args.branch, group="")
+            last_time = None if last is None else last.astype("datetime64[us]").item()
+
+    def window(end: datetime.datetime, lookback: float) -> dict:
+        return mod.append_latest(
+            band,
+            lookback_minutes=max(1, math.ceil(lookback)),
+            now=end,
+            base=args.store_base,
+            branch=args.branch,
+            create=args.create_missing,
+            zarr_async_concurrency=args.zarr_async_concurrency,
+            log_dir=args.log_dir,
+        )
+
+    return virtual_repo.stepped_append(
+        window,
+        last_time=last_time,
+        now=now,
         lookback_minutes=args.lookback_minutes,
-        base=args.store_base,
-        branch=args.branch,
-        create=args.create_missing,
-        zarr_async_concurrency=args.zarr_async_concurrency,
-        log_dir=args.log_dir,
+        step_hours=step_hours,
     )
 
 
