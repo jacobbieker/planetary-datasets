@@ -37,6 +37,7 @@ from loguru import logger
 
 from planetary_datasets.common.aircraft_ids import hash_aircraft_ids, pirep_id_salt
 from planetary_datasets.common.download import download_one, url_status
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     clip_to_window,
@@ -184,6 +185,8 @@ class MadisAcarsEdrProvider(PointObservationProvider):
 
     name = "madis_acars_edr"
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     store_prefix = "bkr/obs/madis_acars_edr.icechunk"
     partition_freq = "D"
     #: A day is not a whole number of stored chunks (79,251 rows in the live store), so an

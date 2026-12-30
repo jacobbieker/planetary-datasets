@@ -3,8 +3,12 @@
 Flight state vectors and marine float reports are *points*, not grids. Every row is one
 observation carrying its own timestamp, and many rows legitimately share a timestamp:
 two drifters report in the same minute, hundreds of aircraft are sampled in the same
-second. Such a store uses ``time`` as a plain 1-D dimension coordinate with repeated
-values, which breaks two assumptions the gridded write path makes:
+second. Providers build each partition along ``time``. A store keeps its rows along an
+indexed ``time`` dimension, or -- created with :attr:`PointObservationProvider.row_dim`, or
+migrated with ``scripts/unindex_store_rows.py`` -- on an unindexed ``observation`` dimension
+with ``time`` an ordinary coordinate on it (:mod:`planetary_datasets.common.row_dim`), so
+opening it builds no pandas index of every row. Appends follow whichever the store uses.
+Repeated times break two assumptions the gridded write path makes:
 
 * :func:`planetary_datasets.common.store.write_to_icechunk` drops incoming steps whose
   timestamp is already present. For point data that would silently discard a report
@@ -35,6 +39,7 @@ from xarray.coding.times import decode_cf_datetime
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import multidim
+from planetary_datasets.common.row_dim import to_row_dim, write_dim
 from planetary_datasets.common.store import (
     STORE_READ_ERRORS,
     StoreReadError,
@@ -304,8 +309,14 @@ def append_point_observations(
     clevel: int = 9,
     chunk_rows: int | None = None,
     before_commit: Callable[[Any], None] | None = None,
+    row_dim: str | None = None,
 ) -> bool:
     """Create or append to a point store. Returns True when something was committed.
+
+    ``ds`` runs along ``append_dim``. An existing store is appended along the dimension its
+    ``append_dim`` coordinate is stored on: ``append_dim`` itself, or the unindexed
+    ``observation`` once migrated (:mod:`planetary_datasets.common.row_dim`). A new store
+    puts its rows on ``row_dim``; None keeps them on an indexed ``append_dim``.
 
     ``before_commit(session)`` runs on the session just before it is committed, so a caller
     can put attributes (a ledger) in the same commit as the rows: either both land or neither.
@@ -324,15 +335,17 @@ def append_point_observations(
     """
     if append_dim not in ds.coords:
         raise ValueError(f"dataset has no {append_dim!r} coordinate to append along")
-    if ds.sizes.get(append_dim, 0) == 0:
+    if ds[append_dim].size == 0:
         logger.warning("no observations to write, skipping")
         return False
 
     session = repo.writable_session("main")
+    group = None
     try:
         # The append coordinate is dropped: opening it builds an in-memory index of every
         # stored row (several GB for a mature archive) and only its presence is needed.
-        first_write = append_dim not in zarr.open_group(session.store, mode="r")
+        group = zarr.open_group(session.store, mode="r")
+        first_write = append_dim not in group
         existing = xr.open_zarr(
             session.store, consolidated=False, decode_timedelta=True, drop_variables=[append_dim]
         )
@@ -349,13 +362,15 @@ def append_point_observations(
         first_write = True
 
     first = np.atleast_1d(ds[append_dim].values)[0]
-    count = ds.sizes[append_dim]
+    count = ds[append_dim].size
+    row_dim = write_dim(None if first_write else group, append_dim, row_dim or append_dim)
+    ds = to_row_dim(ds, row_dim, append_dim)
 
     if first_write:
         encoding = build_encoding(ds, append_dim=append_dim, clevel=clevel)
         if chunk_rows:
             for name, variable in ds.variables.items():
-                if variable.dims == (append_dim,):
+                if variable.dims == (row_dim,):
                     encoding.setdefault(name, {})["chunks"] = (chunk_rows,)
         kept_attrs = _attribute_only_root(session)
         mode = "w-" if kept_attrs is None else "a"
@@ -382,7 +397,7 @@ def append_point_observations(
 
     kept_root = dict(zarr.open_group(session.store, mode="r").attrs)
     with quiet_timedelta_decoding():
-        to_icechunk(ds, session, append_dim=append_dim, align_chunks=align_chunks)
+        to_icechunk(ds, session, append_dim=row_dim, align_chunks=align_chunks)
     # The append rewrites the root attributes from ``ds.attrs``. Every root attribute the
     # dataset does not carry (revisions, ledgers, fingerprints, licence notes of other writers)
     # is put back: an append merges, it never replaces.
@@ -577,6 +592,11 @@ class PointObservationProvider(BaseProvider):
     clevel: int = 9
     #: Chunk length along the append dimension, fixed when the store is created.
     chunk_rows: int | None = None
+    #: Dimension a new store's rows run along: None keeps them on an indexed
+    #: :attr:`append_dim`; ``"observation"`` (:data:`~planetary_datasets.common.row_dim.ROW_DIM`)
+    #: puts them on an unindexed one, so opening the store reads no index. A store that
+    #: exists is appended along whichever dimension it already uses.
+    row_dim: str | None = None
 
     def partition_bounds(self, it) -> tuple[pd.Timestamp, pd.Timestamp]:
         """The half-open ``[start, end)`` window covered by partition ``it``."""
@@ -595,7 +615,7 @@ class PointObservationProvider(BaseProvider):
 
     def write_to_icechunk(self, repo: icechunk.Repository, processed: xr.Dataset) -> bool:
         """Append the window without per-timestamp deduplication."""
-        count = processed.sizes.get(self.append_dim, 0)
+        count = processed[self.append_dim].size if self.append_dim in processed.coords else 0
         first = np.atleast_1d(processed[self.append_dim].values)[0] if count else "nothing"
         return append_point_observations(
             repo,
@@ -605,6 +625,7 @@ class PointObservationProvider(BaseProvider):
             align_chunks=self.align_chunks,
             clevel=self.clevel,
             chunk_rows=self.chunk_rows,
+            row_dim=self.row_dim,
         )
 
     def local_dir(self, *parts: str) -> pathlib.Path:

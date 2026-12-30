@@ -88,7 +88,7 @@ def test_run_partition_writes_and_skips(local_config, monkeypatch, tmp_path):
     day = pd.Timestamp("2020-01-01")
     assert provider.run_partition(day)
     ds = read_store(provider)
-    assert ds.sizes["time"] == 4
+    assert ds.sizes["observation"] == 4
     assert provider.missing_timesteps([day, pd.Timestamp("2020-01-02")]) == [
         pd.Timestamp("2020-01-02")
     ]

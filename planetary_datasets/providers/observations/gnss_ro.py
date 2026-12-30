@@ -36,6 +36,7 @@ import xarray as xr
 from loguru import logger
 
 from planetary_datasets.common.download import _with_retries
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import PointObservationProvider
 
 BUCKET = "gnss-ro-data"
@@ -230,6 +231,8 @@ class GnssRoProvider(PointObservationProvider):
 
     name = "gnss-ro"
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     store_prefix = "bkr/obs/gnss_ro_v2.icechunk"
     partition_freq = "D"
     #: Mission/centre products to read, ``<mission>_<centre>``.

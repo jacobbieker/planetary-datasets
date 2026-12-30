@@ -67,7 +67,7 @@ def test_second_day_appends_after_the_first(tmp_path, local_config):
     stored = xr.open_zarr(
         provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
     )
-    assert stored.sizes["time"] == 2 * N
+    assert stored.sizes["observation"] == 2 * N
     assert (np.diff(stored["time"].values.astype("int64")) >= 0).all()
 
 

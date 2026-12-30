@@ -41,6 +41,7 @@ import pandas as pd
 import xarray as xr
 
 from planetary_datasets.common.earthdata import granules
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import PointObservationProvider
 from planetary_datasets.providers.polar.mls import HOST, download, tai93_to_utc
 
@@ -193,6 +194,8 @@ class AirsL2Provider(PointObservationProvider):
     name = "airs_l2_ret"
     store_prefix = "bkr/polar/airs_l2_ret.icechunk"
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     partition_freq = "D"
     clevel = 3
     start = "2024-01-01"

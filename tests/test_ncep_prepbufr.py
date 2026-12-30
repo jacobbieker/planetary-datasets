@@ -17,6 +17,7 @@ import xarray as xr
 import zarr
 from helpers import read_store
 
+from planetary_datasets.common.row_dim import ROW_DIM, migrate
 from planetary_datasets.providers.observations import ncep_prepbufr as ncep
 from planetary_datasets.providers.observations.amdar import (
     MissingToolError,
@@ -297,7 +298,7 @@ def test_run_partition_writes_both_stores_with_ledgers(provider, local_config, s
     # The report on the window's end is left for the next cycle.
     assert sorted(amdar["station_id"].values) == ["EU1234", "US0001"]
     assert set(sondes["station_id"].values) == {"03354"}
-    assert sondes.sizes["time"] == 2
+    assert sondes.sizes[ROW_DIM] == 2
     for attrs in (amdar_attrs, sonde_attrs):
         assert attrs[LEDGER_ATTR] == [["2026-10-10T06", "2026-10-10T06"]]
         assert "aircraft_coverage" in attrs
@@ -318,7 +319,7 @@ def test_cycles_append_in_any_order(provider, local_config, staged_fetch):
     for hour in (12, 0, 6):
         assert provider.run_partition(pd.Timestamp(f"2026-10-10T{hour:02d}")) is True
     amdar, attrs = stored(local_config, AMDAR_STORE)
-    assert amdar.sizes["time"] == 6
+    assert amdar.sizes[ROW_DIM] == 6
     assert attrs[LEDGER_ATTR] == [["2026-10-10T00", "2026-10-10T12"]]
 
 
@@ -332,7 +333,7 @@ def test_an_interrupted_cycle_does_not_duplicate_the_store_written_first(
 
     assert provider.run_partition(CYCLE) is True
     sonde_store, _ = stored(local_config, ADPUPA_STORE)
-    assert sonde_store.sizes["time"] == 2
+    assert sonde_store.sizes[ROW_DIM] == 2
 
 
 def test_an_empty_cycle_is_recorded_and_a_later_one_creates_the_arrays(
@@ -353,7 +354,7 @@ def test_an_empty_cycle_is_recorded_and_a_later_one_creates_the_arrays(
     )
     assert provider.run_partition(later) is True
     data, attrs = stored(local_config, AMDAR_STORE)
-    assert data.sizes["time"] == 2
+    assert data.sizes[ROW_DIM] == 2
     assert attrs[LEDGER_ATTR] == [["2026-10-10T06", "2026-10-10T12"]]
 
 
@@ -503,3 +504,27 @@ def test_both_stores_cache_a_bounded_number_of_chunk_references(
     for prefix, repo in handles.items():
         assert repo.config.caching.num_chunk_refs == ncep.CACHED_CHUNK_REFS, prefix
     assert ncep.CACHED_CHUNK_REFS <= 1_000_000
+
+
+def test_new_stores_put_rows_on_an_unindexed_dimension(provider, local_config, staged_fetch):
+    assert provider.run_partition(CYCLE) is True
+    amdar, _ = stored(local_config, AMDAR_STORE)
+    assert not amdar.indexes and "time" in amdar.coords
+
+
+def test_a_migrated_store_keeps_appending_along_observation(
+    provider, local_config, staged_fetch, monkeypatch
+):
+    """Stores written along ``time``, then migrated, take later cycles on ``observation``."""
+    with monkeypatch.context() as patch:
+        patch.setattr(ncep, "write_dim", lambda group, coord="time": "time")
+        assert provider.run_partition(CYCLE) is True
+    assert "time" in stored(local_config, AMDAR_STORE)[0].indexes
+    for prefix in (AMDAR_STORE, ADPUPA_STORE):
+        assert migrate(local_config.icechunk_repo(prefix)).snapshot is not None
+    later = CYCLE + pd.Timedelta(6, "h")
+    assert provider.run_partition(later) is True
+    amdar, attrs = stored(local_config, AMDAR_STORE)
+    assert amdar.sizes[ROW_DIM] == 4 and not amdar.indexes
+    assert attrs[LEDGER_ATTR] == [["2026-10-10T06", "2026-10-10T12"]]
+    assert sorted(amdar["station_id"].values) == ["EU1234", "EU1234", "US0001", "US0001"]
