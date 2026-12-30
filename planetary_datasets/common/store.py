@@ -961,6 +961,21 @@ def missing_periods(
     return [t for t, present in zip(desired, np.isin(wanted, stored)) if not present]
 
 
+def already_stored(incoming: np.ndarray, present: np.ndarray) -> np.ndarray:
+    """Mask of the ``incoming`` append-axis values that are in ``present``.
+
+    ``np.isin`` on object arrays (string ids, such as the JPSS ``granule`` axis) compares
+    every element of ``present`` against ``incoming`` in a Python-level loop: ~10^10
+    comparisons for a few thousand ids against a group of ~10^7. A hash lookup is
+    linear in both, and gives the same answer for every dtype.
+    """
+    incoming = np.atleast_1d(incoming)
+    present = np.atleast_1d(present)
+    if incoming.dtype.kind == "O" or present.dtype.kind == "O":
+        return np.asarray(pd.Index(incoming).isin(present), dtype=bool)
+    return np.isin(incoming, present)
+
+
 def _backoff(attempt: int) -> None:
     """Sleep a jittered exponential interval before retrying a raced commit."""
     time.sleep(min(2**attempt, 30) * (0.5 + random.random()))
@@ -1610,7 +1625,7 @@ def _write_once(
         return True
 
     present = existing.coords[append_dim].values
-    already = np.isin(incoming, present)
+    already = already_stored(incoming, present)
     if already.all():
         logger.debug(f"{incoming[0]} already in store, skipping write")
         return False
