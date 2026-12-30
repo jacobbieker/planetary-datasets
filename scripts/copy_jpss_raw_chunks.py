@@ -370,7 +370,10 @@ class RawCopier:
                 await target.set(dst_key, buffer)
                 totals.chunks += 1
 
-        await asyncio.gather(*(one(*job) for job in jobs))
+        # In batches, so a long slice does not hold hundreds of thousands of coroutines.
+        batch = self.concurrency * 64
+        for begin in range(0, len(jobs), batch):
+            await asyncio.gather(*(one(*job) for job in jobs[begin : begin + batch]))
 
     def run(self, dry_run: bool = False, deadline: Optional[float] = None) -> Totals:
         """Copy (or count) every slice; stop between commits after ``deadline``."""
