@@ -298,6 +298,8 @@ def test_viirs_two_partitions_of_three_spacecraft_append_and_dedupe(
         consolidated=False,
     )
     assert ds.sizes["granule"] == 6
+    # The granule axis is one large chunk, not the first partition's three granules.
+    assert ds["granule"].encoding["chunks"] == (_jpss.GRANULE_AXIS_CHUNK,)
     assert list(ds["granule"].values[:3]) == [
         "2026-10-15T12:30:00.0_n20",
         "2026-10-15T12:30:00.0_n21",

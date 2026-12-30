@@ -360,3 +360,50 @@ def test_aggregate_fractional_cells_and_negative_longitude():
     frame, meta = _agg_inputs(MIN, lat=55.97, lon=-3.19)
     out = uk_pv.aggregate(frame, meta, cell_degrees=0.25)
     assert float(out["cell_lat"][0]) == 55.75 and float(out["cell_lon"][0]) == -3.25
+
+
+def test_aggregate_privacy_default_is_on_and_labelled():
+    """The default output is labelled privacy on and has the yield variable only."""
+    frame, meta = _agg_inputs()
+    out = uk_pv.aggregate(frame, meta)
+    assert out.attrs["privacy"] == "on" and list(out.data_vars) == ["yield_Wh_per_kWp"]
+
+
+def test_aggregate_privacy_off_opt_out(caplog):
+    """privacy=False allows min_systems down to 1, adds counts, capacity and energy, flags attrs."""
+    from loguru import logger
+
+    messages = []
+    sink = logger.add(messages.append, level="INFO")
+    try:
+        frame, meta = _agg_inputs(3)
+        out = uk_pv.aggregate(frame, meta, min_systems=1, privacy=False)
+    finally:
+        logger.remove(sink)
+    assert out.attrs["privacy"] == "off" and any("privacy off" in str(m) for m in messages)
+    assert out["n_systems"].values.tolist() == [[3.0], [3.0]]
+    assert out["capacity_kWp"].values.tolist() == [[6.0], [6.0]]
+    assert out["generation_Wh"].values.tolist() == [[300.0], [300.0]]
+    assert out["yield_Wh_per_kWp"].values.tolist() == [[50.0], [50.0]]
+    assert out.attrs["min_systems_per_cell_and_time"] == 1
+    assert "license" in out.attrs and out.attrs["license"] == "CC BY 4.0"
+    with pytest.raises(ValueError):
+        uk_pv.aggregate(frame, meta, min_systems=0, privacy=False)
+    with pytest.raises(ValueError):
+        uk_pv.aggregate(frame, meta, min_systems=1)
+    with pytest.raises(TypeError):
+        uk_pv.aggregate(frame, meta, 1, False)
+
+
+def test_aggregate_privacy_off_keeps_small_cells_only_with_min_one():
+    """With privacy off, a cell below 20 systems appears; with min_systems=2 a lone one is cut."""
+    frame, meta = _agg_inputs(1)
+    assert uk_pv.aggregate(frame, meta, min_systems=1, privacy=False).sizes["cell"] == 1
+    assert uk_pv.aggregate(frame, meta, min_systems=2, privacy=False).sizes["cell"] == 0
+
+
+def test_to_dataset_is_labelled_privacy_off(tree):
+    """Per-system datasets are labelled privacy off and carry the source licence."""
+    frame = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", root=tree)
+    ds = uk_pv.to_dataset(frame, uk_pv.metadata(tree), resolution="30_minutely")
+    assert ds.attrs["privacy"] == "off" and ds.attrs["license"] == "CC BY 4.0"
