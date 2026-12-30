@@ -55,6 +55,12 @@ DEFAULT_FLIGHTS = "sondehub_pressure_flights"
 # large enough to keep the chunk count (and so the manifest) manageable across the archive.
 TARGET_CHUNK_POINTS = 131_072
 
+# Dimension names (xarray needs them to open the store): per-sample arrays on obs, per-flight
+# ones on flight, the serial index (sorted by serial, not in flight order) on sorted_flight.
+OBS_DIM = "obs"
+FLIGHT_DIM = "flight"
+SORTED_FLIGHT_DIM = "sorted_flight"
+
 # Flights per chunk on the metadata arrays. Deliberately small: appending rewrites
 # whichever chunk the new flights land in, so a large value means every batch rewrites the
 # entire column and leaves the previous copy as garbage. At 65536 that cost 11 GB of dead
@@ -237,9 +243,14 @@ def flight_from_dataset(ds):
     return dict(ds.attrs), times, columns
 
 
-def _create(group, name, dtype, first, chunks, attrs):
+def _create(group, name, dtype, first, chunks, attrs, dim):
     array = group.create_array(
-        name, shape=(len(first),), dtype=dtype, chunks=chunks, compressors=CODEC
+        name,
+        shape=(len(first),),
+        dtype=dtype,
+        chunks=chunks,
+        compressors=CODEC,
+        dimension_names=(dim,),
     )
     array[:] = first
     array.attrs.update(attrs)
@@ -259,7 +270,7 @@ def _append(group, name, values, dtype, varying, attrs):
         array[start:] = values
         return
     chunks = ((len(values),),) if varying else (FLIGHT_CHUNK,)
-    _create(group, name, dtype, values, chunks, attrs)
+    _create(group, name, dtype, values, chunks, attrs, OBS_DIM if varying else FLIGHT_DIM)
 
 
 def write_batch(group, batch):
@@ -298,7 +309,12 @@ def rebuild_index(group):
         if name in group:
             del group[name]
         array = group.create_array(
-            name, shape=(len(values),), dtype=dtype, chunks=(FLIGHT_CHUNK,), compressors=CODEC
+            name,
+            shape=(len(values),),
+            dtype=dtype,
+            chunks=(FLIGHT_CHUNK,),
+            compressors=CODEC,
+            dimension_names=(SORTED_FLIGHT_DIM,),
         )
         array[:] = values
     group.attrs["n_flights"] = int(len(serials))

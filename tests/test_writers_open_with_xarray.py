@@ -129,3 +129,26 @@ def test_sondehub_flight_store_opens(local_config, rectilinear_enabled):
     assert ds.sizes[sondehub_module.FLIGHT_DIM] == 2
     assert ds["obs_count"].values.tolist() == [30, 70]
     assert ds["_serial_sorted"].dims == (sondehub_module.SORTED_FLIGHT_DIM,)
+
+
+def test_sondehub_icechunk_script_store_opens(tmp_path, rectilinear_enabled):
+    """The standalone backfill writer (``sondehub_icechunk.py``) names its dims the same way."""
+    import sondehub_icechunk
+
+    path = str(tmp_path / "flights.icechunk")
+    writer = sondehub_icechunk.FlightWriter(path, target_chunk_points=50)
+    for index, (serial, n) in enumerate((("AAA", 30), ("BBB", 70))):
+        times = np.datetime64(f"2026-01-0{index + 1}T00:00") + np.arange(n).astype("m8[s]")
+        ds = xr.Dataset(
+            {"temperature": ("time", np.linspace(10, -50, n).astype("f4"))},
+            coords={"time": times},
+            attrs={"serial": serial, "launch_site": "06458"},
+        )
+        assert writer.add(ds)
+    writer.commit("test", force_index=True)
+    repo = sondehub_icechunk.open_repo(path, create=False)
+    _no_array_lacks_dimension_names(repo)
+    ds = _open(repo).to_dataset()
+    assert ds.sizes[sondehub_icechunk.OBS_DIM] == 100
+    assert ds["obs_count"].values.tolist() == [30, 70]
+    assert ds["_serial_sorted"].dims == (sondehub_icechunk.SORTED_FLIGHT_DIM,)
