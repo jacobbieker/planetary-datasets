@@ -547,3 +547,102 @@ def building_heights(gdf, tiles: pd.DataFrame, percentile: float = 90.0) -> pd.D
         out[column] = out[column].astype("int64")
     out.attrs["skipped_tiles"] = skipped
     return out
+
+
+HEIGHT_COLUMNS = (
+    "ID",
+    "phase",
+    "height_pctl_m",
+    "height_median_m",
+    "height_max_m",
+    "n_pixels",
+    "n_negative_pixels",
+)
+
+
+class DuplicateIds(ValueError):
+    """The heights table holds a building id more than once."""
+
+
+def write_heights(heights: pd.DataFrame, name: str, config=None) -> str:
+    """Archive per-building heights as one Parquet next to the footprints; never overwrites.
+
+    The table is keyed by the footprint ``ID`` and carries the statistics of
+    :func:`building_heights` plus the LiDAR ``phase`` each row was read from. After the write
+    the file is read back and compared with ``heights``.
+
+    Args:
+        heights: ``ID``, ``phase`` and the statistic columns, one row per building.
+        name: Parquet file name inside :data:`FOOTPRINT_PREFIX`.
+        config: Configuration override.
+
+    Returns:
+        The path or URI written.
+
+    Raises:
+        DuplicateIds: for a repeated ``ID``.
+        ValueError: for a missing column.
+        planetary_datasets.common.vector_archive.AlreadyArchived: when the file exists.
+        AssertionError: when the readback disagrees.
+    """
+    import pyarrow as pa
+
+    from planetary_datasets.common.vector_archive import write_archive
+
+    missing = [c for c in HEIGHT_COLUMNS if c not in heights.columns]
+    if missing:
+        raise ValueError(f"heights lack columns {missing}")
+    table = heights[list(HEIGHT_COLUMNS)].reset_index(drop=True)
+    repeated = table["ID"].duplicated()
+    if repeated.any():
+        raise DuplicateIds(f"duplicate building id {table['ID'][repeated].iloc[0]!r}")
+    attrs = {
+        "title": "Edinburgh region building heights from LiDAR DSM - DTM",
+        "source": f"s3://{BUCKET}/lidar read in place, footprints from OS OpenMap - Local",
+        "license": LICENSE,
+        "license_url": LICENSE_URL,
+        "attribution": f"{LIDAR_ATTRIBUTION}; {OS_ATTRIBUTION}",
+        "key": "ID (OS OpenMap - Local building id)",
+        "note": (
+            "height_pctl_m is the 90th percentile of DSM - DTM clipped at 0 inside the footprint, "
+            "a heuristic for the roof height; NaN where no valid pixel was read. phase is the "
+            "newest LiDAR phase that covered the building."
+        ),
+        "rows": str(len(table)),
+    }
+    path = write_archive(
+        pa.Table.from_pandas(table, preserve_index=False),
+        FOOTPRINT_PREFIX,
+        name,
+        attrs,
+        {"LICENSE-HEIGHTS.txt": f"{LIDAR_ATTRIBUTION}\n{LICENSE}\n{LICENSE_URL}\n"},
+        config,
+    )
+    readback_heights(table, name, config)
+    return path
+
+
+def readback_heights(heights: pd.DataFrame, name: str, config=None) -> None:
+    """Check the stored heights file equals ``heights`` (NaN equal to NaN).
+
+    Raises:
+        AssertionError: on a row count, id set or column value that differs.
+    """
+    from planetary_datasets.common.vector_archive import read_archive
+
+    table, _ = read_archive(FOOTPRINT_PREFIX, name, config)
+    stored = table.to_pandas().set_index("ID")
+    want = heights.set_index("ID")
+    assert len(stored) == len(want), f"{len(stored)} rows stored, expected {len(want)}"
+    assert not stored.index.duplicated().any(), "duplicate ID in the stored heights"
+    assert stored.index.isin(want.index).all(), "stored IDs differ from the written IDs"
+    stored = stored.loc[want.index]
+    for column in want.columns:
+        same = np.isclose(
+            stored[column].to_numpy("float64"),
+            want[column].to_numpy("float64"),
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+        assert same.all(), f"column {column} differs"
