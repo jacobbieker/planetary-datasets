@@ -76,12 +76,8 @@ PRODUCTS: Dict[str, MRMSProduct] = {
         MRMSProduct("PrecipRate", "precipitation_rate", "float16"),
         MRMSProduct("RadarOnly_QPE_01H", "radar_only_qpe_01h", "float32", freq="1h"),
         MRMSProduct("GaugeCorr_QPE_01H", "gauge_corrected_qpe_01h", "float32", freq="1h"),
-        MRMSProduct(
-            "MultiSensor_QPE_01H_Pass1", "multisensor_qpe_01h_pass1", "float32", freq="1h"
-        ),
-        MRMSProduct(
-            "MultiSensor_QPE_01H_Pass2", "multisensor_qpe_01h_pass2", "float32", freq="1h"
-        ),
+        MRMSProduct("MultiSensor_QPE_01H_Pass1", "multisensor_qpe_01h_pass1", "float32", freq="1h"),
+        MRMSProduct("MultiSensor_QPE_01H_Pass2", "multisensor_qpe_01h_pass2", "float32", freq="1h"),
     )
 }
 
@@ -287,8 +283,6 @@ class MRMSProvider(BaseProvider):
         if self.region == "CONUS":
             if self.products == DEFAULT_PRODUCTS:
                 return "bkr/mrms/mrms.icechunk"
-            if self.products == ("PrecipRate",):
-                return "bkr/mrms/mrms_preciprate.icechunk"
         if self.products == DEFAULT_PRODUCTS:
             return f"bkr/mrms/mrms_{self.region}.icechunk"
         slug = "_".join(PRODUCTS[p].variable for p in self.products)
@@ -404,9 +398,7 @@ class MRMSProvider(BaseProvider):
             f"/mrms/ncep/{product}/{filename}"
         )
 
-    def fetch(
-        self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs
-    ) -> List[str]:
+    def fetch(self, it: pd.Timestamp, temp_dir: pathlib.Path | None = None, **kwargs) -> List[str]:
         """Collect the files for the hour starting at ``it``.
 
         Only timesteps that have every requested product are returned. An hour in which
@@ -481,7 +473,8 @@ class MRMSProvider(BaseProvider):
                         temp_dir=temp_dir,
                     )
                     for product in self.products
-                ], compat="no_conflicts"
+                ],
+                compat="no_conflicts",
             )
             steps.append(merged)
 
@@ -490,15 +483,6 @@ class MRMSProvider(BaseProvider):
 
         combined = xr.concat(steps, dim="time")
         return combined.chunk({"time": 1, "latitude": -1, "longitude": -1})
-
-
-class MRMSPrecipRateProvider(MRMSProvider):
-    """CONUS ``PrecipRate`` on its own, for consumers that do not need the type flag."""
-
-    def __init__(self, **kwargs):
-        kwargs.setdefault("products", ("PrecipRate",))
-        super().__init__(**kwargs)
-        self.name = "mrms-preciprate"
 
 
 def region_providers(**kwargs) -> List[MRMSProvider]:
@@ -516,7 +500,7 @@ def region_providers(**kwargs) -> List[MRMSProvider]:
 
 
 def default_providers(**kwargs) -> List[MRMSProvider]:
-    """The full set the archive is built from: CONUS, rate-only, and the four regions.
+    """The full set the archive is built from: CONUS and the four regions.
 
     ``kwargs`` are passed to every provider; ``region``, ``products`` and ``store_prefix``
     are fixed per store and so cannot be supplied.
@@ -529,6 +513,5 @@ def default_providers(**kwargs) -> List[MRMSProvider]:
         )
     return [
         MRMSProvider(**kwargs),
-        MRMSPrecipRateProvider(**kwargs),
         *region_providers(**kwargs),
     ]

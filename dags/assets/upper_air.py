@@ -1,4 +1,4 @@
-"""Dagster assets for upper-air and aircraft observations: AMDAR, IGRA and Sondehub.
+"""Dagster assets for upper-air and aircraft observations: AMDAR and IGRA.
 
 Deliberately no ``from __future__ import annotations`` here. Dagster resolves the
 ``context: dg.AssetExecutionContext`` annotation by identity at decoration time, and
@@ -35,13 +35,11 @@ from planetary_datasets.providers.observations.ncep_prepbufr import (
     pb2nc_config_text,
     source_urls,
 )
-from planetary_datasets.providers.observations.sondehub import SondehubProvider
 
-# Sondehub's archive opens in July 2018.
-SONDEHUB_START = "2018-07-01"
+# sondehub_observations (bkr/obs/sondehub.icechunk) was retired on 2026-12-30; Sondehub
+# flights are archived separately, in the bkr/obs/sondehub_flights* stores.
 IGRA_START = "1979-01-01"
 
-daily_partitions = dg.DailyPartitionsDefinition(start_date=SONDEHUB_START)
 # One partition per GDAS cycle. GDEX publishes a cycle's 48-hour PREPBUFR file about
 # PUBLICATION_LAG_HOURS after it, so the newest partitions are held back by that much.
 amdar_partitions = dg.TimeWindowPartitionsDefinition(
@@ -147,19 +145,6 @@ def igra_station_archive(context: dg.AssetExecutionContext) -> dg.MaterializeRes
     )
 
 
-@dg.asset(
-    name="sondehub_observations",
-    partitions_def=daily_partitions,
-    description="One UTC day of Sondehub amateur radiosonde telemetry from the S3 history archive.",
-    compute_kind="icechunk",
-)
-def sondehub_observations(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
-    """Store one UTC day of Sondehub radiosonde telemetry."""
-    provider = SondehubProvider()
-    written = provider.run_partition(_partition_timestamp(context))
-    return dg.MaterializeResult(metadata={"written": written, "store": provider.store_path})
-
-
 #: Every asset in this module, for ``dags/definitions.py`` to register.
 upper_air_assets = [
     amdar_download,
@@ -167,5 +152,4 @@ upper_air_assets = [
     igra_cds_raw,
     igra_cds_observations,
     igra_station_archive,
-    sondehub_observations,
 ]

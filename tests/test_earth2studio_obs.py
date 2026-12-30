@@ -19,8 +19,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import xarray as xr
-
 from helpers import assert_pipes_accepts, read_store
+
 from planetary_datasets import config as config_module
 from planetary_datasets.common.parquet import ParquetSink
 from planetary_datasets.providers import earth2studio_download as dl
@@ -30,12 +30,13 @@ from planetary_datasets.providers import earth2studio_obs as obs
 #: (which has its own provider).
 CATALOG_OBSERVATION_SOURCES = {
     "GHCNDaily", "GHCNHourly", "GOES", "GOESGLM", "GOESGLMGrid", "HimawariAHI", "IBTrACS",
-    "IEM_ASOS", "ISD", "JPSS", "JPSS_ATMS", "JPSS_CRIS", "MRMS", "MeteosatFCI", "MeteosatLI",
+    "IEM_ASOS", "ISD", "JPSS", "JPSS_ATMS", "JPSS_CRIS", "MeteosatFCI", "MeteosatLI",
     "MetOpAMSUA", "MetOpAVHRR", "MetOpIASI", "MetOpMHS", "NClimGridDaily", "NNJAObsConv",
     "NNJAObsSat", "NNJAObsSatwnd", "NomadsGDASObsConv", "PlanetaryComputerGOES",
     "PlanetaryComputerMODISFire", "PlanetaryComputerOISST", "PlanetaryComputerSentinel3AOD",
     "UFSObsConv", "UFSObsSat",
 }  # fmt: skip
+# MRMS is not mirrored: bkr/obs/mrms_conus was retired; bkr/mrms/mrms is native.
 
 TABLE_SCHEMA = pa.schema(
     [
@@ -241,7 +242,9 @@ def test_the_modis_tile_list_is_the_published_one():
 
 def test_every_store_goes_under_obs_without_clashing_with_an_existing_one():
     assert obs.provider_for("iem_asos").store_prefix == "bkr/obs/iem_asos.parquet"
-    assert obs.provider_for("mrms_conus").store_prefix == "bkr/obs/mrms_conus.icechunk"
+    assert obs.provider_for("nclimgrid_daily").store_prefix == "bkr/obs/nclimgrid_daily.icechunk"
+    retired = {"mrms_conus", "goes_east_conus", "goes_west_pacus"}
+    assert not retired & set(dl.DATASETS)
 
     # bkr/obs already holds the native observation stores; no prefix may be reused.
     import re
@@ -264,7 +267,7 @@ def test_every_store_goes_under_obs_without_clashing_with_an_existing_one():
 
 
 def test_satellite_changeovers_apply_from_their_date():
-    east = dl.DATASETS["goes_east_conus"]
+    east = dl.DATASETS["pc_goes_east_conus"]
     assert east.kwargs_for(dt.datetime(2025, 4, 6, 23))["satellite"] == "goes16"
     assert east.kwargs_for(dt.datetime(2025, 4, 7))["satellite"] == "goes19"
     assert dl.DATASETS["goes_west_fd"].kwargs_for(dt.datetime(2024, 1, 1))["satellite"] == "goes18"
@@ -374,7 +377,9 @@ def test_a_staged_file_with_rows_outside_its_window_is_refused(staged_table, sta
     path = next(staging.rglob("*.parquet"))
     table = pq.read_table(path)
     shifted = table.set_column(
-        0, "time", pa.array(pd.DatetimeIndex(table.column("time").to_pandas()) - pd.Timedelta(2, "h"))
+        0,
+        "time",
+        pa.array(pd.DatetimeIndex(table.column("time").to_pandas()) - pd.Timedelta(2, "h")),
     )
     pq.write_table(shifted, path)
     with pytest.raises(obs.StagedPartitionError, match="outside"):
@@ -389,9 +394,7 @@ def test_nothing_is_published_without_a_manifest(staged_table, staging):
 # --- grids ------------------------------------------------------------------------------
 
 
-def test_a_grid_partition_is_staged_in_batches_with_the_manifest_written_last(
-    registered, staging
-):
+def test_a_grid_partition_is_staged_in_batches_with_the_manifest_written_last(registered, staging):
     dataset = registered(grid_dataset())
     summary = dl.download(dataset.name, HOUR, staging, factory=FakeGrid)
 
@@ -418,9 +421,7 @@ def test_a_failed_frame_fails_the_partition_unless_partial_is_allowed(registered
     assert summary["missing_frames"] == ["2020-01-01T06:20:00", "2020-01-01T06:30:00"]
 
 
-def test_grid_partitions_append_frame_batches_and_keep_static_geolocation_once(
-    registered, staging
-):
+def test_grid_partitions_append_frame_batches_and_keep_static_geolocation_once(registered, staging):
     dataset = registered(grid_dataset())
     publisher = obs.provider_for(dataset.name)
     second = HOUR + dt.timedelta(hours=1)

@@ -15,8 +15,8 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-
 from helpers import read_store as _stored
+
 from planetary_datasets.common.time import freq_to_timedelta
 from planetary_datasets.providers.observations import igra as igra_module
 from planetary_datasets.providers.observations import sondehub as sondehub_module
@@ -59,9 +59,6 @@ from planetary_datasets.providers.observations.upper_air_common import (
     table_to_dataset,
 )
 
-
-
-
 # --- table_to_dataset -------------------------------------------------------------------
 
 
@@ -77,9 +74,10 @@ def test_table_to_dataset_fills_the_schema_and_sorts():
     ds = table_to_dataset(table, schema)
 
     assert list(ds.data_vars) == ["observation", "station_id", "pressure"]
-    assert pd.DatetimeIndex(ds["time"].values).tolist() == pd.DatetimeIndex(
-        ["2026-01-01T03:00", "2026-01-01T06:00"]
-    ).tolist()
+    assert (
+        pd.DatetimeIndex(ds["time"].values).tolist()
+        == pd.DatetimeIndex(["2026-01-01T03:00", "2026-01-01T06:00"]).tolist()
+    )
     # Sorted by time, so the 03:00 row comes first.
     assert ds["observation"].values.tolist() == [2.5, 1.5]
     assert ds["station_id"].values.tolist() == [MISSING_STRING, "AAA"]
@@ -88,9 +86,7 @@ def test_table_to_dataset_fills_the_schema_and_sorts():
 
 
 def test_table_to_dataset_time_is_naive_utc():
-    ds = table_to_dataset(
-        pd.DataFrame({"time": ["2026-01-01T12:00:00+02:00"]}), {"x": "float32"}
-    )
+    ds = table_to_dataset(pd.DataFrame({"time": ["2026-01-01T12:00:00+02:00"]}), {"x": "float32"})
     assert ds["time"].dtype == np.dtype("datetime64[ns]")
     assert pd.Timestamp(ds["time"].values[0]) == pd.Timestamp("2026-01-01T10:00")
 
@@ -139,10 +135,7 @@ class StubPointProvider(PointObservationProvider):
         return ["stub"]
 
     def process(self, input_files, it, temp_dir=None, **kwargs):
-        times = [
-            pd.Timestamp(it) + freq_to_timedelta(o)
-            for o in self.offsets + self.extra_offsets
-        ]
+        times = [pd.Timestamp(it) + freq_to_timedelta(o) for o in self.offsets + self.extra_offsets]
         table = pd.DataFrame({"time": times, "value": np.arange(len(times), dtype="float64")})
         return self.trim_to_window(table_to_dataset(table, {"value": "float32"}), it)
 
@@ -179,7 +172,9 @@ def test_partition_is_missing_until_an_observation_lands_in_it(stub_provider):
 
     # The partition timestamp itself is never a stored value; the window is what counts.
     assert stub_provider.missing_timesteps([day]) == []
-    assert stub_provider.missing_timesteps([day + pd.Timedelta(1, "D")]) == [day + pd.Timedelta(1, "D")]
+    assert stub_provider.missing_timesteps([day + pd.Timedelta(1, "D")]) == [
+        day + pd.Timedelta(1, "D")
+    ]
 
 
 def test_round_trip_through_a_local_store(stub_provider):
@@ -339,11 +334,7 @@ def _met_point_dataset() -> xr.Dataset:
             "obs_vid": (
                 "nobs",
                 np.array([0, 0, 1]),
-                {
-                    "long_name": (
-                        "index of BUFR variable corresponding to the observation type"
-                    )
-                },
+                {"long_name": ("index of BUFR variable corresponding to the observation type")},
             ),
             "obs_lvl": (
                 "nobs",
@@ -562,9 +553,7 @@ def test_igra_cds_provider_processes_a_local_file(local_config, tmp_path):
             "z_coordinate": ("index", np.array([85000.0, 70000.0, 50000.0])),
             "report_timestamp": (
                 "index",
-                pd.to_datetime(
-                    ["2020-01-01T00:00", "2020-01-15T12:00", "2020-02-03T00:00"]
-                ).values,
+                pd.to_datetime(["2020-01-01T00:00", "2020-01-15T12:00", "2020-02-03T00:00"]).values,
             ),
         },
         coords={"index": [0, 1, 2]},
@@ -637,17 +626,28 @@ def _station_line(ident, lat, lon, elev, state, name, start, end, total):
 
 # Two real stations plus one with the blank position fields that make the igra package's
 # own reader raise part-way through the file.
-STATION_LIST_SAMPLE = "\n".join(
-    [
-        _station_line(
-            "ACM00078861", "17.1170", "-61.7830", "10.0", "", "COOLIDGE FIELD", 1947, 1993, 13896
-        ),
-        _station_line(
-            "AEM00041217", "24.4333", "54.6500", "16.0", "", "ABU DHABI INTL", 1983, 2026, 41271
-        ),
-        _station_line("ZZXXXXXXXXX", "", "", "-999.9", "", "NO POSITION", 1900, 1901, 1),
-    ]
-) + "\n"
+STATION_LIST_SAMPLE = (
+    "\n".join(
+        [
+            _station_line(
+                "ACM00078861",
+                "17.1170",
+                "-61.7830",
+                "10.0",
+                "",
+                "COOLIDGE FIELD",
+                1947,
+                1993,
+                13896,
+            ),
+            _station_line(
+                "AEM00041217", "24.4333", "54.6500", "16.0", "", "ABU DHABI INTL", 1983, 2026, 41271
+            ),
+            _station_line("ZZXXXXXXXXX", "", "", "-999.9", "", "NO POSITION", 1900, 1901, 1),
+        ]
+    )
+    + "\n"
+)
 
 
 def test_parse_station_list_handles_blank_and_sentinel_fields(tmp_path):
@@ -1189,7 +1189,6 @@ def test_the_asset_module_defines_the_expected_assets():
         upper_air.igra_cds_raw,
         upper_air.igra_cds_observations,
         upper_air.igra_station_archive,
-        upper_air.sondehub_observations,
     ]
     # Constructing Definitions is the check that dagster accepts the annotations and the
     # dependency between the two IGRA stages.
@@ -1202,7 +1201,6 @@ def test_the_asset_module_defines_the_expected_assets():
         "igra_cds_raw",
         "igra_cds_observations",
         "igra_station_archive",
-        "sondehub_observations",
     }
 
 

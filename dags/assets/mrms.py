@@ -5,8 +5,6 @@ One asset per store, each partitioned by hour so a partition maps exactly onto o
 
 ``mrms_conus``
     CONUS ``PrecipFlag`` + ``PrecipRate`` into ``bkr/mrms/mrms.icechunk``.
-``mrms_preciprate``
-    CONUS ``PrecipRate`` only into ``bkr/mrms/mrms_preciprate.icechunk``.
 ``mrms_region``
     Alaska, Caribbean, Guam and Hawaii into ``bkr/mrms/mrms_<REGION>.icechunk``.
 """
@@ -23,7 +21,6 @@ from dagster import AssetExecutionContext
 from planetary_datasets.providers.mrms import (
     AWS_ARCHIVE_START,
     NON_CONUS_REGIONS,
-    MRMSPrecipRateProvider,
     MRMSProvider,
 )
 
@@ -74,17 +71,6 @@ def mrms_conus_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
 
 
 @dg.asset(
-    name="mrms_preciprate",
-    description="MRMS CONUS PrecipRate only, for consumers that do not need the type flag",
-    partitions_def=conus_partitions,
-    tags=ASSET_TAGS,
-)
-def mrms_preciprate_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
-    """Append one hour of CONUS precipitation rate to the rate-only store."""
-    return _materialize(MRMSPrecipRateProvider(), context.partition_time_window.start)
-
-
-@dg.asset(
     name="mrms_region",
     description="MRMS Alaska, Caribbean, Guam and Hawaii mosaics, one store per domain",
     partitions_def=region_partitions,
@@ -96,4 +82,4 @@ def mrms_region_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
     return _materialize(MRMSProvider(region=region), context.partition_time_window.start)
 
 
-mrms_assets = [mrms_conus_asset, mrms_preciprate_asset, mrms_region_asset]
+mrms_assets = [mrms_conus_asset, mrms_region_asset]

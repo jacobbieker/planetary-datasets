@@ -14,8 +14,8 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-
 from helpers import read_store as stored
+
 from planetary_datasets.providers import mrms
 
 
@@ -102,23 +102,23 @@ class TestConfiguration:
             (mrms.MRMSProvider, {"region": "CARIB"}, "bkr/mrms/mrms_CARIB.icechunk"),
             (mrms.MRMSProvider, {"region": "GUAM"}, "bkr/mrms/mrms_GUAM.icechunk"),
             (mrms.MRMSProvider, {"region": "HAWAII"}, "bkr/mrms/mrms_HAWAII.icechunk"),
-            (mrms.MRMSPrecipRateProvider, {}, "bkr/mrms/mrms_preciprate.icechunk"),
             (
                 mrms.MRMSProvider,
                 {"store_prefix": "bkr/mrms/custom.icechunk"},
                 "bkr/mrms/custom.icechunk",
             ),
         ],
-        ids=["conus", "alaska", "carib", "guam", "hawaii", "preciprate", "explicit_prefix_wins"],
+        ids=["conus", "alaska", "carib", "guam", "hawaii", "explicit_prefix_wins"],
     )
     def test_store_prefix(self, cls, kwargs, expected):
         assert cls(**kwargs).store_prefix == expected
 
-    def test_regional_rate_only_does_not_collide_with_conus(self):
-        """The rate-only store name belongs to CONUS; a region must get its own."""
-        regional = mrms.MRMSPrecipRateProvider(region="HAWAII")
-        assert regional.store_prefix != "bkr/mrms/mrms_preciprate.icechunk"
-        assert "HAWAII" in regional.store_prefix
+    def test_rate_only_stores_get_names_from_their_variables(self):
+        """The retired bkr/mrms/mrms_preciprate.icechunk name is never written again."""
+        for region in ("CONUS", "HAWAII"):
+            rate_only = mrms.MRMSProvider(region=region, products=("PrecipRate",))
+            assert rate_only.store_prefix != "bkr/mrms/mrms_preciprate.icechunk"
+        assert "HAWAII" in mrms.MRMSProvider(region="HAWAII", products=("PrecipRate",)).store_prefix
 
     @pytest.mark.parametrize(
         "products",
@@ -152,7 +152,6 @@ class TestConfiguration:
         prefixes = {p.store_prefix for p in mrms.default_providers()}
         assert prefixes == {
             "bkr/mrms/mrms.icechunk",
-            "bkr/mrms/mrms_preciprate.icechunk",
             "bkr/mrms/mrms_ALASKA.icechunk",
             "bkr/mrms/mrms_CARIB.icechunk",
             "bkr/mrms/mrms_GUAM.icechunk",
@@ -273,7 +272,7 @@ class TestProcess:
             )
 
     def test_unrelated_files_are_ignored(self, tmp_path, fake_loader):
-        provider = mrms.MRMSPrecipRateProvider(region="GUAM", archive_dir=tmp_path)
+        provider = mrms.MRMSProvider(region="GUAM", products=("PrecipRate",), archive_dir=tmp_path)
         ds = provider.process(
             [
                 "MRMS_PrecipRate_00.00_20260920-010000.grib2.gz",

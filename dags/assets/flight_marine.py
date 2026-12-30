@@ -1,15 +1,15 @@
 """Dagster assets for flight tracking and marine float observations.
 
-Two openly-accessible point archives:
+One openly-accessible point archive:
 
 * **OpenSky Network state vectors** — hourly ADS-B samples. The public sample set covers
   every Monday from 2016-06-06 to 2022-06-27, so the partition here is *weekly, anchored
   on Monday*, and each run ingests that day's 24 hourly archives. An hourly partition
   definition would create ~90% empty partitions for the six days a week with no sample.
-* **NOAA OSMC GTS marine reports** — monthly pulls from AOML's ERDDAP, one asset per
-  platform group (drifters, ships, moored buoys, tide gauges, ...).
+The monthly NOAA OSMC assets (``bkr/aoml/aoml_<group>[_2].icechunk``) were retired on
+2026-12-30; OSMC is archived by the ``osmc_ragged`` lane into ``bkr/aoml/v2/``.
 
-Neither source needs a credential. Set ``ICECHUNK_LOCAL_PATH`` to write to a local
+The source needs no credential. Set ``ICECHUNK_LOCAL_PATH`` to write to a local
 directory instead of the public bucket.
 
 The Eurocontrol R&D Archive is licence-gated and hand-downloaded, so it has helpers in
@@ -25,11 +25,6 @@ from planetary_datasets.providers.observations.opensky import (
     SAMPLE_START,
     OpenSkyStatesProvider,
 )
-from planetary_datasets.providers.observations.osmc import (
-    PLATFORM_TYPES,
-    OSMCFloat32Provider,
-    OSMCProvider,
-)
 
 # OpenSky publishes its public samples for Mondays only, and the set is closed: it ends
 # 2022-06-27. day_offset=1 anchors the weekly window on Monday; the end_date stops the
@@ -41,11 +36,6 @@ opensky_partitions = dg.WeeklyPartitionsDefinition(
     end_date=(SAMPLE_END + pd.Timedelta(7, "D")).strftime("%Y-%m-%d"),
     day_offset=1,
 )
-
-# end_offset is left at its default: MonthlyPartitionsDefinition already excludes the
-# in-progress month, and OSMC_RealTime serves a rolling window, so delaying by a further
-# month risks the data ageing out before the partition becomes available.
-osmc_partitions = dg.MonthlyPartitionsDefinition(start_date="2012-01-01")
 
 
 @dg.asset(
@@ -88,8 +78,7 @@ def opensky_states_asset(context) -> dg.MaterializeResult:
             failures.append((hour, exc))
 
     context.log.info(
-        f"{day:%Y-%m-%d}: {written} hour(s) written, {absent} unpublished, "
-        f"{len(failures)} failed"
+        f"{day:%Y-%m-%d}: {written} hour(s) written, {absent} unpublished, {len(failures)} failed"
     )
     if failures:
         hour, exc = failures[0]
@@ -104,45 +93,3 @@ def opensky_states_asset(context) -> dg.MaterializeResult:
             "store_path": dg.MetadataValue.text(provider.store_path),
         }
     )
-
-
-def _osmc_asset(dataset: str, provider_cls: type[OSMCProvider] = OSMCProvider):
-    """Build the monthly OSMC asset for one platform group."""
-    template = provider_cls(dataset)
-
-    @dg.asset(
-        name=template.name,
-        description=f"NOAA OSMC GTS marine observations: {dataset}.\n\n{__doc__}",
-        group_name="flight_marine",
-        partitions_def=osmc_partitions,
-        metadata={
-            "source": dg.MetadataValue.text("noaa-osmc-erddap"),
-            "platform_type": dg.MetadataValue.text(str(PLATFORM_TYPES[dataset] or "all types")),
-            "store": dg.MetadataValue.text(template.store_prefix),
-        },
-        compute_kind="python",
-        tags={"dagster/concurrency_key": "osmc-erddap"},
-    )
-    # context intentionally unannotated; see opensky_states_asset above.
-    def _asset(context) -> dg.MaterializeResult:
-        it = naive_utc(context.partition_time_window.start)
-        provider = provider_cls(dataset)
-        wrote = provider.run_partition(it)
-        return dg.MaterializeResult(
-            metadata={
-                "wrote": dg.MetadataValue.bool(wrote),
-                "month": dg.MetadataValue.text(f"{it:%Y-%m}"),
-                "store_path": dg.MetadataValue.text(provider.store_path),
-            }
-        )
-
-    return _asset
-
-
-# A plain module-level list: dagster's load_assets_from_modules picks up AssetsDefinition
-# objects held in a list as well as bound directly to a module attribute.
-osmc_assets = [
-    _osmc_asset(dataset, cls)
-    for cls in (OSMCProvider, OSMCFloat32Provider)
-    for dataset in PLATFORM_TYPES
-]

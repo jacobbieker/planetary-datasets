@@ -10,10 +10,7 @@ import pandas as pd
 from dagster import AssetExecutionContext
 
 from planetary_datasets.common.store import latest_time
-from planetary_datasets.providers.ifs import (
-    IFSAnalysisProvider,
-    IFSRegriddedAnalysisProvider,
-)
+from planetary_datasets.providers.ifs import IFSAnalysisProvider
 
 #: Most days a scheduled partition may run ahead of the store's last step. Appending further
 #: ahead would leave a hole that an append-only store cannot fill.
@@ -72,39 +69,3 @@ def _materialize(context: AssetExecutionContext, provider) -> dg.MaterializeResu
 def ifs_hres_analysis_asset(context: AssetExecutionContext) -> dg.MaterializeResult:
     """Append one day of native-grid IFS HRES analysis."""
     return _materialize(context, IFSAnalysisProvider())
-
-
-@dg.asset(
-    name="ifs-hres-analysis-regrid-1deg",
-    description="ECMWF IFS HRES analysis regridded to 1 degree, appended to Icechunk.",
-    partitions_def=ifs_partitions_def,
-    tags={
-        "dagster/max_runtime": str(60 * 60 * 6),
-        "dagster/concurrency_key": "ifs",
-    },
-    retry_policy=dg.RetryPolicy(max_retries=3, delay=60),
-)
-def ifs_hres_analysis_regrid_1deg_asset(
-    context: AssetExecutionContext,
-) -> dg.MaterializeResult:
-    """Append one day of IFS HRES analysis regridded to 1 degree."""
-    provider = IFSRegriddedAnalysisProvider(grid=(1.0, 1.0))
-    return _materialize(context, provider)
-
-
-@dg.asset(
-    name="ifs-hres-analysis-regrid-025deg",
-    description="ECMWF IFS HRES analysis regridded to 0.25 degrees, appended to Icechunk.",
-    partitions_def=ifs_partitions_def,
-    tags={
-        "dagster/max_runtime": str(60 * 60 * 12),
-        "dagster/concurrency_key": "ifs",
-    },
-    retry_policy=dg.RetryPolicy(max_retries=3, delay=60),
-)
-def ifs_hres_analysis_regrid_025deg_asset(
-    context: AssetExecutionContext,
-) -> dg.MaterializeResult:
-    """Append one day of IFS HRES analysis regridded to 0.25 degrees."""
-    provider = IFSRegriddedAnalysisProvider(grid=(0.25, 0.25))
-    return _materialize(context, provider)
