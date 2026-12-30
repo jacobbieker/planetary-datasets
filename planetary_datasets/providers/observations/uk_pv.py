@@ -51,6 +51,7 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 import xarray as xr
+from loguru import logger
 
 REPO_ID = "openclimatefix/uk_pv"
 HUB_ROOT = f"datasets/{REPO_ID}"
@@ -379,6 +380,8 @@ def to_dataset(
             "time_zone": "UTC (datetime_GMT)",
             "time_convention": "timestamps mark the end of the averaging/accumulation period",
             "temporal_resolution_minutes": RESOLUTIONS[resolution],
+            "privacy": "off",
+            "privacy_note": "per-system series keyed by ss_id (anonymised at source)",
             **({"caveat": FIVE_MIN_CAVEAT} if instantaneous else {}),
         },
     )
@@ -422,6 +425,7 @@ def aggregate(
     cell_degrees: float = 1.0,
     min_systems: int = MIN_SYSTEMS_FLOOR,
     clean: bool = True,
+    privacy: bool = True,
 ) -> xr.Dataset:
     """Capacity-normalised yield per grid cell, published only where enough systems report.
 
@@ -436,27 +440,38 @@ def aggregate(
     lower-left corners, not system positions. Re-identification is not otherwise ruled out;
     the guarantee is the per-time minimum number of reporting systems behind each value.
 
+    With ``privacy=False`` (explicit opt-out; the default stays private) ``min_systems`` may be
+    any value from 1, and ``n_systems``, ``capacity_kWp`` and the summed ``generation_Wh`` are
+    also output. Every output then carries the attribute ``privacy="off"`` (``"on"`` otherwise),
+    so it is labelled. The source dataset is already anonymised and CC BY 4.0, so privacy-off
+    outputs may be stored like any other output; they still contain no system identifiers.
+
     Args:
         frame: Rows from :func:`read`.
         meta: :func:`metadata` table, indexed by ``ss_id``.
         resolution: ``30_minutely`` or ``5_minutely``.
         cell_degrees: Cell size in degrees (any positive value).
-        min_systems: Minimum distinct reporting systems per ``(time, cell)``; must be at
-            least :data:`MIN_SYSTEMS_FLOOR`.
+        min_systems: Minimum distinct reporting systems per ``(time, cell)``; at least
+            :data:`MIN_SYSTEMS_FLOOR`, or at least 1 when ``privacy`` is False.
         clean: Apply :func:`drop_implausible` to the rows first (default). Rows of systems
             missing from ``meta`` or with ``kWp <= 0``, NaN values and duplicates are always
             dropped.
+        privacy: Keyword-only. False lifts the floor and adds the count, capacity and energy
+            variables; the output is labelled ``privacy="off"``.
 
     Raises:
         ValueError: on an unknown resolution, non-positive ``cell_degrees`` or
-            ``min_systems`` below the floor.
+            ``min_systems`` below the floor (below 1 with ``privacy=False``).
     """
     if resolution not in RESOLUTIONS:
         raise ValueError(f"resolution must be one of {sorted(RESOLUTIONS)}, got {resolution!r}")
     if not cell_degrees > 0:
         raise ValueError("cell_degrees must be positive")
-    if min_systems < MIN_SYSTEMS_FLOOR:
-        raise ValueError(f"min_systems must be at least {MIN_SYSTEMS_FLOOR}, got {min_systems}")
+    floor = MIN_SYSTEMS_FLOOR if privacy else 1
+    if min_systems < floor:
+        raise ValueError(f"min_systems must be at least {floor}, got {min_systems}")
+    if not privacy:
+        logger.info(f"uk_pv.aggregate: privacy off, min_systems={min_systems}")
     info = meta[["latitude_rounded", "longitude_rounded", "kWp"]].dropna()
     info = info[info["kWp"] > 0]
     work = frame.drop_duplicates(["ss_id", "datetime_GMT"], keep="last")
@@ -479,17 +494,32 @@ def aggregate(
     wide = yield_series.unstack(["ilat", "ilon"]).sort_index()
     wide = wide.sort_index(axis=1)
     cells = list(wide.columns)
-    out = xr.Dataset(
-        {
-            "yield_Wh_per_kWp": (
+    shape = (len(wide), len(cells))
+    data_vars = {
+        "yield_Wh_per_kWp": (
+            ("time", "cell"),
+            wide.to_numpy("float64").reshape(shape),
+            {
+                "units": "Wh kW-1",
+                "long_name": "energy per installed kWp over the period ending at time",
+            },
+        )
+    }
+    if not privacy:
+        for column, name, units, dtype in (
+            ("n", "n_systems", "1", "float64"),
+            ("capacity", "capacity_kWp", "kW", "float64"),
+            ("energy", "generation_Wh", "Wh", "float64"),
+        ):
+            values = grouped[column].unstack(["ilat", "ilon"]).reindex(index=wide.index)
+            values = values.reindex(columns=wide.columns)
+            data_vars[name] = (
                 ("time", "cell"),
-                wide.to_numpy("float64").reshape(len(wide), len(cells)),
-                {
-                    "units": "Wh kW-1",
-                    "long_name": "energy per installed kWp over the period ending at time",
-                },
+                values.to_numpy(dtype).reshape(shape),
+                {"units": units},
             )
-        },
+    out = xr.Dataset(
+        data_vars,
         coords={
             "time": ("time", wide.index.to_numpy().astype("datetime64[ns]")),
             "cell_lat": ("cell", np.array([c[0] * cell_degrees for c in cells], "float64")),
@@ -506,9 +536,13 @@ def aggregate(
             "temporal_resolution_minutes": RESOLUTIONS[resolution],
             "cell_degrees": cell_degrees,
             "min_systems_per_cell_and_time": min_systems,
-            "privacy": (
+            "privacy": "on" if privacy else "off",
+            "privacy_note": (
                 "no system identifiers or locations; values are NaN unless at least "
                 "min_systems_per_cell_and_time distinct systems reported"
+                if privacy
+                else "privacy off: count, capacity and energy are included and "
+                "min_systems_per_cell_and_time may be below 20; no system identifiers"
             ),
         },
     )
