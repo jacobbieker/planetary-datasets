@@ -32,11 +32,13 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime
-from typing import Iterable, Sequence
+from datetime import date, datetime, timedelta
+from typing import Callable, Iterable, Sequence, TypeVar
 
 import numpy as np
 import pandas as pd
@@ -89,10 +91,51 @@ def family_of(set_name: str) -> str:
     return set_name.rsplit("_", 1)[-1].lower()
 
 
+T = TypeVar("T")
+RETRIES = 3
+RETRY_PAUSE = 15.0
+CHECK_VARIABLES = ("t2", "u")
+
+
+class SkippedFiles(RuntimeError):
+    """Raised by a run that left files out, after everything else was written."""
+
+
+def with_retries(call: Callable[[], T], what: str, pause: float | None = None) -> T:
+    """Call ``call``, retrying a failure up to :data:`RETRIES` times with doubling pauses.
+
+    Args:
+        call: The operation; any exception counts as a failure.
+        what: Label for the log.
+        pause: First pause in seconds; defaults to :data:`RETRY_PAUSE`.
+
+    Raises:
+        Exception: the last failure once the retries are used up.
+    """
+    wait = RETRY_PAUSE if pause is None else pause
+    for attempt in range(RETRIES + 1):
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001 - retried, then raised
+            if attempt == RETRIES:
+                raise
+            logger.warning(f"{what}: {type(exc).__name__}: {exc}; retry {attempt + 1}")
+            time.sleep(wait * 2**attempt)
+    raise AssertionError("unreachable")
+
+
 def _filesystem():
     import s3fs
 
-    return s3fs.S3FileSystem(anon=True, client_kwargs={"region_name": REGION})
+    return s3fs.S3FileSystem(
+        anon=True,
+        client_kwargs={"region_name": REGION},
+        config_kwargs={
+            "connect_timeout": 30,
+            "read_timeout": 120,
+            "retries": {"max_attempts": 8, "mode": "adaptive"},
+        },
+    )
 
 
 def parse_name(key: str) -> Source | None:
@@ -112,7 +155,9 @@ def list_files(sets: Iterable[str], start: date, end: date, fs=None) -> dict[str
         found: list[Source] = []
         for year in range(start.year, end.year + 1):
             try:
-                keys = fs.find(f"{BUCKET}/{name}/{year}")
+                keys = with_retries(
+                    lambda: fs.find(f"{BUCKET}/{name}/{year}"), f"listing {name}/{year}"
+                )
             except FileNotFoundError:
                 continue
             for key in keys:
@@ -126,10 +171,28 @@ def list_files(sets: Iterable[str], start: date, end: date, fs=None) -> dict[str
 def make_registry(store=None, bucket: str = BUCKET):
     """Object-store registry for the anonymous bucket (or ``store``, in tests)."""
     from obspec_utils.registry import ObjectStoreRegistry
+
+    return ObjectStoreRegistry({f"s3://{bucket}/": store or _s3_store(bucket)})
+
+
+def _s3_store(bucket: str):
+    """Anonymous S3 store with request timeouts and retries."""
     from obstore.store import S3Store
 
-    return ObjectStoreRegistry(
-        {f"s3://{bucket}/": store or S3Store(bucket, region=REGION, skip_signature=True)}
+    return S3Store(
+        bucket,
+        region=REGION,
+        skip_signature=True,
+        client_options={"timeout": timedelta(seconds=120)},
+        retry_config={
+            "max_retries": 8,
+            "backoff": {
+                "init_backoff": timedelta(seconds=1),
+                "max_backoff": timedelta(seconds=60),
+                "base": 2,
+            },
+            "retry_timeout": timedelta(minutes=5),
+        },
     )
 
 
@@ -158,25 +221,47 @@ def open_one(source: Source, registry) -> xr.Dataset:
 
 
 def signature(ds: xr.Dataset) -> tuple:
-    """What two files must share to be stacked: variables, dims and shapes."""
-    return tuple(sorted((name, v.dims, v.shape) for name, v in ds.data_vars.items()))
+    """What two files must share to be stacked: variables, dims and shapes (not ``init_time``)."""
+    return tuple(
+        sorted(
+            (
+                name,
+                tuple(d for d in v.dims if d != "init_time"),
+                tuple(n for d, n in zip(v.dims, v.shape) if d != "init_time"),
+            )
+            for name, v in ds.data_vars.items()
+        )
+    )
 
 
 def build_virtual_dataset(
-    sources: Sequence[Source], registry, set_name: str, workers: int = 4
+    sources: Sequence[Source],
+    registry,
+    set_name: str,
+    workers: int = 4,
+    reference: tuple | None = None,
+    pause: float | None = None,
 ) -> tuple[xr.Dataset | None, list[tuple[Source, str]]]:
     """The files stacked on ``init_time``, and the ``(source, reason)`` of those left out.
 
-    The first readable file fixes the variables and shapes of the batch; one that differs, or
-    that cannot be opened, is reported and left out.
+    A file that cannot be opened after :data:`RETRIES` retries raises, so that nothing newer is
+    written past it. A file that opens but whose variables or shapes differ from ``reference``
+    (the group's stored layout; the first file when None) or whose name disagrees with its
+    content is left out and reported.
+
+    Raises:
+        Exception: the last failure of a file that would not open.
     """
 
     def attempt(source: Source):
-        try:
+        def once():
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 return open_one(source, registry)
-        except Exception as exc:  # noqa: BLE001 - reported to the caller with the file
+
+        try:
+            return with_retries(once, f"opening {source.url}", pause)
+        except ValueError as exc:
             return exc
 
     with ThreadPoolExecutor(workers) as pool:
@@ -184,10 +269,13 @@ def build_virtual_dataset(
     kept: list[tuple[Source, xr.Dataset]] = []
     skipped: list[tuple[Source, str]] = []
     for source, got in zip(sources, opened):
-        if isinstance(got, Exception):
+        if isinstance(got, ValueError):
             skipped.append((source, f"{type(got).__name__}: {got}"))
-        elif kept and signature(got) != signature(kept[0][1]):
-            skipped.append((source, "variables or shapes differ from the batch"))
+            continue
+        if reference is None:
+            reference = signature(got)
+        if signature(got) != reference:
+            skipped.append((source, "variables or shapes differ from the group's"))
         else:
             kept.append((source, got))
     if not kept:
@@ -215,15 +303,21 @@ def build_virtual_dataset(
     return ds, skipped
 
 
-def stored_inits(session, path: str) -> np.ndarray:
-    """``init_time`` values of group ``path``, empty when it does not exist yet."""
+def _stored_group(session, path: str) -> xr.Dataset | None:
+    """Group ``path`` of the session's store, or None when it does not exist yet."""
     import zarr
 
     try:
         zarr.open_group(session.store, path=path, mode="r")
-        return xr.open_zarr(session.store, group=path, consolidated=False).init_time.values
-    except (FileNotFoundError, zarr.errors.GroupNotFoundError, AttributeError):
-        return np.array([], dtype="datetime64[ns]")
+    except (FileNotFoundError, zarr.errors.GroupNotFoundError):
+        return None
+    return xr.open_zarr(session.store, group=path, consolidated=False)
+
+
+def stored_inits(session, path: str) -> np.ndarray:
+    """``init_time`` values of group ``path``, empty when it does not exist yet."""
+    ds = _stored_group(session, path)
+    return np.array([], dtype="datetime64[ns]") if ds is None else ds.init_time.values
 
 
 def _stamp_root(session) -> None:
@@ -234,6 +328,52 @@ def _stamp_root(session) -> None:
     root.attrs.update({"license": LICENSE, "attribution": CITATION})
 
 
+def _append(
+    repo, set_name: str, sources: Sequence[Source], registry, workers: int, pause: float | None
+) -> dict:
+    """Append the files not yet stored (newer to ``<set>``, older to ``late/<set>``).
+
+    The caller holds the writer claim. A file that will not open raises before any commit of
+    this call, so no newer file is written past it.
+    """
+    out = {"appended": 0, "late": 0, "skipped": []}
+    session = repo.writable_session("main")
+    main_ds = _stored_group(session, set_name)
+    main_inits = (
+        np.array([], dtype="datetime64[ns]") if main_ds is None else main_ds.init_time.values
+    )
+    late_inits = stored_inits(session, f"{LATE}/{set_name}")
+    have = {np.datetime64(t, "ns") for t in (*main_inits, *late_inits)}
+    todo = [
+        s for s in sorted(sources, key=lambda s: s.init) if np.datetime64(s.init, "ns") not in have
+    ]
+    newest = main_inits.max() if len(main_inits) else None
+    fresh = [s for s in todo if newest is None or np.datetime64(s.init, "ns") > newest]
+    late = [s for s in todo if s not in fresh]
+    reference = None if main_ds is None else signature(main_ds)
+    built = []
+    for batch, path, key in ((fresh, set_name, "appended"), (late, f"{LATE}/{set_name}", "late")):
+        if not batch:
+            continue
+        ds, skipped = build_virtual_dataset(batch, registry, set_name, workers, reference, pause)
+        out["skipped"] += [(s.url, why) for s, why in skipped]
+        if ds is not None:
+            built.append((ds, path, key))
+    for ds, path, key in built:
+        session = repo.writable_session("main")
+        existing = len(stored_inits(session, path)) > 0
+        ds.vz.to_icechunk(
+            session.store, group=path, **({"append_dim": "init_time"} if existing else {})
+        )
+        _stamp_root(session)
+        first, last = ds.init_time.values[[0, -1]]
+        session.commit(f"aiwp {path}: {first}..{last} ({ds.sizes['init_time']} inits, virtual)")
+        out[key] = int(ds.sizes["init_time"])
+    for url, why in out["skipped"]:
+        logger.warning(f"not written {url}: {why}")
+    return out
+
+
 def append_inits(
     repo,
     set_name: str,
@@ -241,57 +381,74 @@ def append_inits(
     registry,
     workers: int = 4,
     name: str | None = None,
+    pause: float | None = None,
 ) -> dict:
-    """Append the files not yet stored: newer ones to ``<set>``, older ones to ``late/<set>``.
-
-    Each part is one commit, made under the store's writer claim.
+    """Append the files not yet stored under the store's writer claim, as ``name``.
 
     Returns:
         ``{"appended": n, "late": n, "skipped": [(url, reason), ...]}``.
     """
     from planetary_datasets.providers.odim.pvol import unique_writer, writer_claim
 
-    out = {"appended": 0, "late": 0, "skipped": []}
     with writer_claim(repo, name or unique_writer("aiwp")):
-        session = repo.writable_session("main")
-        main_inits = stored_inits(session, set_name)
-        late_inits = stored_inits(session, f"{LATE}/{set_name}")
-        have = {np.datetime64(t, "ns") for t in (*main_inits, *late_inits)}
-        todo = [
-            s
-            for s in sorted(sources, key=lambda s: s.init)
-            if np.datetime64(s.init, "ns") not in have
-        ]
-        newest = main_inits.max() if len(main_inits) else None
-        fresh = [s for s in todo if newest is None or np.datetime64(s.init, "ns") > newest]
-        late = [s for s in todo if s not in fresh]
-        parts = ((fresh, set_name, "appended"), (late, f"{LATE}/{set_name}", "late"))
-        for batch, path, key in parts:
-            if not batch:
-                continue
-            ds, skipped = build_virtual_dataset(batch, registry, set_name, workers)
-            out["skipped"] += [(s.url, why) for s, why in skipped]
-            if ds is None:
-                continue
-            session = repo.writable_session("main")
-            existing = len(stored_inits(session, path)) > 0
-            ds.vz.to_icechunk(
-                session.store, group=path, **({"append_dim": "init_time"} if existing else {})
-            )
-            _stamp_root(session)
-            first, last = ds.init_time.values[[0, -1]]
-            session.commit(f"aiwp {path}: {first}..{last} ({ds.sizes['init_time']} inits, virtual)")
-            out[key] = int(ds.sizes["init_time"])
-    for url, why in out["skipped"]:
-        logger.warning(f"not written {url}: {why}")
-    return out
+        return _append(repo, set_name, sources, registry, workers, pause)
+
+
+def run(
+    repo,
+    files: dict[str, list[Source]],
+    registry,
+    opener: Callable[[Source], xr.Dataset],
+    batch: int = 8,
+    workers: int = 4,
+    pause: float | None = None,
+    name: str | None = None,
+) -> dict[str, dict]:
+    """Append ``files`` batch by batch under one writer claim, then read the store back.
+
+    Returns:
+        ``{set: {"appended": n, "late": n, "skipped": [...], "checked": n}}``.
+
+    Raises:
+        AssertionError: when the readback disagrees with the source files.
+        SkippedFiles: after the readback, when any file was left out.
+    """
+    from planetary_datasets.providers.odim.pvol import unique_writer, writer_claim
+
+    totals: dict[str, dict] = {}
+    with writer_claim(repo, name or unique_writer("aiwp")):
+        for set_name, sources in files.items():
+            total = {"appended": 0, "late": 0, "skipped": [], "checked": 0}
+            for i in range(0, len(sources), batch):
+                got = _append(repo, set_name, sources[i : i + batch], registry, workers, pause)
+                for key in ("appended", "late"):
+                    total[key] += got[key]
+                total["skipped"] += got["skipped"]
+            total["checked"] = readback(repo, set_name, sources, opener)
+            totals[set_name] = total
+            logger.info(f"{set_name}: {total}")
+    left = [url for t in totals.values() for url, _ in t["skipped"]]
+    if left:
+        raise SkippedFiles(f"{len(left)} file(s) left out, e.g. {left[0]}")
+    return totals
+
+
+def _reader_config():
+    """Repository config registering the anonymous NOAA bucket as a virtual chunk container."""
+    import icechunk
+
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(
+            f"s3://{BUCKET}/", icechunk.s3_store(region=REGION, anonymous=True)
+        )
+    )
+    return config
 
 
 def open_set(set_name: str, prefix: str | None = None, late: bool = False) -> xr.Dataset:
     """Open one group of a store lazily and anonymously; reads go to the NOAA bucket."""
     import icechunk
-
-    from planetary_datasets.providers.noaa_cdr_lai_fapar import virtual_config
 
     container = f"s3://{BUCKET}/"
     storage = icechunk.s3_storage(
@@ -302,7 +459,7 @@ def open_set(set_name: str, prefix: str | None = None, late: bool = False) -> xr
     )
     repo = icechunk.Repository.open(
         storage,
-        config=virtual_config(container),
+        config=_reader_config(),
         authorize_virtual_chunk_access=icechunk.containers_credentials(
             {container: icechunk.s3_anonymous_credentials()}
         ),
@@ -311,34 +468,72 @@ def open_set(set_name: str, prefix: str | None = None, late: bool = False) -> xr
     return xr.open_zarr(repo.readonly_session("main").store, group=path, consolidated=False)
 
 
-def readback(repo, set_name: str, sources: Sequence[Source], opener, variable: str = "t2") -> int:
-    """Check the stored inits and the values of ``variable`` against the source files.
+def open_source(source: Source, fs=None) -> xr.Dataset:
+    """The source file opened directly (not through the references), for comparison."""
+    if source.url.startswith("file://"):
+        return xr.open_dataset(source.url.removeprefix("file://"))
+    fs = fs or _filesystem()
+    return xr.open_dataset(fs.open(source.url.removeprefix("s3://"), "rb"), engine="h5netcdf")
 
-    Compares the first, middle and last file of ``sources`` at lead steps 0 and 4: the values
-    read through the references must equal ``opener(source)[variable]`` (a dataset opened
-    directly from the file), and ``init_time`` must be unique and increasing.
+
+def readback(
+    repo,
+    set_name: str,
+    sources: Sequence[Source],
+    opener: Callable[[Source], xr.Dataset],
+    variables: Sequence[str] = CHECK_VARIABLES,
+) -> int:
+    """Check the stored inits and values against the source files, for ``<set>`` and ``late/<set>``.
+
+    In each group present, the first, middle and last of the ``sources`` stored there are
+    compared at the first, middle and last lead step, for every variable of ``variables`` the
+    group has (the default covers 2-D ``t2`` and 3-D ``u``): the values read through the
+    references must equal those of ``opener(source)`` (a dataset opened directly from the file).
+    ``init_time`` must be unique and increasing in ``<set>``.
 
     Returns:
-        The number of files checked.
+        The number of files compared.
 
     Raises:
-        AssertionError: on a missing ``init_time`` or a differing value.
+        AssertionError: on a missing ``init_time``, a bad order or a differing value.
     """
-    ds = xr.open_zarr(repo.readonly_session("main").store, group=set_name, consolidated=False)
-    picks = sorted({0, len(sources) // 2, len(sources) - 1})
-    for i in picks:
-        source = sources[i]
-        index = ds.indexes["init_time"].get_loc(pd.Timestamp(source.init))
-        want = opener(source)[variable]
-        for step in (0, 4):
-            got = ds[variable].isel(init_time=index, lead_time=step).values
-            np.testing.assert_array_equal(got, want.isel(time=step).values)
-    assert ds.indexes["init_time"].is_monotonic_increasing and ds.indexes["init_time"].is_unique
-    return len(picks)
+    session = repo.readonly_session("main")
+    checked = 0
+    for path in (set_name, f"{LATE}/{set_name}"):
+        ds = _stored_group(session, path)
+        if ds is None:
+            continue
+        index = ds.indexes["init_time"]
+        assert index.is_unique, f"{path}: init_time repeats"
+        if path == set_name:
+            assert index.is_monotonic_increasing, f"{path}: init_time not increasing"
+        here = [s for s in sources if pd.Timestamp(s.init) in index]
+        if not here:
+            continue
+        steps = sorted({0, ds.sizes["lead_time"] // 2, ds.sizes["lead_time"] - 1})
+        for source in {s.init: s for s in (here[0], here[len(here) // 2], here[-1])}.values():
+            i = index.get_loc(pd.Timestamp(source.init))
+            want = opener(source)
+            for variable in variables:
+                if variable not in ds:
+                    continue
+                for step in steps:
+                    got = with_retries(
+                        lambda: ds[variable].isel(init_time=i, lead_time=step).values,
+                        f"reading {path}/{variable}",
+                    )
+                    np.testing.assert_array_equal(got, want[variable].isel(time=step).values)
+            checked += 1
+    assert checked or not sources, f"{set_name}: none of the files is stored"
+    return checked
 
 
-def main(argv=None) -> None:
-    """Append one family's initialisations of ``--start``..``--end``, ``--batch`` per commit."""
+def main(argv=None) -> int:
+    """Append one family's initialisations of ``--start``..``--end``, then read them back.
+
+    Returns:
+        0 when everything was written and read back, 1 when files were left out.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--family", choices=sorted(SETS), required=True)
     parser.add_argument("--sets", nargs="+")
@@ -360,15 +555,22 @@ def main(argv=None) -> None:
         split_dim="init_time",
         source_region=REGION,
     )
-    registry = make_registry()
-    for set_name, sources in list_files(sets, args.start, args.end).items():
-        total = {"appended": 0, "late": 0}
-        for i in range(0, len(sources), args.batch):
-            got = append_inits(repo, set_name, sources[i : i + args.batch], registry, args.workers)
-            total["appended"] += got["appended"]
-            total["late"] += got["late"]
-        logger.info(f"{set_name}: {total['appended']} appended, {total['late']} late")
+    fs = _filesystem()
+    files = list_files(sets, args.start, args.end, fs=fs)
+    try:
+        run(
+            repo,
+            files,
+            make_registry(),
+            lambda source: open_source(source, fs),
+            args.batch,
+            args.workers,
+        )
+    except SkippedFiles as exc:
+        logger.error(str(exc))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

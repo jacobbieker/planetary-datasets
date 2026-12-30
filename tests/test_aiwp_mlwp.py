@@ -34,9 +34,7 @@ def fake_file(path, init: str, seed: int, steps=5, nlev=2, ny=6, nx=8, drop=None
             "latitude": np.linspace(90, -90, ny, dtype="float32"),
             "longitude": np.linspace(0, 360, nx, endpoint=False, dtype="float32"),
         },
-        attrs={
-            "initialization_time": init.replace("T", "T") + ":00:00" if len(init) == 13 else init
-        },
+        attrs={"initialization_time": init},
     )
     enc = {
         "t2": {"zlib": True, "chunksizes": (1, ny, nx)},
@@ -73,9 +71,17 @@ def make_sources(src, inits, **kwargs):
     return out
 
 
-def open_repo(local_config, config, name="test/aiwp.icechunk"):
-    """The store opened for writing."""
-    return local_config.icechunk_repo(name, config=config)
+def open_repo(local_config, config, src=None, name="test/aiwp.icechunk"):
+    """The store opened for writing; with ``src``, also authorised to read its files back."""
+    if src is None:
+        return local_config.icechunk_repo(name, config=config)
+    return icechunk.Repository.open_or_create(
+        local_config.icechunk_storage(name),
+        config,
+        authorize_virtual_chunk_access=icechunk.containers_credentials(
+            {f"file://{src}/": icechunk.credentials.LocalFileSystemAccess}
+        ),
+    )
 
 
 def open_reader(local_config, config, src, name="test/aiwp.icechunk"):
@@ -189,3 +195,96 @@ def test_second_writer_is_refused(archive, local_config):
     claim_writer(repo, "other@host:1:x")
     with pytest.raises(WriterError):
         aw.append_inits(repo, SET, sources, registry, 1)
+
+
+def local_open(source):
+    """The source file opened directly."""
+    return xr.open_dataset(source.url.removeprefix("file://"))
+
+
+def test_transient_open_failure_is_retried(archive, local_config, monkeypatch):
+    """A file that fails once is retried and written, not left out."""
+    src, registry, config = archive
+    sources = make_sources(src, ["2024-01-01T00:00:00", "2024-01-01T12:00:00"])
+    calls = {"n": 0}
+    real = aw.open_one
+
+    def flaky(source, reg):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("connection reset")
+        return real(source, reg)
+
+    monkeypatch.setattr(aw, "open_one", flaky)
+    repo = open_repo(local_config, config)
+    got = aw.append_inits(repo, SET, sources, registry, 1, pause=0)
+    assert got["appended"] == 2 and got["skipped"] == []
+
+
+def test_persistent_open_failure_raises_and_writes_nothing_newer(
+    archive, local_config, monkeypatch
+):
+    """A file that will not open stops the batch: the newer init is not written past it."""
+    src, registry, config = archive
+    sources = make_sources(src, ["2024-01-01T00:00:00", "2024-01-01T12:00:00"])
+    real = aw.open_one
+
+    def down(source, reg):
+        if source.init.hour == 0:
+            raise OSError("down")
+        return real(source, reg)
+
+    monkeypatch.setattr(aw, "open_one", down)
+    repo = open_repo(local_config, config)
+    with pytest.raises(OSError):
+        aw.append_inits(repo, SET, sources, registry, 1, pause=0)
+    session = repo.readonly_session("main")
+    assert len(aw.stored_inits(session, SET)) == 0
+
+
+def test_run_holds_one_claim_reads_back_and_fails_on_skips(archive, local_config, monkeypatch):
+    """The claim spans every batch, the readback runs, and skipped files fail the run."""
+    import zarr
+
+    src, registry, config = archive
+    inits = [f"2024-01-0{d}T{h}:00:00" for d in (1, 2) for h in ("00", "12")]
+    sources = make_sources(src, inits)
+    repo = open_repo(local_config, config, src)
+    seen = []
+    real = aw._append
+
+    def spy(repo_, *args):
+        root = zarr.open_group(repo_.readonly_session("main").store, mode="r")
+        seen.append(root.attrs.get("writer"))
+        return real(repo_, *args)
+
+    monkeypatch.setattr(aw, "_append", spy)
+    totals = aw.run(repo, {SET: sources}, registry, local_open, batch=1, workers=1, pause=0)
+    assert totals[SET]["appended"] == 4 and totals[SET]["checked"] >= 3
+    assert len(seen) == 4 and seen[1] == seen[2] == seen[3] and seen[1]
+    root = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert root.attrs["writer"] == ""
+
+    bad = src / f"{SET}_2024010312_f000_f240_06.nc"
+    fake_file(bad, "2024-01-03T12:00:00", 5, drop="u")
+    extra = aw.Source(SET, datetime(2024, 1, 3, 12), f"file://{bad}")
+    with pytest.raises(aw.SkippedFiles):
+        aw.run(repo, {SET: [*sources, extra]}, registry, local_open, pause=0, workers=1)
+
+
+def test_readback_detects_a_wrong_value_in_late_group(archive, local_config):
+    """A comparison file that differs from what the references read fails the readback."""
+    src, registry, config = archive
+    sources = make_sources(src, ["2024-01-02T00:00:00", "2024-01-01T00:00:00"])
+    repo = open_repo(local_config, config, src)
+    aw.append_inits(repo, SET, sources[:1], registry, 1)
+    aw.append_inits(repo, SET, sources, registry, 1)
+    assert aw.readback(repo, SET, sources, local_open) == 2
+
+    def tampered(source):
+        ds = local_open(source).load()
+        ds["u"] = ds["u"] + 1
+        return ds
+
+    with pytest.raises(AssertionError):
+        aw.readback(repo, SET, sources[1:], tampered)
