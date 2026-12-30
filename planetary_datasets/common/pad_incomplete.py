@@ -7,6 +7,15 @@ full axis length and adds a boolean ``complete`` array along the axis. Nothing i
 and nothing is deleted: the step a short array never received is padded with the array's
 fill value, and ``complete`` is False there so a reader can skip or mask it.
 
+A string array is padded with its empty-string fill. An integer array whose fill value real
+data can take (a time encoded as an integer with fill 0, say) is refused unless
+``sentinel=True``: the array then gets a fill value its data does not hold (the dtype's
+minimum, which is also the ``NaT`` bit pattern for int64 times) and a matching ``_FillValue``
+attribute, so xarray masks the padded steps instead of reading them as values. Before the fill
+changes, every position of the existing extent that holds no chunk (zarr does not store a
+chunk equal to the fill) gets one holding the old fill value, so every existing position reads
+exactly as before. No existing chunk is overwritten.
+
 Where an array's rows sit on the axis is read from the store's own history rather than
 guessed (:func:`locate_rows`): an array first written by a later partition holds its rows from
 that partition's first step (the layout :mod:`~planetary_datasets.common.densify` repairs),
@@ -46,9 +55,115 @@ PAD_SLAB_BYTES = 32 << 20
 #: Name of the per-step flag array the repair adds.
 COMPLETE = "complete"
 
+#: Largest integer array (uncompressed) scanned for the sentinel before its fill changes,
+#: and most chunks of its existing extent that may lack a chunk and be given one.
+SENTINEL_SCAN_BYTES = 256 << 20
+SENTINEL_MAX_MATERIALIZE = 100_000
+
 
 class PadError(ValueError):
     """The store cannot be padded without guessing."""
+
+
+def _is_string(array: zarr.Array) -> bool:
+    return getattr(array.dtype, "kind", "O") in "OUSTV" or "str" in str(array.dtype)
+
+
+def _string_fill_is_empty(array: zarr.Array) -> bool:
+    fill = array.fill_value
+    return fill is None or (isinstance(fill, (str, bytes, np.str_, np.bytes_)) and not fill)
+
+
+def sentinel_for(array: zarr.Array) -> int | None:
+    """The fill value an integer array is switched to, or None for any other dtype.
+
+    The dtype's minimum for a signed integer (for int64 the ``NaT`` bit pattern, so a time
+    encoded as an integer decodes to ``NaT``), its maximum for an unsigned one.
+    """
+    dtype = np.dtype(array.dtype)
+    if not np.issubdtype(dtype, np.integer):
+        return None
+    info = np.iinfo(dtype)
+    return int(info.min if np.issubdtype(dtype, np.signedinteger) else info.max)
+
+
+def _chunk_keys(path: str, shape: tuple[int, ...], chunks: tuple[int, ...]) -> list[str]:
+    grid = [range(-(-n // c)) for n, c in zip(shape, chunks)]
+    return [f"{path}/c/" + "/".join(map(str, key)) for key in itertools.product(*grid)]
+
+
+def missing_chunks(store, path: str, array: zarr.Array) -> list[tuple[int, ...]]:
+    """Chunk coordinates of ``array``'s current extent that hold no chunk."""
+    keys = _chunk_keys(path, array.shape, array.chunks)
+    if len(keys) > SENTINEL_MAX_MATERIALIZE * 10:
+        raise PadError(f"{path}: {len(keys)} chunks are too many to check for a sentinel fill")
+    gate = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+    async def exists(name: str) -> bool:
+        async with gate:
+            return await store.exists(name)
+
+    async def probe() -> list[bool]:
+        return await asyncio.gather(*(exists(k) for k in keys))
+
+    held = sync(probe())
+    return [
+        tuple(int(i) for i in key.rpartition("/c/")[2].split("/"))
+        for key, ok in zip(keys, held)
+        if not ok
+    ]
+
+
+def plan_sentinel(store, path: str, array: zarr.Array) -> dict[str, Any]:
+    """Check that ``array`` can switch to its sentinel fill without changing a value.
+
+    Raises:
+        PadError: Not an integer array, too large to scan, its data holds the sentinel, it
+            already declares a different ``_FillValue``, or too many positions lack a chunk.
+    """
+    sentinel = sentinel_for(array)
+    if sentinel is None:
+        raise PadError(f"{path}: no sentinel fill for dtype {array.dtype}")
+    if "_FillValue" in array.attrs and array.attrs["_FillValue"] != sentinel:
+        raise PadError(
+            f"{path} declares _FillValue {array.attrs['_FillValue']!r}, different from its "
+            f"zarr fill {array.fill_value!r}"
+        )
+    nbytes = int(np.prod(array.shape)) * np.dtype(array.dtype).itemsize
+    if nbytes > SENTINEL_SCAN_BYTES:
+        raise PadError(f"{path}: {nbytes >> 20} MB is too large to scan for the sentinel")
+    if np.any(array[...] == sentinel):
+        raise PadError(f"{path}: its data holds the sentinel {sentinel}")
+    holes = missing_chunks(store, path, array)
+    if len(holes) > SENTINEL_MAX_MATERIALIZE:
+        raise PadError(f"{path}: {len(holes)} positions hold no chunk, too many to materialize")
+    return {"value": sentinel, "old_fill": array.fill_value.item(), "holes": holes}
+
+
+def apply_sentinel(store, group: zarr.Group, path: str, plan: dict[str, Any]) -> zarr.Array:
+    """Write the old fill into each chunk-less position, then switch the fill to the sentinel.
+
+    Only positions that hold no chunk are written, so no existing chunk is overwritten, and
+    every position of the existing extent reads the same before and after.
+    """
+    from zarr.core.buffer import default_buffer_prototype
+
+    array = group[path]
+    old = np.asarray(plan["old_fill"], dtype=array.dtype)
+    with zarr.config.set({"array.write_empty_chunks": True}):
+        array = group[path]
+        for coord in plan["holes"]:
+            region = tuple(
+                slice(i * c, min((i + 1) * c, n))
+                for i, c, n in zip(coord, array.chunks, array.shape)
+            )
+            array[region] = old
+    meta = array.metadata.to_dict()
+    meta["fill_value"] = plan["value"]
+    meta.setdefault("attributes", {})["_FillValue"] = plan["value"]
+    buffer = type(array.metadata).from_dict(meta).to_buffer_dict(default_buffer_prototype())
+    sync(store.set(f"{path}/zarr.json", buffer["zarr.json"]))
+    return group[path]
 
 
 class _History:
@@ -246,6 +361,7 @@ def pad_incomplete_axis(
     commit: bool = True,
     branch: str = "main",
     values: bool = True,
+    sentinel: bool = False,
 ) -> tuple[icechunk.Session, dict[str, Any]]:
     """Give every array the full axis and flag the steps a short array lacks, in a new commit.
 
@@ -263,13 +379,16 @@ def pad_incomplete_axis(
         branch: Branch to read and commit to.
         values: Compare the values of moved rows before committing (False on a metadata
             copy, which holds no chunks to read; positions are still checked).
+        sentinel: Give a short integer array whose fill value real data can take a fill
+            value its data does not hold, with a matching ``_FillValue`` attribute (see the
+            module docstring), instead of refusing it.
 
     Returns:
         The session, and a summary: ``snapshot`` (the one corrected), ``steps``, ``short``
         (array -> original length), ``rows`` (array -> axis step of each row, as a list),
         ``incomplete`` (steps where an array that exists is missing), ``late`` (array -> first
-        step it holds), ``padded`` (False when the store was already dense or a dry run) and
-        ``snapshot_after`` (set once committed).
+        step it holds), ``sentinel`` (array -> the new fill value), ``padded`` (False when the
+        store was already dense or a dry run) and ``snapshot_after`` (set once committed).
 
     Raises:
         PadError: An array is longer than the axis or holds no rows, a short array cannot take
@@ -288,6 +407,7 @@ def pad_incomplete_axis(
         "rows": {},
         "incomplete": 0,
         "late": {},
+        "sentinel": {},
         "padded": False,
     }
     longer = [p for p, a, ax in arrays if a.shape[ax] > total]
@@ -298,15 +418,25 @@ def pad_incomplete_axis(
         return session, summary
     if COMPLETE in group:
         raise PadError(f"{COMPLETE!r} already exists")
+    sentinels: dict[str, dict[str, Any]] = {}
     for path, array, axis in short:
-        if getattr(array.dtype, "kind", "O") in "OUSTV" or "str" in str(array.dtype):
-            raise PadError(f"{path} is a string array ({array.dtype}); it cannot be padded")
         if array.shape[axis] == 0:
             raise PadError(f"{path} holds no rows; its steps cannot be placed")
-        if not _marks_absence(array):
-            raise PadError(f"{path} has fill value {array.fill_value!r}, which real data can take")
         if array.chunks[axis] != 1:
             raise PadError(f"{path} holds {array.chunks[axis]} steps per chunk")
+        if _is_string(array):
+            if not _string_fill_is_empty(array):
+                raise PadError(f"{path} is a string array with fill {array.fill_value!r}")
+            continue
+        if _marks_absence(array):
+            continue
+        if not sentinel or sentinel_for(array) is None:
+            raise PadError(f"{path} has fill value {array.fill_value!r}, which real data can take")
+        sentinels[path] = plan_sentinel(session.store, path, array)
+        summary["sentinel"][path] = sentinels[path]["value"]
+        summary.setdefault("materialized", {})[path] = sorted(
+            {int(c[axis]) for c in sentinels[path]["holes"]}
+        )
     history = _History(repo, branch, append_dim)
     complete = np.ones(total, dtype=bool)
     for path, array, axis in short:
@@ -327,7 +457,14 @@ def pad_incomplete_axis(
     before = zarr.open_group(
         repo.readonly_session(snapshot_id=corrected).store, mode="r", zarr_format=3
     )
-    for path, array, axis in short:
+    for path, plan in sentinels.items():
+        logger.info(
+            f"{path}: fill {plan['old_fill']!r} -> {plan['value']}, "
+            f"{len(plan['holes'])} chunk-less position(s) given the old fill"
+        )
+        apply_sentinel(session.store, group, path, plan)
+    for path, _, axis in short:
+        array = group[path]
         rows = summary["rows"][path]
         shape = list(array.shape)
         shape[axis] = total
@@ -369,11 +506,13 @@ def pad_incomplete_axis(
             "long_name": "every variable holds data at this step",
             "comment": (
                 "False where a variable that exists at an earlier step was never written for "
-                "this step (a partial append); that variable reads as its fill value there. "
+                "this step (a partial append); that variable reads as its fill value there "
+                "(NaN, NaT, an empty string, or its _FillValue, which xarray masks). "
                 "Variables first written later are absent before their first step by design "
                 "and do not clear this flag; see late_variables."
             ),
             "late_variables": json.dumps(summary["late"]),
+            "sentinel_fill_variables": json.dumps(summary["sentinel"]),
         }
     )
     change = (
@@ -381,6 +520,8 @@ def pad_incomplete_axis(
         f"{COMPLETE!r} ({summary['incomplete']} incomplete step(s)); nothing truncated; "
         f"corrects snapshot {corrected}"
     )
+    if sentinels:
+        change += f"; fill switched to a sentinel for {sorted(sentinels)}"
     revisions = json.loads(group.attrs.get("revisions", "[]"))
     revisions.append(
         {
@@ -399,6 +540,14 @@ def pad_incomplete_axis(
     summary["padded"] = True
     logger.info(change)
     return session, summary
+
+
+def _equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Element-wise equality, NaN and NaT equal to themselves; strings compared plainly."""
+    try:
+        return bool(np.array_equal(a, b, equal_nan=True))
+    except TypeError:
+        return bool(np.array_equal(a, b))
 
 
 def _slabs(moved: list[int], rows: dict[int, int] | list[int], per_slab: int):
@@ -465,12 +614,12 @@ def compare_moved(
         n = next(done)
         if n % 50 == 0 or n == len(slabs):
             logger.info(f"{path}: compared {n} of {len(slabs)} slab(s) of moved rows")
-        if np.array_equal(want, got, equal_nan=True):
+        if _equal(want, got):
             return None
         for src in range(lo, hi):
             i = src - lo
             here = tuple(i if d == axis else slice(None) for d in range(old.ndim))
-            if not np.array_equal(want[here], got[here], equal_nan=True):
+            if not _equal(want[here], got[here]):
                 return src
         return lo
 
@@ -505,7 +654,9 @@ def check_padding(
             continue
         rows = summary["rows"][path]
         written = present_rows(before.store, path, old.shape, old.chunks, axis)
-        wanted = [rows[i] for i in written]
+        # Rows given a chunk holding the old fill before a sentinel switch hold one now.
+        given = set(summary.get("materialized", {}).get(path, []))
+        wanted = sorted(rows[i] for i in set(written) | given)
         held = present_rows(store, path, new.shape, new.chunks, axis)
         if held != wanted:
             problems.append(f"{path}: chunks sit at steps {held[:3]}.., expected {wanted[:3]}..")
