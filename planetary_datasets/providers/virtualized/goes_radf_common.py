@@ -1377,6 +1377,7 @@ def ingest_all_days(
     store_suffix: str = "",
     rename_store_fn: Callable[[str, str], None] | None = None,
     open_processes: int | None = None,
+    post_write_fn: Callable[[Any, str | None, xr.Dataset], None] | None = None,
 ) -> None:
     """Ingest every selected day for a single channel into repo, in batches
     of batch_size days per commit.
@@ -1394,6 +1395,10 @@ def ingest_all_days(
     here from ``bucket``; 0 or 1 opens them in this process. A caller-supplied
     ``registry`` is honoured by opening in-process unless ``open_processes``
     is passed explicitly. See :mod:`fast_open` for the measurements.
+
+    ``post_write_fn(session, group, vds)`` runs after each batch's virtual
+    write and before its commit, so a mission can add native chunks to the
+    same commit (GK-2A materialises its occasional uncompressed files there).
     """
     if channel_label is None:
         if not isinstance(channel, int) or channel < 1 or channel > 16:
@@ -1731,6 +1736,8 @@ def ingest_all_days(
                         vds.vz.to_icechunk(
                             session.store, group=group, append_dim="t"
                         )
+                    if post_write_fn is not None:
+                        post_write_fn(session, group, vds)
 
             with timer("Committing to icechunk"):
                 msg = (
@@ -2342,6 +2349,7 @@ def ingest_backwards(
     probe_list_fn: Callable[..., list[str]] | None = None,
     day_urls_fn: Callable[[tuple[int, int]], list[str]] | None = None,
     scan_start_fn: Callable[[str], np.datetime64] = parse_scan_start_to_datetime,
+    post_write_fn: Callable[[Any, str | None, xr.Dataset], None] | None = None,
     rename_store_fn: Callable[[str, str], None] | None = None,
 ) -> list[str]:
     """Ingest a channel backwards from end_date, one store per combinable era.
@@ -2453,6 +2461,7 @@ def ingest_backwards(
             store_suffix=suffix,
             rename_store_fn=rename_store_fn,
             repo_reopen_fn=lambda s=suffix: repo_factory(s),
+            post_write_fn=post_write_fn,
         )
         suffixes.append(suffix)
 

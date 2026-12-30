@@ -260,12 +260,26 @@ def test_hour_prefixes_cross_a_month_end():
     ]
 
 
-def test_uncompressed_files_are_still_filtered_out(local_config, archive, fake_ingest):
+def test_uncompressed_files_are_filtered_out_when_not_materialised(
+    local_config, archive, fake_ingest, monkeypatch
+):
+    monkeypatch.setenv("GK2A_MATERIALISE_UNCOMPRESSED", "0")
     _seed(local_config, np.datetime64("2026-10-06T12:00:20", "ns"))
     archive.add(dt.datetime(2026, 10, 6, 12, 10))
     archive.add(dt.datetime(2026, 10, 6, 12, 20), size=mod.grid_size(BAND) ** 2 * 2)
 
     assert mod.append_latest(BAND, now=NOW, config=local_config)["appended"] == 1
+
+
+def test_uncompressed_files_are_kept_for_materialising_by_default(
+    local_config, archive, fake_ingest, monkeypatch
+):
+    monkeypatch.delenv("GK2A_MATERIALISE_UNCOMPRESSED", raising=False)
+    _seed(local_config, np.datetime64("2026-10-06T12:00:20", "ns"))
+    archive.add(dt.datetime(2026, 10, 6, 12, 10))
+    archive.add(dt.datetime(2026, 10, 6, 12, 20), size=mod.grid_size(BAND) ** 2 * 2)
+
+    assert mod.append_latest(BAND, now=NOW, config=local_config)["appended"] == 2
 
 
 # ---------------------------------------------------------------------------
