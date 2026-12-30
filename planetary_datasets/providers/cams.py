@@ -288,18 +288,42 @@ def cdsapi_credentials(config: Config | None = None) -> tuple[str, str] | None:
     return cfg.credentials.cdsapi_url or DEFAULT_ADS_URL, key
 
 
+def _cdsapirc_path() -> pathlib.Path:
+    rc = os.environ.get("CDSAPI_RC")
+    return pathlib.Path(rc).expanduser() if rc else pathlib.Path.home() / ".cdsapirc"
+
+
 def _cdsapirc_exists() -> bool:
     """True when the ``cdsapi`` client would find a usable rc file on its own."""
-    rc = os.environ.get("CDSAPI_RC")
-    if rc:
-        return pathlib.Path(rc).expanduser().is_file()
-    return (pathlib.Path.home() / ".cdsapirc").is_file()
+    return _cdsapirc_path().is_file()
+
+
+def ads_entry_from_rc(path: pathlib.Path | None = None) -> tuple[str, str] | None:
+    """The ``(url, key)`` pair of an rc file that points at the Atmosphere Data Store.
+
+    One rc file often lists both the Climate and the Atmosphere Data Store, each a
+    ``url:``/``key:`` pair. ``cdsapi`` keeps whichever comes last, which sends CAMS
+    requests to the Climate Data Store with its key. Returns None when no pair names the
+    ADS, leaving the file to ``cdsapi``.
+    """
+    path = path if path is not None else _cdsapirc_path()
+    if not path.is_file():
+        return None
+    url = None
+    for line in path.read_text().splitlines():
+        name, _, value = line.partition(":")
+        if name.strip() == "url":
+            url = value.strip()
+        elif name.strip() == "key" and url and "ads.atmosphere" in url:
+            return url, value.strip()
+    return None
 
 
 def cds_client(config: Config | None = None, quiet: bool = False, **kwargs: Any):
     """Build a ``cdsapi.Client`` for the Atmosphere Data Store.
 
-    Prefers ``CDSAPI_URL``/``CDSAPI_KEY`` from the configuration, then ``~/.cdsapirc``.
+    Prefers ``CDSAPI_URL``/``CDSAPI_KEY`` from the configuration, then ``~/.cdsapirc``
+    (its ADS entry, when it lists more than one Data Store; see :func:`ads_entry_from_rc`).
     Raises :class:`~planetary_datasets.config.MissingCredential` when neither is present,
     so a misconfigured job fails before it queues a multi-hour request.
     """
@@ -316,6 +340,9 @@ def cds_client(config: Config | None = None, quiet: bool = False, **kwargs: Any)
             "CDSAPI_URL) in .env or the environment, or write a ~/.cdsapirc file. "
             f"The ADS endpoint is {DEFAULT_ADS_URL}."
         )
+    ads = ads_entry_from_rc()
+    if ads is not None:
+        return cdsapi.Client(url=ads[0], key=ads[1], quiet=quiet, **kwargs)
     return cdsapi.Client(quiet=quiet, **kwargs)
 
 

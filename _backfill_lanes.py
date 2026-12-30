@@ -325,6 +325,17 @@ LANES: dict[str, Lane] = {
     # FMI has a complete 00Z run up within the day, and a part-published run is failed and
     # retried at the next pass, so a day's lag keeps the store a day behind rather than two.
     "silam_aerosol": Lane(_provider("silam", "SILAMAerosolProvider"), "2025-04-26", "1D", 24),
+    # CAMS global composition fields no other store holds (bkr/cams/
+    # cams_global_composition_extra.icechunk): three ADS requests a day, two at a time. The
+    # ADS keeps the last 30 days on disk and the rest on tape, so the recent days go first
+    # (minutes each) and the tape backlog follows; the 12Z run is in by ~22Z.
+    "cams_composition_extra": Lane(
+        _provider("cams_composition_extra", "CAMSCompositionExtraProvider"),
+        "2015-01-01",
+        "1D",
+        30,
+        recent_days=30,
+    ),
     # From 2024 only: from 2008 it ran at ~16 min per 4 h window, over a year of backfill.
     "metop_avhrr": Lane(
         _provider("polar", "MetopAvhrrProvider"), "2024-01-01", "4h", 6, recent_days=7

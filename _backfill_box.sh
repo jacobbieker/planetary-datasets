@@ -131,6 +131,8 @@ declare -A LANES=(
   [mrms_guam]="_backfill_lanes.py mrms_guam --threads 2"
   [mrms_hawaii]="_backfill_lanes.py mrms_hawaii --threads 2"
   [silam_aerosol]="_backfill_lanes.py silam_aerosol --threads 4 --pause 21600"
+  # CAMS composition fields no other store holds; queue-bound on the ADS, not CPU-bound.
+  [cams_composition_extra]="_backfill_lanes.py cams_composition_extra --threads 4 --pause 21600"
   [metop_avhrr]="_backfill_lanes.py metop_avhrr --threads 4"
   [metop_gome]="_backfill_lanes.py metop_gome --threads 2"
   # PAUSED 2026-10-17, by request, to free the CPU for the JPSS and AMPS catch-ups (~1 h per
