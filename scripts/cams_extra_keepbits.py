@@ -3,22 +3,24 @@
     cd SCRATCH && python /path/to/scripts/cams_extra_keepbits.py [--measure]
 
 It reads ``samples/`` and writes ``keepbits/`` in the working directory. ``samples/``
-holds the ADS bundles fetched for the analysis (00Z analyses, lead 0):
-``season_sl``/``season_pl``/``season_ml`` for 2025-03-15, 2025-06-15 and 2025-09-15 and
-``dec_ml`` for 2026-12-20, the model-level ones on every tenth level and level 137. The
-December single- and pressure-level fields are read from the published store
-(2026-12-29 00Z). For every variable the keepbits holding 99% of the real information
-(:mod:`planetary_datasets.common.bitinfo`) is computed for every 2-D field (each sample,
-level and step) and the largest is kept, never below :data:`FLOOR`. The keepbits of the
-information pooled over a sample's levels, as xbitinfo computes it for a whole variable,
-is reported alongside.
+holds the ADS bundles fetched for the analysis, all from the 00Z run: ``season_sl``,
+``season_pl`` and ``season_ml`` (lead 0) and ``season_sl_fc`` (lead 6 h, since the
+accumulated fluxes are zero at lead 0) for 2025-03-15, 2025-06-15 and 2025-09-15, and
+``dec_ml`` (lead 0) for 2026-12-20; the model-level ones are on every tenth level and
+level 137. All eight steps of 2026-12-29 are read from the published store as well.
 
-The held-out check uses 2026-12-29 18Z (the +6 h forecast of the 12Z run) from the
-published store, and the December model-level sample for the model-level store: the
-keepbits each field would need on its own, the largest relative error, the change of the
-area-weighted global mean and of the vertical integral, and that NaN and zero stay so.
-``--measure`` also writes that day twice to local stores, as is and rounded, and reports
-the stored size of each.
+For every variable the keepbits holding 99% of the real information
+(:mod:`planetary_datasets.common.bitinfo`) is computed for every 2-D field (each sample,
+level and step) and the largest is kept, never below :data:`FLOOR`. A species of the
+model-level store keeps at least as many bits as it needed on pressure levels and at the
+lowest model level.
+
+The held-out check uses 2026-12-28 18Z (the +6 h forecast of the 12Z run), a day not
+sampled, from the published store, and the December model-level sample for the
+model-level store: the keepbits each field would need on its own, the largest relative
+error, the change of the area-weighted global mean and of the vertical integral, and that
+NaN and zero stay so. ``--measure`` also writes 2026-12-29 twice to local stores, as is
+and rounded, and reports the stored size of each.
 
 Writes ``keepbits.json``, ``check.json`` and ``keepbits_module.py`` (the source of
 :mod:`planetary_datasets.providers.cams_composition_extra_keepbits`) to ``keepbits/``.
@@ -31,9 +33,11 @@ import pathlib
 import sys
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import xarray as xr
+from loguru import logger
 
 from planetary_datasets.common.bitinfo import keepbits
 from planetary_datasets.common.store import bitround
@@ -43,7 +47,16 @@ from planetary_datasets.providers.cams import float16_unsafe
 FLOOR = 7
 SAMPLES_DIR = "samples"
 OUT_DIR = "keepbits"
-BUNDLES = ("season_sl", "season_pl", "season_ml", "dec_ml")
+BUNDLES = ("season_sl", "season_sl_fc", "season_pl", "season_ml", "dec_ml")
+HELD_OUT_DAY = "2026-12-28"
+#: Raised by hand to what the held-out day needed, where that was more than the samples:
+#: large-scale wet deposition of dust is zero nearly everywhere on the sampled days.
+RAISED_AFTER_CHECK = {
+    "wet_deposition_of_dust_aerosol_0_03_to_0_55um_by_large_scale_precipitation": 17,
+    "wet_deposition_of_dust_aerosol_0_55_to_9um_by_large_scale_precipitation": 16,
+}
+#: numpy's bitwise work releases the GIL, so fields go through a few threads.
+POOL = ThreadPoolExecutor(4)
 PUBLISHED = "bkr/cams/cams_global_composition_extra.icechunk"
 DEC_DAY = "2026-12-29"
 
@@ -71,8 +84,8 @@ def _fields(array: xr.DataArray) -> np.ndarray:
     return stacked.reshape(-1, array.sizes["latitude"], array.sizes["longitude"])
 
 
-def published_day() -> xr.Dataset:
-    """2026-12-29 from the published store, read anonymously."""
+def published_day(date: str) -> xr.Dataset:
+    """One day of the published store, read anonymously."""
     import icechunk
 
     storage = icechunk.s3_storage(
@@ -83,7 +96,7 @@ def published_day() -> xr.Dataset:
     )
     session = icechunk.Repository.open(storage).readonly_session("main")
     ds = xr.open_zarr(session.store, consolidated=False)
-    day = ds["time"].dt.floor("D") == np.datetime64(DEC_DAY)
+    day = ds["time"].dt.floor("D") == np.datetime64(date)
     return ds.isel(time=np.flatnonzero(day.values)).sortby("time")
 
 
@@ -95,25 +108,32 @@ def choose(samples: pathlib.Path, workdir: pathlib.Path, december: xr.Dataset) -
     bundles = {
         k: _open_bundle(samples, k, workdir) for k in BUNDLES if (samples / f"{k}.nc.zip").exists()
     }
-    dec0 = december.isel(time=0)
-    found: dict[str, dict[str, list[int]]] = {"extra": {}, "ml": {}}
     per_field: dict[str, dict[str, list[int]]] = {"extra": {}, "ml": {}}
 
     def add(store: str, name: str, array) -> None:
         fields = _fields(array)
-        found[store].setdefault(name, []).append(keepbits(fields, axis=-1, floor=FLOOR))
-        per_field[store].setdefault(name, []).extend(keepbits(f, floor=FLOOR) for f in fields)
+        each = POOL.map(lambda f: keepbits(f, floor=FLOOR), fields)
+        per_field[store].setdefault(name, []).extend(each)
+        logger.info(f"{store} {name}: {len(fields)} fields, up to {max(per_field[store][name])}")
 
     for name in extra.SINGLE_LEVEL:
-        add("extra", extra.store_name(name, "single"), dec0[extra.store_name(name, "single")])
+        add("extra", extra.store_name(name, "single"), december[extra.store_name(name, "single")])
     for name in extra.PRESSURE_LEVEL:
-        add("extra", extra.store_name(name, "pressure"), dec0[extra.store_name(name, "pressure")])
+        add(
+            "extra",
+            extra.store_name(name, "pressure"),
+            december[extra.store_name(name, "pressure")],
+        )
     for name in extra.MODEL_LEVEL:
-        add("extra", extra.store_name(name, "model"), dec0[extra.store_name(name, "model")])
-    tables = {"season_sl": extra.SINGLE_LEVEL, "season_pl": extra.PRESSURE_LEVEL}
+        add("extra", extra.store_name(name, "model"), december[extra.store_name(name, "model")])
+    tables = {
+        "season_sl": extra.SINGLE_LEVEL,
+        "season_sl_fc": extra.SINGLE_LEVEL,
+        "season_pl": extra.PRESSURE_LEVEL,
+    }
     for key, table in tables.items():
         if key in bundles:
-            level = "single" if key == "season_sl" else "pressure"
+            level = "pressure" if key == "season_pl" else "single"
             for name, array in _by_name(bundles[key], table).items():
                 add("extra", extra.store_name(name, level), array)
     for key in ("season_ml", "dec_ml"):
@@ -122,10 +142,22 @@ def choose(samples: pathlib.Path, workdir: pathlib.Path, december: xr.Dataset) -
                 add("ml", extra.store_name(name, "pressure"), array)
                 lowest = array.isel(model_level=int(np.argmax(array["model_level"].values)))
                 add("extra", extra.store_name(name, "model"), lowest)
+    chosen = {s: {k: max(v) for k, v in d.items()} for s, d in per_field.items()}
+    # The model-level store also takes, per species, the most the same field needed on
+    # pressure levels and at the lowest model level: those were sampled at every step
+    # and in every season, the model-level samples at lead 0 only.
+    model_level_only = dict(chosen["ml"])
+    for name in extra.MODEL_LEVEL:
+        plain = extra.store_name(name, "pressure")
+        related = [
+            chosen["extra"].get(plain, FLOOR),
+            chosen["extra"][extra.store_name(name, "model")],
+        ]
+        chosen["ml"][plain] = max([chosen["ml"].get(plain, FLOOR), *related])
     return {
-        "extra": {k: max(v) for k, v in per_field["extra"].items()},
-        "ml": {k: max(v) for k, v in per_field["ml"].items()},
-        "pooled": {s: {k: max(v) for k, v in d.items()} for s, d in found.items()},
+        "extra": chosen["extra"],
+        "ml": chosen["ml"],
+        "ml_from_model_level_samples": model_level_only,
         "samples": sorted(bundles),
     }
 
@@ -206,11 +238,16 @@ def measure(day: xr.Dataset, bits: dict[str, int], workdir: pathlib.Path, chunks
 
 MODULE_HEADER = '''"""Bit-rounding keepbits of the CAMS composition-extra stores.
 
-Generated by ``scripts/cams_extra_keepbits.py``. Samples: {samples}.
+Generated by ``scripts/cams_extra_keepbits.py`` from these samples:
+
+{samples}
 
 For each variable, the mantissa bits holding 99% of its real information (Klöwer et al. 2021,
 :mod:`planetary_datasets.common.bitinfo`), the largest over the samples, never fewer
-than :data:`KEEPBITS_FLOOR`. Variables not listed keep the floor.
+than :data:`KEEPBITS_FLOOR`. Variables not listed keep the floor. A species of the
+model-level store keeps at least what it needed on pressure levels and at the lowest model
+level, which were sampled at every step and season. Two large-scale dust wet-deposition
+entries were raised to what the held-out check day needed (``RAISED_AFTER_CHECK``).
 """
 
 #: Fewest mantissa bits any variable keeps: a value is good to one part in 256.
@@ -232,19 +269,23 @@ def render_module(bits: dict) -> str:
     """Source of ``planetary_datasets/providers/cams_composition_extra_keepbits.py``."""
     dates = {
         "season_sl": "2025-03-15/06-15/09-15 single level",
+        "season_sl_fc": "2025-03-15/06-15/09-15 single level at +6 h",
         "season_pl": "2025-03-15/06-15/09-15 pressure levels",
         "season_ml": "2025-03-15/06-15/09-15 model levels",
         "dec_ml": "2026-12-20 model levels",
     }
-    samples = [dates[k] for k in bits["samples"]] + ["2026-12-29 single and pressure levels"]
-    out = MODULE_HEADER.format(samples="; ".join(samples), floor=FLOOR)
+    samples = [dates[k] for k in bits["samples"]] + ["2026-12-29 all steps, single and pressure"]
+    out = MODULE_HEADER.format(samples="\n".join(f"- {x}" for x in samples), floor=FLOOR)
     for label, key, store in (
         ("EXTRA_KEEPBITS", "extra", "bkr/cams/cams_global_composition_extra.icechunk"),
         ("ML_KEEPBITS", "ml", "bkr/cams/cams_global_composition_extra_ml.icechunk"),
     ):
         out += f"#: Variables of {store} that keep more than the floor.\n"
         out += f"{label}: dict[str, int | None] = {{\n"
-        for name, k in sorted(bits[key].items()):
+        table = dict(bits[key])
+        if key == "extra":
+            table.update({n: max(table[n], k) for n, k in RAISED_AFTER_CHECK.items()})
+        for name, k in sorted(table.items()):
             if k > FLOOR:
                 out += f'    "{name}": {k},\n'
         out += "}\n\n"
@@ -255,13 +296,14 @@ def main(argv) -> int:
     """Run the analysis; see the module docstring for the arguments."""
     samples, out = pathlib.Path(SAMPLES_DIR), pathlib.Path(OUT_DIR)
     out.mkdir(parents=True, exist_ok=True)
-    december = published_day()
+    december = published_day(DEC_DAY)
+    held_out = published_day(HELD_OUT_DAY)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         bits = choose(samples, pathlib.Path(tmp), december)
         (out / "keepbits.json").write_text(json.dumps(bits, indent=1, sort_keys=True))
         (out / "keepbits_module.py").write_text(render_module(bits))
-        # 18Z: the +6 h forecast of the 12Z run, none of whose fields were sampled.
-        report = {"check": check(december.isel(time=6).load(), bits["extra"])}
+        # 18Z of a day not sampled: the +6 h forecast of the 12Z run.
+        report = {"check": check(held_out.isel(time=6).load(), bits["extra"])}
         ml = ml_step(samples, pathlib.Path(tmp))
         if ml is not None:
             report["check_ml"] = check(ml, bits["ml"])
