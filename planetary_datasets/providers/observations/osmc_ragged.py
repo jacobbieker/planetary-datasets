@@ -1,8 +1,10 @@
 """NOAA OSMC / AOML marine observations as ragged point stores, 2012 to the present.
 
-One row per observation, along a ``time`` dimension whose values repeat: a day holds a few
-hundred thousand reports from tens of thousands of platforms, a different number every day,
-so a dense ``(platform, time)`` grid does not fit them. The stores are:
+One row per observation, along an unindexed ``observation`` dimension with ``time`` (whose
+values repeat) as a coordinate on it: a day holds a few hundred thousand reports from tens
+of thousands of platforms, a different number every day, so a dense ``(platform, time)``
+grid does not fit them. A store written before that runs along an indexed ``time``
+dimension until migrated; appends follow the stored dimension. The stores are:
 
 * ``bkr/aoml/v2/osmc_all.icechunk`` — every observation;
 * ``bkr/aoml/v2/osmc_<type>.icechunk`` — one per platform type, e.g. ``osmc_drifting_buoys``.
@@ -47,6 +49,7 @@ from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common import naming
+from planetary_datasets.common.row_dim import ROW_DIM, to_row_dim, write_dim
 from planetary_datasets.common.store import (
     STORE_READ_ERRORS,
     StoreReadError,
@@ -207,26 +210,27 @@ MANIFEST_SPLIT_CHUNKS = 100
 
 
 def repository_config() -> icechunk.RepositoryConfig:
-    """Repository settings for the OSMC stores: manifests split along ``time``.
+    """Repository settings for the OSMC stores: manifests split along the row dimension.
 
     Unsplit, every array's manifest lists all of its chunks and a commit rewrites it whole;
     split, an append rewrites only the last piece, so a commit's work and memory stay
-    bounded however long the store grows.
+    bounded however long the store grows. Rows run along ``observation`` (``time`` in a
+    store not yet moved off its indexed ``time`` dimension), so both are split.
     """
+    dims = icechunk.config.ManifestSplitDimCondition
     splitting = icechunk.config.ManifestSplittingConfig.from_dict(
         {
             icechunk.config.ManifestSplitCondition.AnyArray(): {
-                icechunk.config.ManifestSplitDimCondition.DimensionName(
-                    "time"
-                ): MANIFEST_SPLIT_CHUNKS
+                dims.DimensionName(ROW_DIM): MANIFEST_SPLIT_CHUNKS,
+                dims.DimensionName("time"): MANIFEST_SPLIT_CHUNKS,
             }
         }
     )
     return icechunk.RepositoryConfig(manifest=icechunk.config.ManifestConfig(splitting=splitting))
 
 
-def _append_rows(session: icechunk.Session, ds: xr.Dataset) -> None:
-    """Append ``ds`` along ``time`` without reading what the store already holds.
+def _append_rows(session: icechunk.Session, ds: xr.Dataset, dim: str = "time") -> None:
+    """Append ``ds`` along ``dim``, the stored row dimension, without reading the store.
 
     ``to_icechunk(..., append_dim="time")`` opens the store through xarray, which builds a
     pandas index from the whole ``time`` coordinate; ``osmc_all`` passed 580 million rows
@@ -238,8 +242,8 @@ def _append_rows(session: icechunk.Session, ds: xr.Dataset) -> None:
     """
     group = zarr.open_group(session.store, mode="a")
     start = group["time"].shape[0]
-    stop = start + ds.sizes["time"]
-    along = [name for name in ds.variables if "time" in ds[name].dims]
+    stop = start + ds.sizes[dim]
+    along = [name for name in ds.variables if dim in ds[name].dims]
     for name in along:
         array = group[name]
         array.resize((stop, *array.shape[1:]))
@@ -257,8 +261,10 @@ def _append_rows(session: icechunk.Session, ds: xr.Dataset) -> None:
     if times:
         # Without its index, time is written like any other variable; as an index
         # coordinate a region write leaves it unwritten.
-        rest = ds[times].drop_indexes("time")
-        to_icechunk(rest, session, region={"time": slice(start, stop)})
+        rest = ds[times]
+        if "time" in rest.indexes:
+            rest = rest.drop_indexes("time")
+        to_icechunk(rest, session, region={dim: slice(start, stop)})
 
 
 def _append_with_ledger(
@@ -285,6 +291,9 @@ def _append_with_ledger(
     rows = ds.sizes.get("time", 0)
     if not exists and rows == 0:
         return False
+    # New stores put rows on the unindexed ``observation`` dimension; others keep theirs.
+    row_dim = write_dim(group if exists else None)
+    ds = to_row_dim(ds, row_dim)
 
     with quiet_timedelta_decoding():
         if not exists:
@@ -294,7 +303,7 @@ def _append_with_ledger(
             encoding["time"]["chunks"] = (CHUNK_ROWS,)
             to_icechunk(ds, session, encoding=encoding)
         elif rows:
-            _append_rows(session, ds)
+            _append_rows(session, ds, row_dim)
     group = zarr.open_group(session.store, mode="a")
     group.attrs[LEDGER_ATTR] = sorted(set(ledger) | {day})
     session.commit(f"{label}: {rows} observation(s) for {day}")

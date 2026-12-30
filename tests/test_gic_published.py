@@ -63,5 +63,5 @@ def test_run_partition(local_config, tmp_path, monkeypatch):
     ds = xr.open_zarr(
         provider.get_icechunk_repo().readonly_session("main").store, consolidated=False
     )
-    assert ds.sizes["time"] == 2 and ds["series_index"].values.tolist() == [0, 0]
+    assert ds.sizes["observation"] == 2 and ds["series_index"].values.tolist() == [0, 0]
     assert ds.attrs["license"].startswith("CC BY 4.0")

@@ -25,6 +25,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     clip_to_window,
@@ -203,6 +204,8 @@ class GICPublishedProvider(PointObservationProvider):
 
     name = "gic_published"
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     store_prefix = "bkr/obs/gic_published.icechunk"
     partition_freq = "MS"
 

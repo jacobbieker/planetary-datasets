@@ -42,6 +42,7 @@ import pandas as pd
 import xarray as xr
 
 from planetary_datasets.common.earthdata import EarthdataHttpStore, download_object, granules
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import PointObservationProvider
 
 HOST = "https://archive.podaac.earthdata.nasa.gov"
@@ -83,10 +84,15 @@ FIELDS = {
     "mss_sample_flags": "mss_sample_flags",
 }
 
+
 def sample_times(seconds: np.ndarray, units: str) -> np.ndarray:
     """UTC ``datetime64[ns]`` from ``seconds`` since the epoch in a ``seconds since ...`` unit."""
-    epoch = np.datetime64(pd.Timestamp(units.split("since", 1)[1].strip().rstrip("Z")).isoformat(), "ns")
-    return epoch + np.round(np.asarray(seconds, "float64") * 1e9).astype("int64").astype("timedelta64[ns]")
+    epoch = np.datetime64(
+        pd.Timestamp(units.split("since", 1)[1].strip().rstrip("Z")).isoformat(), "ns"
+    )
+    return epoch + np.round(np.asarray(seconds, "float64") * 1e9).astype("int64").astype(
+        "timedelta64[ns]"
+    )
 
 
 def read_day(path: pathlib.Path) -> xr.Dataset:
@@ -117,6 +123,8 @@ class CygnssL2Provider(PointObservationProvider):
     name = "cygnss_l2"
     store_prefix = "bkr/obs/cygnss_l2.icechunk"
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     partition_freq = "D"
     clevel = 3
     start = "2023-01-01"

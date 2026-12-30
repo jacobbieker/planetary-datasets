@@ -44,6 +44,7 @@ import requests
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     stored_windows,
@@ -329,6 +330,8 @@ class NCEIHiresRadiosondeProvider(PointObservationProvider):
 
     name = "ncei_hires_radiosonde"
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     store_prefix = "bkr/obs/ncei_hires_radiosonde.icechunk"
     partition_freq = "D"
 

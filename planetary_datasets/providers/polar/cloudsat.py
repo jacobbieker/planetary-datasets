@@ -35,6 +35,7 @@ import pandas as pd
 import xarray as xr
 
 from planetary_datasets.common.earthdata import EarthdataHttpStore, granules
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     naive_utc,
@@ -139,6 +140,8 @@ class CloudSatGeoprofProvider(PointObservationProvider):
 
     name = "cloudsat_2b_geoprof"
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     store_prefix = "bkr/polar/cloudsat_2b_geoprof.icechunk"
     partition_freq = "D"
     clevel = 3

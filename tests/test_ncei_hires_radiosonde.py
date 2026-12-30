@@ -217,7 +217,7 @@ def test_provider_end_to_end_on_local_store(local_config, tmp_path, monkeypatch)
     assert not provider.run_partition(day)
     assert provider.run_partition(pd.Timestamp("2026-11-02"))
     ds = read_store(provider)
-    assert ds.sizes["time"] == 3 * 401
+    assert ds.sizes["observation"] == 3 * 401
     assert str(ds["source_day"].dtype).startswith("datetime64")
     assert set(ds["station_id"].values.tolist()) == {"03808", "03005"}
     assert provider.fetch(pd.Timestamp("2026-11-03")) == []

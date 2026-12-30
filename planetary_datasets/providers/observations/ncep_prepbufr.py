@@ -75,6 +75,7 @@ from loguru import logger
 
 from planetary_datasets.base import BaseProvider
 from planetary_datasets.common.download import download_one, url_status
+from planetary_datasets.common.row_dim import to_row_dim, write_dim
 from planetary_datasets.common.staged import StagedFilesMixin
 from planetary_datasets.common.store import (
     STORE_READ_ERRORS,
@@ -532,6 +533,10 @@ def append_with_ledger(
         return False
 
     rows = ds.sizes.get("time", 0)
+    # New stores put rows on the unindexed ``observation`` dimension; others keep theirs.
+    # Appending along an indexed ``time`` makes xarray load every stored time first.
+    row_dim = write_dim(group if exists else None)
+    ds = to_row_dim(ds, row_dim)
     with quiet_timedelta_decoding():
         if rows and not exists:
             encoding = build_encoding(ds, append_dim="time")
@@ -539,7 +544,7 @@ def append_with_ledger(
                 encoding[name]["chunks"] = (chunk_rows,)
             to_icechunk(ds, session, mode="a", encoding=encoding)
         elif rows:
-            to_icechunk(ds, session, append_dim="time")
+            to_icechunk(ds, session, append_dim=row_dim)
     group = zarr.open_group(session.store, mode="a")
     for key, value in STORE_ATTRS.items():
         group.attrs[key] = value

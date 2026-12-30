@@ -37,6 +37,7 @@ import requests
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.row_dim import ROW_DIM
 from planetary_datasets.providers.observations._points import (
     PointObservationProvider,
     clip_to_window,
@@ -144,6 +145,8 @@ class _LodesProvider(PointObservationProvider):
     """One partition per data year, all states."""
 
     append_dim = "time"
+    #: New stores put rows on an unindexed ``observation`` dimension (``common.row_dim``).
+    row_dim = ROW_DIM
     partition_freq = "YS"
     kind: str
     file_stub: str

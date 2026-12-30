@@ -15,6 +15,7 @@ import pytest
 import xarray as xr
 from icechunk.xarray import to_icechunk
 
+from planetary_datasets.common.row_dim import ROW_DIM, migrate
 from planetary_datasets.providers.observations import osmc_ragged
 from planetary_datasets.providers.observations.osmc import OSMC_VARIABLES
 from planetary_datasets.providers.observations.osmc_ragged import (
@@ -130,7 +131,7 @@ def test_a_day_lands_in_the_full_store_and_each_type_store(provider, yearly_2012
     assert provider.run_partition(pd.Timestamp("2012-01-01"))
 
     full = stored(local_config, osmc_ragged.ALL_STORE)
-    assert full.sizes["time"] == 12
+    assert full.sizes[ROW_DIM] == 12
     assert set(np.unique(full["platform_type"].values)) == set(TYPES)
     drifting = stored(local_config, store_prefix_for("drifting_buoys"))
     assert set(np.unique(drifting["platform_type"].values)) == {
@@ -139,7 +140,7 @@ def test_a_day_lands_in_the_full_store_and_each_type_store(provider, yearly_2012
     }
     ships = stored(local_config, store_prefix_for("ships"))
     vosclim = stored(local_config, store_prefix_for("vosclim"))
-    assert drifting.sizes["time"] + ships.sizes["time"] + vosclim.sizes["time"] == 12
+    assert drifting.sizes[ROW_DIM] + ships.sizes[ROW_DIM] + vosclim.sizes[ROW_DIM] == 12
     np.testing.assert_allclose(np.sort(full["sst"].values), np.sort(yearly_2012["sst"].values[:12]))
     for prefix in (osmc_ragged.ALL_STORE, store_prefix_for("ships")):
         assert ledger(local_config.icechunk_repo(prefix)) == {"2012-01-01"}
@@ -152,7 +153,7 @@ def test_days_append_and_a_stored_day_is_skipped(provider, yearly_2012, local_co
     assert not provider.run_partition(pd.Timestamp("2012-01-02"))
 
     full = stored(local_config, osmc_ragged.ALL_STORE)
-    assert full.sizes["time"] == 24
+    assert full.sizes[ROW_DIM] == 24
     assert bool((np.diff(full["time"].values) >= np.timedelta64(0)).all())
     assert full["platform_code"].values[0] == "P0"
 
@@ -168,8 +169,8 @@ def test_a_day_interrupted_after_some_type_stores_is_not_duplicated(
     osmc_ragged._append_with_ledger(provider.type_repo("ships"), ships, "2012-01-01", "osmc_ships")
 
     assert provider.run_partition(day)
-    assert stored(local_config, store_prefix_for("ships")).sizes["time"] == ships.sizes["time"]
-    assert stored(local_config, osmc_ragged.ALL_STORE).sizes["time"] == 12
+    assert stored(local_config, store_prefix_for("ships")).sizes[ROW_DIM] == ships.sizes["time"]
+    assert stored(local_config, osmc_ragged.ALL_STORE).sizes[ROW_DIM] == 12
 
 
 def test_the_ledger_is_kept_in_the_store_attributes(provider, yearly_2012, local_config):
@@ -218,7 +219,7 @@ def test_an_erddap_day_is_fetched_and_written(provider, local_config, tmp_path, 
     monkeypatch.setattr(osmc_ragged.requests, "get", lambda url, **kw: _Response(200, body))
 
     assert provider.run_partition(pd.Timestamp("2016-01-01"))
-    assert stored(local_config, osmc_ragged.ALL_STORE).sizes["time"] == 12
+    assert stored(local_config, osmc_ragged.ALL_STORE).sizes[ROW_DIM] == 12
 
 
 def test_an_erddap_day_with_no_reports_is_empty(provider, monkeypatch, tmp_path):
@@ -260,7 +261,7 @@ def test_an_append_does_not_index_the_stored_rows(provider, yearly_2012, local_c
     monkeypatch.setattr(xr, "open_dataset", refuse)
     assert provider.run_partition(pd.Timestamp("2012-01-02"))
     monkeypatch.undo()
-    assert stored(local_config, osmc_ragged.ALL_STORE).sizes["time"] == 24
+    assert stored(local_config, osmc_ragged.ALL_STORE).sizes[ROW_DIM] == 24
 
 
 def test_an_append_does_not_read_the_stored_string_columns(
@@ -281,14 +282,15 @@ def test_an_append_does_not_read_the_stored_string_columns(
     monkeypatch.setattr(xzarr.ZarrStore, "open_store_variable", guarded)
     assert provider.run_partition(pd.Timestamp("2012-01-02"))
     monkeypatch.undo()
-    assert stored(local_config, osmc_ragged.ALL_STORE).sizes["time"] == 24
+    assert stored(local_config, osmc_ragged.ALL_STORE).sizes[ROW_DIM] == 24
 
 
-def test_every_osmc_store_splits_its_manifests_along_time(provider):
+def test_every_osmc_store_splits_its_manifests_along_the_row_dimension(provider):
     for repo in (provider.get_icechunk_repo(), provider.type_repo("ships")):
         splitting = repo.config.manifest.splitting
         assert splitting is not None
         assert "time" in repr(splitting.split_sizes)
+        assert ROW_DIM in repr(splitting.split_sizes)
 
 
 @pytest.mark.store_names
@@ -343,7 +345,7 @@ def test_a_settled_empty_erddap_day_is_recorded_and_not_requested_again(
     assert not provider.run_partition(day)
     assert ledger(local_config.icechunk_repo(osmc_ragged.ALL_STORE)) == {"2012-01-01", "2016-10-29"}
     full = stored(local_config, osmc_ragged.ALL_STORE)
-    assert full.sizes["time"] == 12
+    assert full.sizes[ROW_DIM] == 12
     assert osmc_ragged.DAY_ATTR not in full.attrs
 
     fresh = OSMCRaggedProvider(config=local_config)
@@ -378,7 +380,7 @@ def test_a_day_missing_from_a_yearly_store_is_recorded_without_reloading_its_axi
     fresh = OSMCRaggedProvider(config=local_config)
     assert fresh.run_range(pd.DatetimeIndex([gap])) == 0
     assert loads == []
-    assert stored(local_config, osmc_ragged.ALL_STORE).sizes["time"] == 12
+    assert stored(local_config, osmc_ragged.ALL_STORE).sizes[ROW_DIM] == 12
 
 
 def test_an_empty_day_before_the_store_has_data_writes_nothing(provider, monkeypatch):
@@ -391,3 +393,30 @@ def test_an_empty_day_before_the_store_has_data_writes_nothing(provider, monkeyp
     repo = provider.get_icechunk_repo()
     assert len(list(repo.ancestry(branch="main"))) == 1
     assert ledger(repo) == set()
+
+
+def test_new_osmc_stores_put_rows_on_an_unindexed_dimension(provider, yearly_2012, local_config):
+    assert provider.run_partition(pd.Timestamp("2012-01-01"))
+    full = stored(local_config, osmc_ragged.ALL_STORE)
+    assert full.sizes[ROW_DIM] == 12 and not full.indexes
+    assert "time" in full.coords
+
+
+def test_a_migrated_store_keeps_appending_along_observation(
+    provider, yearly_2012, local_config, monkeypatch
+):
+    """A store written along ``time``, then migrated, takes the next day on ``observation``."""
+    with monkeypatch.context() as patch:
+        patch.setattr(osmc_ragged, "write_dim", lambda group, coord="time": "time")
+        assert provider.run_partition(pd.Timestamp("2012-01-01"))
+    assert "time" in stored(local_config, osmc_ragged.ALL_STORE).indexes
+    for prefix in (osmc_ragged.ALL_STORE, store_prefix_for("ships")):
+        assert migrate(local_config.icechunk_repo(prefix)).snapshot is not None
+
+    assert provider.run_partition(pd.Timestamp("2012-01-02"))
+    full = stored(local_config, osmc_ragged.ALL_STORE)
+    assert full.sizes[ROW_DIM] == 24 and not full.indexes
+    source = yearly_2012.isel(time=slice(0, 24))
+    np.testing.assert_array_equal(full["time"].values, source["time"].values)
+    np.testing.assert_array_equal(full["sst"].values, source["sst"].values)
+    assert full["platform_code"].values.tolist() == source["platform_code"].values.tolist()
