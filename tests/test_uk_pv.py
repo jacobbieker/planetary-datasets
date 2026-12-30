@@ -404,6 +404,6 @@ def test_aggregate_privacy_off_keeps_small_cells_only_with_min_one():
 
 def test_to_dataset_is_labelled_privacy_off(tree):
     """Per-system datasets are labelled privacy off and carry the source licence."""
-    frame = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02")
+    frame = uk_pv.read("30_minutely", "2020-06-01", "2020-06-02", root=tree)
     ds = uk_pv.to_dataset(frame, uk_pv.metadata(tree), resolution="30_minutely")
     assert ds.attrs["privacy"] == "off" and ds.attrs["license"] == "CC BY 4.0"
