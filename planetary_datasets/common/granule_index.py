@@ -34,6 +34,10 @@ import numpy as np
 GROUP = "granule_index"
 
 
+#: Dimension of every ``granule_index`` array. Not the parent's append dim: the index is
+#: sorted, so sharing that name would make ``xr.open_datatree`` treat the two as aligned.
+INDEX_DIM = "sorted_granule"
+
 _UNIT_NS = {"nanoseconds": 1, "microseconds": 1_000, "milliseconds": 1_000_000, "seconds": 10**9}
 
 
@@ -218,7 +222,13 @@ def write_index(
         "store_time": store_attrs,
     }
     for name, values in index.items():
-        array = out.create_array(name, shape=values.shape, dtype=values.dtype, chunks=chunks)
+        array = out.create_array(
+            name,
+            shape=values.shape,
+            dtype=values.dtype,
+            chunks=chunks,
+            dimension_names=(INDEX_DIM,),
+        )
         array[:] = values
         if name in attrs_of:
             array.attrs.update(attrs_of[name])

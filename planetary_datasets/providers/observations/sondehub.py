@@ -353,6 +353,12 @@ TARGET_CHUNK_POINTS = 131_072
 #: Chunk length for the per-flight metadata arrays, which are one scalar per flight.
 FLIGHT_CHUNK = 65_536
 
+#: Dimension names: per-sample arrays are on ``obs``, per-flight ones on ``flight``, and the
+#: serial index (sorted by serial, so not in flight order) on its own ``sorted_flight``.
+OBS_DIM = "obs"
+FLIGHT_DIM = "flight"
+SORTED_FLIGHT_DIM = "sorted_flight"
+
 #: Per-sample variables and their stored dtype. ``latitude``/``longitude`` keep float64
 #: because five-decimal degrees needs more mantissa than float32 has, and
 #: ``frame_counter`` because counters run past 1e9. The rest are instrument readings where
@@ -475,7 +481,12 @@ def _append_array(group, name: str, values, dtype, varying: bool, attrs: dict) -
         return
     chunks = ((len(values),),) if varying else (FLIGHT_CHUNK,)
     array = group.create_array(
-        name, shape=(len(values),), dtype=dtype, chunks=chunks, compressors=_FLIGHT_CODEC
+        name,
+        shape=(len(values),),
+        dtype=dtype,
+        chunks=chunks,
+        compressors=_FLIGHT_CODEC,
+        dimension_names=(OBS_DIM if varying else FLIGHT_DIM,),
     )
     array[:] = values
     array.attrs.update(attrs)
@@ -532,6 +543,7 @@ def rebuild_serial_index(group) -> None:
             dtype=dtype,
             chunks=(FLIGHT_CHUNK,),
             compressors=_FLIGHT_CODEC,
+            dimension_names=(SORTED_FLIGHT_DIM,),
         )
         array[:] = values
     group.attrs["n_flights"] = int(len(serials))

@@ -157,6 +157,7 @@ def write_case(
             shape=(entry["size"],),
             chunks=(min(entry["size"], 4 << 20),),
             dtype="uint8",
+            dimension_names=(f"{_safe(entry['key'])}_byte",),
         )
         array[:] = np.frombuffer(files[entry["key"]], dtype="uint8")
         array.attrs.update({"file_name": entry["key"], "md5": entry["md5"], "size": entry["size"]})
