@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import gc
 import json
 import threading
 import time
@@ -305,11 +306,16 @@ def flip_slabs(
                 except TRANSIENT_ERRORS as error:
                     if attempt == retries:
                         raise
-                    logger.warning(
-                        f"slab {position}: write failed ({str(error).splitlines()[0]}); "
-                        f"nothing was committed, retrying {attempt + 1}/{retries}"
-                    )
-                    time.sleep(retry_wait * (attempt + 1))
+                    reason = str(error).splitlines()[0]
+                # The failed attempt's session and slab data must be gone before the next
+                # one is built, or the retry holds both and can pass the memory cap.
+                session = group = variables = None
+                gc.collect()
+                logger.warning(
+                    f"slab {position}: write failed ({reason}); "
+                    f"nothing was committed, retrying {attempt + 1}/{retries}"
+                )
+                time.sleep(retry_wait * (attempt + 1))
             if session is None:
                 continue
             if not commit:
@@ -357,11 +363,13 @@ def flip_slabs(
                 except TRANSIENT_ERRORS as error:
                     if attempt == retries:
                         raise
-                    logger.warning(
-                        f"slab {position}: readback read failed ({str(error).splitlines()[0]}); "
-                        f"retrying the read {attempt + 1}/{retries}"
-                    )
-                    time.sleep(retry_wait * (attempt + 1))
+                    reason = str(error).splitlines()[0]
+                gc.collect()
+                logger.warning(
+                    f"slab {position}: readback read failed ({reason}); "
+                    f"retrying the read {attempt + 1}/{retries}"
+                )
+                time.sleep(retry_wait * (attempt + 1))
             if is_flipped(check, position):
                 raise RepairError(f"slab {position} is still flipped after the rewrite")
             done.append(position)
