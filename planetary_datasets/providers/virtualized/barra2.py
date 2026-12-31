@@ -83,7 +83,7 @@ class Month:
 
 
 def store_prefix(product: str, freq: str) -> str:
-    """Store prefix of a product and frequency, e.g. ``bkr/ifs/virtualized/barra2_c2_1hr.icechunk``."""
+    """Store prefix of a product and frequency (``bkr/ifs/virtualized/barra2_c2_1hr.icechunk``)."""
     return f"{STORE_BASE}/barra2_{product}_{freq}.icechunk"
 
 
