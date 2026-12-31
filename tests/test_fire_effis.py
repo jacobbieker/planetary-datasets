@@ -53,3 +53,41 @@ def test_rows_map_times_kinds_and_versions():
     assert rows["src_version"].nunique() == 3
     ds = schema.perimeters_dataset(rows, [box(-8, 40, -7.99, 40.01)] * 3, "effis")
     assert (ds["method"].values == schema.METHODS["satellite_burned_area"]).all()
+
+
+def _fake_download(payload: bytes):
+    def fake(url, dest, **kwargs):
+        assert kwargs["storage_options"] == {"block_size": 0}
+        assert kwargs["overwrite"] is True
+        dest.write_bytes(payload)
+        return dest
+
+    return fake
+
+
+def _layer_zip(tmp_path) -> bytes:
+    import zipfile
+
+    src = tmp_path / "src.zip"
+    with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(effis.MEMBER, b"shape bytes " * 1000)
+    return src.read_bytes()
+
+
+def test_download_accepts_a_good_zip(tmp_path, monkeypatch):
+    monkeypatch.setattr(effis, "download_one", _fake_download(_layer_zip(tmp_path)))
+    assert effis.download(tmp_path / "effis_layer.zip").is_file()
+
+
+def test_download_rejects_a_zip_mixed_from_two_versions(tmp_path, monkeypatch):
+    import pytest
+
+    good = _layer_zip(tmp_path)
+    # Same size, but the compressed bytes changed: as when ranges come from two versions.
+    middle = len(good) // 3
+    mixed = (
+        good[:middle] + bytes(b ^ 0xFF for b in good[middle : middle + 16]) + good[middle + 16 :]
+    )
+    monkeypatch.setattr(effis, "download_one", _fake_download(mixed))
+    with pytest.raises(RuntimeError, match="corrupt|not a zip"):
+        effis.download(tmp_path / "effis_layer.zip")

@@ -35,6 +35,8 @@ import pathlib
 import sys
 import tempfile
 import time
+import zipfile
+import zlib
 from typing import Sequence
 
 import numpy as np
@@ -113,6 +115,31 @@ def release(session: requests.Session | None = None) -> str:
     return modified.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M")
 
 
+def download(dest: pathlib.Path) -> pathlib.Path:
+    """Download the layer zip to ``dest`` as one GET and check its CRCs.
+
+    fsspec reads HTTP files as a series of range requests. While EFFIS rebuilds the layer,
+    CloudFront can answer those ranges from different versions of the object, which gives
+    a file of the right size that fails its zip CRC checks.
+
+    Raises:
+        RuntimeError: When the download fails or the zip is corrupt.
+    """
+    path = download_one(
+        URL, dest, retries=5, timeout=1800, overwrite=True, storage_options={"block_size": 0}
+    )
+    if path is None:
+        raise RuntimeError(f"could not download {URL}")
+    try:
+        with zipfile.ZipFile(path) as archive:
+            bad = archive.testzip()
+    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        raise RuntimeError(f"{URL}: corrupt zip ({exc})") from exc
+    if bad is not None:
+        raise RuntimeError(f"{URL}: corrupt member {bad}")
+    return pathlib.Path(path)
+
+
 def copy_file(path: pathlib.Path, repo, now: dt.datetime) -> int:
     """Copy the row versions of a downloaded layer the store lacks; rows written."""
     import pyogrio
@@ -137,10 +164,7 @@ def run(config=None, now: dt.datetime | None = None, temp_dir=None) -> int:
     if label in store.written(repo):
         return 0
     with tempfile.TemporaryDirectory(dir=temp_dir) as tmp:
-        path = download_one(URL, pathlib.Path(tmp) / "effis_layer.zip", retries=5, timeout=1800)
-        if path is None:
-            raise RuntimeError(f"could not download {URL}")
-        written = copy_file(pathlib.Path(path), repo, now)
+        written = copy_file(download(pathlib.Path(tmp) / "effis_layer.zip"), repo, now)
     multidim.mark_written(repo, label, label=SOURCE)
     return written
 
