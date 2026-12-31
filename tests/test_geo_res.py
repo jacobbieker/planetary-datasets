@@ -512,3 +512,31 @@ def test_hsd_headers_give_the_scan_position():
     assert orbit["satellite_subpoint_lon"] == 140.69
     assert orbit["satellite_distance_from_earth_center"] == pytest.approx(42165500.0)
     assert orbit["nadir_lat"] == 0.03
+
+
+def test_gk2a_y_runs_north_to_south_like_the_file_rows():
+    """Line 1 of a GK-2A file is the northern edge; its LFAC is negative."""
+    from types import SimpleNamespace
+
+    g = geo_res.Gk2aMission()
+    n = 5500
+    parsed = SimpleNamespace(
+        scalars={
+            "nav_cfac": 20425338.90333935,
+            "nav_coff": 2750.5,
+            "nav_lfac": -20425338.90333935,
+            "nav_loff": 2750.5,
+        },
+        navigation={
+            "n": n,
+            "earth_equatorial_radius": 6378137.0,
+            "earth_polar_radius": 6356752.3,
+            "nominal_satellite_height": 42164000.0,
+            "sub_longitude": np.deg2rad(128.2),
+        },
+    )
+    c = g.coords("2km", parsed, None)
+    y, x = c["y"][0], c["x"][0]
+    assert y[0] > 0 > y[-1] and np.all(np.diff(y) < 0)
+    assert x[0] < 0 < x[-1]
+    np.testing.assert_allclose(y, -x, rtol=0, atol=1e-12)

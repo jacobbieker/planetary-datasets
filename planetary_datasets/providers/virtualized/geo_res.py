@@ -795,8 +795,10 @@ class Gk2aMission(Mission):
         s = parsed.scalars
         n = parsed.navigation["n"]
         idx = np.arange(n, dtype="f8")
+        # CGMS scan angles. GK-2A's LFAC is negative, which already makes line 1 (the
+        # northern edge) a positive y; no extra sign flip.
         x = np.deg2rad((idx - s["nav_coff"]) * 2.0**16 / s["nav_cfac"])
-        y = -np.deg2rad((idx - s["nav_loff"]) * 2.0**16 / s["nav_lfac"])
+        y = np.deg2rad((idx - s["nav_loff"]) * 2.0**16 / s["nav_lfac"])
         nav = parsed.navigation
         a = float(nav["earth_equatorial_radius"])
         proj = {
