@@ -160,7 +160,7 @@ def month_of(src: Path, variable: str, ym: str) -> idr.Month:
 
 def opener(month: idr.Month):
     """The file decoded directly with ecCodes."""
-    return idr.decode_direct(Path(month.url.removeprefix("file://")))
+    return idr.DirectFile(Path(month.url.removeprefix("file://")))
 
 
 @pytest.mark.parametrize("packing", ["grid_simple", PACKING])
@@ -346,8 +346,20 @@ def test_readback_detects_a_wrong_value(archive, local_config):
     files = {"T_2M": [month_of(src, "T_2M", "2010-01")]}
     idr.run(repo, files, LocalHttp(), grid(), opener)
 
-    def tampered(month):
-        return {k: v + 1 for k, v in opener(month).items()}
+    class Tampered:
+        def __init__(self, month):
+            """Wrap the true file; every value read is shifted by one."""
+            self.inner = opener(month)
+
+        def keys(self):
+            """The messages of the file."""
+            return self.inner.keys()
+
+        def __getitem__(self, key):
+            """The shifted values."""
+            return self.inner[key] + 1
+
+    tampered = Tampered
 
     with pytest.raises(AssertionError):
         idr.readback(repo, files, tampered)

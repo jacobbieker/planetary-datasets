@@ -1,8 +1,10 @@
 """DWD ICON-DREAM-EU regional reanalysis as a codec-dependent virtual Icechunk store.
 
 Source: https://opendata.dwd.de/climate_environment/REA/ICON-DREAM-EU/ (anonymous HTTPS), the
-Deutscher Wetterdienst's regional reanalysis on the ICON-D2-EU nest (about 6.5 km, 74 layers, the
-lowest ones kept), 2010 to the present. ``hourly/<VAR>/ICON-DREAM-EU_<YYYYMM>_<VAR>_hourly.grb`` is
+Deutscher Wetterdienst's regional reanalysis on an ICON grid of refinement level R3B8 (about
+6.5 km; ``grid_root`` 3, ``grid_level`` 8 in the grid file), 2010 to the present. The layered
+variables hold only the lowest model layers (GRIB ``level`` 65 upwards; the constant fields
+carry 75 interface heights). ``hourly/<VAR>/ICON-DREAM-EU_<YYYYMM>_<VAR>_hourly.grb`` is
 one GRIB2 file per variable and month, about 600 MB, one message per valid hour (and layer), on
 the native ICON triangle grid (grid template 3.101, 659 156 cells), packed with CCSDS (template
 5.42, "AEC"). ``invariant/`` holds the grid description (``ICON-DREAM-EU_grid.nc``) and the
@@ -14,11 +16,11 @@ Store: VirtualiZarr-style references to the GRIB files by byte range (no data co
 is one GRIB message. ``bkr/icon/virtualized/icon_dream_eu_1hr.icechunk`` holds one group per
 variable, ``(time, cell)`` or ``(time, level, cell)`` in float32, with ``clat`` and ``clon``
 (cell centres in degrees, from the grid file, written once per group) as coordinates. ``time`` is
-the valid time: the reference time plus the forecast step for
-instantaneous fields, the end of the interval for averages, maxima, minima and accumulations
-(the fields over the hour ending at ``time``). A group is appended oldest month first and only
-with times later than its newest; an older month goes to ``late/<variable>``. The root and group
-attributes carry the licence, the citation, the codec and the grid description.
+the valid time: the reference time plus the forecast step for instantaneous fields, the end of
+the interval for averages, maxima, minima and accumulations (the hour ending at ``time``). A
+group is appended oldest month first and only with times later than its newest; an older month
+goes to ``late/<variable>``. The root and group attributes carry the licence, the citation, the
+codec and the grid description.
 
 READING NEEDS A CODEC. The chunks are GRIB messages, not Zarr-native bytes, so a reader must
 have the ``eccodes_grib`` Zarr codec registered
@@ -33,6 +35,10 @@ returns the group with ``clat``/``clon`` attached::
     ds = open_variable("T_2M")            # lazily; reads go to opendata.dwd.de
     ds["T_2M"].isel(time=0).values        # 659 156 cell values, K
 
+Reads go straight to DWD, one HTTPS range request per message (about 0.8 MB), and the server
+answers more than a few requests a second from one address with HTTP 429, which Icechunk retries.
+Read a few steps at a time (or with few threads) rather than a year at once.
+
 GRID. Every message says which ICON grid it is on: ``numberOfGridUsed`` 27 and ``uuidOfHGrid``
 ``ec13b8bc-b82d-11e4-b13f-4d55411d42e6`` (GRIB section 3, template 3.101;
 ``numberOfGridInReference`` 1), which is the ``uuidOfHGrid`` and ``number_of_grid_used``
@@ -41,14 +47,14 @@ attributes of ``invariant/ICON-DREAM-EU_grid.nc``. That file holds the cell cent
 (cell ``i`` of a message is cell ``i`` of the file). The store holds ``clat``/``clon`` in degrees
 (the land-sea mask ``lsm``, surface height ``HSURF`` and layer interface heights ``HHL`` are
 GRIB messages of ``invariant/ICON-DREAM-EU_constant_fields.grb`` on the same cells, not in this
-store); a run refuses a message whose point count differs from the grid's. Cells are not regular:
-select by distance or build a triangulation from
-``clat``/``clon``, or use the file's vertex tables for polygons.
+store); a run refuses a message whose point count differs from the grid's. Cells are not
+regular: select by distance, build a triangulation from ``clat``/``clon``, or use the file's
+vertex tables for polygons.
 
 DWD's server refuses more than about four requests a second with HTTP 429 (measured: 30 requests
 at 0.5 s intervals pass, at 0.25 s the 22nd is refused; no Retry-After). A month file is therefore
-scanned with one streamed request (about 10 MB/s) instead of one range request per message, requests
-are at least 0.5 s apart and a 429 is waited out.
+scanned with one streamed request (about 25 MB/s measured) instead of one range request per
+message, requests are at least 0.5 s apart and a 429 is waited out.
 
 Licence: CC BY 4.0. DWD's terms of use for the reanalysis,
 https://opendata.dwd.de/climate_environment/REA/Terms_of_use.txt, say "The Creative Commons BY
@@ -682,26 +688,66 @@ def _append(repo, months: Sequence[Month], http: Http, grid: Grid, workers: int)
     return out
 
 
-def decode_direct(path: Path) -> dict[tuple[datetime, int], np.ndarray]:
-    """Every message of a local GRIB file decoded with ecCodes alone, by (valid time, layer)."""
-    import eccodes
+class DirectFile:
+    """A local GRIB file read with ecCodes alone, one message at a time, by (valid time, layer).
 
-    out = {}
-    with open(path, "rb") as fh:
-        while (handle := eccodes.codes_grib_new_from_file(fh)) is not None:
-            try:
-                date = eccodes.codes_get(handle, "validityDate")
-                hhmm = eccodes.codes_get(handle, "validityTime")
-                valid = datetime.strptime(f"{date}{hhmm:04d}", "%Y%m%d%H%M")
-                level = int(eccodes.codes_get(handle, "level"))
-                values = eccodes.codes_get_values(handle)
-                if eccodes.codes_get(handle, "bitmapPresent"):
-                    missing = eccodes.codes_get(handle, "missingValue")
-                    values = np.where(values == missing, np.nan, values)
-                out[(valid, level)] = np.asarray(values, dtype="f4")
-            finally:
-                eccodes.codes_release(handle)
-    return out
+    Only the headers are read on opening; a message is decoded when asked for, so a 6 GB
+    month of a layered variable does not have to fit in memory. This is the reference the
+    readback compares the store with: it shares no code with the codec or the scanner.
+
+    Args:
+        path: The GRIB file.
+        delete: Remove the file on :meth:`close`.
+    """
+
+    def __init__(self, path: Path, delete: bool = False):
+        """Index the messages of ``path`` by valid time and layer."""
+        import eccodes
+
+        self.path = Path(path)
+        self.delete = delete
+        self._index: dict[tuple[datetime, int], tuple[int, int]] = {}
+        with open(self.path, "rb") as fh:
+            while (handle := eccodes.codes_grib_new_from_file(fh, headers_only=True)) is not None:
+                try:
+                    date = eccodes.codes_get(handle, "validityDate")
+                    hhmm = eccodes.codes_get(handle, "validityTime")
+                    key = (
+                        datetime.strptime(f"{date}{hhmm:04d}", "%Y%m%d%H%M"),
+                        int(eccodes.codes_get(handle, "level")),
+                    )
+                    self._index[key] = (
+                        eccodes.codes_get_message_offset(handle),
+                        eccodes.codes_get_message_size(handle),
+                    )
+                finally:
+                    eccodes.codes_release(handle)
+
+    def keys(self) -> list[tuple[datetime, int]]:
+        """The ``(valid time, layer)`` of every message."""
+        return list(self._index)
+
+    def __getitem__(self, key: tuple[datetime, int]) -> np.ndarray:
+        """The message's values as float32, bitmap-missing points as NaN."""
+        import eccodes
+
+        offset, size = self._index[key]
+        with open(self.path, "rb") as fh:
+            fh.seek(offset)
+            handle = eccodes.codes_new_from_message(fh.read(size))
+        try:
+            values = eccodes.codes_get_values(handle)
+            if eccodes.codes_get(handle, "bitmapPresent"):
+                missing = eccodes.codes_get(handle, "missingValue")
+                values = np.where(values == missing, np.nan, values)
+        finally:
+            eccodes.codes_release(handle)
+        return np.asarray(values, dtype="f4")
+
+    def close(self) -> None:
+        """Delete the file when it was opened with ``delete``."""
+        if self.delete:
+            self.path.unlink(missing_ok=True)
 
 
 def download(month: Month, directory: Path, http: Http | None = None) -> Path:
@@ -727,15 +773,15 @@ def download(month: Month, directory: Path, http: Http | None = None) -> Path:
 def readback(
     repo,
     files: dict[str, list[Month]],
-    opener: Callable[[Month], dict[tuple[datetime, int], np.ndarray]],
+    opener: Callable[[Month], DirectFile],
 ) -> int:
     """Check each variable's stored times and values against the source files.
 
     For every variable of ``files`` the first, middle and last month stored in ``<var>`` or
     ``late/<var>`` is compared with ``opener(month)`` (the file decoded directly with ecCodes,
     by valid time and layer) at its first, middle and last time and first and last layer: the
-    values read through the references and the codec must be identical, and the stored times of
-    the month must be exactly the file's. ``time`` must be unique and, in the main group,
+    values read through the references and the codec must be identical, and every time of the
+    file must be stored, consecutively. ``time`` must be unique and, in the main group,
     increasing.
 
     Returns:
@@ -757,32 +803,28 @@ def readback(
             assert index.is_unique, f"{path}: time repeats"
             if path == variable:
                 assert index.is_monotonic_increasing, f"{path}: time not increasing"
-            rows = {
-                m.month: np.nonzero(
-                    (index >= m.month) & (index < m.month + pd.offsets.MonthBegin())
-                )[0]
-                for m in months
-            }
-            here = [m for m in months if len(rows[m.month])]
+            here = [m for m in months if index.isin([m.month, m.month + timedelta(hours=1)]).any()]
             if not here:
                 continue
             for month in {m.month: m for m in (here[0], here[len(here) // 2], here[-1])}.values():
                 want = with_retries(lambda: opener(month), f"decoding {month.url}")
-                member = rows[month.month]
-                times = sorted({t for t, _ in want})
-                # accumulations and averages of the first hour may belong to the previous month
-                inside = [t for t in times if pd.Timestamp(t) in index]
-                assert len(inside) == len(member), f"{path}: {month.month:%Y-%m} other length"
-                assert [pd.Timestamp(t) for t in inside] == list(index[member]), f"{path}: times"
-                levels = sorted({lv for _, lv in want})
-                picks = sorted({0, len(inside) // 2, len(inside) - 1})
-                for k in picks:
-                    for level in sorted({levels[0], levels[-1]}):
-                        sel = ds[variable].isel(time=int(member[k]))
-                        if "level" in sel.dims:
-                            sel = sel.sel(level=level)
-                        got = with_retries(lambda: sel.values, f"reading {path}")
-                        np.testing.assert_array_equal(got, want[(inside[k], level)])
+                try:
+                    keys = want.keys()
+                    times = sorted({t for t, _ in keys})
+                    levels = sorted({lv for _, lv in keys})
+                    member = index.get_indexer(pd.DatetimeIndex(times))
+                    assert (member >= 0).all(), f"{path}: {month.month:%Y-%m} times not stored"
+                    assert (np.diff(member) == 1).all(), f"{path}: {month.month:%Y-%m} not in a row"
+                    picks = sorted({0, len(times) // 2, len(times) - 1})
+                    for k in picks:
+                        for level in sorted({levels[0], levels[-1]}):
+                            sel = ds[variable].isel(time=int(member[k]))
+                            if "level" in sel.dims:
+                                sel = sel.sel(level=level)
+                            got = with_retries(lambda: sel.values, f"reading {path}")
+                            np.testing.assert_array_equal(got, want[(times[k], level)])
+                finally:
+                    getattr(want, "close", lambda: None)()
                 done += 1
         assert done or not months, f"{variable}: none of the files is stored"
         checked += done
@@ -794,7 +836,7 @@ def run(
     files: dict[str, list[Month]],
     http: Http,
     grid: Grid,
-    opener: Callable[[Month], dict],
+    opener: Callable[[Month], DirectFile],
     batch: int = 6,
     workers: int = 1,
     name: str | None = None,
@@ -903,11 +945,7 @@ def main(argv=None) -> int:
     scratch.mkdir(parents=True, exist_ok=True)
 
     def opener(month: Month):
-        path = download(month, scratch, http)
-        try:
-            return decode_direct(path)
-        finally:
-            path.unlink(missing_ok=True)
+        return DirectFile(download(month, scratch, http), delete=True)
 
     total = run(repo, files, http, grid, opener, args.batch, args.workers)
     if problems or total["skipped"]:
