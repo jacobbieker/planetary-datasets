@@ -13,13 +13,22 @@ from planetary_datasets.providers.virtualized import barra2 as b2
 VAR = "tas"
 
 
-def fake_month(path, month: str, seed: int, ntime=6, ny=4, nx=6):
-    """One monthly file: packed int32 data chunked over time, plus scalar height and crs."""
+def fake_month(
+    path, month: str, seed: int, ntime=6, ny=4, nx=6, raw="int32", factor="f8", packed=True
+):
+    """One monthly file: packed data chunked over time, plus scalar height and crs.
+
+    ``raw`` is the stored integer dtype, ``factor`` the dtype of the factors, ``packed`` False
+    writes the integers with no packing attributes.
+    """
     rng = np.random.default_rng(seed)
     times = pd.Timestamp(month) + pd.to_timedelta(np.arange(ntime) * 6, unit="h")
     ds = xr.Dataset(
         {
-            VAR: (("time", "lat", "lon"), rng.integers(0, 5000, (ntime, ny, nx)).astype("int32")),
+            VAR: (
+                ("time", "lat", "lon"),
+                rng.integers(0, 5000, (ntime, ny, nx)).astype(raw),
+            ),
             "crs": ((), np.int32(0)),
         },
         coords={
@@ -30,7 +39,14 @@ def fake_month(path, month: str, seed: int, ntime=6, ny=4, nx=6):
         },
         attrs={"Conventions": "CF-1.10"},
     )
-    ds[VAR].attrs.update({"scale_factor": 0.01, "add_offset": 250.0 + seed, "units": "K"})
+    ds[VAR].attrs["units"] = "K"
+    if packed:
+        ds[VAR].attrs.update(
+            {
+                "scale_factor": np.dtype(factor).type(0.01),
+                "add_offset": np.dtype(factor).type(250.0 + seed),
+            }
+        )
     enc = {
         VAR: {"zlib": True, "chunksizes": (2, ny, nx)},
         "time": {"units": "hours since 1970-01-01", "dtype": "int64"},
@@ -54,12 +70,12 @@ def archive(tmp_path):
     return src, registry, config
 
 
-def make_months(src, months, version="v20250528", **kwargs):
+def make_months(src, months, version="v20250528", kinds=None, **kwargs):
     """Write one file per month and return their :class:`Month` entries."""
     out = []
     for i, month in enumerate(months):
         path = src / f"{VAR}_{month[:4]}{month[5:7]}-{month[:4]}{month[5:7]}.nc"
-        fake_month(path, month, i, **kwargs)
+        fake_month(path, month, i, **{**kwargs, **(kinds[i] if kinds else {})})
         out.append(b2.Month(VAR, pd.Timestamp(month), f"file://{path}", version))
     return out
 
@@ -128,15 +144,6 @@ def test_append_orders_late_and_values_match(archive, local_config):
     assert "no data copied" in main.attrs["virtual_source"]
     want = local_open(months[3])[VAR].values
     got = b2.decode(main.sel(time=slice("2020-04-01", "2020-04-30")), VAR).values
-    print(
-        "DBG",
-        [main[k].values[::6] for k in ("add_offset", "scale_factor")],
-        main[VAR].isel(time=slice(12, 14)).values[0, 0],
-        local_open(months[3])[VAR].attrs,
-        xr.open_dataset(months[3].url.removeprefix("file://"), mask_and_scale=False)[VAR].values[
-            0, 0
-        ],
-    )
     np.testing.assert_allclose(got, want, rtol=1e-12)
     assert not {"scale_factor", "add_offset"} & set(main[VAR].attrs)
     assert main["add_offset"].sizes["time"] == 18
@@ -185,7 +192,7 @@ def test_transient_open_failure_retried_persistent_one_writes_nothing(
     repo2 = open_repo(local_config, config, src, "test/other.icechunk")
     with writer_claim(repo2, "t"), pytest.raises(OSError):
         b2._append(repo2, "c2", "1hr", months, registry, 1, 0)
-    assert b2._stored_group(repo2.readonly_session("main"), VAR) is None
+    assert b2.stored_group(repo2.readonly_session("main"), VAR) is None
 
 
 def test_run_holds_one_claim_reads_back_and_detects_wrong_values(
@@ -221,3 +228,138 @@ def test_run_holds_one_claim_reads_back_and_detects_wrong_values(
 
     with pytest.raises(AssertionError):
         b2.readback(repo, "c2", "1hr", {VAR: months}, tampered)
+
+
+def run_all(repo, months, registry, **kwargs):
+    """Run the whole append and readback for one variable."""
+    return b2.run(
+        repo, "c2", "1hr", {VAR: months}, registry, local_open, workers=1, pause=0, **kwargs
+    )
+
+
+def test_int16_float32_packing_reads_back(archive, local_config):
+    """16-bit data with float32 factors, which xarray decodes in float32, passes the readback."""
+    src, registry, config = archive
+    months = make_months(src, ["2020-01-01", "2020-02-01"], raw="int16", factor="f4")
+    repo = open_repo(local_config, config, src)
+    assert run_all(repo, months, registry)["checked"] == 2
+    main = xr.open_zarr(repo.readonly_session("main").store, group=VAR, consolidated=False)
+    assert main[VAR].dtype.kind in "iuf"
+    want = local_open(months[1])[VAR]
+    got = b2.decode(main.sel(time=slice("2020-02-01", "2020-02-28")), VAR)
+    np.testing.assert_allclose(got.values, want.values, rtol=1e-6)
+
+
+def test_mixed_packed_and_plain_months_stack_and_decode(archive, local_config):
+    """A month without packing stacks with packed ones, and decode works on the whole group."""
+    src, registry, config = archive
+    months = make_months(
+        src, ["2020-01-01", "2020-02-01", "2020-03-01"], kinds=[{}, {"packed": False}, {}]
+    )
+    repo = open_repo(local_config, config, src)
+    assert run_all(repo, months, registry)["checked"] == 3
+    main = xr.open_zarr(repo.readonly_session("main").store, group=VAR, consolidated=False)
+    plain = b2.decode(main.sel(time=slice("2020-02-01", "2020-02-28")), VAR)
+    np.testing.assert_allclose(plain.values, local_open(months[1])[VAR].values)
+
+
+def test_fill_and_missing_values_become_nan(archive, local_config):
+    """Both _FillValue and missing_value mask in decode."""
+    src, registry, config = archive
+    months = make_months(src, ["2020-01-01"])
+    repo = open_repo(local_config, config, src)
+    run_all(repo, months, registry)
+    main = xr.open_zarr(repo.readonly_session("main").store, group=VAR, consolidated=False)
+    raw = main[VAR].copy(deep=True).load()
+    raw.attrs["missing_value"] = np.int32(int(raw.values[0, 0, 0]))
+    out = b2.decode(main.assign({VAR: raw}), VAR)
+    assert np.isnan(out.values[:, 0, 0]).any() or np.isnan(out.values[0, 0, 0])
+
+
+def test_generic_open_does_not_apply_scale_or_offset(archive, local_config):
+    """Plain xarray gives the raw integers: decode() is the only way to unpack."""
+    src, registry, config = archive
+    months = make_months(src, ["2020-01-01"])
+    repo = open_repo(local_config, config, src)
+    run_all(repo, months, registry)
+    main = xr.open_zarr(repo.readonly_session("main").store, group=VAR, consolidated=False)
+    raw = xr.open_dataset(months[0].url.removeprefix("file://"), mask_and_scale=False)[VAR]
+    np.testing.assert_array_equal(main[VAR].values, raw.values)
+    assert not np.allclose(main[VAR].values, local_open(months[0])[VAR].values)
+
+
+def test_late_group_is_read_back(archive, local_config):
+    """A month stored in late/ is compared with its file, and a wrong value there fails."""
+    src, registry, config = archive
+    months = make_months(src, ["2020-01-01", "2020-02-01", "2020-03-01"])
+    repo = open_repo(local_config, config, src)
+    run_all(repo, [months[0], months[2]], registry)
+    assert run_all(repo, months, registry)["late"] == 6
+    session = repo.readonly_session("main")
+    assert (
+        pd.Timestamp("2020-02-01")
+        in xr.open_zarr(session.store, group=f"late/{VAR}", consolidated=False).indexes["time"]
+    )
+
+    def tampered(month):
+        ds = local_open(month).load()
+        ds[VAR] = ds[VAR] + (1 if month.month.month == 2 else 0)
+        return ds
+
+    with pytest.raises(AssertionError):
+        b2.readback(repo, "c2", "1hr", {VAR: months[1:2]}, tampered)
+
+
+def test_readback_counts_per_variable(archive, local_config):
+    """A variable with nothing stored fails even when another variable was checked."""
+    src, registry, config = archive
+    months = make_months(src, ["2020-01-01"])
+    repo = open_repo(local_config, config, src)
+    run_all(repo, months, registry)
+    ghost = [b2.Month("pr", pd.Timestamp("2020-01-01"), months[0].url, "v1")]
+    with pytest.raises(AssertionError, match="none of the files"):
+        b2.readback(repo, "c2", "1hr", {VAR: months, "pr": ghost}, local_open)
+
+
+def test_odd_names_and_missing_months_are_reported():
+    """An unexpected file name and a gap between months are returned as problems."""
+    base = f"{b2.BUCKET}/{b2.source_dir('c2', '1hr')}/{VAR}"
+    stem = f"{VAR}_AUST-04_ERA5_historical_hres_BOM_BARRA-C2_v1_1hr"
+
+    class FS:
+        def ls(self, path, detail=False):
+            if path == base:
+                return [f"{base}/v20250528"]
+            return [
+                f"{path}/{stem}_202001-202001.nc",
+                f"{path}/{stem}_202003-202003.nc",
+                f"{path}/{stem}_2020-04.nc",
+            ]
+
+    problems: list[str] = []
+    got = b2.list_months(
+        "c2", "1hr", VAR, pd.Timestamp("2020-01-01"), pd.Timestamp("2020-12-01"), FS(), problems
+    )
+    assert len(got) == 2
+    assert any("unexpected file name" in p for p in problems)
+    assert any("missing months" in p and "2020-02" in p for p in problems)
+
+
+def test_main_exits_nonzero_on_listing_problems(monkeypatch):
+    """A run that listed problems still runs but exits 1."""
+    from planetary_datasets.providers.virtualized import virtual_repo
+
+    monkeypatch.setattr(b2, "_filesystem", lambda: None)
+    monkeypatch.setattr(b2, "make_registry", lambda: None)
+    monkeypatch.setattr(virtual_repo, "open_virtual_repo", lambda *a, **k: None)
+    monkeypatch.setattr(b2, "run", lambda *a, **k: {})
+
+    def listing(product, freq, variable, start, end, fs, problems):
+        problems.append("tas: missing months ['2020-02']")
+        return []
+
+    monkeypatch.setattr(b2, "list_months", listing)
+    argv = ["--variables", VAR, "--start", "2020-01", "--end", "2020-03"]
+    assert b2.main(argv) == 1
+    monkeypatch.setattr(b2, "list_months", lambda *a, **k: [])
+    assert b2.main(argv) == 0

@@ -34,17 +34,19 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Callable, Sequence, TypeVar
+from typing import Callable, Sequence
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 from loguru import logger
+
+from planetary_datasets.providers.virtualized.aiwp_mlwp import _stored_group as stored_group
+from planetary_datasets.providers.virtualized.aiwp_mlwp import with_retries
 
 BUCKET = "bom-opendata-climate"
 REGION = "ap-southeast-2"
@@ -63,14 +65,7 @@ CITATION = (
 )
 LOADABLE = ["time", "lat", "lon", "height", "crs"]
 LATE = "late"
-RETRIES = 3
-RETRY_PAUSE = 15.0
-T = TypeVar("T")
 _NAME = re.compile(r"_(?P<start>\d{6})-(?P<end>\d{6})\.nc$")
-
-
-class SkippedFiles(RuntimeError):
-    """Raised by a run that left files out, after everything else was written."""
 
 
 class VersionChanged(RuntimeError):
@@ -98,28 +93,6 @@ def source_dir(product: str, freq: str) -> str:
     return f"{ROOT}/{domain}/BOM/ERA5/historical/hres/{model}/v1/{freq}"
 
 
-def with_retries(call: Callable[[], T], what: str, pause: float | None = None) -> T:
-    """Call ``call``, retrying a transient failure up to :data:`RETRIES` times, pauses doubling.
-
-    FileNotFoundError is raised at once, not retried.
-
-    Raises:
-        Exception: the last failure once the retries are used up.
-    """
-    wait = RETRY_PAUSE if pause is None else pause
-    for attempt in range(RETRIES + 1):
-        try:
-            return call()
-        except FileNotFoundError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - retried, then raised
-            if attempt == RETRIES:
-                raise
-            logger.warning(f"{what}: {type(exc).__name__}: {exc}; retry {attempt + 1}")
-            time.sleep(wait * 2**attempt)
-    raise AssertionError("unreachable")
-
-
 def _filesystem():
     import s3fs
 
@@ -128,7 +101,7 @@ def _filesystem():
         client_kwargs={"region_name": REGION},
         config_kwargs={
             "connect_timeout": 30,
-            "read_timeout": 120,
+            "read_timeout": 600,
             "retries": {"max_attempts": 8, "mode": "adaptive"},
         },
     )
@@ -142,7 +115,7 @@ def _s3_store(bucket: str = BUCKET):
         bucket,
         region=REGION,
         skip_signature=True,
-        client_options={"timeout": timedelta(seconds=120)},
+        client_options={"timeout": timedelta(minutes=10)},
         retry_config={
             "max_retries": 8,
             "backoff": {
@@ -150,7 +123,7 @@ def _s3_store(bucket: str = BUCKET):
                 "max_backoff": timedelta(seconds=60),
                 "base": 2,
             },
-            "retry_timeout": timedelta(minutes=5),
+            "retry_timeout": timedelta(minutes=20),
         },
     )
 
@@ -177,11 +150,15 @@ def list_months(
     start: pd.Timestamp,
     end: pd.Timestamp,
     fs=None,
+    problems: list[str] | None = None,
 ) -> list[Month]:
     """Monthly files of ``variable`` in ``[start, end]`` from its newest version folder.
 
-    Only files of exactly one month (``YYYYMM-YYYYMM`` with equal ends) are returned.
+    Only files of exactly one month (``YYYYMM-YYYYMM`` with equal ends) are returned. A file
+    that is not one, and a month missing between the first and last one found, are appended
+    to ``problems`` (and logged) so that a gap is visible and a run can exit non-zero.
     """
+    problems = [] if problems is None else problems
     fs = fs or _filesystem()
     base = f"{BUCKET}/{source_dir(product, freq)}/{variable}"
     versions = with_retries(lambda: fs.ls(base, detail=False), f"listing {base}")
@@ -195,11 +172,20 @@ def list_months(
     for key in keys:
         found = _NAME.search(key)
         if not found or found["start"] != found["end"]:
+            problems.append(f"{variable}: unexpected file name {key.rsplit('/', 1)[-1]}")
             continue
         month = pd.Timestamp(f"{found['start'][:4]}-{found['start'][4:]}-01")
         if start <= month <= end:
             out.append(Month(variable, month, f"s3://{key}", version))
-    return sorted(out, key=lambda m: m.month)
+    out.sort(key=lambda m: m.month)
+    if out:
+        expected = pd.date_range(out[0].month, out[-1].month, freq="MS")
+        gone = sorted(set(expected) - {m.month for m in out})
+        if gone:
+            problems.append(f"{variable}: missing months {[f'{m:%Y-%m}' for m in gone]}")
+    for line in problems:
+        logger.warning(line)
+    return out
 
 
 def open_one(month: Month, registry) -> xr.Dataset:
@@ -211,32 +197,29 @@ def open_one(month: Month, registry) -> xr.Dataset:
         month.url, registry=registry, parser=HDFParser(), loadable_variables=LOADABLE
     )
     attrs = ds[month.variable].attrs
-    if "scale_factor" in attrs or "add_offset" in attrs:
-        # Packing differs from file to file (each month has its own add_offset), so it
-        # cannot be one attribute of the stacked variable: keep it per time step instead.
-        n = ds.sizes["time"]
-        factors = {
-            key: float(np.atleast_1d(attrs.pop(key, default))[0])
-            for key, default in (("scale_factor", 1.0), ("add_offset", 0.0))
-        }
-        ds = ds.assign(
-            {key: ("time", np.full(n, value, dtype="f8")) for key, value in factors.items()}
-        )
-    return ds
+    # Packing differs from file to file (each month has its own add_offset), so it cannot be
+    # one attribute of the stacked variable: keep it per time step, always, so that months
+    # with and without packing stack.
+    factors = {
+        key: np.full(ds.sizes["time"], float(np.atleast_1d(attrs.pop(key, default))[0]), "f8")
+        for key, default in (("scale_factor", 1.0), ("add_offset", 0.0))
+    }
+    return ds.assign({key: ("time", values) for key, values in factors.items()})
 
 
 def decode(ds: xr.Dataset, variable: str) -> xr.DataArray:
-    """The unpacked ``variable`` of a group: ``raw * scale_factor + add_offset``.
+    """The unpacked ``variable`` of a group: ``raw * scale_factor + add_offset`` in float64.
 
-    A group's variable keeps the files' integers and ``scale_factor`` and ``add_offset`` as
-    arrays along ``time`` (they change from month to month). Values equal to ``_FillValue``
-    become NaN.
+    A group's variable keeps the files' integers, and ``scale_factor`` and ``add_offset`` as
+    arrays along ``time`` (they change from month to month; 1 and 0 for an unpacked
+    variable). Values equal to ``_FillValue`` or ``missing_value`` become NaN.
     """
     raw = ds[variable]
-    out = raw.astype("f8") * ds["scale_factor"] + ds["add_offset"]
-    fill = raw.attrs.get("_FillValue", raw.encoding.get("_FillValue"))
-    if fill is not None:
-        out = out.where(raw != fill)
+    out = raw.astype("f8") * ds["scale_factor"].astype("f8") + ds["add_offset"].astype("f8")
+    for key in ("_FillValue", "missing_value"):
+        fill = raw.attrs.get(key, raw.encoding.get(key))
+        if fill is not None:
+            out = out.where(raw != np.atleast_1d(fill)[0])
     out.attrs = {k: v for k, v in raw.attrs.items() if k not in {"_FillValue", "missing_value"}}
     return out
 
@@ -299,17 +282,6 @@ def build_virtual_dataset(
     return ds
 
 
-def _stored_group(session, path: str) -> xr.Dataset | None:
-    """Group ``path`` of the session's store, or None when it does not exist yet."""
-    import zarr
-
-    try:
-        zarr.open_group(session.store, path=path, mode="r")
-    except (FileNotFoundError, zarr.errors.GroupNotFoundError):
-        return None
-    return xr.open_zarr(session.store, group=path, consolidated=False)
-
-
 def _stamp_root(session, product: str, freq: str) -> None:
     """Record the domain, licence and citation on the store's root group."""
     import zarr
@@ -346,8 +318,8 @@ def _append(
         return out
     variable = months[0].variable
     session = repo.writable_session("main")
-    main_ds = _stored_group(session, variable)
-    late_ds = _stored_group(session, f"{LATE}/{variable}")
+    main_ds = stored_group(session, variable)
+    late_ds = stored_group(session, f"{LATE}/{variable}")
     stored_version = None if main_ds is None else main_ds.attrs.get("source_version")
     if stored_version and stored_version != months[0].version:
         raise VersionChanged(f"{variable}: stored {stored_version}, bucket {months[0].version}")
@@ -368,7 +340,7 @@ def _append(
     ]
     for ds, path, key in built:
         session = repo.writable_session("main")
-        existing = _stored_group(session, path) is not None
+        existing = stored_group(session, path) is not None
         ds.vz.to_icechunk(session.store, group=path, **({"append_dim": "time"} if existing else {}))
         _stamp_root(session, product, freq)
         first, last = ds.time.values[[0, -1]]
@@ -394,8 +366,9 @@ def readback(repo, product: str, freq: str, files: dict[str, list[Month]], opene
     session = repo.readonly_session("main")
     checked = 0
     for variable, months in files.items():
+        done = 0
         for path in (variable, f"{LATE}/{variable}"):
-            ds = _stored_group(session, path)
+            ds = stored_group(session, path)
             if ds is None:
                 continue
             index = ds.indexes["time"]
@@ -413,18 +386,25 @@ def readback(repo, product: str, freq: str, files: dict[str, list[Month]], opene
                 continue
             picks = {m.month: m for m in (here[0], here[len(here) // 2], here[-1])}
             for month in picks.values():
-                want = opener(month)[variable]
+                want = with_retries(lambda: opener(month)[variable], f"opening {month.url}")
                 lo = int(rows[month.month][0])
                 n = want.sizes["time"]
                 assert len(rows[month.month]) == n, f"{path}: {month.month:%Y-%m} has other length"
+                # The source decodes in float32 for 16-bit data with float32 factors, ours
+                # in float64: compare at the coarser of the two precisions.
+                rtol = 8 * np.finfo(np.result_type(want.dtype, np.float32)).eps
                 for step in sorted({0, n // 2, n - 1}):
                     got = with_retries(
                         lambda: decode(ds.isel(time=lo + step), variable).values,
                         f"reading {path}",
                     )
-                    np.testing.assert_allclose(got, want.isel(time=step).values, rtol=1e-12, atol=0)
-                checked += 1
-        assert checked or not months, f"{variable}: none of the files is stored"
+                    expect = with_retries(
+                        lambda: want.isel(time=step).values, f"reading {month.url}"
+                    )
+                    np.testing.assert_allclose(got, expect, rtol=rtol, atol=0)
+                done += 1
+        assert done or not months, f"{variable}: none of the files is stored"
+        checked += done
     return checked
 
 
@@ -522,7 +502,11 @@ def main(argv=None) -> int:
 
     fs = _filesystem()
     names = args.variables or list_variables(args.product, args.freq, fs)
-    files = {v: list_months(args.product, args.freq, v, args.start, args.end, fs) for v in names}
+    problems: list[str] = []
+    files = {
+        v: list_months(args.product, args.freq, v, args.start, args.end, fs, problems)
+        for v in names
+    }
     repo = open_virtual_repo(
         store_prefix(args.product, args.freq),
         virtual_buckets=f"s3://{BUCKET}",
@@ -540,6 +524,9 @@ def main(argv=None) -> int:
         args.batch,
         args.workers,
     )
+    if problems:
+        logger.error(f"{len(problems)} listing problem(s), e.g. {problems[0]}")
+        return 1
     return 0
 
 
