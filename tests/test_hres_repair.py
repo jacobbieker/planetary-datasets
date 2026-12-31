@@ -252,6 +252,45 @@ def test_a_write_failure_leaves_no_commit(tmp_path, monkeypatch):
     assert repo.lookup_branch("main") == tip
 
 
+def _failing_once(monkeypatch, error):
+    real = zarr.Array.__setitem__
+    calls = {"n": 0}
+
+    def flaky(self, key, value):
+        if self.ndim == 4:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise error
+        return real(self, key, value)
+
+    monkeypatch.setattr(zarr.Array, "__setitem__", flaky)
+
+
+def test_a_storage_error_while_writing_restarts_the_slab_in_a_fresh_session(
+    tmp_path, monkeypatch
+):
+    repo = _flipped_store(tmp_path)
+    _failing_once(monkeypatch, icechunk.StorageError("connection closed"))
+    done = flip_slabs(repo, [12, 13], workers=1, retries=2, retry_wait=0)
+    assert done == [12, 13]
+    messages = [c.message for c in repo.ancestry(branch="main")]
+    assert messages.count("Reverse the level axis of slab 12") == 1
+    assert _read(repo).geopotential.values[12].tolist() == _slab(GRID[12])[0].tolist()
+
+
+def test_a_storage_error_is_raised_once_the_retries_are_used(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    tip = repo.lookup_branch("main")
+
+    def always(self, key, value):
+        raise icechunk.StorageError("down")
+
+    monkeypatch.setattr(zarr.Array, "__setitem__", always)
+    with pytest.raises(icechunk.StorageError):
+        flip_slabs(repo, [12], workers=1, retries=1, retry_wait=0)
+    assert repo.lookup_branch("main") == tip
+
+
 def test_bisect_refuses_bad_bounds(tmp_path):
     days = _days()
     repo = _build(tmp_path, days)
