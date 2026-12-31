@@ -19,8 +19,10 @@ variable, ``(time, cell)`` or ``(time, level, cell)`` in float32, with ``clat`` 
 the valid time: the reference time plus the forecast step for instantaneous fields, the end of
 the interval for averages, maxima, minima and accumulations (the hour ending at ``time``). A
 group is appended oldest month first and only with times later than its newest; an older month
-goes to ``late/<variable>``. The root and group attributes carry the licence, the citation, the
-codec and the grid description.
+goes to ``late/<variable>``, which has unique times but is not time-ordered (months are appended
+in the order found). Progress is the group's ``source_months`` attribute, not its times:
+accumulations and means of month M run from M-01 01:00 to (M+1)-01 00:00. The root and group
+attributes carry the licence, the citation, the codec and the grid description.
 
 READING NEEDS A CODEC. The chunks are GRIB messages, not Zarr-native bytes, so a reader must
 have the ``eccodes_grib`` Zarr codec registered
@@ -164,17 +166,46 @@ class HttpClient:
         self.patience = patience
         self._last = 0.0
 
+    @staticmethod
+    def _retry_after(value: str | None, default: float) -> float:
+        """Seconds from a ``Retry-After`` header, in its seconds or HTTP-date form."""
+        if not value:
+            return default
+        try:
+            return max(float(value), 0.0)
+        except ValueError:
+            from email.utils import parsedate_to_datetime
+
+            try:
+                when = parsedate_to_datetime(value)
+                return max((when - datetime.now(when.tzinfo)).total_seconds(), 0.0)
+            except (TypeError, ValueError):
+                return default
+
     def _get(self, url: str, headers: dict | None = None, stream: bool = False):
+        import requests
+
         for attempt in range(self.patience + 1):
             wait = self._last + self.min_interval - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
-            response = self.session.get(url, headers=headers, timeout=self.timeout, stream=stream)
+            try:
+                response = self.session.get(
+                    url, headers=headers, timeout=self.timeout, stream=stream
+                )
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                self._last = time.monotonic()
+                if attempt == self.patience:
+                    raise
+                pause = 5 * 2**attempt
+                logger.warning(f"{url}: {type(exc).__name__}; waiting {pause:.0f} s")
+                time.sleep(min(pause, 300))
+                continue
             self._last = time.monotonic()
             if response.status_code == 404:
                 raise FileNotFoundError(url)
             if response.status_code in (429, 500, 502, 503, 504) and attempt < self.patience:
-                pause = float(response.headers.get("Retry-After", 5 * 2**attempt))
+                pause = self._retry_after(response.headers.get("Retry-After"), 5 * 2**attempt)
                 logger.warning(f"{url}: HTTP {response.status_code}; waiting {pause:.0f} s")
                 time.sleep(min(pause, 300))
                 continue
@@ -192,6 +223,14 @@ class HttpClient:
         if response.status_code != 206:
             raise OSError(f"{url}: server ignored the byte range (HTTP {response.status_code})")
         return response.content
+
+    def download(self, url: str, path: Path) -> None:
+        """Save ``url`` to ``path`` (through a ``.part`` file) with the same pacing and retries."""
+        tmp = path.with_suffix(path.suffix + ".part")
+        with self._get(url, stream=True) as response, open(tmp, "wb") as fh:
+            for block in response.iter_content(1 << 22):
+                fh.write(block)
+        tmp.rename(path)
 
     def open(self, url: str, start: int = 0):
         """A file-like object streaming ``url`` from byte ``start`` (one request)."""
@@ -374,7 +413,7 @@ def _parse_index(html: str) -> dict[str, int | None]:
 
 def list_variables(http: Http) -> list[str]:
     """Variable folders under ``hourly/``."""
-    page = with_retries(lambda: http.get_text(f"{HOURLY}/"), "listing hourly/")
+    page = http.get_text(f"{HOURLY}/")
     return sorted(
         n.rstrip("/")
         for n, s in _parse_index(page).items()
@@ -396,7 +435,7 @@ def list_months(
     run can exit non-zero.
     """
     problems = [] if problems is None else problems
-    page = with_retries(lambda: http.get_text(f"{HOURLY}/{variable}/"), f"listing {variable}")
+    page = http.get_text(f"{HOURLY}/{variable}/")
     name = re.compile(rf"^ICON-DREAM-EU_(?P<ym>\d{{6}})_{re.escape(variable)}_hourly\.grb$")
     out = []
     for key, size in _parse_index(page).items():
@@ -430,7 +469,9 @@ class Grid:
     number: int = GRID_NUMBER
 
 
-def load_grid(source: str | Path = GRID_URL, cache: Path | None = None) -> Grid:
+def load_grid(
+    source: str | Path = GRID_URL, cache: Path | None = None, http: HttpClient | None = None
+) -> Grid:
     """Cell centres from the grid file (radians there, degrees here), checked against the messages.
 
     A URL is downloaded once into ``cache`` (default: the temporary directory) because the file
@@ -441,17 +482,9 @@ def load_grid(source: str | Path = GRID_URL, cache: Path | None = None) -> Grid:
     """
     path = Path(source) if not str(source).startswith("http") else None
     if path is None:
-        import requests
-
         cache = cache or Path(tempfile.gettempdir()) / "icon_dream_grid.nc"
         if not cache.exists():
-            tmp = cache.with_suffix(".part")
-            with requests.get(str(source), stream=True, timeout=(30, RANGE_TIMEOUT)) as r:
-                r.raise_for_status()
-                with open(tmp, "wb") as fh:
-                    for block in r.iter_content(1 << 22):
-                        fh.write(block)
-            tmp.rename(cache)
+            (http or HttpClient()).download(str(source), cache)
         path = cache
     with xr.open_dataset(path) as ds:
         uuid = str(ds.attrs.get("uuidOfHGrid"))
@@ -548,10 +581,13 @@ def build_virtual_dataset(
     grid: Grid,
     reference: list[int] | None = None,
     workers: int = 1,
+    after: np.datetime64 | None = None,
 ) -> tuple[xr.Dataset | None, list[tuple[Month, str]]]:
     """The files of one variable stacked on ``time``, and the ``(month, reason)`` left out.
 
-    A file that cannot be read after the retries raises, so nothing newer is written past it. A
+    ``after`` is the newest stored time of the main group: a file starting at or before it is
+    left out and reported (it would break the group's order). A file that cannot be read after
+    the retries raises, so nothing newer is written past it. A
     file that reads but whose messages are not the regular grid, whose layers differ from
     ``reference`` (the group's stored layers and attributes) or whose times overlap an earlier
     file of the batch is left out and reported.
@@ -581,6 +617,8 @@ def build_virtual_dataset(
         levels = month_levels if levels is None else levels
         if month_levels != levels:
             skipped.append((month, f"layers {month_levels} differ from {levels}"))
+        elif after is not None and np.datetime64(times[0], "ns") <= after:
+            skipped.append((month, f"first time {times[0]} is not after the stored {after}"))
         elif seen & set(times):
             skipped.append((month, "times already in an earlier file of this batch"))
         else:
@@ -592,10 +630,7 @@ def build_virtual_dataset(
     times = sorted(seen)
     by_key = {(m.valid, m.level): m for _, msgs, _ in kept for m in msgs}
     urls = {m.valid: month.url for month, msgs, _ in kept for m in msgs}
-    head = with_retries(
-        lambda: http.get_range(first.url, kept[0][1][0].offset, kept[0][1][0].length),
-        f"reading {first.url}",
-    )
+    head = http.get_range(first.url, kept[0][1][0].offset, kept[0][1][0].length)
     three = len(levels) > 1
     dims = ("time", "level", "cell") if three else ("time", "cell")
     attrs = {**describe(head), "grib_levels": [int(x) for x in levels]}
@@ -616,7 +651,9 @@ def build_virtual_dataset(
     ds = xr.Dataset(
         {first.variable: xr.Variable(dims, array, attrs=attrs)},
         coords=coords,
-        attrs=group_attrs(first.variable),
+        attrs=group_attrs(
+            first.variable, {"source_months": sorted(f"{m.month:%Y-%m}" for m, _, _ in kept)}
+        ),
     )
     ds["time"].encoding = {"units": "hours since 1970-01-01", "dtype": "int64"}
     return ds, skipped
@@ -638,6 +675,20 @@ def _stamp_root(session) -> None:
     )
 
 
+def source_months(ds: xr.Dataset | None) -> set[str]:
+    """The ``YYYY-MM`` of the source files a stored group holds (its ``source_months`` attribute).
+
+    Progress is kept by source file, not derived from the stored times: an accumulation or mean
+    file for month M runs from M-01 01:00 to (M+1)-01 00:00, so its last time lies in the next
+    month. A group written before the attribute existed falls back to the months of its times.
+    """
+    if ds is None:
+        return set()
+    if "source_months" in ds.attrs:
+        return set(ds.attrs["source_months"])
+    return {f"{pd.Timestamp(t):%Y-%m}" for t in ds.time.values}
+
+
 def _stored_layers(ds: xr.Dataset | None, variable: str) -> list[int] | None:
     """The layers a stored group holds, None when the group does not exist yet."""
     return None if ds is None else [int(x) for x in ds[variable].attrs["grib_levels"]]
@@ -656,31 +707,40 @@ def _append(repo, months: Sequence[Month], http: Http, grid: Grid, workers: int)
     session = repo.writable_session("main")
     main_ds = stored_group(session, variable)
     late_ds = stored_group(session, f"{LATE}/{variable}")
-    main_times = np.array([], dtype="datetime64[ns]") if main_ds is None else main_ds.time.values
-    late_times = np.array([], dtype="datetime64[ns]") if late_ds is None else late_ds.time.values
-    seen = {np.datetime64(t, "M") for t in (*main_times, *late_times)}
-    todo = [m for m in months if np.datetime64(m.month, "M") not in seen]
-    newest = np.datetime64(main_times.max(), "M") if len(main_times) else None
-    fresh = [m for m in todo if newest is None or np.datetime64(m.month, "M") > newest]
+    main_months = source_months(main_ds)
+    late_months = source_months(late_ds)
+    seen = main_months | late_months
+    todo = [m for m in months if f"{m.month:%Y-%m}" not in seen]
+    newest = max(main_months) if main_months else None
+    fresh = [m for m in todo if newest is None or f"{m.month:%Y-%m}" > newest]
     late = [m for m in todo if m not in fresh]
+    after = None if main_ds is None else main_ds.time.values.max()
     reference = _stored_layers(main_ds if main_ds is not None else late_ds, variable)
     built = []
     for batch, path, key in ((fresh, variable, "appended"), (late, f"{LATE}/{variable}", "late")):
         if not batch:
             continue
-        ds, skipped = build_virtual_dataset(batch, http, grid, reference, workers)
+        ds, skipped = build_virtual_dataset(
+            batch, http, grid, reference, workers, after if path == variable else None
+        )
         out["skipped"] += [(m.url, why) for m, why in skipped]
         if ds is not None:
             built.append((ds, path, key))
     for ds, path, key in built:
         session = repo.writable_session("main")
-        existing = stored_group(session, path) is not None
+        stored = stored_group(session, path)
+        existing = stored is not None
+        done_months = source_months(stored)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             ds.vz.to_icechunk(
                 session.store, group=path, **({"append_dim": "time"} if existing else {})
             )
         _stamp_root(session)
+        import zarr
+
+        group = zarr.open_group(session.store, path=path, mode="a")
+        group.attrs["source_months"] = sorted(done_months | set(ds.attrs["source_months"]))
         first, last = ds.time.values[[0, -1]]
         session.commit(f"icon-dream-eu {path}: {first}..{last} (virtual)")
         out[key] = int(ds.sizes["time"])
@@ -761,12 +821,7 @@ def download(month: Month, directory: Path, http: Http | None = None) -> Path:
     tmp = path.with_suffix(".part")
     with open(tmp, "wb") as fh:
         for pos in range(0, month.size, step):
-            fh.write(
-                with_retries(
-                    lambda: http.get_range(month.url, pos, min(step, month.size - pos)),
-                    f"downloading {month.url}@{pos}",
-                )
-            )
+            fh.write(http.get_range(month.url, pos, min(step, month.size - pos)))
     tmp.rename(path)
     return path
 
