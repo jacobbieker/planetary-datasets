@@ -39,6 +39,14 @@ def anonymous_repo() -> icechunk.Repository:
     return icechunk.Repository.open(storage)
 
 
+def _not_negative(text: str) -> int:
+    """An argparse type for a non-negative integer."""
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must not be negative, got {value}")
+    return value
+
+
 def main() -> None:
     """Run one repair step."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -48,6 +56,15 @@ def main() -> None:
     parser.add_argument("--day", default="2017-06-27", help="day to fill (fill step)")
     parser.add_argument("--stride", type=int, default=50, help="sample every Nth slab")
     parser.add_argument("--offset", type=int, default=0, help="first sampled slab below the tail")
+    parser.add_argument(
+        "--first", type=int, default=None, help="flips: skip the search, start at this slab"
+    )
+    parser.add_argument(
+        "--retries", type=_not_negative, default=3, help="retries on storage errors"
+    )
+    parser.add_argument(
+        "--verify", type=int, default=None, help="flips: only read back this committed slab"
+    )
     parser.add_argument("--workers", type=int, default=3, help="variables flipped at once")
     parser.add_argument("--blosc-threads", type=int, default=None, help="threads per encode")
     parser.add_argument("--memory-gb", type=float, default=4.0, help="slab data in flight (GB)")
@@ -69,7 +86,17 @@ def main() -> None:
         logger.info(f"duplicates {plan['dropped']}, missing {list(plan['missing'])}")
         logger.info(f"duplicates differ in {repair.duplicates_identical(group, plan['dropped'])}")
     elif args.step == "flips":
-        boundary, positions = repair.find_flipped(group, args.start, args.stride, args.offset)
+        if args.verify is not None:
+            commit = repair.verify_committed(repo, args.verify)
+            logger.info(f"slab {args.verify} reads back from commit {commit}")
+            return
+        if args.first is not None:
+            try:
+                boundary, positions = args.first, repair.slabs_from(group, args.first)
+            except repair.RepairError as error:
+                raise SystemExit(str(error)) from error
+        else:
+            boundary, positions = repair.find_flipped(group, args.start, args.stride, args.offset)
         if not positions:
             raise SystemExit("no flipped slab found: nothing to do")
         logger.info(f"{len(positions)} flipped slab(s); the tail starts at {boundary}")
@@ -81,6 +108,7 @@ def main() -> None:
             workers=args.workers,
             blosc_threads=args.blosc_threads,
             memory_budget=int(args.memory_gb * 2**30),
+            retries=args.retries,
         )
         logger.info(f"{len(done)} slab(s) {'corrected' if args.apply else 'would be corrected'}")
     elif args.step == "sort":

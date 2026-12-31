@@ -21,6 +21,7 @@ import contextlib
 import datetime
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable, Iterator
 
@@ -164,6 +165,10 @@ def _tip(repo: icechunk.Repository) -> str:
     return repo.lookup_branch("main")
 
 
+TRANSIENT_ERRORS = (icechunk.StorageError, TimeoutError)
+"""Errors worth another try: the object store failed or timed out, nothing was committed."""
+
+
 @contextlib.contextmanager
 def threaded_blosc(threads: int | None = None) -> Iterator[None]:
     """Let blosc use its own threads for one chunk, as the store's one chunk per slab needs.
@@ -233,6 +238,8 @@ def flip_slabs(
     workers: int = 3,
     blosc_threads: int | None = None,
     memory_budget: int = 4 * 2**30,
+    retries: int = 3,
+    retry_wait: float = 30.0,
 ) -> list[int]:
     """Reverse the level axis of each listed slab, in every pressure-level variable.
 
@@ -254,6 +261,9 @@ def flip_slabs(
         workers: Variables handled at the same time.
         blosc_threads: Blosc thread count, or None to keep numcodecs's current count.
         memory_budget: Bytes of uncompressed slab data in flight.
+        retries: Extra tries after a storage error while writing a slab (nothing is committed
+            then, so the slab restarts in a fresh session) or while reading it back.
+        retry_wait: Seconds before the first retry; each later one waits longer.
 
     Returns:
         The positions corrected.
@@ -261,31 +271,50 @@ def flip_slabs(
     Raises:
         RepairError: A readback does not match.
     """
+    if retries < 0:
+        raise ValueError(f"retries must not be negative, got {retries}")
     done = []
     with threaded_blosc(blosc_threads):
         for position in positions:
-            session = repo.writable_session("main")
-            started = session.snapshot_id
-            group = zarr.open_group(session.store, mode="r+", zarr_format=3)
-            if not is_flipped(group, position):
-                logger.info(f"slab {position} is already in order, skipping")
+            session, started, group, names = None, None, None, []
+            for attempt in range(retries + 1):
+                session = repo.writable_session("main")
+                started = session.snapshot_id
+                group = zarr.open_group(session.store, mode="r+", zarr_format=3)
+                if not is_flipped(group, position):
+                    logger.info(f"slab {position} is already in order, skipping")
+                    session = None
+                    break
+                variables = level_arrays(group)
+                names = [path for path, *_ in variables]
+                if not commit:
+                    break
+                try:
+                    _run_bounded(
+                        [
+                            (
+                                3 * _slab_bytes(array, time_axis),
+                                _writer(array, position, time_axis, level_axis),
+                            )
+                            for _, array, time_axis, level_axis in variables
+                        ],
+                        workers,
+                        memory_budget,
+                    )
+                    break
+                except TRANSIENT_ERRORS as error:
+                    if attempt == retries:
+                        raise
+                    logger.warning(
+                        f"slab {position}: write failed ({str(error).splitlines()[0]}); "
+                        f"nothing was committed, retrying {attempt + 1}/{retries}"
+                    )
+                    time.sleep(retry_wait * (attempt + 1))
+            if session is None:
                 continue
-            variables = level_arrays(group)
-            names = [path for path, *_ in variables]
             if not commit:
                 done.append(position)
                 continue
-            _run_bounded(
-                [
-                    (
-                        3 * _slab_bytes(array, time_axis),
-                        _writer(array, position, time_axis, level_axis),
-                    )
-                    for _, array, time_axis, level_axis in variables
-                ],
-                workers,
-                memory_budget,
-            )
             _append_revision(
                 group,
                 {
@@ -298,27 +327,95 @@ def flip_slabs(
                 raise RepairError(
                     f"main moved while slab {position} was rewritten; stop other writers"
                 )
-            snapshot = session.commit(f"Reverse the level axis of slab {position}")
+            try:
+                snapshot = session.commit(f"Reverse the level axis of slab {position}")
+            except icechunk.IcechunkError as error:
+                raise RepairError(
+                    f"commit of slab {position} is ambiguous ({str(error).splitlines()[0]}); "
+                    f"verify it with --verify {position} before anything else writes"
+                ) from error
             check = zarr.open_group(
                 repo.readonly_session(snapshot_id=snapshot).store, mode="r", zarr_format=3
             )
             before = zarr.open_group(
                 repo.readonly_session(snapshot_id=started).store, mode="r", zarr_format=3
             )
-            _run_bounded(
-                [
-                    (2 * _slab_bytes(array, time_axis), _checker(before, check, path, position))
-                    for path, array, time_axis, _ in level_arrays(check)
-                ],
-                workers,
-                memory_budget,
-            )
+            for attempt in range(retries + 1):
+                try:
+                    _run_bounded(
+                        [
+                            (
+                                2 * _slab_bytes(array, time_axis),
+                                _checker(before, check, path, position),
+                            )
+                            for path, array, time_axis, _ in level_arrays(check)
+                        ],
+                        workers,
+                        memory_budget,
+                    )
+                    break
+                except TRANSIENT_ERRORS as error:
+                    if attempt == retries:
+                        raise
+                    logger.warning(
+                        f"slab {position}: readback read failed ({str(error).splitlines()[0]}); "
+                        f"retrying the read {attempt + 1}/{retries}"
+                    )
+                    time.sleep(retry_wait * (attempt + 1))
             if is_flipped(check, position):
                 raise RepairError(f"slab {position} is still flipped after the rewrite")
             done.append(position)
             if on_slab is not None:
                 on_slab(position, names)
     return done
+
+
+def slabs_from(group: zarr.Group, first: int) -> list[int]:
+    """Every write position from ``first`` on, once ``first`` is known to be a flipped slab.
+
+    Raises:
+        RepairError: ``first`` is outside the store or its slab is not flipped.
+    """
+    total = group[HEIGHT_VARIABLE].shape[0]
+    if not 0 <= first < total:
+        raise RepairError(f"--first {first} is outside the store (0 to {total - 1})")
+    if not is_flipped(group, first):
+        raise RepairError(f"slab {first} is not flipped: --first must be the first flipped slab")
+    return list(range(first, total))
+
+
+def verify_committed(repo: icechunk.Repository, position: int) -> str:
+    """Read back slab ``position`` from the commit that reversed it, without writing.
+
+    For a slab whose commit outcome is unknown: finds the newest commit on ``main`` named for
+    the slab, and compares every variable's slab there with the reversed values in that
+    commit's parent, one variable at a time.
+
+    Returns:
+        The id of the commit that was verified.
+
+    Raises:
+        RepairError: There is no such commit, a variable does not match, or the slab is still
+            flipped.
+    """
+    message = f"Reverse the level axis of slab {position}"
+    history = list(repo.ancestry(branch="main"))
+    for index, commit in enumerate(history[:-1]):
+        if commit.message == message:
+            break
+    else:
+        raise RepairError(f"no commit named {message!r} on main: the slab was not committed")
+    check = zarr.open_group(
+        repo.readonly_session(snapshot_id=commit.id).store, mode="r", zarr_format=3
+    )
+    before = zarr.open_group(
+        repo.readonly_session(snapshot_id=history[index + 1].id).store, mode="r", zarr_format=3
+    )
+    for path, array, time_axis, _ in level_arrays(check):
+        _checker(before, check, path, position)()
+    if is_flipped(check, position):
+        raise RepairError(f"slab {position} is still flipped in commit {commit.id}")
+    return commit.id
 
 
 def _writer(array: zarr.Array, position: int, time_axis: int, level_axis: int):

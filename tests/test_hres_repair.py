@@ -22,8 +22,10 @@ from planetary_datasets.common.hres_repair import (
     flip_slabs,
     find_flipped,
     is_flipped,
+    slabs_from,
     sort_to_grid,
     threaded_blosc,
+    verify_committed,
 )
 
 GRID = pd.date_range("2026-01-01", periods=24, freq="6h")  # six days
@@ -250,6 +252,172 @@ def test_a_write_failure_leaves_no_commit(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="upload failed"):
         flip_slabs(repo, [12, 13], workers=3)
     assert repo.lookup_branch("main") == tip
+
+
+def _failing_once(monkeypatch, error):
+    real = zarr.Array.__setitem__
+    calls = {"n": 0}
+
+    def flaky(self, key, value):
+        if self.ndim == 4:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise error
+        return real(self, key, value)
+
+    monkeypatch.setattr(zarr.Array, "__setitem__", flaky)
+
+
+def test_a_storage_error_while_writing_restarts_the_slab_in_a_fresh_session(
+    tmp_path, monkeypatch
+):
+    repo = _flipped_store(tmp_path)
+    _failing_once(monkeypatch, icechunk.StorageError("connection closed"))
+    done = flip_slabs(repo, [12, 13], workers=1, retries=2, retry_wait=0)
+    assert done == [12, 13]
+    messages = [c.message for c in repo.ancestry(branch="main")]
+    assert messages.count("Reverse the level axis of slab 12") == 1
+    out = _read(repo)
+    for i in (12, 13):
+        assert out.geopotential.values[i].tolist() == _slab(GRID[i])[0].tolist()
+
+
+def test_a_storage_error_is_raised_once_the_retries_are_used(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    tip = repo.lookup_branch("main")
+
+    def always(self, key, value):
+        raise icechunk.StorageError("down")
+
+    monkeypatch.setattr(zarr.Array, "__setitem__", always)
+    with pytest.raises(icechunk.StorageError):
+        flip_slabs(repo, [12], workers=1, retries=1, retry_wait=0)
+    assert repo.lookup_branch("main") == tip
+
+
+def _raising_reads(monkeypatch, error, times):
+    """Make the first ``times`` readback comparisons raise ``error``."""
+    real = np.array_equal
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= times:
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(np, "array_equal", flaky)
+
+
+def test_a_transient_readback_error_is_read_again(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    _raising_reads(monkeypatch, icechunk.StorageError("reset"), 1)
+    assert flip_slabs(repo, [12, 13], workers=1, retries=2, retry_wait=0) == [12, 13]
+    out = _read(repo)
+    for i in (12, 13):
+        np.testing.assert_array_equal(out.geopotential.values[i], _slab(GRID[i])[0])
+
+
+def test_a_readback_mismatch_is_not_retried(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    monkeypatch.setattr(np, "array_equal", lambda *args, **kwargs: False)
+    with pytest.raises(RepairError, match="does not read back"):
+        flip_slabs(repo, [12, 13], workers=1, retries=5, retry_wait=0)
+    messages = [c.message for c in repo.ancestry(branch="main")]
+    assert "Reverse the level axis of slab 13" not in messages
+
+
+def test_other_errors_are_not_retried(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    calls = {"n": 0}
+    real = zarr.Array.__setitem__
+
+    def broken(self, key, value):
+        if self.ndim == 4:
+            calls["n"] += 1
+            raise ValueError("bad value")
+        return real(self, key, value)
+
+    monkeypatch.setattr(zarr.Array, "__setitem__", broken)
+    with pytest.raises(ValueError, match="bad value"):
+        flip_slabs(repo, [12], workers=1, retries=5, retry_wait=0)
+    assert calls["n"] == 1
+
+
+def test_a_commit_failure_is_ambiguous_and_not_retried(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    calls = {"n": 0}
+
+    def failing(self, message, *args, **kwargs):
+        calls["n"] += 1
+        raise icechunk.StorageError("lost the reply")
+
+    monkeypatch.setattr(icechunk.Session, "commit", failing)
+    with pytest.raises(RepairError, match="commit of slab 12 is ambiguous.*--verify 12"):
+        flip_slabs(repo, [12, 13], workers=1, retries=3, retry_wait=0)
+    assert calls["n"] == 1
+
+
+def test_a_committed_slab_can_be_verified_without_writing(tmp_path):
+    repo = _flipped_store(tmp_path)
+    flip_slabs(repo, [12, 13], workers=1)
+    tip = repo.lookup_branch("main")
+    assert verify_committed(repo, 13)
+    assert verify_committed(repo, 12)
+    assert repo.lookup_branch("main") == tip
+    with pytest.raises(RepairError, match="not committed"):
+        verify_committed(repo, 14)
+
+
+def test_verify_checks_the_slabs_own_commit_not_later_ones(tmp_path):
+    repo = _flipped_store(tmp_path)
+    flip_slabs(repo, [12], workers=1)
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="r+")["temperature"][12, 0, 0, 0] = 99.0
+    session.commit("tamper")
+    # the tamper commit is newer, but the verified commit's own contents are the rewrite
+    assert verify_committed(repo, 12)
+
+
+def test_first_must_be_a_flipped_slab_inside_the_store(tmp_path):
+    repo = _flipped_store(tmp_path)
+    group = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    assert slabs_from(group, 12) == list(range(12, 24))
+    for outside in (-1, 24, 100):
+        with pytest.raises(RepairError, match="outside the store"):
+            slabs_from(group, outside)
+    with pytest.raises(RepairError, match="not flipped"):
+        slabs_from(group, 5)
+
+
+def test_the_script_refuses_a_negative_retry_count():
+    import argparse
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).parents[1] / "scripts" / "repair_hres_analysis.py"
+    spec = importlib.util.spec_from_file_location("repair_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._not_negative("0") == 0
+    with pytest.raises(argparse.ArgumentTypeError):
+        module._not_negative("-1")
+
+
+@pytest.mark.parametrize("retries", [-1, -5])
+def test_a_negative_retry_count_is_refused(tmp_path, retries):
+    repo = _flipped_store(tmp_path)
+    tip = repo.lookup_branch("main")
+    with pytest.raises(ValueError, match="must not be negative"):
+        flip_slabs(repo, [12], retries=retries)
+    assert repo.lookup_branch("main") == tip
+
+
+def test_no_retries_means_the_first_storage_error_is_raised(tmp_path, monkeypatch):
+    repo = _flipped_store(tmp_path)
+    _failing_once(monkeypatch, icechunk.StorageError("down"))
+    with pytest.raises(icechunk.StorageError):
+        flip_slabs(repo, [12], workers=1, retries=0, retry_wait=0)
 
 
 def test_bisect_refuses_bad_bounds(tmp_path):
