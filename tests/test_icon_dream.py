@@ -122,6 +122,7 @@ def no_retry_pause(monkeypatch):
 
     monkeypatch.setattr(aiwp_mlwp, "RETRY_PAUSE", 0.0)
     monkeypatch.setattr(aiwp_mlwp, "RETRIES", 1)
+    monkeypatch.setattr(idr, "READ_PAUSE", 0.0)
 
 
 @pytest.fixture
@@ -443,6 +444,137 @@ def test_real_sample_is_ccsds_on_the_icon_grid_and_decodes():
     np.testing.assert_array_equal(
         codec.decode_message(message, (1, 659156))[0], eccodes.codes_get_values(h)
     )
+
+
+PARAM_IDS = {"HHL": 500008, "lsm": 172, "HSURF": 500007}
+
+
+def write_constants(path: Path, levels: int = 4) -> Path:
+    """A constant-fields file like DWD's: HHL on ``levels`` interfaces, then lsm and HSURF."""
+    rng = np.random.default_rng(7)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def message(short, level_type, level, values):
+        h = eccodes.codes_grib_new_from_samples("GRIB2")
+        eccodes.codes_set(h, "gridDefinitionTemplateNumber", 101)
+        eccodes.codes_set(h, "numberOfGridUsed", idr.GRID_NUMBER)
+        eccodes.codes_set(h, "numberOfDataPoints", NCELL)
+        eccodes.codes_set(h, "uuidOfHGrid", idr.GRID_UUID.replace("-", ""))
+        eccodes.codes_set(h, "centre", 78)
+        eccodes.codes_set(h, "paramId", PARAM_IDS[short])
+        eccodes.codes_set(h, "typeOfLevel", level_type)
+        eccodes.codes_set(h, "level", level)
+        eccodes.codes_set(h, "packingType", "grid_simple")
+        eccodes.codes_set(h, "bitsPerValue", 16)
+        eccodes.codes_set_values(h, np.asarray(values, dtype="f8"))
+        out = eccodes.codes_get_message(h)
+        eccodes.codes_release(h)
+        return out
+
+    with open(path, "wb") as fh:
+        for k in range(1, levels + 1):
+            # the top interfaces of the real file are one constant value (a 193-byte message)
+            values = np.full(NCELL, 22000.0) if k == 1 else (levels - k) * 100.0 + rng.random(NCELL)
+            fh.write(message("HHL", "generalVertical", k, values))
+        fh.write(message("lsm", "surface", 0, rng.integers(0, 2, NCELL)))
+        fh.write(message("HSURF", "surface", 0, rng.random(NCELL) * 500))
+    return path
+
+
+def constants_month(path: Path) -> idr.Month:
+    """The constant-fields file as a :class:`Month`."""
+    return idr.Month("constant_fields", pd.Timestamp(0), f"file://{path}", path.stat().st_size)
+
+
+def test_invariant_group_roundtrip_attach_and_never_rewritten(archive, local_config, tmp_path):
+    """The constants are references read through the codec; written once; hourly appends go on."""
+    src, config = archive
+    const = write_constants(src.parent / "invariant" / "ICON-DREAM-EU_constant_fields.grb")
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(
+            f"file://{const.parent}/", icechunk.local_filesystem_store(str(const.parent))
+        )
+    )
+    repo = icechunk.Repository.open_or_create(
+        local_config.icechunk_storage("test/icon_dream_inv.icechunk"),
+        config,
+        authorize_virtual_chunk_access=icechunk.containers_credentials(
+            {
+                f"file://{src}/": icechunk.credentials.LocalFileSystemAccess,
+                f"file://{const.parent}/": icechunk.credentials.LocalFileSystemAccess,
+            }
+        ),
+    )
+    grid_ = idr.Grid(grid().clat, grid().clon, area=np.linspace(1e7, 2e7, NCELL))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    http = LocalHttp()
+    month = constants_month(const)
+    got = idr.run(repo, {}, http, grid_, opener, invariant=(month, scratch))
+    assert got["invariant"] == "written" and got["invariant_checked"] == 3 + 2
+    assert not list(scratch.iterdir())
+
+    inv = idr.open_invariant(repo=repo)
+    assert inv["HHL"].dims == ("half_level", "cell") and inv["HHL"].shape == (4, NCELL)
+    assert inv["lsm"].dims == ("cell",) and inv["half_level"].values.tolist() == [1, 2, 3, 4]
+    np.testing.assert_array_equal(inv["cell_area"].values, grid_.area)
+    np.testing.assert_array_equal(inv["HHL"].isel(half_level=0).values, 22000.0)
+    assert "BY 4.0" in inv.attrs["license"] and "interfaces" in inv.attrs["vertical"]
+
+    # the hourly append still works afterwards, and the invariant group is not rewritten
+    write_month(src / "T_2M" / "ICON-DREAM-EU_201001_T_2M_hourly.grb", "2010-01")
+    files = {"T_2M": [month_of(src, "T_2M", "2010-01")]}
+    again = idr.run(repo, files, http, grid_, opener, invariant=(month, scratch))
+    assert again["invariant"] == "present" and again["appended"] == 5
+    assert "invariant_checked" not in again and not list(scratch.iterdir())
+
+    ds = idr.open_variable("T_2M", repo=repo)
+    assert {*inv.data_vars, "cell_area", "clat", "clon"} <= set(ds.coords)
+    assert {"lsm", "HHL"} <= set(ds.coords)
+    np.testing.assert_array_equal(ds["lsm"].values, inv["lsm"].values)
+    assert idr.open_variable("T_2M", repo=repo, invariant=False).coords.keys() >= {"clat"}
+    assert "lsm" not in idr.open_variable("T_2M", repo=repo, invariant=False).coords
+
+
+def test_invariant_readback_detects_a_wrong_value_and_open_without_group(
+    archive, local_config, tmp_path
+):
+    """A changed source file fails the readback; a store without the group still opens."""
+    src, config = archive
+    const = write_constants(src.parent / "invariant" / "c.grb")
+    write_month(src / "T_2M" / "ICON-DREAM-EU_201001_T_2M_hourly.grb", "2010-01")
+    repo = open_repo(local_config, config, src, "test/icon_dream_noinv.icechunk")
+    idr.run(repo, {"T_2M": [month_of(src, "T_2M", "2010-01")]}, LocalHttp(), grid(), opener)
+    assert idr.open_invariant(repo=repo) is None
+    assert "lsm" not in idr.open_variable("T_2M", repo=repo).coords
+    with pytest.raises(AssertionError, match="invariant: group not stored"):
+        idr.readback_invariant(repo, const, grid())
+
+
+def test_scan_constants_refuses_repeats_truncation_and_other_grids(tmp_path, monkeypatch):
+    """Layout problems of the constant-fields file are LayoutErrors."""
+    monkeypatch.setattr(idr, "NCELL", NCELL)
+    const = write_constants(tmp_path / "c.grb")
+    assert [(c.name, c.level) for c in idr.scan_constants(const)][:5] == [
+        ("HHL", 1),
+        ("HHL", 2),
+        ("HHL", 3),
+        ("HHL", 4),
+        ("lsm", 0),
+    ]
+    monkeypatch.setattr(idr, "NCELL", NCELL + 1)
+    with pytest.raises(idr.LayoutError, match="points"):
+        idr.scan_constants(const)
+    monkeypatch.setattr(idr, "NCELL", NCELL)
+    data = const.read_bytes()
+    cut = tmp_path / "cut.grb"
+    cut.write_bytes(data[:-5])
+    with pytest.raises(idr.LayoutError):
+        idr.scan_constants(cut)
+    twice = tmp_path / "twice.grb"
+    twice.write_bytes(data + data)
+    with pytest.raises(idr.LayoutError, match="repeats"):
+        idr.scan_constants(twice)
 
 
 def test_accumulation_files_ending_next_month_are_not_skipped(archive, local_config):
