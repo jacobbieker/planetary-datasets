@@ -10,8 +10,8 @@ chunk per lead step and variable. Documentation: README.txt in the bucket and Ra
 2025, doi:10.1175/BAMS-D-24-0057.1.
 
 Stores (under the bucket's ``bkr/`` product): VirtualiZarr references to the files by byte
-range (no data copied). Two stores with one layout, by initial-condition family: :data:`STORE_PREFIXES` ``gfs`` holds the ``*_GFS``
-sets and ``ifs`` the ``*_IFS`` sets. One group per ``<MMMM>_v<NNN>_<IC>`` set
+range (no data copied). Two stores with one layout, by initial-condition family:
+:data:`STORE_PREFIXES` ``gfs`` holds the ``*_GFS`` sets and ``ifs`` the ``*_IFS`` sets. One group per ``<MMMM>_v<NNN>_<IC>`` set
 (``GRAP_v100_GFS`` and so on), with every variable as
 ``(init_time, lead_time, [level,] latitude, longitude)``. ``lead_time`` is the valid time minus
 the initialisation; the valid time is not stored. A group is appended oldest first and only
