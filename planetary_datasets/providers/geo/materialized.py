@@ -633,7 +633,7 @@ def _goes(sat: int) -> Callable[[], MatMission]:
 #: Mission name -> factory. Later modules add theirs through :data:`_MISSION_MODULES`.
 MISSIONS: dict[str, Callable[[], MatMission]] = {f"goes{s}": _goes(s) for s in (16, 17, 18, 19)}
 #: Modules whose ``MISSIONS`` are merged in on first use.
-_MISSION_MODULES: tuple[str, ...] = ()
+_MISSION_MODULES: tuple[str, ...] = ("planetary_datasets.providers.geo.fci",)
 _LOADED = False
 
 
