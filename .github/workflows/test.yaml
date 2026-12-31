@@ -25,7 +25,7 @@ jobs:
           cache: false
 
       - name: Install the package
-        run: pixi run pip install -e . --no-deps
+        run: pixi run pip install -e . -e packages/eccodes-grib --no-deps
 
       - name: Run tests
         # Tests must not reach the network or the production bucket; point every store at
@@ -33,3 +33,6 @@ jobs:
         env:
           ICECHUNK_LOCAL_PATH: ${{ runner.temp }}/icechunk-stores
         run: pixi run pytest tests/ -q
+
+      - name: Run the eccodes-grib codec package tests
+        run: pixi run pytest packages/eccodes-grib/tests -q
