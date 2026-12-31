@@ -1288,7 +1288,9 @@ def ingest_rows(
             refuse_start(zarr.open_group(repo.readonly_session("main").store, mode="r"), start)
         except GroupNotFoundError:
             pass
-        keep = rows["time"] >= pd.Timestamp(start)
+        first = pd.Timestamp(start)
+        first = first.tz_convert("UTC").tz_localize(None) if first.tz is not None else first
+        keep = rows["time"] >= first
         before = int((~keep).sum())
         _record_before_start(repo, rows[~keep], start, now=now)
         rows = rows[keep]
