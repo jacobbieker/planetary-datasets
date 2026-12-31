@@ -33,6 +33,8 @@ def encode(valid: datetime, level: int, values, packing: str, accumulated: bool 
     eccodes.codes_set(h, "numberOfDataPoints", len(values))
     eccodes.codes_set(h, "uuidOfHGrid", idr.GRID_UUID.replace("-", ""))
     day = valid.replace(hour=0, minute=0)
+    if accumulated and valid == day:
+        day -= timedelta(days=1)
     eccodes.codes_set(h, "dataDate", int(f"{day:%Y%m%d}"))
     eccodes.codes_set(h, "dataTime", 0)
     hours = int((valid - day) / timedelta(hours=1))
@@ -524,7 +526,7 @@ def test_invariant_group_roundtrip_attach_and_never_rewritten(archive, local_con
     files = {"T_2M": [month_of(src, "T_2M", "2010-01")]}
     again = idr.run(repo, files, http, grid_, opener, invariant=(month, scratch))
     assert again["invariant"] == "present" and again["appended"] == 5
-    assert again["invariant_checked"] == 5
+    assert "invariant_checked" not in again and not list(scratch.iterdir())
 
     ds = idr.open_variable("T_2M", repo=repo)
     assert {*inv.data_vars, "cell_area", "clat", "clon"} <= set(ds.coords)
@@ -573,3 +575,52 @@ def test_scan_constants_refuses_repeats_truncation_and_other_grids(tmp_path, mon
     twice.write_bytes(data + data)
     with pytest.raises(idr.LayoutError, match="repeats"):
         idr.scan_constants(twice)
+
+
+def test_accumulation_files_ending_next_month_are_not_skipped(archive, local_config):
+    """A file whose last time is the next month's 00:00 does not hide that next month."""
+    src, config = archive
+    jan = src / "TOT_PREC" / "ICON-DREAM-EU_201001_TOT_PREC_hourly.grb"
+    feb = src / "TOT_PREC" / "ICON-DREAM-EU_201002_TOT_PREC_hourly.grb"
+    write_month(jan, "2010-01", hours=744, accumulated=True)
+    write_month(feb, "2010-02", hours=3, accumulated=True, seed=3)
+    repo = open_repo(local_config, config, src)
+    jan_month = month_of(src, "TOT_PREC", "2010-01")
+    feb_month = month_of(src, "TOT_PREC", "2010-02")
+    first = idr.run(repo, {"TOT_PREC": [jan_month]}, LocalHttp(), grid(), opener)
+    assert first["appended"] == 744
+    ds = idr.open_variable("TOT_PREC", repo=repo)
+    assert str(ds.time.values[-1])[:13] == "2010-02-01T00"
+    assert ds.attrs["source_months"] == ["2010-01"]
+    second = idr.run(repo, {"TOT_PREC": [jan_month, feb_month]}, LocalHttp(), grid(), opener)
+    assert second["appended"] == 3 and second["late"] == 0 and second["skipped"] == []
+    ds = idr.open_variable("TOT_PREC", repo=repo)
+    assert ds.attrs["source_months"] == ["2010-01", "2010-02"]
+    assert ds.indexes["time"].is_monotonic_increasing and ds.indexes["time"].is_unique
+
+
+def test_file_not_after_stored_times_is_refused_from_main(archive, local_config):
+    """A new-looking month whose first time is not after the stored newest is reported."""
+    src, config = archive
+    write_month(src / "T_2M" / "ICON-DREAM-EU_201001_T_2M_hourly.grb", "2010-01", hours=5)
+    path = src / "T_2M" / "ICON-DREAM-EU_201002_T_2M_hourly.grb"
+    write_month(path, "2010-01", hours=3)  # February's file holding January's hours
+    repo = open_repo(local_config, config, src)
+    got = idr.run(
+        repo,
+        {"T_2M": [month_of(src, "T_2M", "2010-01"), month_of(src, "T_2M", "2010-02")]},
+        LocalHttp(),
+        grid(),
+        opener,
+        batch=1,
+    )
+    assert got["appended"] == 5 and len(got["skipped"]) == 1
+    assert "not after" in got["skipped"][0][1]
+
+
+def test_retry_after_forms():
+    """Retry-After is read in seconds and in HTTP-date form."""
+    assert idr.HttpClient._retry_after("7", 1.0) == 7.0
+    assert idr.HttpClient._retry_after(None, 3.0) == 3.0
+    assert idr.HttpClient._retry_after("garbage", 3.0) == 3.0
+    assert idr.HttpClient._retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 3.0) == 0.0
