@@ -522,10 +522,9 @@ class GoesMat(MatMission):
 
     def read(self, store: Any, band: str, files: list[FileInfo], scratch: str) -> BandData:
         import h5py
-        import obstore
 
         (info,) = files
-        raw = bytes(obstore.get(store, info.path).bytes())
+        raw = fetch(store, info.path, info.size)
         with h5py.File(io.BytesIO(raw), "r") as f:
             del raw
             rad = f["Rad"]
@@ -579,6 +578,29 @@ class GoesMat(MatMission):
             float(bounds[1]) + J2000_UNIX,
             scalars=scalars,
         )
+
+
+#: Large objects are fetched in parts of this size, several at once.
+FETCH_PART = 16 << 20
+FETCH_THREADS = 8
+
+
+def fetch(store: Any, path: str, size: int = 0) -> bytes:
+    """An object's bytes; above two parts, in concurrent ranged GETs (one stream from
+    us-east-1 runs at a fraction of the link)."""
+    import obstore
+
+    if size <= 2 * FETCH_PART:
+        return bytes(obstore.get(store, path).bytes())
+    bounds = [(a, min(size, a + FETCH_PART)) for a in range(0, size, FETCH_PART)]
+    out = bytearray(size)
+
+    def part(b: tuple[int, int]) -> None:
+        out[b[0] : b[1]] = bytes(obstore.get_range(store, path, start=b[0], end=b[1]))
+
+    with cf.ThreadPoolExecutor(FETCH_THREADS) as pool:
+        list(pool.map(part, bounds))
+    return bytes(out)
 
 
 def _goes(sat: int) -> Callable[[], MatMission]:
