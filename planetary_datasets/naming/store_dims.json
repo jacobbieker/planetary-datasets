@@ -111,257 +111,7 @@
   "west_east": "x",
   "west_east_stag": "x_staggered"
  },
- "bkr/geo/goes16_radf_C01.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C02.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C03.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C04.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C05.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C06.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C07.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C08.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C10.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C11.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C12.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C13.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C14.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C15.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes16_radf_C16.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
  "bkr/geo/goes17_radf_C01.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C03.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C04.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C05.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C06.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C07.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C08.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C10.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C11.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C12.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C13.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C14.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C15.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes17_radf_C16.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C01.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C02.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C03.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C04.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C05.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C06.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C07.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C08.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C10.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C11.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C12.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C13.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C14.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C15.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes18_radf_C16.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C01.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C02.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C03.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C04.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -371,22 +121,7 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
- "bkr/geo/goes19_radf_C05.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C06.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
  "bkr/geo/goes19_radf_C06_2026-07-09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C07.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -396,17 +131,7 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
- "bkr/geo/goes19_radf_C08.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
  "bkr/geo/goes19_radf_C08_2026-07-09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C09.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -416,17 +141,7 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
- "bkr/geo/goes19_radf_C10.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
  "bkr/geo/goes19_radf_C10_2026-07-09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -436,17 +151,7 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
- "bkr/geo/goes19_radf_C12.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
  "bkr/geo/goes19_radf_C12_2026-07-09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C13.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -456,27 +161,12 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
- "bkr/geo/goes19_radf_C14.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
  "bkr/geo/goes19_radf_C14_2026-07-09.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
- "bkr/geo/goes19_radf_C15.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
  "bkr/geo/goes19_radf_C15_2026-07-09.icechunk": {
-  "t": "time",
-  "x": "x_geostationary",
-  "y": "y_geostationary"
- },
- "bkr/geo/goes19_radf_C16.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -1120,12 +810,22 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C01_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C01_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
  "bkr/geo/virtualized/goes18_radf_C01_2026-07-08.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
+ "bkr/geo/virtualized/goes18_radf_C03_2022-05-11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -1140,12 +840,22 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C04_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C04_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
  "bkr/geo/virtualized/goes18_radf_C04_2026-07-08.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
+ "bkr/geo/virtualized/goes18_radf_C05_2022-05-11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -1160,12 +870,22 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C06_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C06_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
  "bkr/geo/virtualized/goes18_radf_C06_2026-07-08.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
+ "bkr/geo/virtualized/goes18_radf_C07_2022-05-11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -1180,12 +900,22 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C08_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C08_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
  "bkr/geo/virtualized/goes18_radf_C08_2026-07-08.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
+ "bkr/geo/virtualized/goes18_radf_C09_2022-05-11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -1200,12 +930,22 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C10_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C10_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
  "bkr/geo/virtualized/goes18_radf_C10_2026-07-08.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
+ "bkr/geo/virtualized/goes18_radf_C11_2022-05-11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -1220,12 +960,22 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C12_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C12_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
  "bkr/geo/virtualized/goes18_radf_C12_2026-07-08.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
+ "bkr/geo/virtualized/goes18_radf_C13_2022-05-11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
@@ -1240,6 +990,11 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C14_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C14_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
@@ -1250,12 +1005,22 @@
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
+ "bkr/geo/virtualized/goes18_radf_C15_2022-05-11.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
  "bkr/geo/virtualized/goes18_radf_C15_2023-03-26.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
  },
  "bkr/geo/virtualized/goes18_radf_C15_2026-07-08.icechunk": {
+  "t": "time",
+  "x": "x_geostationary",
+  "y": "y_geostationary"
+ },
+ "bkr/geo/virtualized/goes18_radf_C16_2022-05-11.icechunk": {
   "t": "time",
   "x": "x_geostationary",
   "y": "y_geostationary"
