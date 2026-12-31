@@ -515,7 +515,7 @@ def test_hsd_headers_give_the_scan_position():
 
 
 def test_gk2a_y_runs_north_to_south_like_the_file_rows():
-    """Line 1 of a GK-2A file is the northern edge; its LFAC is negative."""
+    """Line 1 of a GK-2A file is the northern edge (LFAC < 0); lines count from 1."""
     from types import SimpleNamespace
 
     g = geo_res.Gk2aMission()
@@ -540,3 +540,7 @@ def test_gk2a_y_runs_north_to_south_like_the_file_rows():
     assert y[0] > 0 > y[-1] and np.all(np.diff(y) < 0)
     assert x[0] < 0 < x[-1]
     np.testing.assert_allclose(y, -x, rtol=0, atol=1e-12)
+    # Lines count from 1: the grid is symmetric, and its edge pixel centres match satpy's
+    # (gk2a_2000m: +-5510020.9 m; within 10 m, the height used here is rounded).
+    np.testing.assert_allclose(y, -y[::-1], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(x[-1] * 35785831.0, 5510020.9, rtol=0, atol=10.0)
