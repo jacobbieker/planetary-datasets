@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eccodes-grib-codec"
+dynamic = ["version"]
+description = "Read-only zarr v3 codec that decodes whole GRIB2 messages with ecCodes as virtual chunks"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jacob Bieker" }]
+requires-python = ">=3.11"
+# eccodes is the Python binding to the ecCodes C library (Apache-2.0). The C library, with
+# libaec for CCSDS/AEC packing, comes with the conda-forge `eccodes` package and the PyPI
+# wheels; a system build needs libaec at configure time to read CCSDS-packed messages.
+dependencies = ["eccodes>=2.44", "numpy>=1.24", "zarr>=3.0"]
+keywords = ["zarr", "codec", "grib2", "eccodes", "icechunk", "virtual"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+]
+
+[project.urls]
+Source = "https://github.com/jacobbieker/planetary-datasets/tree/main/packages/eccodes-grib"
+
+# zarr loads codecs named in array metadata from this group, so installing the package is
+# all a reader needs.
+[project.entry-points."zarr.codecs"]
+eccodes_grib = "eccodes_grib_codec:EccodesGribCodec"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.dynamic]
+version = { attr = "eccodes_grib_codec.__version__" }
