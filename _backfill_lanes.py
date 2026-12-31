@@ -339,6 +339,16 @@ LANES: dict[str, Lane] = {
         30,
         recent_days=30,
     ),
+    # The same species on all 137 model levels (bkr/cams/
+    # cams_global_composition_extra_ml.icechunk): four ADS requests a day, two at a time,
+    # its own budget so it never holds the lane above back. The last 30 days only (the
+    # ADS's disk-resident window) until the history's cost is agreed; "2019-07-09" then.
+    "cams_composition_extra_ml": Lane(
+        _provider("cams_composition_extra_ml", "CAMSCompositionExtraMLProvider"),
+        "-30D",
+        "1D",
+        30,
+    ),
     # From 2024 only: from 2008 it ran at ~16 min per 4 h window, over a year of backfill.
     "metop_avhrr": Lane(
         _provider("polar", "MetopAvhrrProvider"), "2024-01-01", "4h", 6, recent_days=7

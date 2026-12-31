@@ -15,7 +15,13 @@ import pandas as pd
 import pytest
 import xarray as xr
 from helpers import read_store
+from planetary_datasets.providers.cams_composition_extra_keepbits import (
+    EXTRA_KEEPBITS,
+    KEEPBITS_FLOOR,
+    KEEPBITS_NOTE_ATTR,
+)
 
+from planetary_datasets.common.store import KEEPBITS_ATTR
 from planetary_datasets.providers import cams
 from planetary_datasets.providers import cams_composition_extra as extra
 
@@ -262,8 +268,11 @@ def test_run_partition_writes_the_full_schema(provider, monkeypatch):
     pm = stored["particulate_matter_2_5um"]
     assert pm.dims == ("time", "latitude", "longitude")
     # Value 1e-12 plus the valid hour in units of 1e-14: the folding kept run and lead.
+    rounding = 2.0 ** -(provider.keepbits_for("particulate_matter_2_5um") + 1)
     np.testing.assert_allclose(
-        pm.isel(latitude=0, longitude=0).values, 1e-12 + np.arange(0, 24, 3) * 1e-14, rtol=1e-5
+        pm.isel(latitude=0, longitude=0).values,
+        1e-12 + np.arange(0, 24, 3) * 1e-14,
+        rtol=max(rounding, 1e-5),
     )
     assert pm.attrs["units"] == "kg m**-3"
     assert pm.attrs["ads_variable"] == "particulate_matter_2.5um"
@@ -283,6 +292,52 @@ def test_run_partition_writes_the_full_schema(provider, monkeypatch):
         assert stored.attrs[key]
     # The downloads go once the day is written.
     assert not any(pathlib.Path(f).exists() for f in files)
+
+
+def test_fields_are_bitrounded_and_say_so(provider, monkeypatch):
+    _stub_fetch(provider, monkeypatch, {DAY: [_bundle(provider, "single", SL)]})
+    assert provider.run_partition(DAY) is True
+    stored = read_store(provider)
+    for name in SL:
+        variable = stored[extra.store_name(name, "single")]
+        keep = provider.keepbits_for(variable.name)
+        assert keep >= KEEPBITS_FLOOR
+        assert variable.attrs[KEEPBITS_ATTR] == keep
+        assert "Klower" in variable.attrs[KEEPBITS_NOTE_ATTR]
+        if keep < 23:
+            bits = variable.values.astype(np.float32).view(np.uint32)
+            assert not np.any(bits & np.uint32((1 << (23 - keep)) - 1))
+    # Padded variables stay NaN.
+    assert bool(stored["ozone"].isnull().all())
+
+
+def test_a_store_begun_unrounded_gains_the_attributes(
+    provider, monkeypatch, local_config, tmp_path
+):
+    _stub_fetch(provider, monkeypatch, {DAY: [_bundle(provider, "single", SL)]})
+    monkeypatch.setattr(type(provider), "keepbits", None)
+    monkeypatch.setattr(type(provider), "keepbits_by_variable", {})
+    assert provider.run_partition(DAY) is True
+    monkeypatch.undo()
+
+    fresh = extra.CAMSCompositionExtraProvider(
+        config=local_config, archive_dir=tmp_path / "archive", constraints=_constraints()
+    )
+    assert KEEPBITS_ATTR not in read_store(fresh)["total_column_ammonia"].attrs
+    changed = fresh.record_rounding(["2025-03-01"])
+    assert "total_column_ammonia" in changed
+    stored = read_store(fresh)
+    keep = fresh.keepbits_for("total_column_ammonia")
+    assert stored["total_column_ammonia"].attrs[KEEPBITS_ATTR] == keep
+    assert stored.attrs["bitround_unrounded_days"] == "2025-03-01"
+    assert fresh.record_rounding(["2025-03-01"]) == []
+
+
+def test_every_variable_has_a_keepbits_entry_or_the_floor():
+    names = set(extra.store_variables())
+    assert set(EXTRA_KEEPBITS) <= names
+    assert all(KEEPBITS_FLOOR < k <= 23 for k in EXTRA_KEEPBITS.values())
+    assert extra.CAMSCompositionExtraProvider.keepbits == KEEPBITS_FLOOR == 7
 
 
 def test_every_array_has_dimension_names(provider, monkeypatch):

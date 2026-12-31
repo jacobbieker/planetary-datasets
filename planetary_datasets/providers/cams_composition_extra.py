@@ -58,6 +58,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
+from planetary_datasets.common.store import KEEPBITS_ATTR
 from planetary_datasets.config import Config, MissingCredential
 from planetary_datasets.providers.cams import (
     CAMS_PRESSURE_LEVELS,
@@ -66,6 +67,12 @@ from planetary_datasets.providers.cams import (
     cds_client,
     extract_zip_to_dir,
     finalise,
+)
+from planetary_datasets.providers.cams_composition_extra_keepbits import (
+    EXTRA_KEEPBITS,
+    KEEPBITS_FLOOR,
+    KEEPBITS_NOTE,
+    KEEPBITS_NOTE_ATTR,
 )
 
 STORE_PREFIX = "bkr/cams/cams_global_composition_extra.icechunk"
@@ -595,6 +602,10 @@ class CAMSCompositionExtraProvider(_CAMSProvider):
     max_parallel_requests: int = 3
     #: Raw downloads are deleted once their day is written (~6 GB a day zipped).
     keep_downloads: bool = False
+    #: Mantissa bits kept: the floor, and more where the bit information asks for it
+    #: (:mod:`~planetary_datasets.providers.cams_composition_extra_keepbits`).
+    keepbits = KEEPBITS_FLOOR
+    keepbits_by_variable = EXTRA_KEEPBITS
 
     def __init__(
         self,
@@ -793,11 +804,58 @@ class CAMSCompositionExtraProvider(_CAMSProvider):
             "references": "Inness et al. (2019), Atmos. Chem. Phys. 19, 3515-3556",
         }
 
+    def prepare_for_write(self, processed: xr.Dataset) -> xr.Dataset:
+        """Round as :attr:`keepbits_by_variable` says and note how on each variable."""
+        rounded = super().prepare_for_write(processed)
+        for name in rounded.data_vars:
+            if KEEPBITS_ATTR in rounded[name].attrs:
+                rounded[name].attrs[KEEPBITS_NOTE_ATTR] = KEEPBITS_NOTE
+        return rounded
+
+    def record_rounding(self, unrounded_days: list[str]) -> list[str]:
+        """Add the rounding attributes to a store created before rounding was.
+
+        Appends leave an array's attributes as the store's first write set them, so a store
+        that began unrounded never gains :data:`KEEPBITS_ATTR` by itself. This sets it and
+        the note on every variable that lacks them, and lists the days written before
+        rounding (still full precision) in the root attribute ``bitround_unrounded_days``.
+        Run it with no writer on the store.
+
+        Args:
+            unrounded_days: ISO dates of the days already written at full precision.
+
+        Returns:
+            The variables whose attributes were added.
+        """
+        import zarr
+
+        session = self.get_icechunk_repo().writable_session("main")
+        root = zarr.open_group(session.store, mode="r+")
+        changed = []
+        for name in self.variables:
+            if name not in root or KEEPBITS_ATTR in root[name].attrs:
+                continue
+            keep = self.keepbits_for(name)
+            if keep is None or keep >= 23:
+                continue
+            root[name].attrs.update({KEEPBITS_ATTR: keep, KEEPBITS_NOTE_ATTR: KEEPBITS_NOTE})
+            changed.append(name)
+        days = ", ".join(sorted(unrounded_days))
+        if root.attrs.get("bitround_unrounded_days") != days:
+            root.attrs["bitround_unrounded_days"] = days
+        if session.has_uncommitted_changes:
+            session.commit(f"bit-rounding attributes for {len(changed)} variables")
+        return changed
+
     def write_to_icechunk(self, repo, processed: xr.Dataset) -> bool:
         """Write the day, then delete its downloads unless :attr:`keep_downloads`."""
         written = super().write_to_icechunk(repo, processed)
         if written and not self.keep_downloads:
             day = pd.Timestamp(processed["time"].values[0]).normalize()
-            for level_type in LEVEL_TYPES:
-                self.target_path(day, level_type).unlink(missing_ok=True)
+            for key in self.download_keys():
+                self.target_path(day, key).unlink(missing_ok=True)
         return written
+
+    def download_keys(self) -> tuple[str, ...]:
+        """The per-request keys a day's downloads are named by (see :meth:`target_path`)."""
+        return tuple(LEVEL_TYPES)
