@@ -334,3 +334,26 @@ def test_goes19_one_real_scan(tmp_path):
     c13 = ds["C13"].isel(t=0).values
     assert np.isfinite(c13).mean() > 0.6
     assert 0 < np.nanmin(c13) < np.nanmax(c13) < 200
+
+
+def test_mask_space_matches_satpy_geostationary_mask():
+    satpy_utils = pytest.importorskip("satpy.readers.core.utils")
+    pyresample = pytest.importorskip("pyresample")
+    n = 550
+    h, a, b = 35785863.0, 6378137.0, 6356752.3
+    angles = M.cgms_angles(n, n / 2 + 0.5, 20466275 / 10)
+    ext = angles[-1] * h + (angles[1] - angles[0]) * h / 2
+    area = pyresample.geometry.AreaDefinition(
+        "a",
+        "a",
+        "a",
+        {"proj": "geos", "h": h, "a": a, "b": b, "lon_0": 140.7},
+        n,
+        n,
+        (-ext, -ext, ext, ext),
+    )
+    want = np.asarray(satpy_utils.get_geostationary_mask(area))
+    values = np.ones((n, n), "f4")
+    nav = {"semi_major_axis": a, "semi_minor_axis": b, "perspective_point_height": h}
+    M.mask_space(values, angles, -angles, nav)
+    np.testing.assert_array_equal(np.isfinite(values), want)

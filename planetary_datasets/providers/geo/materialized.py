@@ -642,6 +642,24 @@ def place(values: np.ndarray, shape: tuple[int, int], y0: int, x0: int, fill: An
     return out
 
 
+def mask_space(values: np.ndarray, x: np.ndarray, y: np.ndarray, nav: dict[str, float]) -> None:
+    """Set the pixels whose line of sight misses the Earth to NaN, in place.
+
+    The same ellipse test as satpy's ``get_geostationary_mask`` (the limb angles of the
+    scan's ellipsoid seen from its perspective height), on the scan's own scan angles.
+    """
+    req = float(nav["semi_major_axis"]) / 1000.0
+    rp = float(nav["semi_minor_axis"]) / 1000.0
+    h = float(nav["perspective_point_height"]) / 1000.0 + req
+    xmax = np.arccos(np.sqrt(1.0 - req**2 / h**2))
+    ymax = np.arccos(np.sqrt(1.0 - rp**2 / h**2))
+    xr2 = (np.asarray(x, dtype="f8") / xmax) ** 2
+    for r in range(0, values.shape[0], _ROUND_ROWS):
+        yr2 = (np.asarray(y[r : r + _ROUND_ROWS], dtype="f8") / ymax) ** 2
+        off = (xr2[None, :] + yr2[:, None]) > 1.0
+        values[r : r + _ROUND_ROWS][off] = np.nan
+
+
 # =============================================================================
 # Workers
 # =============================================================================
