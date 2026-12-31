@@ -74,3 +74,48 @@ def test_parallel_decode_matches_serial_and_holds_the_lock():
         parallel = list(pool.map(lambda m: codec.decode_message(m, (4, 5)), messages * 8))
     for i, got in enumerate(parallel):
         np.testing.assert_array_equal(got, serial[i % len(messages)])
+
+
+def test_store_opens_with_plain_xarray_without_importing_grib_refs(tmp_path):
+    """A zarr v3 store whose chunk is a GRIB message reads in a fresh interpreter."""
+    import json
+
+    blob = message(3)
+    handle = eccodes.codes_new_from_message(blob)
+    want = eccodes.codes_get_values(handle).reshape(4, 5)
+    eccodes.codes_release(handle)
+    root = tmp_path / "store.zarr"
+    (root / "field" / "c" / "0" / "0").mkdir(parents=True)
+    (root / "zarr.json").write_text(
+        json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {}})
+    )
+    (root / "field" / "zarr.json").write_text(
+        json.dumps(
+            {
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4, 5],
+                "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 5]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "eccodes_grib"}],
+                "dimension_names": ["y", "x"],
+                "attributes": {},
+            }
+        )
+    )
+    (root / "field" / "c" / "0" / "0").rmdir()
+    (root / "field" / "c" / "0").mkdir(exist_ok=True)
+    (root / "field" / "c" / "0" / "0").write_bytes(blob)
+    out = tmp_path / "got.npy"
+    code = (
+        "import sys, numpy as np, xarray as xr\n"
+        f"ds = xr.open_zarr({str(root)!r}, consolidated=False)\n"
+        f"np.save({str(out)!r}, ds['field'].values)\n"
+        "assert not any('grib_refs' in m for m in sys.modules), 'grib_refs imported'\n"
+        "assert 'planetary_datasets' not in sys.modules\n"
+    )
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    np.testing.assert_array_equal(np.load(out), want)
