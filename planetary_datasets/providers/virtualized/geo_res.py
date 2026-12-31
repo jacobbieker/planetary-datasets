@@ -8,6 +8,7 @@ that resolution a variable on the shared ``(t, y, x)`` dimensions::
     bkr/geo/virtualized/goes19_abi_radf_500m.icechunk    C02
     bkr/geo/virtualized/gk2a_ami_fd_2km.icechunk         nr013 ... wv073
     bkr/geo/virtualized/himawari9_ahi_fldk_hsd_2km.icechunk   B05 ... B16
+    bkr/geo/virtualized/himawari8_ahi_fldk_hsd_2km_2019-12-09.icechunk   (retired)
 
 ``t`` is the scan's nominal start (the slot), shared by every band of a scan. A band
 missing from a scan has no reference there and reads as its fill value (NaN once decoded).
@@ -38,6 +39,7 @@ Run one lane per satellite; it is the only writer of its stores::
 
     python -m planetary_datasets.providers.virtualized.geo_res --mission goes19 --live --backfill
     python -m planetary_datasets.providers.virtualized.geo_res --mission goes16 --backfill
+    python -m planetary_datasets.providers.virtualized.geo_res --mission himawari8 --backfill
 """
 
 from __future__ import annotations
@@ -1984,6 +1986,20 @@ MISSIONS: dict[str, Any] = {
         _gen("2026-11-18T20:20", live=True),
     ),
     "gk2a": Gk2aMission,
+    "himawari8": lambda: HimawariMission(
+        "himawari8",
+        # Ten segment files per band and scan (HSD 1.3), the same as Himawari-9: from NOAA's
+        # mirror of the operational feed (the first complete scan is 2019-12-09 18:10; 17:10
+        # and 17:20 are partial), to the hand-over to Himawari-9 on 2022-12-13 05:00, then
+        # 2025-10-11 23:20 .. 2025-11-26 04:40 (H08 headers, same format, 140.7 E). The
+        # days between have no files. Himawari-8 is retired, so no generation is live.
+        #
+        # Not here: 2015-07-07 .. 2019-12-31, archived as one whole-disk file per band
+        # (``_S0101``, HSD 1.2 then 1.3) with downsampled R10/R20 copies beside the native
+        # one. As virtual chunks each would be a whole disk (1.9 GB of float32 for B03);
+        # the scans before 2019-12-09 18:10 need their own decision.
+        (_gen("2019-12-09T18:10", "2025-11-27", product="AHI-L1b-FLDK/"),),
+    ),
     "himawari9": lambda: HimawariMission(
         "himawari9", (_gen("2022-10-28", product="AHI-L1b-FLDK/", live=True),)
     ),

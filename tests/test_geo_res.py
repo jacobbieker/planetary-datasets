@@ -394,6 +394,62 @@ def test_himawari_bands_of_one_resolution_share_a_store(tmp_path, monkeypatch):
     assert ds.longitude_of_projection_origin.values.tolist() == [140.7]
 
 
+def test_himawari8_generation_and_its_ten_segment_files(tmp_path, monkeypatch):
+    from planetary_datasets.providers.virtualized import himawari_hsd as hh
+
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[1] / "packages" / "himawari-hsd" / "tests")
+    )
+    from hsd_fixtures import INFRARED, hsd
+
+    mission = geo_res.MISSIONS["himawari8"]()
+    assert mission.bucket == "noaa-himawari8"
+    (gen,) = mission.generations  # retired: one dated generation, none live
+    assert gen.suffix == "_2019-12-09"
+    assert (gen.start, gen.end) == (dt.datetime(2019, 12, 9, 18, 10), dt.datetime(2025, 11, 27))
+    assert gen.days(dt.date(2026, 12, 31))[-1] == dt.date(2025, 11, 26)
+    assert (
+        mission.store_prefix("500m", gen)
+        == "bkr/geo/virtualized/himawari8_ahi_fldk_hsd_500m_2019-12-09.icechunk"
+    )
+
+    grid = 20
+    monkeypatch.setitem(hh.BAND_GRID, 13, grid)
+    monkeypatch.setitem(hh._CFAC, grid, 20466275)
+    lines = grid // hh.SEGMENTS
+    src = tmp_path / "bucket"
+    day = dt.datetime(2019, 12, 9)
+    rng = np.random.default_rng(8)
+    for hhmm in ("1720", "1810"):
+        slot = src / hh.PRODUCT / f"{day:%Y/%m/%d}/{hhmm}"
+        slot.mkdir(parents=True)
+        for seg in range(1, 11):
+            counts = rng.integers(100, 4000, (lines, grid)).astype("u2")
+            raw = hsd(counts, INFRARED, segment=seg, first_line=1 + (seg - 1) * lines)
+            name = f"HS_H08_{day:%Y%m%d}_{hhmm}_B13_FLDK_R20_S{seg:02d}10.DAT.bz2"
+            (slot / name).write_bytes(bz2.compress(raw))
+        # The whole-disk archive copy of the same scan, and Himawari-9's name: not this era.
+        whole = hsd(np.ones((grid, grid), "u2"), INFRARED, segment=1, first_line=1)
+        (slot / f"HS_H08_{day:%Y%m%d}_{hhmm}_B13_FLDK_R20_S0101.DAT.bz2").write_bytes(
+            bz2.compress(whole)
+        )
+        (slot / f"HS_H09_{day:%Y%m%d}_{hhmm}_B13_FLDK_R20_S0110.DAT.bz2").write_bytes(b"")
+    mission.resolutions = {"2km": ("B13",)}
+    mission._url_prefix = f"file://{src}/"
+    monkeypatch.setattr(mission, "source_store", lambda: LocalStore(str(src)))
+    lane = _lane(mission, tmp_path, src)
+    # 17:20 is before the generation (a partial scan in the bucket); 18:10 is its first.
+    assert lane.backfill_day(gen, day.date()) == 1
+    ds = xr.open_zarr(
+        lane.store("2km", gen).repo.readonly_session("main").store, consolidated=False
+    )
+    assert ds.t.values.astype("datetime64[ns]").tolist() == [1575915000 * 10**9]  # 18:10
+    assert ds.B13.encoding["chunks"] == (1, lines, grid)
+    b13 = ds.B13.isel(t=0).values
+    assert np.isfinite(b13).all() and 150 < b13.min() < b13.max() < 400
+    lane.close()
+
+
 def _lane(mission, tmp_path, src, **kw):
     return geo_res.Lane(
         mission,
