@@ -254,6 +254,7 @@ class BandResult:
     line_time: np.ndarray | None = None
     scalars: dict[str, float] = dataclasses.field(default_factory=dict)
     seconds: float = 0.0
+    cpu_seconds: float = 0.0
     max_rss: int = 0
     fork: Any = None
 
@@ -672,6 +673,11 @@ def _worker_init(mission_name: str, scratch: str) -> None:
     _W["scratch"] = scratch
 
 
+def _cpu() -> float:
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_utime + r.ru_stime
+
+
 def _max_rss() -> int:
     """Peak resident set of this process, in bytes."""
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -693,6 +699,7 @@ def write_band(
     import zarr
 
     t0 = time.perf_counter()
+    c0 = _cpu()
     out = BandResult(band, slot, row, mission.url(files[0].path))
     last: Exception | None = None
     data = None
@@ -738,6 +745,7 @@ def write_band(
     out.scalars = data.scalars
     out.fork = fork
     out.seconds = time.perf_counter() - t0
+    out.cpu_seconds = _cpu() - c0
     out.max_rss = _max_rss()
     return out
 
@@ -1587,8 +1595,9 @@ def run(args: argparse.Namespace) -> int:
             ok = [r for r in lane.stats if r.error is None]
             if ok:
                 logger.info(
-                    f"{len(ok)} band(s): {np.mean([r.seconds for r in ok]):.1f}s mean, worker "
-                    f"peak RSS {max(r.max_rss for r in ok) / 2**30:.2f} GiB"
+                    f"{len(ok)} band(s): {np.mean([r.seconds for r in ok]):.1f}s mean wall, "
+                    f"{np.mean([r.cpu_seconds for r in ok]):.1f}s mean CPU, worker peak RSS "
+                    f"{max(r.max_rss for r in ok) / 2**30:.2f} GiB"
                 )
 
 
