@@ -744,7 +744,7 @@ def readback(
                         for column, level in enumerate(levels):
                             if (name, level) not in present:
                                 assert np.isnan(ds[name].isel(level=column).values).all(), (
-                                    f"{group}/{name} {level}: a cell absent from the index holds data"
+                                    f"{group}/{name} {level}: absent from the index but holds data"
                                 )
                 for position, slot in members:
                     cell = ds[slot.array]

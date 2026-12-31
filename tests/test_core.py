@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
+import eccodes
 import icechunk
 import numpy as np
 import pandas as pd
 import pytest
-
-import eccodes
 
 from planetary_datasets.providers.virtualized import core, grib_refs
 
