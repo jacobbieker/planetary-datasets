@@ -52,7 +52,8 @@ attributes of ``invariant/ICON-DREAM-EU_grid.nc``. That file holds the cell cent
 GRIB messages of ``invariant/ICON-DREAM-EU_constant_fields.grb`` on the same cells; the store's
 ``invariant`` group references them one chunk per message, with ``clat``, ``clon`` and the grid
 file's ``cell_area``; ``open_variable(invariant=True)``, the default, attaches them as
-coordinates; the group is written once with ``--invariant`` and never rewritten); a run refuses a message whose point count
+coordinates; the group is written once with ``--invariant`` and never rewritten); a run refuses a
+message whose point count
 differs from the grid's. Cells are not regular: select by distance, build a triangulation from
 ``clat``/``clon``, or use the file's vertex tables for polygons.
 
