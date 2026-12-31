@@ -1195,8 +1195,8 @@ def open_variable(
 
     Registers the ``eccodes_grib`` codec first (the reader needs ``eccodes`` with AEC support).
     The result has dimensions ``(time, cell)`` or ``(time, level, cell)`` and the cell centres
-    as the coordinates ``clat`` and ``clon`` (degrees). With ``invariant`` (the default, True) the constant
-    fields of the ``invariant`` group are attached as coordinates (still lazy): the land-sea mask
+    as the coordinates ``clat`` and ``clon`` (degrees). With ``invariant`` (the default, True)
+    the constant fields of the ``invariant`` group are attached as coordinates (still lazy): the land-sea mask
     ``lsm``, surface height ``HSURF``, interface heights ``HHL`` on ``half_level`` and the cell
     area ``cell_area``; a store without that group gives the variable alone.
 
