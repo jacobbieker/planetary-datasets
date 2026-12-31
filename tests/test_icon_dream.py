@@ -19,7 +19,7 @@ import pytest
 
 eccodes = pytest.importorskip("eccodes")
 
-from planetary_datasets.providers.virtualized import eccodes_grib_codec as codec  # noqa: E402
+from planetary_datasets.providers.virtualized import grib_refs as codec  # noqa: E402
 from planetary_datasets.providers.virtualized import icon_dream as idr  # noqa: E402
 
 NCELL = 6
@@ -184,18 +184,18 @@ def test_parse_header_refuses_other_messages():
 
 
 def test_codec_decodes_a_message_like_ecodes_and_has_the_zarr_name():
-    """The codec's decode is ecCodes' own, bitmap points are NaN, and the dict form is stable."""
+    """The shared codec decodes a CCSDS message like ecCodes, and is registered as eccodes_grib."""
     values = np.arange(NCELL) * 0.5 + 250.0
     message = encode(datetime(2010, 1, 1), 0, values, PACKING)
     direct = eccodes.codes_get_values(eccodes.codes_new_from_message(message))
-    np.testing.assert_array_equal(codec.decode_message(message), direct)
+    np.testing.assert_array_equal(codec.decode_message(message, (1, NCELL))[0], direct)
     assert codec.EccodesGribCodec().to_dict() == {"name": "eccodes_grib"}
-    assert codec.EccodesGribCodec.from_dict({"name": "eccodes_grib"}) == codec.EccodesGribCodec()
     from zarr.registry import get_codec_class
 
     assert get_codec_class("eccodes_grib") is codec.EccodesGribCodec
+    assert idr.CODEC == "eccodes_grib"
     with pytest.raises(ValueError):
-        codec.decode_message(b"not grib")
+        codec.decode_message(message, (1, NCELL + 1))
 
 
 def test_scan_walks_a_file_in_one_stream(archive):
@@ -438,4 +438,6 @@ def test_real_sample_is_ccsds_on_the_icon_grid_and_decodes():
     message = head[: eccodes.codes_get(h, "totalLength")]
     parsed = idr.parse_header(message[: idr.HEADER_BYTES])
     assert parsed.points == 659156 and parsed.length == len(message)
-    np.testing.assert_array_equal(codec.decode_message(message), eccodes.codes_get_values(h))
+    np.testing.assert_array_equal(
+        codec.decode_message(message, (1, 659156))[0], eccodes.codes_get_values(h)
+    )

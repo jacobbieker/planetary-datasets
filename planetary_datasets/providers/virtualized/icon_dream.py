@@ -24,7 +24,8 @@ codec and the grid description.
 
 READING NEEDS A CODEC. The chunks are GRIB messages, not Zarr-native bytes, so a reader must
 have the ``eccodes_grib`` Zarr codec registered
-(:mod:`planetary_datasets.providers.virtualized.eccodes_grib_codec`, imported here) and, under
+(:class:`planetary_datasets.providers.virtualized.grib_refs.EccodesGribCodec`, registered when
+that module is imported, as it is here) and, under
 it, the ``eccodes`` Python package with an ecCodes library built with AEC (CCSDS) support
 (conda-forge ``eccodes``; ``pip install eccodes`` wheels). A reader without it fails on the
 codec name. :func:`open_variable` registers the codec, authorises the DWD HTTPS container and
@@ -84,7 +85,7 @@ import pandas as pd
 import xarray as xr
 from loguru import logger
 
-from planetary_datasets.providers.virtualized import eccodes_grib_codec
+from planetary_datasets.providers.virtualized import grib_refs
 from planetary_datasets.providers.virtualized.aiwp_mlwp import _stored_group as stored_group
 from planetary_datasets.providers.virtualized.aiwp_mlwp import with_retries
 
@@ -94,7 +95,7 @@ HOURLY = f"{ROOT}/hourly"
 GRID_URL = f"{ROOT}/invariant/ICON-DREAM-EU_grid.nc"
 CONSTANTS_URL = f"{ROOT}/invariant/ICON-DREAM-EU_constant_fields.grb"
 STORE_PREFIX = "bkr/icon/virtualized/icon_dream_eu_1hr.icechunk"
-CODEC = eccodes_grib_codec.NAME
+CODEC = grib_refs.ECCODES_CODEC
 NCELL = 659156
 GRID_UUID = "ec13b8bc-b82d-11e4-b13f-4d55411d42e6"
 GRID_NUMBER = 27
@@ -110,7 +111,7 @@ CITATION = (
 CODEC_NOTE = (
     "chunks are single GRIB2 messages (CCSDS/AEC packed, unstructured ICON grid template 3.101): "
     "reading needs the 'eccodes_grib' zarr codec "
-    "(planetary_datasets.providers.virtualized.eccodes_grib_codec) and the eccodes Python "
+    "(planetary_datasets.providers.virtualized.grib_refs) and the eccodes Python "
     "package with an ecCodes built with AEC support"
 )
 GRID_NOTE = (
@@ -515,7 +516,7 @@ def _manifest_array(
         data_type=np.dtype("float32"),
         chunk_shape=((1, 1, NCELL) if "level" in dims else (1, NCELL)),
         fill_value=float("nan"),
-        codecs=[{"name": CODEC}],
+        codecs=grib_refs.eccodes_codecs(),
         attributes=attrs,
         dimension_names=dims,
     )
@@ -790,7 +791,6 @@ def readback(
     Raises:
         AssertionError: on a missing month, a bad order or a differing value.
     """
-    eccodes_grib_codec.register()
     session = repo.readonly_session("main")
     checked = 0
     for variable, months in files.items():
@@ -891,7 +891,6 @@ def open_variable(
     """
     import icechunk
 
-    eccodes_grib_codec.register()
     if repo is None:
         storage = icechunk.s3_storage(
             bucket="us-west-2.opendata.source.coop",
