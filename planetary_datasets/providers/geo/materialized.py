@@ -305,31 +305,39 @@ class MatMission:
 
     # -- naming
     def bands(self) -> list[str]:
+        """Every band, over all resolutions."""
         return [b for bands in self.resolutions.values() for b in bands]
 
     def res_of(self, band: str) -> str:
+        """The resolution a band belongs to."""
         for res, bands in self.resolutions.items():
             if band in bands:
                 return res
         raise KeyError(band)
 
     def store_prefix(self, res: str, root: str = STORE_ROOT) -> str:
+        """The store of a resolution, e.g. ``bkr/geo/materialized/goes19_abi_radf_2km.icechunk``."""
         return f"{root}/{self.store_name}_{res}.icechunk"
 
     def extra_vars(self, band: str) -> list[ExtraVar]:
+        """Companion arrays of a band on its grid (none by default)."""
         return []
 
     def band_attrs(self, band: str) -> dict[str, Any]:
+        """CF attributes of a band variable."""
         raise NotImplementedError
 
     def keepbits(self, band: str) -> tuple[int, bool]:
+        """Bits kept for a band, and whether that is the provisional default."""
         return kb.keepbits_for(self.name, band)
 
     @property
     def live(self) -> Generation:
+        """The newest listing span (open-ended while the satellite is operational)."""
         return self.spans[-1]
 
     def span_index(self, slot: int) -> int:
+        """The listing span a slot falls in, or -1."""
         for i, span in enumerate(self.spans):
             if span.contains_slot(slot):
                 return i
@@ -337,6 +345,7 @@ class MatMission:
 
     # -- the nominal grid (1-D x/y and the grid mapping of a new store)
     def nominal_nav(self, res: str) -> dict[str, float]:
+        """The nominal navigation: the 1-D x/y and the grid mapping of a new store."""
         raise NotImplementedError
 
     def coordinates(self, res: str, nav: dict[str, float]) -> tuple[np.ndarray, np.ndarray]:
@@ -356,24 +365,30 @@ class MatMission:
 
     # -- listing
     def source_store(self) -> Any:
+        """The (anonymous) object store the archive is listed and read from."""
         from obstore.store import S3Store
 
         return S3Store(self.bucket, region=self.region, skip_signature=True)
 
     def url(self, path: str) -> str:
+        """A source path as a URL, for the ledger."""
         return f"s3://{self.bucket}/{path}"
 
     def day_prefixes(self, day: dt.date, span: Generation) -> list[str]:
+        """Listing prefixes for one day of a span."""
         raise NotImplementedError
 
     def hour_prefixes(self, start: dt.datetime, end: dt.datetime, span: Generation) -> list[str]:
+        """Listing prefixes for the hours from ``start`` to ``end``."""
         raise NotImplementedError
 
     def list_files(self, store: Any, prefixes: Iterable[str]) -> list[FileInfo]:
+        """Every wanted source file under ``prefixes``, one copy each."""
         raise NotImplementedError
 
     # -- decoding (in a worker)
     def read(self, store: Any, band: str, files: list[FileInfo], scratch: str) -> BandData:
+        """Decode one band of one scan from its files (in a worker process)."""
         raise NotImplementedError
 
 
@@ -586,8 +601,10 @@ FETCH_THREADS = 8
 
 
 def fetch(store: Any, path: str, size: int = 0) -> bytes | bytearray:
-    """An object's bytes; above two parts, in concurrent ranged GETs (one stream from
-    us-east-1 runs at a fraction of the link)."""
+    """An object's bytes; above two parts, in concurrent ranged GETs.
+
+    One stream from us-east-1 runs at a fraction of the link.
+    """
     import obstore
 
     if size <= 2 * FETCH_PART:
@@ -861,6 +878,7 @@ class MatStore:
 
     @property
     def name(self) -> str:
+        """The store's name, e.g. ``goes19_abi_radf_2km.icechunk``."""
         return self.prefix.rsplit("/", 1)[-1]
 
     # -- reading
@@ -885,6 +903,7 @@ class MatStore:
                 self._present.setdefault(int(s), set()).update(have)
 
     def rows(self) -> dict[int, int]:
+        """Slot -> row of every row in the store (holes included)."""
         if self._rows is None:
             self._load()
         return self._rows  # type: ignore[return-value]
@@ -895,10 +914,12 @@ class MatStore:
         return set(self._present)
 
     def last_slot(self) -> int | None:
+        """The newest slot written."""
         s = self.slots()
         return max(s) if s else None
 
     def day_count(self, day: dt.date) -> int:
+        """Slots of ``day`` with at least one band written."""
         lo = to_seconds(dt.datetime.combine(day, dt.time()))
         return sum(1 for s in self.slots() if lo <= s < lo + 86400)
 
@@ -1288,6 +1309,7 @@ class Lane:
         self.stats: list[BandResult] = []
 
     def store(self, res: str) -> MatStore:
+        """The store of a resolution, opened (or created) once."""
         if res not in self._stores:
             prefix = self.mission.store_prefix(res, self.root)
             storage = self.storage_for(prefix) if self.storage_for else None
@@ -1392,6 +1414,7 @@ class Lane:
 
     # -- live head
     def live_pass(self, now: dt.datetime, head_days: float, lookback_hours: float) -> int:
+        """List and write the live head up to ``now``. Returns the scans written."""
         span = self.mission.live
         if span.end is not None:
             return 0
@@ -1418,6 +1441,7 @@ class Lane:
         head_start: dt.datetime | None,
         days: list[dt.date] | None = None,
     ) -> Iterator[tuple[Generation, dt.date]]:
+        """Every ``(span, day)`` of the history, optionally only ``days``."""
         today = utcnow().date() + DAY
         for span in self.mission.spans:
             until = today
@@ -1432,6 +1456,7 @@ class Lane:
                 yield span, d
 
     def backfill_day(self, span: Generation, day: dt.date) -> int:
+        """Write one day of history, unless every store has it. Returns scans written."""
         stores = [self.store(res) for res in self.resolutions]
         if all(s.day_count(day) >= DAY_DONE_SLOTS for s in stores):
             return 0
@@ -1441,6 +1466,7 @@ class Lane:
         return sum(self.write(files).values())
 
     def head_start(self) -> dt.datetime | None:
+        """Where the live head began: the history does not pass it."""
         firsts = []
         live = self.mission.live
         for res in self.resolutions:
@@ -1450,6 +1476,7 @@ class Lane:
         return min(firsts) if firsts else None
 
     def close(self) -> None:
+        """Stop the worker processes."""
         self.pool.close()
 
 
@@ -1569,6 +1596,7 @@ def pixel_times(ds: Any, index: int, band: str, per_pixel: bool = False) -> Any:
 # CLI
 # =============================================================================
 def run(args: argparse.Namespace) -> int:
+    """Run a lane: live passes and/or history, until done (exit 3) or forever."""
     mission = get_mission(args.mission)
     storage_for = None
     if args.local_root:
@@ -1627,6 +1655,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """The lane's command line; see the module docstring."""
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--mission", required=True, choices=sorted(missions()))
     p.add_argument("--live", action="store_true", help="keep the live head current")
