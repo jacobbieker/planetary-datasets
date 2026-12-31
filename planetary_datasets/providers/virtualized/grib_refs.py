@@ -44,25 +44,21 @@ import asyncio
 import functools
 import re
 import struct
-import threading
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
 
 import numpy as np
 import xarray as xr
-from zarr.abc.codec import ArrayBytesCodec
-from zarr.core.array_spec import ArraySpec
-from zarr.core.buffer import Buffer, NDBuffer
-from zarr.core.common import parse_named_configuration
-from zarr.registry import register_codec
+from eccodes_grib_codec import (  # noqa: F401  (re-exported)
+    CODEC_NAME,
+    ECCODES_LOCK,
+    EccodesGribCodec,
+    decode_message,
+)
 
 #: Name the eccodes decoder is registered under in zarr's codec registry.
-ECCODES_CODEC = "eccodes_grib"
-#: ecCodes decodes under this lock: its handles are independent but the library's global
-#: state (definition caches, the grib_api context) is not guaranteed thread-safe in every
-#: build, and the reads of a store arrive from many threads. The decode is the only part held.
-ECCODES_LOCK = threading.Lock()
+ECCODES_CODEC = CODEC_NAME
 #: Bytes fetched from the start of each message to read sections 0 to 5.
 HEADER_BYTES = 1024
 
@@ -498,84 +494,9 @@ def slug(text: str) -> str:
 # ---------------------------------------------------------------------------- eccodes codec
 
 
-@dataclass(frozen=True)
-class EccodesGribCodec(ArrayBytesCodec):
-    """Decode one whole GRIB2 message with ecCodes into the chunk's array, read-only.
-
-    The chunk is the message's bytes; the result has the chunk's shape (``(nj, ni)`` of a grid
-    that ecCodes returns in scan order). Missing points become NaN. ``north_up`` flips the rows
-    for a file scanned south to north.
-    """
-
-    north_up: bool = False
-
-    def __init__(self, north_up: bool = False) -> None:
-        """Set whether the decoded rows are flipped to north first."""
-        object.__setattr__(self, "north_up", bool(north_up))
-
-    @classmethod
-    def from_dict(cls, data: dict):
-        """Build from the metadata JSON."""
-        _, configuration = parse_named_configuration(
-            data, ECCODES_CODEC, require_configuration=False
-        )
-        unknown = set(configuration or {}) - {"north_up"}
-        if unknown:
-            raise ValueError(
-                f"{ECCODES_CODEC} codec: unknown configuration {sorted(unknown)}; "
-                "the only key is 'north_up'"
-            )
-        return cls(**(configuration or {}))
-
-    def to_dict(self) -> dict:
-        """Metadata JSON."""
-        if self.north_up:
-            return {"name": ECCODES_CODEC, "configuration": {"north_up": True}}
-        return {"name": ECCODES_CODEC}
-
-    def compute_encoded_size(self, input_byte_length: int, chunk_spec: ArraySpec) -> int:
-        """Not fixed-size, so unknown."""
-        raise NotImplementedError
-
-    async def _decode_single(self, chunk_data: Buffer, chunk_spec: ArraySpec) -> NDBuffer:
-        data = await asyncio.to_thread(self._decode, chunk_data.to_bytes(), chunk_spec.shape)
-        data = data.astype(chunk_spec.dtype.to_native_dtype(), copy=False)
-        return chunk_spec.prototype.nd_buffer.from_ndarray_like(data)
-
-    def _decode(self, message: bytes, shape: Tuple[int, ...]) -> np.ndarray:
-        return decode_message(message, shape, self.north_up)
-
-    async def _encode_single(self, chunk_data: NDBuffer, chunk_spec: ArraySpec) -> Buffer | None:
-        raise NotImplementedError("the eccodes GRIB codec only decodes")
-
-
-def decode_message(message: bytes, shape: Tuple[int, ...], north_up: bool = False) -> np.ndarray:
-    """Decode one GRIB2 message with ecCodes to float64 of ``shape``, missing as NaN.
-
-    Raises:
-        ValueError: The message holds a number of values other than ``prod(shape)``.
-    """
-    import eccodes
-
-    with ECCODES_LOCK:
-        handle = eccodes.codes_new_from_message(message)
-        try:
-            eccodes.codes_set(handle, "missingValue", float("nan"))
-            values = eccodes.codes_get_values(handle)
-        finally:
-            eccodes.codes_release(handle)
-    if values.size != int(np.prod(shape)):
-        raise ValueError(f"GRIB message holds {values.size} values, chunk shape is {shape}")
-    values = values.reshape(shape)
-    return values[::-1] if north_up and len(shape) >= 2 else values
-
-
 def message_grid(message: bytes) -> Tuple[int, int]:
     """``(nj, ni)`` of a message's grid, from its headers (see :attr:`MessageHeader.grid_shape`)."""
     return parse_header(message[:HEADER_BYTES]).grid_shape
-
-
-register_codec(ECCODES_CODEC, EccodesGribCodec)
 
 
 def eccodes_codecs(north_up: bool = False) -> List[dict]:
