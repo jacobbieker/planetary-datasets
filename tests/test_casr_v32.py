@@ -12,6 +12,7 @@ from planetary_datasets.providers.virtualized import casr_v32 as cs
 
 VAR = "CaSR_v3.2_A_TT_1.5m"
 VAR2 = "CaSR_v3.2_P_P0_SFC"
+REAL_VARIABLES = list(cs.EXPECTED_VARIABLES)
 
 
 def fake_day(path, day: str, seed: int, ntime=4, ny=3, nx=5, raw="f4", packed=False):
@@ -38,13 +39,21 @@ def fake_day(path, day: str, seed: int, ntime=4, ny=3, nx=5, raw="f4", packed=Fa
         if packed:
             ds[name].attrs.update({"scale_factor": np.float32(0.01), "add_offset": 250.0 + seed})
     ds["rotated_pole"] = ((), np.int32(0))
-    ds.attrs.update({"Conventions": "CF-1.6", "licence": "Open Government Licence - Canada"})
+    ds.attrs.update(
+        {"Conventions": "CF-1.6", "licence": f"Produced by ECCC. License: {cs.LICENCE_URL}"}
+    )
     enc = {
         name: {"zlib": True, "chunksizes": (1, ny, nx), **({} if packed else {"_FillValue": 1e30})}
         for name in (VAR, VAR2)
     }
     enc["time"] = {"units": f"hours since {times[0]:%Y-%m-%dT%H:%M:%S}", "dtype": "float64"}
     ds.to_netcdf(path, encoding=enc)
+
+
+@pytest.fixture(autouse=True)
+def two_variables(monkeypatch):
+    """The fake files hold two of the 38 variables."""
+    monkeypatch.setattr(cs, "EXPECTED_VARIABLES", [VAR, VAR2])
 
 
 @pytest.fixture
@@ -162,7 +171,7 @@ def test_append_orders_late_and_values_match(archive, local_config):
     assert "Open Government Licence - Canada" in main.attrs["license"]
     assert "doi:10.5194/hess-25-4917-2021" in main.attrs["attribution"]
     assert "no data copied" in main.attrs["virtual_source"]
-    assert main.attrs["source_licence"].startswith("Open Government")
+    assert cs.LICENCE_URL in main.attrs["source_licence"]
     assert main.lat.shape == (3, 5)
     import zarr
 
@@ -370,3 +379,58 @@ def test_main_exits_nonzero_on_listing_problems(monkeypatch):
     assert cs.main(argv) == 1
     monkeypatch.setattr(cs, "list_days", lambda *a, **k: [])
     assert cs.main(argv) == 0
+
+
+def test_expected_variables_are_the_38():
+    """The pinned list is the 38 distinct CaSR variables."""
+    real = REAL_VARIABLES
+    assert len(real) == 38 and len(set(real)) == 38
+    assert all(v.startswith("CaSR_v3.2_") for v in real)
+
+
+@pytest.mark.parametrize("licence", [None, "All rights reserved", "https://example.com/other"])
+def test_missing_or_different_licence_fails_the_run(archive, local_config, licence):
+    """A file whose own licence is absent or not OGL-Canada stops the run, nothing is stored."""
+    src, registry, config = archive
+    days = make_days(src, ["2020-01-01"])
+    ds = xr.load_dataset(days[0].url.removeprefix("file://"))
+    path = days[0].url.removeprefix("file://")
+    if licence is None:
+        del ds.attrs["licence"]
+    else:
+        ds.attrs["licence"] = licence
+    enc = {n: {"chunksizes": (1, 3, 5)} for n in (VAR, VAR2)}
+    ds.to_netcdf(path + ".new", encoding=enc)
+    import os
+
+    os.replace(path + ".new", path)
+    repo = open_repo(local_config, config, src)
+    with claim(repo), pytest.raises(cs.SourceChanged, match="licence"):
+        cs._append(repo, days, registry, 1, 0)
+    assert cs.stored_group(repo.readonly_session("main"), cs.GROUP) is None
+
+
+def test_dropped_variable_fails_the_run(archive, local_config, monkeypatch):
+    """A file without one of the expected variables stops the run."""
+    src, registry, config = archive
+    days = make_days(src, ["2020-01-01"])
+    monkeypatch.setattr(cs, "EXPECTED_VARIABLES", [VAR, VAR2, "CaSR_v3.2_P_TT_1.5m"])
+    repo = open_repo(local_config, config, src)
+    with claim(repo), pytest.raises(cs.SourceChanged, match="missing variables"):
+        cs._append(repo, days, registry, 1, 0)
+
+
+def test_listing_failure_is_retried_boundedly(monkeypatch):
+    """A listing that keeps failing raises after the bounded retries."""
+    calls = {"n": 0}
+
+    def fetch(url):
+        calls["n"] += 1
+        raise OSError("down")
+
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    with pytest.raises(OSError):
+        cs.list_days(pd.Timestamp("1968-01-01"), pd.Timestamp("1968-01-02"), fetch)
+    assert calls["n"] == 4

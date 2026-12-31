@@ -70,6 +70,20 @@ CITATION = (
     "(2026): Canadian Surface Reanalysis (CaSR) v3.2: ECCC hourly 0.1 degree surface and "
     "precipitation reanalysis across North America, in preparation"
 )
+LICENCE_URL = "https://open.canada.ca/en/open-government-licence-canada"
+#: The 38 data variables every daily file holds, 1.5 m / 10 m / lowest-level, analysis and forecast.
+EXPECTED_VARIABLES = (
+    "CaSR_v3.2_A_CFIA_SFC CaSR_v3.2_A_PR0_SFC CaSR_v3.2_A_PR24_SFC CaSR_v3.2_A_TD_1.5m "
+    "CaSR_v3.2_A_TT_1.5m CaSR_v3.2_P_FB_SFC CaSR_v3.2_P_FI_SFC CaSR_v3.2_P_FR0_SFC "
+    "CaSR_v3.2_P_GZ_09975 CaSR_v3.2_P_GZ_SFC CaSR_v3.2_P_HR_09975 CaSR_v3.2_P_HR_1.5m "
+    "CaSR_v3.2_P_HU_09975 CaSR_v3.2_P_HU_1.5m CaSR_v3.2_P_P0_SFC CaSR_v3.2_P_PE0_SFC "
+    "CaSR_v3.2_P_PN_SFC CaSR_v3.2_P_PR0_SFC CaSR_v3.2_P_RN0_SFC CaSR_v3.2_P_SD_LAND "
+    "CaSR_v3.2_P_SN0_SFC CaSR_v3.2_P_SWE_LAND CaSR_v3.2_P_TD_09975 CaSR_v3.2_P_TD_1.5m "
+    "CaSR_v3.2_P_TT_09975 CaSR_v3.2_P_TT_1.5m CaSR_v3.2_P_UUC_09975 CaSR_v3.2_P_UUC_10m "
+    "CaSR_v3.2_P_UU_09975 CaSR_v3.2_P_UU_10m CaSR_v3.2_P_UVC_09975 CaSR_v3.2_P_UVC_10m "
+    "CaSR_v3.2_P_VVC_09975 CaSR_v3.2_P_VVC_10m CaSR_v3.2_P_VV_09975 CaSR_v3.2_P_VV_10m "
+    "CaSR_v3.2_P_WDC_09975 CaSR_v3.2_P_WDC_10m"
+).split()
 LOADABLE = ["time", "rlat", "rlon", "lat", "lon"]
 #: Hours after 00:00 UTC of the file's date at which its first time step is valid.
 FIRST_STEP = pd.Timedelta(13, "h")
@@ -165,6 +179,27 @@ def make_registry(store=None, base: str = HOST):
     return ObjectStoreRegistry({f"{base}/": store or _http_store(base)})
 
 
+class SourceChanged(RuntimeError):
+    """Raised when a file's licence or variable set is not the one the store records."""
+
+
+def check_source(ds: xr.Dataset, url: str) -> None:
+    """Fail unless the file's own ``licence`` names :data:`LICENCE_URL` and it has every variable.
+
+    The store's root ``license`` is a constant, so a file that says anything else must stop
+    the run rather than be written under it.
+
+    Raises:
+        SourceChanged: on a missing or different licence attribute, or a missing variable.
+    """
+    licence = ds.attrs.get("licence")
+    if not isinstance(licence, str) or LICENCE_URL not in licence:
+        raise SourceChanged(f"{url}: licence attribute {licence!r} does not name {LICENCE_URL}")
+    missing = sorted(set(EXPECTED_VARIABLES) - set(ds.data_vars))
+    if missing:
+        raise SourceChanged(f"{url}: missing variables {missing}")
+
+
 def _clean_fill(attrs: dict) -> None:
     """Turn a base64 ``_FillValue`` (how the HDF parser shows a double) into a number."""
     fill = attrs.get("_FillValue")
@@ -245,7 +280,9 @@ def build_virtual_dataset(
                 warnings.simplefilter("ignore")
                 return open_one(day, registry)
 
-        return with_retries(once, f"opening {day.url}", pause)
+        ds = with_retries(once, f"opening {day.url}", pause)
+        check_source(ds, day.url)
+        return ds
 
     with ThreadPoolExecutor(workers) as pool:
         parts = list(pool.map(attempt, days))
@@ -415,7 +452,14 @@ def open_source(day: Day) -> xr.Dataset:
         return xr.open_dataset(day.url.removeprefix("file://"))
     import fsspec
 
-    handle = fsspec.filesystem("https", block_size=8 * 2**20).open(day.url, "rb")
+    import aiohttp
+
+    fs = fsspec.filesystem(
+        "https",
+        block_size=8 * 2**20,
+        client_kwargs={"timeout": aiohttp.ClientTimeout(total=600, connect=30)},
+    )
+    handle = fs.open(day.url, "rb")
     return xr.open_dataset(handle, engine="h5netcdf")
 
 
