@@ -9,10 +9,10 @@ steps to 240 h on a 0.25 degree grid (721 x 1440, 13 pressure levels), 7 to 9 GB
 chunk per lead step and variable. Documentation: README.txt in the bucket and Radford et al.,
 2025, doi:10.1175/BAMS-D-24-0057.1.
 
-Stores: VirtualiZarr references to the files by byte range (no data copied). Two stores with
-one layout, by initial-condition family: :data:`STORE_PREFIXES` ``gfs`` holds the ``*_GFS``
-sets and ``ifs`` the ``*_IFS`` sets. One group per ``<MMMM>_v<NNN>_<IC>`` set
-(``GRAP_v100_GFS`` and so on), with every variable as
+Stores (under the bucket's ``bkr/`` product): VirtualiZarr references to the files by byte
+range (no data copied). Two stores with one layout, by initial-condition family:
+:data:`STORE_PREFIXES` ``gfs`` holds the ``*_GFS`` sets and ``ifs`` the ``*_IFS`` sets.
+One group per ``<MMMM>_v<NNN>_<IC>`` set (``GRAP_v100_GFS`` and so on), with every variable as
 ``(init_time, lead_time, [level,] latitude, longitude)``. ``lead_time`` is the valid time minus
 the initialisation; the valid time is not stored. A group is appended oldest first and only
 with initialisations later than its newest, so ``init_time`` stays unique and increasing. A
@@ -48,8 +48,8 @@ from loguru import logger
 BUCKET = "noaa-oar-mlwp-data"
 REGION = "us-east-1"
 STORE_PREFIXES = {
-    "gfs": "gfs/virtualized/aiwp_mlwp.icechunk",
-    "ifs": "ifs/virtualized/aiwp_mlwp.icechunk",
+    "gfs": "bkr/gfs/virtualized/aiwp_mlwp.icechunk",
+    "ifs": "bkr/ifs/virtualized/aiwp_mlwp.icechunk",
 }
 SETS = {
     "gfs": (

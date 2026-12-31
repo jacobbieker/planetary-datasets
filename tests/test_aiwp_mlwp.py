@@ -301,3 +301,11 @@ def test_missing_year_is_not_retried(monkeypatch):
 
     assert aw.list_files([SET], date(2019, 1, 1), date(2019, 12, 31), fs=FS()) == {SET: []}
     assert slept == []
+
+
+def test_store_prefixes_are_under_the_bkr_product():
+    """Stores sit under bkr/, whose folders are the source.coop product's top-level ones."""
+    assert aw.STORE_PREFIXES == {
+        "gfs": "bkr/gfs/virtualized/aiwp_mlwp.icechunk",
+        "ifs": "bkr/ifs/virtualized/aiwp_mlwp.icechunk",
+    }
