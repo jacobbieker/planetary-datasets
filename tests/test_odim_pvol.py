@@ -263,6 +263,19 @@ def test_late_and_unstarted_volumes(site_repo):
     assert repo.lookup_branch("main") == before
 
 
+def test_a_start_read_back_from_the_store_resumes_the_ingest(site_repo):
+    """The recorded start is text ending in Z; passing it back (a resumed backfill) works."""
+    repo, root = site_repo
+    objects = {_key(minute): build_volume(minute)[0] for minute in (0, 5, 10)}
+    rows = _write(root, objects)
+    kwargs = {"source": f"file://{root}/", "store": None, "fetcher": Fetcher(root)}
+    pvol.ingest_rows(rows[rows["key"] == _key(0)], repo, start="2025-06-15 00:00", **kwargs)
+    held = _open(repo).attrs["start"]
+    assert held.endswith("Z")
+    out = pvol.ingest_rows(rows[rows["key"] != _key(0)], repo, start=pd.Timestamp(held), **kwargs)
+    assert (out["volumes"], out["before_start"]) == (2, 0)
+
+
 def test_a_store_with_volumes_and_no_start_is_refused(site_repo):
     """A pilot store never adopts the forward start."""
     repo, root = site_repo
