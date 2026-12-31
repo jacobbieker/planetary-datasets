@@ -7,9 +7,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-eccodes = pytest.importorskip("eccodes")
+import eccodes
 
-from planetary_datasets.providers.virtualized import core, grib_refs  # noqa: E402
+from planetary_datasets.providers.virtualized import core, grib_refs
 
 ROWS = [  # (idx var, idx level, idx timing, shortName-free numeric seed)
     ("PRES", "surface", "anl", 1),
@@ -170,7 +170,8 @@ def test_header_codec_and_scan(archive):
 
 def test_gribberish_cannot_read_gaussian_grids():
     """The reason CORe has its own codec. Fails once gribberish supports template 3.40."""
-    gribberish = pytest.importorskip("gribberish")
+    import gribberish
+
     with pytest.raises(Exception, match="latitude longitude"):
         gribberish.parse_grib_message_metadata(message(T0, 1), 0)
 
@@ -284,3 +285,107 @@ def test_a_second_writer_is_refused(archive, local_config):
     claim_writer(repo, "someone-else")
     with pytest.raises(WriterError):
         run_core(repo, [write_file(src, "pgb", T0)], registry)
+
+
+def test_codec_rejects_unknown_configuration():
+    """An unknown codec key is an error naming the key, not silently ignored."""
+    with pytest.raises(ValueError, match="unknown configuration.*bogus"):
+        grib_refs.EccodesGribCodec.from_dict(
+            {"name": "eccodes_grib", "configuration": {"north_up": True, "bogus": 1}}
+        )
+    assert grib_refs.EccodesGribCodec.from_dict(
+        {"name": "eccodes_grib", "configuration": {"north_up": True}}
+    ).north_up
+
+
+def test_parallel_decode_matches_serial(archive):
+    """Many threads decoding at once give exactly the serial results."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    src, registry, _ = archive
+    source = write_file(src, "pgb", T0)
+    entries = grib_refs.index_entries(registry, source.url, index_path=core._index_path)
+    blob = (src / "pgb.2024120100.grb").read_bytes()
+    messages = [blob[e.offset : e.offset + e.length] for e in entries]
+    shape = grib_refs.message_grid(messages[0])
+    serial = [grib_refs.decode_message(m, shape) for m in messages]
+    with ThreadPoolExecutor(8) as pool:
+        parallel = list(pool.map(lambda m: grib_refs.decode_message(m, shape), messages * 8))
+    for i, got in enumerate(parallel):
+        np.testing.assert_array_equal(got, serial[i % len(messages)])
+
+
+def test_a_transient_failure_is_retried(archive, local_config, monkeypatch):
+    """A read that fails once is retried and the file is written."""
+    src, registry, config = archive
+    repo = open_repo(local_config, config, src)
+    source = write_file(src, "pgb", T0)
+    real, calls = grib_refs.index_entries, []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("connection reset")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(grib_refs, "index_entries", flaky)
+    got = run_core(repo, [source], registry)
+    assert got["appended"] == 1 and len(calls) > 1
+
+
+def test_a_persistent_failure_raises_before_newer_files_are_committed(
+    archive, local_config, monkeypatch
+):
+    """A file failing every retry stops the run; nothing at or after it is committed."""
+    src, registry, config = archive
+    repo = open_repo(local_config, config, src)
+    sources = [write_file(src, "pgb", T0 + pd.Timedelta("3h") * i) for i in range(3)]
+    real = grib_refs.index_entries
+
+    def broken(registry, url, *args, **kwargs):
+        if sources[1].url == url:
+            raise OSError("timed out")
+        return real(registry, url, *args, **kwargs)
+
+    monkeypatch.setattr(grib_refs, "index_entries", broken)
+    with pytest.raises(OSError, match="timed out"):
+        run_core(repo, sources, registry, batch=3)
+    assert core.stored_group(repo.readonly_session("main"), "isobaric_hpa") is None
+
+
+def test_a_truncated_header_or_empty_index_raises_and_is_not_a_skip(
+    archive, local_config, monkeypatch
+):
+    """Parse failures propagate after the retries; only a definite mismatch is a skip."""
+    src, registry, config = archive
+    repo = open_repo(local_config, config, src)
+    source = write_file(src, "pgb", T0)
+
+    def short(*args, **kwargs):
+        raise ValueError("message header is longer than the bytes fetched")
+
+    monkeypatch.setattr(grib_refs, "fetch_headers", short)
+    with pytest.raises(ValueError, match="longer than the bytes"):
+        run_core(repo, [source], registry)
+    monkeypatch.undo()
+    monkeypatch.setattr(grib_refs, "index_entries", lambda *a, **k: [])
+    with pytest.raises(ValueError, match="empty or unlengthed"):
+        run_core(repo, [source], registry)
+
+
+def test_the_readback_checks_coordinates(archive, local_config, monkeypatch):
+    """Latitudes that differ from ecCodes' fail the run."""
+    src, registry, config = archive
+    repo = open_repo(local_config, config, src)
+    source = write_file(src, "pgb", T0)
+    real = core.grid_coordinates
+    calls = []
+
+    def shifted(*args, **kwargs):
+        lat, lon = real(*args, **kwargs)
+        calls.append(1)
+        return (lat + 1.0, lon) if len(calls) > 1 else (lat, lon)
+
+    monkeypatch.setattr(core, "grid_coordinates", shifted)
+    with pytest.raises(AssertionError):
+        run_core(repo, [source], registry)

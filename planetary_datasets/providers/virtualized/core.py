@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import struct
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -83,6 +84,10 @@ _NAME = re.compile(r"^(?P<kind>pgb|flx)\.(?P<time>\d{10})\.(?P<ext>grb|idx)$")
 _WINDOW = re.compile(r"^(\d+)-(\d+) hour (\w+) fcst$")
 #: Messages of a file whose headers are read (evenly spaced); 0 reads them all.
 HEADER_SAMPLE = 3
+
+
+class Mismatch(Exception):
+    """A file that definitely differs from its name or the store's layout: left out, reported."""
 
 
 class Problems(RuntimeError):
@@ -305,11 +310,11 @@ def open_file(
     """Locate the messages of a file by its index and check a sample of their headers.
 
     Raises:
-        ValueError: The file does not match its name or is not a regular-grid CORe file.
-        Exception: the last failure once the retries are used up.
+        Mismatch: The file does not match its name or is not a regular-grid CORe file.
+        Exception: the last failure of reading or parsing once the retries are used up.
     """
 
-    def once() -> FileRefs:
+    def read():
         started = time.perf_counter()
         entries = grib_refs.index_entries(registry, source.url, index_path=_index_path)
         if not entries or any(e.length is None for e in entries):
@@ -322,20 +327,25 @@ def open_file(
                 for i in sorted({int(i) for i in np.linspace(0, len(entries) - 1, sample)})
             ]
         )
-        headers = grib_refs.fetch_headers(registry, source.url, picks)
-        for header in headers:
-            if pd.Timestamp(header.reference_time) != source.time:
-                raise ValueError(f"{source.url}: reference time {header.reference_time}")
-            if header.grid_section != headers[0].grid_section:
-                raise ValueError(f"{source.url}: messages on different grids")
-        grid = headers[0].grid_shape
-        if headers[0].grid_template not in (0, 40) or grid[0] * grid[1] != headers[0].grid_points:
-            raise ValueError(f"{source.url}: grid template {headers[0].grid_template}")
-        grid_hash = hashlib.sha1(headers[0].grid_section).hexdigest()
-        layout = make_layout(entries, names, grid_hash)
-        return FileRefs(source, entries, layout, grid, time.perf_counter() - started)
+        return entries, grib_refs.fetch_headers(registry, source.url, picks), started
 
-    return with_retries(once, f"opening {source.url}", pause)
+    # Read and parse failures (a truncated header, an empty index) are not a verdict on the
+    # file: they are retried and then raised. Only the checks below leave a file out.
+    entries, headers, started = with_retries(read, f"opening {source.url}", pause)
+    for header in headers:
+        if pd.Timestamp(header.reference_time) != source.time:
+            raise Mismatch(f"{source.url}: reference time {header.reference_time}")
+        if header.grid_section != headers[0].grid_section:
+            raise Mismatch(f"{source.url}: messages on different grids")
+    grid = headers[0].grid_shape
+    if headers[0].grid_template not in (0, 40) or grid[0] * grid[1] != headers[0].grid_points:
+        raise Mismatch(f"{source.url}: grid template {headers[0].grid_template}")
+    grid_hash = hashlib.sha1(headers[0].grid_section).hexdigest()
+    try:
+        layout = make_layout(entries, names, grid_hash)
+    except ValueError as exc:
+        raise Mismatch(f"{source.url}: {exc}") from exc
+    return FileRefs(source, entries, layout, grid, time.perf_counter() - started)
 
 
 def _index_path(path: str) -> str:
@@ -349,7 +359,6 @@ def coordinates(registry, file: FileRefs) -> Tuple[np.ndarray, np.ndarray]:
     Raises:
         ValueError: The grid is not regular (one latitude per row, one longitude per column).
     """
-    import eccodes
     import obstore
 
     store, path = registry.resolve(file.source.url)
@@ -360,17 +369,25 @@ def coordinates(registry, file: FileRefs) -> Tuple[np.ndarray, np.ndarray]:
         ).to_bytes(),
         f"reading {file.source.url}",
     )
-    handle = eccodes.codes_new_from_message(message)
-    try:
-        kind = eccodes.codes_get(handle, "gridType")
-        scan = eccodes.codes_get(handle, "scanningMode")
-        lats = eccodes.codes_get_array(handle, "latitudes")
-        lons = eccodes.codes_get_array(handle, "longitudes")
-    finally:
-        eccodes.codes_release(handle)
-    nj, ni = file.grid
+    return grid_coordinates(message, file.grid, file.source.url)
+
+
+def grid_coordinates(message: bytes, grid: Tuple[int, int], what: str = "") -> Tuple:
+    """Latitudes and longitudes of a regular grid from one message, read by ecCodes."""
+    import eccodes
+
+    with grib_refs.ECCODES_LOCK:
+        handle = eccodes.codes_new_from_message(message)
+        try:
+            kind = eccodes.codes_get(handle, "gridType")
+            scan = eccodes.codes_get(handle, "scanningMode")
+            lats = eccodes.codes_get_array(handle, "latitudes")
+            lons = eccodes.codes_get_array(handle, "longitudes")
+        finally:
+            eccodes.codes_release(handle)
+    nj, ni = grid
     if kind not in ("regular_gg", "regular_ll") or scan != 0:
-        raise ValueError(f"{file.source.url}: grid {kind}, scanning mode {scan}")
+        raise ValueError(f"{what}: grid {kind}, scanning mode {scan}")
     return lats.reshape(nj, ni)[:, 0], lons.reshape(nj, ni)[0, :]
 
 
@@ -504,7 +521,7 @@ def build_batch(
     def attempt(source: Source):
         try:
             return open_file(source, registry, names, pause=pause)
-        except ValueError as exc:
+        except Mismatch as exc:
             return exc
 
     with ThreadPoolExecutor(workers) as pool:
@@ -512,7 +529,7 @@ def build_batch(
     kept: List[FileRefs] = []
     skipped: List[Tuple[Source, str]] = []
     for source, got in zip(sources, opened):
-        if isinstance(got, ValueError):
+        if isinstance(got, Mismatch):
             skipped.append((source, f"{type(got).__name__}: {got}"))
             continue
         signature = signature or got.layout.signature
@@ -640,7 +657,6 @@ def decode_source(source: Source, registry, entries: Sequence | None = None) -> 
     Raises:
         AssertionError: A message offset differs from the index entry.
     """
-    import eccodes
     import obstore
 
     store, path = registry.resolve(source.url)
@@ -650,16 +666,12 @@ def decode_source(source: Source, registry, entries: Sequence | None = None) -> 
     out = []
     position = 0
     while position < len(blob):
-        handle = eccodes.codes_new_from_message(blob[position:])
-        try:
-            length = eccodes.codes_get(handle, "totalLength")
-            if entries is not None:
-                assert entries[len(out)].offset == position, f"{source.url}: index offset differs"
-            nj, ni = eccodes.codes_get(handle, "Nj"), eccodes.codes_get(handle, "Ni")
-            eccodes.codes_set(handle, "missingValue", float("nan"))
-            out.append(eccodes.codes_get_values(handle).reshape(nj, ni))
-        finally:
-            eccodes.codes_release(handle)
+        length = struct.unpack(">Q", blob[position + 8 : position + 16])[0]
+        if entries is not None:
+            assert entries[len(out)].offset == position, f"{source.url}: index offset differs"
+        message = blob[position : position + length]
+        nj, ni = grib_refs.message_grid(message)
+        out.append(grib_refs.decode_message(message, (nj, ni)))
         position += length
     if entries is not None:
         assert len(out) == len(entries), f"{source.url}: {len(out)} messages, index {len(entries)}"
@@ -709,9 +721,31 @@ def readback(
             by_group = {}
             for position, slot in enumerate(layout.slots):
                 by_group.setdefault(slot.group, []).append((position, slot))
+            first = entries[0]
+            store, path = registry.resolve(source.url)
+            import obstore
+
+            message = obstore.get_range(
+                store, path, start=first.offset, length=int(first.length)
+            ).to_bytes()
+            lat, lon = grid_coordinates(message, grib_refs.message_grid(message), source.url)
             for group, members in by_group.items():
                 ds = datasets[group].isel(time=row).load()
                 levels = layout.levels[group]
+                np.testing.assert_array_equal(ds.latitude.values, lat)
+                np.testing.assert_array_equal(ds.longitude.values, lon)
+                assert set(ds.data_vars) == {slot.array for _, slot in members}, (
+                    f"{group}: arrays differ from the index"
+                )
+                if levels[0]:
+                    np.testing.assert_array_equal(ds.level.values, [v[0] for v in levels])
+                    present = {(slot.array, slot.level) for _, slot in members}
+                    for name in ds.data_vars:
+                        for column, level in enumerate(levels):
+                            if (name, level) not in present:
+                                assert np.isnan(ds[name].isel(level=column).values).all(), (
+                                    f"{group}/{name} {level}: a cell absent from the index holds data"
+                                )
                 for position, slot in members:
                     cell = ds[slot.array]
                     if slot.level:
