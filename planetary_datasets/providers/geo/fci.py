@@ -379,7 +379,11 @@ class FciMat(MatMission):
                 try:
                     with product.open(entry=entry) as src, open(part, "wb") as out:
                         _set_read_timeout(src, DOWNLOAD_STALL_SECONDS)
+                        expected = (getattr(src, "headers", None) or {}).get("content-length")
                         shutil.copyfileobj(src, out, 1 << 20)
+                    got = part.stat().st_size
+                    if expected is not None and got != int(expected):
+                        raise OSError(f"short read: {got} of {expected} bytes")
                     os.replace(part, dest)
                     return dest.stat().st_size
                 except Exception as exc:  # noqa: BLE001 - network errors are retried
@@ -406,9 +410,24 @@ class FciMat(MatMission):
             if now - newest > _STALE_SECONDS:
                 shutil.rmtree(d, ignore_errors=True)
 
+    def _invalidate(self, root: Path) -> None:
+        """Make the next :meth:`fetch` download the product again, the first time only."""
+        with open(root / ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if (root / ".invalidated").exists():
+                return
+            logger.warning(f"{root.name}: a chunk file does not decode; downloading again")
+            (root / ".complete").unlink(missing_ok=True)
+            for f in root.glob("*-CHK-BODY-*.nc"):
+                f.unlink()
+            (root / ".invalidated").touch()
+
     def _release(self, root: Path, band: str) -> None:
         """Mark ``band`` read; the last band of the product removes the directory."""
-        (root / f".done_{band}").touch()
+        try:
+            (root / f".done_{band}").touch()
+        except FileNotFoundError:  # already removed (or never made, in tests)
+            return
         if len(list(root.glob(".done_*"))) >= len(self.bands()):
             shutil.rmtree(root, ignore_errors=True)
 
@@ -416,12 +435,18 @@ class FciMat(MatMission):
     def read(self, store: Any, band: str, files: list[FileInfo], scratch: str) -> BandData:
         (info,) = files
         root = self._product_dir(scratch, info.path)
+        chunks = self.fetch(store, info.path, scratch)
         try:
-            chunks = self.fetch(store, info.path, scratch)
-            return self.decode(band, chunks)
-        finally:
-            if root.exists():
-                self._release(root, band)
+            out = self.decode(band, chunks)
+        except OSError:
+            # A chunk file that opens but does not decode: download the product again
+            # (once) for the caller's retry.
+            self._invalidate(root)
+            raise
+        # Only a band read whole counts towards removing the product; one that fails for
+        # good leaves the directory to the sweep.
+        self._release(root, band)
+        return out
 
     def decode(self, band: str, chunks: list[Path]) -> BandData:
         """One band of one repeat cycle from its chunk files, in the store's orientation."""

@@ -267,3 +267,32 @@ def test_real_repeat_cycle_lists_and_decodes(tmp_path, monkeypatch):
     assert 0.5 < np.isfinite(v).mean() < 0.9
     lt = b.line_time[np.isfinite(b.line_time)]
     assert lt[0] > lt[-1] and 500 < lt[0] < 600  # south to north, ~9 min
+
+
+def test_a_product_that_does_not_decode_is_downloaded_again_once(mission, tmp_path, monkeypatch):
+    pid = product_id(dt.datetime(2026, 12, 26, 12, 0))
+    downloads = []
+
+    def download(self, store, product_id, root):
+        downloads.append(product_id)
+        write_product(root, disk())
+
+    monkeypatch.setattr(fci.FciMat, "_download", download)
+    calls = {"n": 0}
+    real = fci.FciMat.decode
+
+    def flaky(self, band, chunks):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("Can't synchronously read data (filter returned failure during read)")
+        return real(self, band, chunks)
+
+    monkeypatch.setattr(fci.FciMat, "decode", flaky)
+    info = M.FileInfo("ir_105", fci.parse_product(pid)["slot"], pid, 1)
+    with pytest.raises(OSError):
+        mission.read(None, "ir_105", [info], str(tmp_path))
+    b = mission.read(None, "ir_105", [info], str(tmp_path))
+    assert b.arrays["ir_105"].shape == (N, N)
+    assert len(downloads) == 2
+    # The last band of the product removed its directory.
+    assert not list((tmp_path / "fci").iterdir())
