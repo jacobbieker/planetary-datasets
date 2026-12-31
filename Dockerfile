@@ -42,7 +42,7 @@ RUN echo "source activate ${CONDA_ENV_NAME}" >> ~/.bashrc
 
 # Cp in the development directory and install
 COPY . ./
-RUN source activate ${CONDA_ENV_NAME} && pip install -e .
+RUN source activate ${CONDA_ENV_NAME} && pip install -e packages/eccodes-grib && pip install -e .
 
 # Make RUN commands use the new environment:
 SHELL ["conda", "run", "-n", "satip", "/bin/bash", "-c"]

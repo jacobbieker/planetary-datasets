@@ -7,6 +7,9 @@ from setuptools import find_packages, setup
 this_directory = Path(__file__).parent
 long_description = (this_directory / "README.md").read_text()
 install_requires = (this_directory / "requirements.txt").read_text().splitlines()
+# grib_refs imports the codec at top level, so it is a hard requirement. It lives in
+# packages/eccodes-grib: install that first (pixi and the Dockerfile do) or from PyPI.
+install_requires.append("eccodes-grib-codec>=0.1")
 
 setup(
     name="planetary_datasets",

@@ -36,6 +36,7 @@ CODEC_NAME = "eccodes_grib"
 #: build, and the reads of a store arrive from many threads. The decode is the only part held.
 ECCODES_LOCK = threading.Lock()
 
+
 @dataclass(frozen=True)
 class EccodesGribCodec(ArrayBytesCodec):
     """Decode one whole GRIB2 message with ecCodes into the chunk's array, read-only.

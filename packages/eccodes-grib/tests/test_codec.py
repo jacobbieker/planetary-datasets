@@ -78,12 +78,18 @@ def test_parallel_decode_matches_serial_and_holds_the_lock():
 
 def test_store_opens_with_plain_xarray_without_importing_grib_refs(tmp_path):
     """A zarr v3 store whose chunk is a GRIB message reads in a fresh interpreter."""
-    import json
-
     blob = message(3)
     handle = eccodes.codes_new_from_message(blob)
     want = eccodes.codes_get_values(handle).reshape(4, 5)
     eccodes.codes_release(handle)
+    got = read_store(tmp_path, blob, "float64")
+    np.testing.assert_array_equal(got, want)
+
+
+def read_store(tmp_path, blob: bytes, dtype: str) -> np.ndarray:
+    """Write a one-chunk store of ``blob`` and read it back with plain xarray in a subprocess."""
+    import json
+
     root = tmp_path / "store.zarr"
     (root / "field" / "c" / "0" / "0").mkdir(parents=True)
     (root / "zarr.json").write_text(
@@ -95,7 +101,7 @@ def test_store_opens_with_plain_xarray_without_importing_grib_refs(tmp_path):
                 "zarr_format": 3,
                 "node_type": "array",
                 "shape": [4, 5],
-                "data_type": "float64",
+                "data_type": dtype,
                 "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 5]}},
                 "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
                 "fill_value": "NaN",
@@ -118,4 +124,35 @@ def test_store_opens_with_plain_xarray_without_importing_grib_refs(tmp_path):
     )
     done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
-    np.testing.assert_array_equal(np.load(out), want)
+    return np.load(out)
+
+
+def test_async_decode_path_casts_dtype_and_keeps_shape(tmp_path):
+    """The store read casts the float64 decode to the array dtype, in the chunk's shape."""
+    blob = message(5)
+    handle = eccodes.codes_new_from_message(blob)
+    want = eccodes.codes_get_values(handle).reshape(4, 5)
+    eccodes.codes_release(handle)
+    got = read_store(tmp_path, blob, "float32")
+    assert got.dtype == np.float32 and got.shape == (4, 5)
+    np.testing.assert_array_equal(got, want.astype(np.float32))
+
+
+def test_bitmap_missing_point_decodes_to_nan():
+    """A point masked by the bitmap is NaN, the rest are the packed values."""
+    handle = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(handle, "Ni", 5)
+        eccodes.codes_set(handle, "Nj", 4)
+        eccodes.codes_set(handle, "packingType", "grid_simple")
+        eccodes.codes_set(handle, "bitmapPresent", 1)
+        eccodes.codes_set(handle, "missingValue", 9999.0)
+        values = np.arange(20, dtype=float)
+        values[7] = 9999.0
+        eccodes.codes_set_values(handle, values)
+        blob = eccodes.codes_get_message(handle)
+    finally:
+        eccodes.codes_release(handle)
+    got = codec.decode_message(blob, (4, 5))
+    assert np.isnan(got.ravel()[7]) and np.isnan(got).sum() == 1
+    np.testing.assert_allclose(np.delete(got.ravel(), 7), np.delete(np.arange(20.0), 7), atol=1e-3)
