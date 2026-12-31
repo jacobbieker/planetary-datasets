@@ -86,7 +86,6 @@ def main() -> None:
         logger.info(f"duplicates {plan['dropped']}, missing {list(plan['missing'])}")
         logger.info(f"duplicates differ in {repair.duplicates_identical(group, plan['dropped'])}")
     elif args.step == "flips":
-        total = group[repair.HEIGHT_VARIABLE].shape[0]
         if args.verify is not None:
             commit = repair.verify_committed(repo, args.verify)
             logger.info(f"slab {args.verify} reads back from commit {commit}")
