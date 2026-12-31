@@ -1342,11 +1342,14 @@ class Lane:
             rows = st.reserve(mine)
             session = st.repo.writable_session("main")
             sessions[res] = session
-            for s in mine:
-                for band, fs in sorted(scans[s].items()):
-                    fs = sorted(fs, key=lambda f: f.segment)
-                    tasks.append((session.fork(), res, band, rows[s], s, fs))
-                    owners.append(res)
+            # Band-major, so workers running at once take different scans (and their
+            # downloads, where a scan is one product shared by its bands).
+            for band in self.mission.resolutions[res]:
+                for s in mine:
+                    fs = sorted(scans[s].get(band, []), key=lambda f: f.segment)
+                    if fs:
+                        tasks.append((session.fork(), res, band, rows[s], s, fs))
+                        owners.append(res)
         if not tasks:
             return {}
         results = self.pool.run(tasks)
