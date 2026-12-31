@@ -254,6 +254,7 @@ class BandResult:
     line_time: np.ndarray | None = None
     scalars: dict[str, float] = dataclasses.field(default_factory=dict)
     seconds: float = 0.0
+    cpu_seconds: float = 0.0
     max_rss: int = 0
     fork: Any = None
 
@@ -521,10 +522,9 @@ class GoesMat(MatMission):
 
     def read(self, store: Any, band: str, files: list[FileInfo], scratch: str) -> BandData:
         import h5py
-        import obstore
 
         (info,) = files
-        raw = bytes(obstore.get(store, info.path).bytes())
+        raw = fetch(store, info.path, info.size)
         with h5py.File(io.BytesIO(raw), "r") as f:
             del raw
             rad = f["Rad"]
@@ -578,6 +578,29 @@ class GoesMat(MatMission):
             float(bounds[1]) + J2000_UNIX,
             scalars=scalars,
         )
+
+
+#: Large objects are fetched in parts of this size, several at once.
+FETCH_PART = 16 << 20
+FETCH_THREADS = 8
+
+
+def fetch(store: Any, path: str, size: int = 0) -> bytes | bytearray:
+    """An object's bytes; above two parts, in concurrent ranged GETs (one stream from
+    us-east-1 runs at a fraction of the link)."""
+    import obstore
+
+    if size <= 2 * FETCH_PART:
+        return bytes(obstore.get(store, path).bytes())
+    bounds = [(a, min(size, a + FETCH_PART)) for a in range(0, size, FETCH_PART)]
+    out = bytearray(size)
+
+    def part(b: tuple[int, int]) -> None:
+        out[b[0] : b[1]] = bytes(obstore.get_range(store, path, start=b[0], end=b[1]))
+
+    with cf.ThreadPoolExecutor(FETCH_THREADS) as pool:
+        list(pool.map(part, bounds))
+    return out
 
 
 def _goes(sat: int) -> Callable[[], MatMission]:
@@ -642,6 +665,24 @@ def place(values: np.ndarray, shape: tuple[int, int], y0: int, x0: int, fill: An
     return out
 
 
+def mask_space(values: np.ndarray, x: np.ndarray, y: np.ndarray, nav: dict[str, float]) -> None:
+    """Set the pixels whose line of sight misses the Earth to NaN, in place.
+
+    The same ellipse test as satpy's ``get_geostationary_mask`` (the limb angles of the
+    scan's ellipsoid seen from its perspective height), on the scan's own scan angles.
+    """
+    req = float(nav["semi_major_axis"]) / 1000.0
+    rp = float(nav["semi_minor_axis"]) / 1000.0
+    h = float(nav["perspective_point_height"]) / 1000.0 + req
+    xmax = np.arccos(np.sqrt(1.0 - req**2 / h**2))
+    ymax = np.arccos(np.sqrt(1.0 - rp**2 / h**2))
+    xr2 = (np.asarray(x, dtype="f8") / xmax) ** 2
+    for r in range(0, values.shape[0], _ROUND_ROWS):
+        yr2 = (np.asarray(y[r : r + _ROUND_ROWS], dtype="f8") / ymax) ** 2
+        off = (xr2[None, :] + yr2[:, None]) > 1.0
+        values[r : r + _ROUND_ROWS][off] = np.nan
+
+
 # =============================================================================
 # Workers
 # =============================================================================
@@ -652,6 +693,11 @@ def _worker_init(mission_name: str, scratch: str) -> None:
     _W["mission"] = get_mission(mission_name)
     _W["store"] = _W["mission"].source_store()
     _W["scratch"] = scratch
+
+
+def _cpu() -> float:
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_utime + r.ru_stime
 
 
 def _max_rss() -> int:
@@ -675,6 +721,7 @@ def write_band(
     import zarr
 
     t0 = time.perf_counter()
+    c0 = _cpu()
     out = BandResult(band, slot, row, mission.url(files[0].path))
     last: Exception | None = None
     data = None
@@ -720,6 +767,7 @@ def write_band(
     out.scalars = data.scalars
     out.fork = fork
     out.seconds = time.perf_counter() - t0
+    out.cpu_seconds = _cpu() - c0
     out.max_rss = _max_rss()
     return out
 
@@ -1294,11 +1342,14 @@ class Lane:
             rows = st.reserve(mine)
             session = st.repo.writable_session("main")
             sessions[res] = session
-            for s in mine:
-                for band, fs in sorted(scans[s].items()):
-                    fs = sorted(fs, key=lambda f: f.segment)
-                    tasks.append((session.fork(), res, band, rows[s], s, fs))
-                    owners.append(res)
+            # Band-major, so workers running at once take different scans (and their
+            # downloads, where a scan is one product shared by its bands).
+            for band in self.mission.resolutions[res]:
+                for s in mine:
+                    fs = sorted(scans[s].get(band, []), key=lambda f: f.segment)
+                    if fs:
+                        tasks.append((session.fork(), res, band, rows[s], s, fs))
+                        owners.append(res)
         if not tasks:
             return {}
         results = self.pool.run(tasks)
@@ -1498,7 +1549,7 @@ def pixel_times(ds: Any, index: int, band: str, per_pixel: bool = False) -> Any:
             line[y0 : y0 + n] = frac * (end - start)
     secs = start + line
     ok = np.isfinite(secs)
-    times = np.full(ny, np.datetime64("NaT"), dtype="datetime64[ns]")
+    times = np.full(ny, np.datetime64("NaT", "ns"))
     times[ok] = (EPOCH + (secs[ok] * 1e9).astype("int64").astype("timedelta64[ns]")).astype(
         "datetime64[ns]"
     )
@@ -1569,8 +1620,9 @@ def run(args: argparse.Namespace) -> int:
             ok = [r for r in lane.stats if r.error is None]
             if ok:
                 logger.info(
-                    f"{len(ok)} band(s): {np.mean([r.seconds for r in ok]):.1f}s mean, worker "
-                    f"peak RSS {max(r.max_rss for r in ok) / 2**30:.2f} GiB"
+                    f"{len(ok)} band(s): {np.mean([r.seconds for r in ok]):.1f}s mean wall, "
+                    f"{np.mean([r.cpu_seconds for r in ok]):.1f}s mean CPU, worker peak RSS "
+                    f"{max(r.max_rss for r in ok) / 2**30:.2f} GiB"
                 )
 
 
