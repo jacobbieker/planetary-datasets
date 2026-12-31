@@ -14,7 +14,7 @@ CODEC_SRC = "packages/eccodes-grib/src/eccodes_grib_codec"
 
 setup(
     name="planetary_datasets",
-    version="0.0.365",
+    version="0.0.366",
     description="Datasets for ML models for planetary use-cases (e.g. solar mapping, land use, forecasting)",
     author="Jacob Bieker",
     author_email="jacob@bieker.tech",
