@@ -9,7 +9,7 @@ historical_hres_BOM_<model>_v1_<freq>_<YYYYMM>-<YYYYMM>.nc``) under
 ``output/reanalysis/<domain>/BOM/ERA5/historical/hres/<model>/v1/<freq>/<var>/<version>/``.
 
 Store: VirtualiZarr references to the files by byte range (no data copied), one store per
-product and frequency, e.g. ``ifs/virtualized/barra2_c2_1hr.icechunk``, with one group per
+product and frequency, e.g. ``bkr/ifs/virtualized/barra2_c2_1hr.icechunk``, with one group per
 variable, each ``(time, lat, lon)`` and appended oldest month first. A month later than the
 group's last time is appended; months already stored are skipped, so ``time`` is unique and
 increasing, and a month older than the group's newest goes to ``late/<variable>``. Packed
@@ -51,7 +51,7 @@ from planetary_datasets.providers.virtualized.aiwp_mlwp import with_retries
 BUCKET = "bom-opendata-climate"
 REGION = "ap-southeast-2"
 ROOT = "BARRA2/output/reanalysis"
-STORE_BASE = "ifs/virtualized"
+STORE_BASE = "bkr/ifs/virtualized"
 #: Product key -> (domain, model).
 PRODUCTS = {"c2": ("AUST-04", "BARRA-C2")}
 FREQUENCIES = ("20min", "1hr", "3hr", "day", "mon")
@@ -83,7 +83,7 @@ class Month:
 
 
 def store_prefix(product: str, freq: str) -> str:
-    """Store prefix of a product and frequency, e.g. ``ifs/virtualized/barra2_c2_1hr.icechunk``."""
+    """Store prefix of a product and frequency, e.g. ``bkr/ifs/virtualized/barra2_c2_1hr.icechunk``."""
     return f"{STORE_BASE}/barra2_{product}_{freq}.icechunk"
 
 

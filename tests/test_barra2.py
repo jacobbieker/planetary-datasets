@@ -98,7 +98,7 @@ def local_open(month):
 
 def test_store_prefix_and_listing():
     """Prefixes follow product and frequency, and listing takes the newest version's months."""
-    assert b2.store_prefix("c2", "1hr") == "ifs/virtualized/barra2_c2_1hr.icechunk"
+    assert b2.store_prefix("c2", "1hr") == "bkr/ifs/virtualized/barra2_c2_1hr.icechunk"
     base = f"{b2.BUCKET}/{b2.source_dir('c2', '1hr')}/{VAR}"
     stem = f"{VAR}_AUST-04_ERA5_historical_hres_BOM_BARRA-C2_v1_1hr"
 
