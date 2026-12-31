@@ -585,7 +585,7 @@ FETCH_PART = 16 << 20
 FETCH_THREADS = 8
 
 
-def fetch(store: Any, path: str, size: int = 0) -> bytes:
+def fetch(store: Any, path: str, size: int = 0) -> bytes | bytearray:
     """An object's bytes; above two parts, in concurrent ranged GETs (one stream from
     us-east-1 runs at a fraction of the link)."""
     import obstore
@@ -600,7 +600,7 @@ def fetch(store: Any, path: str, size: int = 0) -> bytes:
 
     with cf.ThreadPoolExecutor(FETCH_THREADS) as pool:
         list(pool.map(part, bounds))
-    return bytes(out)
+    return out
 
 
 def _goes(sat: int) -> Callable[[], MatMission]:
