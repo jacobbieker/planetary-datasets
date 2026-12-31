@@ -47,10 +47,12 @@ attributes of ``invariant/ICON-DREAM-EU_grid.nc``. That file holds the cell cent
 ``clon`` (radians; vertices, edges and neighbour tables too) in the cell order of the messages
 (cell ``i`` of a message is cell ``i`` of the file). The store holds ``clat``/``clon`` in degrees
 (the land-sea mask ``lsm``, surface height ``HSURF`` and layer interface heights ``HHL`` are
-GRIB messages of ``invariant/ICON-DREAM-EU_constant_fields.grb`` on the same cells, not in this
-store); a run refuses a message whose point count differs from the grid's. Cells are not
-regular: select by distance, build a triangulation from ``clat``/``clon``, or use the file's
-vertex tables for polygons.
+GRIB messages of ``invariant/ICON-DREAM-EU_constant_fields.grb`` on the same cells; the store's
+``invariant`` group references them one chunk per message, with ``clat``, ``clon`` and the grid
+file's ``cell_area``, and ``open_variable`` attaches them as coordinates; the group is written
+once with ``--invariant`` and never rewritten); a run refuses a message whose point count
+differs from the grid's. Cells are not regular: select by distance, build a triangulation from
+``clat``/``clon``, or use the file's vertex tables for polygons.
 
 DWD's server refuses more than about four requests a second with HTTP 429 (measured: 30 requests
 at 0.5 s intervals pass, at 0.25 s the 22nd is refused; no Retry-After). A month file is therefore
@@ -93,7 +95,9 @@ SITE = "https://opendata.dwd.de/"
 ROOT = f"{SITE}climate_environment/REA/ICON-DREAM-EU"
 HOURLY = f"{ROOT}/hourly"
 GRID_URL = f"{ROOT}/invariant/ICON-DREAM-EU_grid.nc"
-CONSTANTS_URL = f"{ROOT}/invariant/ICON-DREAM-EU_constant_fields.grb"
+INVARIANT_URL = f"{ROOT}/invariant"
+CONSTANTS_URL = f"{INVARIANT_URL}/ICON-DREAM-EU_constant_fields.grb"
+INVARIANT = "invariant"
 STORE_PREFIX = "bkr/icon/virtualized/icon_dream_eu_1hr.icechunk"
 CODEC = grib_refs.ECCODES_CODEC
 NCELL = 659156
@@ -120,8 +124,10 @@ GRID_NOTE = (
     "every message is cell i of the grid file"
 )
 LATE = "late"
+INVARIANT_TITLE = "DWD ICON-DREAM-EU constant fields (land-sea mask, surface height, HHL)"
 HEADER_BYTES = 512
 RANGE_TIMEOUT = 600
+READ_PAUSE = 0.5
 _INDEX = re.compile(r'<a href="(?P<name>[^"]+)">[^<]*</a>[ \t]+\S+ \S+[ \t]+(?P<size>\d+|-)')
 _UNITS = {0: "minutes", 1: "hours", 2: "days", 13: "seconds"}
 
@@ -422,12 +428,13 @@ def list_months(
 
 @dataclass(frozen=True)
 class Grid:
-    """The ICON grid's cell centres (degrees) and identity."""
+    """The ICON grid's cell centres (degrees), cell areas (m2, when present) and identity."""
 
     clat: np.ndarray
     clon: np.ndarray
     uuid: str = GRID_UUID
     number: int = GRID_NUMBER
+    area: np.ndarray | None = None
 
 
 def load_grid(source: str | Path = GRID_URL, cache: Path | None = None) -> Grid:
@@ -458,7 +465,8 @@ def load_grid(source: str | Path = GRID_URL, cache: Path | None = None) -> Grid:
         number = int(ds.attrs.get("number_of_grid_used", -1))
         if uuid != GRID_UUID or number != GRID_NUMBER or ds.sizes["cell"] != NCELL:
             raise ValueError(f"{source}: grid {number} {uuid}, {ds.sizes['cell']} cells")
-        return Grid(np.degrees(ds["clat"].values), np.degrees(ds["clon"].values))
+        area = ds["cell_area"].values if "cell_area" in ds.variables else None
+        return Grid(np.degrees(ds["clat"].values), np.degrees(ds["clon"].values), area=area)
 
 
 def describe(message: bytes) -> dict:
@@ -620,6 +628,210 @@ def build_virtual_dataset(
     )
     ds["time"].encoding = {"units": "hours since 1970-01-01", "dtype": "int64"}
     return ds, skipped
+
+
+@dataclass(frozen=True)
+class Constant:
+    """One message of the constant-fields file: name, level, byte range and values' count."""
+
+    name: str
+    level: int
+    offset: int
+    length: int
+    points: int
+    level_type: str
+
+
+def scan_constants(path: Path) -> list[Constant]:
+    """The messages of the (local) constant-fields file, read with ecCodes headers.
+
+    Raises:
+        LayoutError: on another grid, a repeated ``(name, level)``, a three-dimensional field
+            whose levels are not 1..n of ``generalVertical``, or a file that ends mid-message.
+    """
+    import eccodes
+
+    out: list[Constant] = []
+    seen: set[tuple[str, int]] = set()
+    try:
+        with open(path, "rb") as fh:
+            while (handle := eccodes.codes_grib_new_from_file(fh, headers_only=True)) is not None:
+                try:
+                    uuid = str(eccodes.codes_get(handle, "uuidOfHGrid"))
+                    item = Constant(
+                        str(eccodes.codes_get(handle, "shortName")),
+                        int(eccodes.codes_get(handle, "level")),
+                        int(eccodes.codes_get_message_offset(handle)),
+                        int(eccodes.codes_get_message_size(handle)),
+                        int(eccodes.codes_get(handle, "numberOfPoints")),
+                        str(eccodes.codes_get(handle, "typeOfLevel")),
+                    )
+                finally:
+                    eccodes.codes_release(handle)
+                if uuid != GRID_UUID.replace("-", "") or item.points != NCELL:
+                    raise LayoutError(
+                        f"{path}: {item.name} is on grid {uuid}, {item.points} points"
+                    )
+                if (item.name, item.level) in seen:
+                    raise LayoutError(f"{path}: {item.name} level {item.level} repeats")
+                seen.add((item.name, item.level))
+                out.append(item)
+    except eccodes.CodesInternalError as exc:
+        raise LayoutError(f"{path}: {exc}") from exc
+    if not out or out[-1].offset + out[-1].length != Path(path).stat().st_size:
+        raise LayoutError(f"{path}: messages do not end at the end of the file")
+    for name in {c.name for c in out}:
+        mine = sorted((c for c in out if c.name == name), key=lambda c: c.level)
+        if len(mine) > 1 and (
+            [c.level for c in mine] != list(range(1, len(mine) + 1))
+            or {c.level_type for c in mine} != {"generalVertical"}
+        ):
+            raise LayoutError(f"{path}: {name} levels are not 1..{len(mine)} of generalVertical")
+    return out
+
+
+def _constant_array(messages: list[Constant], url: str, attrs: dict):
+    """A manifest array of one constant field: ``(cell,)`` or ``(half_level, cell)``."""
+    from virtualizarr.manifests import ChunkManifest, ManifestArray
+    from virtualizarr.manifests.utils import create_v3_array_metadata
+
+    messages = sorted(messages, key=lambda c: c.level)
+    three = len(messages) > 1
+    shape = (len(messages), 1) if three else (1,)
+    paths = np.full(shape, url, dtype=np.dtypes.StringDType())
+    offsets = np.array([c.offset for c in messages], dtype=np.uint64).reshape(shape)
+    lengths = np.array([c.length for c in messages], dtype=np.uint64).reshape(shape)
+    dims = ("half_level", "cell") if three else ("cell",)
+    metadata = create_v3_array_metadata(
+        shape=(len(messages), NCELL) if three else (NCELL,),
+        data_type=np.dtype("float32"),
+        chunk_shape=(1, NCELL) if three else (NCELL,),
+        fill_value=float("nan"),
+        codecs=grib_refs.eccodes_codecs(),
+        attributes=attrs,
+        dimension_names=dims,
+    )
+    manifest = ChunkManifest.from_arrays(paths=paths, offsets=offsets, lengths=lengths)
+    return dims, ManifestArray(metadata=metadata, chunkmanifest=manifest)
+
+
+def build_invariant_dataset(path: Path, url: str, grid: Grid) -> xr.Dataset:
+    """The constant fields as references to ``url`` (``path`` is a local copy, scanned for headers).
+
+    Each field is one chunk per GRIB message: ``lsm`` and ``HSURF`` are ``(cell,)``, ``HHL`` (the
+    layer interface heights) is ``(half_level, cell)``. ``clat``, ``clon`` and, when the grid
+    file has it, ``cell_area`` are stored as plain arrays.
+    """
+    messages = scan_constants(path)
+    variables = {}
+    for name in sorted({c.name for c in messages}):
+        mine = [c for c in messages if c.name == name]
+        with open(path, "rb") as fh:
+            fh.seek(mine[0].offset)
+            attrs = describe(fh.read(mine[0].length))
+        attrs = {**attrs, "grib_levels": [c.level for c in mine]}
+        dims, array = _constant_array(mine, url, attrs)
+        variables[name] = xr.Variable(dims, array, attrs=attrs)
+    coords = {
+        "clat": ("cell", grid.clat, {"units": "degrees_north", "standard_name": "latitude"}),
+        "clon": ("cell", grid.clon, {"units": "degrees_east", "standard_name": "longitude"}),
+    }
+    if grid.area is not None:
+        coords["cell_area"] = (
+            "cell",
+            np.asarray(grid.area),
+            {"units": "m2", "long_name": "cell area of the ICON grid file"},
+        )
+    levels = max((len([c for c in messages if c.name == v]) for v in variables), default=0)
+    if any(v.dims == ("half_level", "cell") for v in variables.values()):
+        coords["half_level"] = (
+            "half_level",
+            np.arange(1, levels + 1, dtype="int32"),
+            {"long_name": "ICON half level (layer interface) index, GRIB level"},
+        )
+    return xr.Dataset(
+        variables,
+        coords=coords,
+        attrs={
+            **group_attrs("constant fields", {"source": url, "title": INVARIANT_TITLE}),
+            "vertical": (
+                "HHL is the height in m of the layer interfaces; layer k lies between half "
+                "levels k and k+1"
+            ),
+        },
+    )
+
+
+def write_invariant(repo, month: Month, http: Http, grid: Grid, directory: Path) -> str:
+    """Write the ``invariant`` group once; an existing group is never rewritten.
+
+    The caller holds the writer claim. The file is downloaded to ``directory`` (a few range
+    requests) for the headers and removed once the group is committed.
+
+    Returns:
+        ``"written"`` or ``"present"``.
+    """
+    session = repo.writable_session("main")
+    if stored_group(session, INVARIANT) is not None:
+        logger.info(f"{INVARIANT} group already stored; not rewritten")
+        return "present"
+    path = download(month, directory, http)
+    try:
+        ds = build_invariant_dataset(path, month.url, grid)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ds.vz.to_icechunk(session.store, group=INVARIANT)
+        _stamp_root(session)
+        session.commit(f"icon-dream-eu {INVARIANT}: {', '.join(ds.data_vars)} (virtual)")
+    finally:
+        path.unlink(missing_ok=True)
+    return "written"
+
+
+def readback_invariant(repo, path: Path, grid: Grid) -> int:
+    """Check the stored ``invariant`` group against the local constant-fields file and the grid.
+
+    Every two-dimensional field and the first, middle and last half level of a three-dimensional
+    one are read through the references and the codec and compared with ecCodes on ``path``;
+    ``clat``, ``clon`` and ``cell_area`` are compared with ``grid``.
+
+    Returns:
+        The number of messages compared.
+
+    Raises:
+        AssertionError: on a missing field or a differing value.
+    """
+    import eccodes
+
+    ds = stored_group(repo.readonly_session("main"), INVARIANT)
+    assert ds is not None, f"{INVARIANT}: group not stored"
+    np.testing.assert_array_equal(ds["clat"].values, grid.clat)
+    np.testing.assert_array_equal(ds["clon"].values, grid.clon)
+    if grid.area is not None:
+        np.testing.assert_array_equal(ds["cell_area"].values, grid.area)
+    messages = scan_constants(path)
+
+    def direct(item: Constant) -> np.ndarray:
+        with open(path, "rb") as fh:
+            fh.seek(item.offset)
+            handle = eccodes.codes_new_from_message(fh.read(item.length))
+        try:
+            return np.asarray(eccodes.codes_get_values(handle), dtype="f4")
+        finally:
+            eccodes.codes_release(handle)
+
+    checked = 0
+    for name in sorted({c.name for c in messages}):
+        assert name in ds.data_vars, f"{INVARIANT}/{name}: not stored"
+        mine = sorted((c for c in messages if c.name == name), key=lambda c: c.level)
+        picks = sorted({0, len(mine) // 2, len(mine) - 1}) if len(mine) > 1 else [0]
+        for k in picks:
+            sel = ds[name].isel(half_level=k) if "half_level" in ds[name].dims else ds[name]
+            time.sleep(READ_PAUSE)
+            got = with_retries(lambda: sel.values, f"reading {INVARIANT}/{name}")
+            np.testing.assert_array_equal(got, direct(mine[k]))
+            checked += 1
+    return checked
 
 
 def _stamp_root(session) -> None:
@@ -840,8 +1052,12 @@ def run(
     batch: int = 6,
     workers: int = 1,
     name: str | None = None,
+    invariant: tuple[Month, Path] | None = None,
 ) -> dict:
     """Append ``files`` (``{variable: months}``) under one writer claim, then read back.
+
+    With ``invariant`` (the constant-fields file as a :class:`Month` and a scratch directory)
+    the ``invariant`` group is written first when it is not stored yet, and read back at the end.
 
     Returns:
         ``{"appended": n, "late": n, "skipped": [(url, reason), ...], "checked": n}``.
@@ -853,6 +1069,8 @@ def run(
 
     total: dict = {"appended": 0, "late": 0, "skipped": []}
     with writer_claim(repo, name or unique_writer("icon-dream")):
+        if invariant is not None:
+            total["invariant"] = write_invariant(repo, invariant[0], http, grid, invariant[1])
         for variable, months in files.items():
             for i in range(0, len(months), batch):
                 got = _append(repo, months[i : i + batch], http, grid, workers)
@@ -861,6 +1079,12 @@ def run(
                 total["skipped"] += got["skipped"]
             logger.info(f"{variable}: {total}")
         total["checked"] = readback(repo, files, opener)
+        if invariant is not None:
+            path = download(invariant[0], invariant[1], http)
+            try:
+                total["invariant_checked"] = readback_invariant(repo, path, grid)
+            finally:
+                path.unlink(missing_ok=True)
         logger.info(f"readback ok: {total}")
     return total
 
@@ -874,40 +1098,68 @@ def _reader_config():
     return config
 
 
+def _open_repo(prefix: str | None = None):
+    """The store on Source Cooperative, read anonymously."""
+    import icechunk
+
+    storage = icechunk.s3_storage(
+        bucket="us-west-2.opendata.source.coop",
+        prefix=prefix or STORE_PREFIX,
+        region="us-west-2",
+        anonymous=True,
+    )
+    return icechunk.Repository.open(
+        storage,
+        config=_reader_config(),
+        authorize_virtual_chunk_access=icechunk.containers_credentials(
+            {SITE: icechunk.Credentials.HttpAccess()}
+        ),
+    )
+
+
+def open_invariant(prefix: str | None = None, repo=None) -> xr.Dataset | None:
+    """The ``invariant`` group lazily (``lsm``, ``HSURF``, ``HHL`` and the grid coordinates).
+
+    Needs the ``eccodes_grib`` codec like :func:`open_variable`. Returns None when the store has
+    no such group.
+    """
+    repo = repo or _open_repo(prefix)
+    return stored_group(repo.readonly_session("main"), INVARIANT)
+
+
 def open_variable(
-    variable: str, late: bool = False, prefix: str | None = None, repo=None
+    variable: str,
+    late: bool = False,
+    prefix: str | None = None,
+    repo=None,
+    invariant: bool = True,
 ) -> xr.Dataset:
     """Open one variable of the store lazily and anonymously; reads go to opendata.dwd.de.
 
     Registers the ``eccodes_grib`` codec first (the reader needs ``eccodes`` with AEC support).
     The result has dimensions ``(time, cell)`` or ``(time, level, cell)`` and the cell centres
-    as the coordinates ``clat`` and ``clon`` (degrees).
+    as the coordinates ``clat`` and ``clon`` (degrees). With ``invariant`` the constant fields
+    of the ``invariant`` group are attached as coordinates (still lazy): the land-sea mask
+    ``lsm``, surface height ``HSURF``, interface heights ``HHL`` on ``half_level`` and the cell
+    area ``cell_area``; a store without that group gives the variable alone.
 
     Args:
         variable: DWD folder name, for example ``T_2M`` or ``U``.
         late: Open ``late/<variable>``, the months older than the group's newest.
         prefix: Store prefix on Source Cooperative; defaults to :data:`STORE_PREFIX`.
         repo: An open repository to read instead (tests, local stores).
+        invariant: Attach the constant fields and the grid's cell areas.
     """
-    import icechunk
-
-    if repo is None:
-        storage = icechunk.s3_storage(
-            bucket="us-west-2.opendata.source.coop",
-            prefix=prefix or STORE_PREFIX,
-            region="us-west-2",
-            anonymous=True,
-        )
-        repo = icechunk.Repository.open(
-            storage,
-            config=_reader_config(),
-            authorize_virtual_chunk_access=icechunk.containers_credentials(
-                {SITE: icechunk.Credentials.HttpAccess()}
-            ),
-        )
+    repo = repo or _open_repo(prefix)
     path = f"{LATE}/{variable}" if late else variable
     ds = xr.open_zarr(repo.readonly_session("main").store, group=path, consolidated=False)
-    return ds.assign_coords({k: ds[k] for k in ("clat", "clon") if k in ds.variables})
+    ds = ds.assign_coords({k: ds[k] for k in ("clat", "clon") if k in ds.variables})
+    if invariant:
+        const = open_invariant(repo=repo)
+        if const is not None:
+            keep = {k: const[k] for k in (*const.data_vars, "cell_area") if k in const.variables}
+            ds = ds.assign_coords(keep)
+    return ds
 
 
 def main(argv=None) -> int:
@@ -919,8 +1171,12 @@ def main(argv=None) -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--variables", nargs="+", help="default: every hourly variable")
-    parser.add_argument("--start", type=pd.Timestamp, required=True, help="YYYY-MM")
-    parser.add_argument("--end", type=pd.Timestamp, required=True, help="YYYY-MM")
+    parser.add_argument("--start", type=pd.Timestamp, help="YYYY-MM (required for variables)")
+    parser.add_argument("--end", type=pd.Timestamp, help="YYYY-MM (required for variables)")
+    parser.add_argument(
+        "--invariant", action="store_true", help="also write the invariant group once"
+    )
+    parser.add_argument("--invariant-only", action="store_true", help="only the invariant group")
     parser.add_argument("--batch", type=int, default=6, help="months per commit")
     parser.add_argument("--workers", type=int, default=1, help="files scanned at once")
     parser.add_argument("--min-interval", type=float, default=0.5, help="seconds between reads")
@@ -929,8 +1185,10 @@ def main(argv=None) -> int:
     from planetary_datasets.config import get_config
     from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
+    if not args.invariant_only and (args.start is None or args.end is None):
+        parser.error("--start and --end are required unless --invariant-only")
     http = HttpClient(min_interval=args.min_interval)
-    names = args.variables or list_variables(http)
+    names = [] if args.invariant_only else args.variables or list_variables(http)
     problems: list[str] = []
     files = {v: list_months(v, args.start, args.end, http, problems) for v in names}
     grid = load_grid(args.grid)
@@ -946,7 +1204,12 @@ def main(argv=None) -> int:
     def opener(month: Month):
         return DirectFile(download(month, scratch, http), delete=True)
 
-    total = run(repo, files, http, grid, opener, args.batch, args.workers)
+    invariant = None
+    if args.invariant or args.invariant_only:
+        name = CONSTANTS_URL.rsplit("/", 1)[-1]
+        size = _parse_index(http.get_text(INVARIANT_URL + "/"))[name]
+        invariant = (Month("constant_fields", pd.Timestamp(0), CONSTANTS_URL, int(size)), scratch)
+    total = run(repo, files, http, grid, opener, args.batch, args.workers, invariant=invariant)
     if problems or total["skipped"]:
         logger.error(
             f"{len(problems)} listing problem(s), {len(total['skipped'])} file(s) left out"
