@@ -1498,7 +1498,7 @@ def pixel_times(ds: Any, index: int, band: str, per_pixel: bool = False) -> Any:
             line[y0 : y0 + n] = frac * (end - start)
     secs = start + line
     ok = np.isfinite(secs)
-    times = np.full(ny, np.datetime64("NaT"), dtype="datetime64[ns]")
+    times = np.full(ny, np.datetime64("NaT", "ns"))
     times[ok] = (EPOCH + (secs[ok] * 1e9).astype("int64").astype("timedelta64[ns]")).astype(
         "datetime64[ns]"
     )
