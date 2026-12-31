@@ -48,7 +48,6 @@ et al., 2022: The Reanalysis-based GEFS v12 reforecast (NOAA/PSL), Mon. Wea. Rev
 from __future__ import annotations
 
 import datetime as dt
-import functools
 import hashlib
 import random
 import re
@@ -58,7 +57,6 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import timedelta
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 import numpy as np
@@ -69,6 +67,7 @@ from loguru import logger
 
 from planetary_datasets.common.ref_checksums import checksum_time, listing_time
 from planetary_datasets.config import Config, get_config
+from planetary_datasets.providers.virtualized import grib_refs
 from planetary_datasets.providers.virtualized.virtual_repo import open_virtual_repo
 
 BUCKET = "noaa-gefs-retrospective"
@@ -470,88 +469,26 @@ def classify(entry) -> tuple[str, tuple | None]:
     return window, None
 
 
-@functools.cache
 def _pass_parser():
     """The gribberish parser restricted to the ``.idx`` entries a pass keeps."""
-    from gribberish.virtualizarr import GribberishParser
-
-    class PassParser(GribberishParser):
-        """Parse only the entries ``keep`` accepts, counting those the index lists."""
-
-        def __init__(self, keep, **kwargs):
-            super().__init__(**kwargs)
-            self.keep = keep
-            self.indexed = 0
-
-        def _parse_via_index(self, store, path, entries):
-            self.indexed = len(entries)
-            kept = [e for e in entries if self.keep(e.offset)]
-            if not kept:
-                raise ValueError("a pass selected no message")
-            return super()._parse_via_index(store, path, kept)
-
-    return PassParser
+    return grib_refs.pass_parser()
 
 
 def _registry():
-    from obspec_utils.registry import ObjectStoreRegistry
-    from obstore.store import S3Store
-
-    store = S3Store(
-        BUCKET,
-        region="us-east-1",
-        skip_signature=True,
-        client_options={"user_agent": USER_AGENT},
-        retry_config={
-            "max_retries": 5,
-            "backoff": {
-                "init_backoff": timedelta(seconds=0.5),
-                "max_backoff": timedelta(seconds=30),
-                "base": 2,
-            },
-            "retry_timeout": timedelta(minutes=3),
-        },
-    )
-    return ObjectStoreRegistry({f"s3://{BUCKET}": store})
+    return grib_refs.s3_registry(BUCKET, "us-east-1", USER_AGENT)
 
 
-@dataclass
-class Parsed:
-    """One file parsed: its groups, the messages its index lists and the empty nodes."""
-
-    #: ``(group path, level override)`` -> dataset.
-    groups: Dict[Tuple[str, tuple | None], xr.Dataset]
-    indexed: int
-    empty_nodes: int = 0
-    #: Index entries that repeat an earlier message of the file byte for byte, not parsed.
-    duplicates: int = 0
+Parsed = grib_refs.Parsed
 
 
 def _index_entries(registry, url: str):
     """The ``.idx`` entries of a file (FileNotFoundError without one)."""
-    import obstore
-    from gribberish import parse_grib_index
-
-    store, path = registry.resolve(url)
-    text = retry_call(lambda: obstore.get(store, f"{path}.idx").bytes().to_bytes()).decode()
-    size = retry_call(lambda: obstore.head(store, path)["size"])
-    return parse_grib_index(text, file_size=size)
+    return grib_refs.index_entries(registry, url, retry_call)
 
 
 def _same_in_file(registry, url: str, first, second) -> bool:
     """Whether two index entries of one file hold identical bytes."""
-    import obstore
-
-    if first.length is None or first.length != second.length:
-        return False
-    store, path = registry.resolve(url)
-    a, b = (
-        retry_call(
-            lambda e=e: obstore.get_range(store, path, start=e.offset, length=e.length).to_bytes()
-        )
-        for e in (first, second)
-    )
-    return a == b
+    return grib_refs.same_in_file(registry, url, first, second, retry_call)
 
 
 def _parse(url: str, registry) -> Parsed:
@@ -561,36 +498,7 @@ def _parse(url: str, registry) -> Parsed:
         FileNotFoundError: No ``.idx`` beside the file.
         ValueError: The file or its index cannot be parsed.
     """
-    import virtualizarr as vz
-
-    entries = _index_entries(registry, url)
-    if any(e.submessage is not None for e in entries):
-        raise ValueError(f"{url}: submessages are not supported")
-    passes: Dict[tuple, set] = {}
-    first: Dict[tuple, Any] = {}
-    duplicates = 0
-    for entry in entries:
-        key = (entry.var, entry.level, entry.forecast_time, tuple(entry.extra or ()))
-        earlier = first.setdefault(key, entry)
-        if earlier is not entry and _same_in_file(registry, url, earlier, entry):
-            duplicates += 1
-            continue
-        passes.setdefault(classify(entry), set()).add(entry.offset)
-    groups: Dict[Tuple[str, tuple | None], xr.Dataset] = {}
-    empty = 0
-    for (window, override), offsets in sorted(passes.items(), key=str):
-        parser = _pass_parser()(
-            offsets.__contains__, use_index=".idx", accumulate_dims=True, north_up=True
-        )
-        tree = vz.open_virtual_datatree(url, registry=registry, parser=parser)
-        for node in tree.subtree:
-            if not node.ds.data_vars:
-                empty += 1
-                continue
-            if (node.path, override) in groups:
-                raise ValueError(f"{url}: group {node.path} appears in two passes")
-            groups[(node.path, override)] = node.to_dataset(inherit=False)
-    return Parsed(groups, len(entries), empty, duplicates)
+    return grib_refs.parse_by_passes(url, registry, classify, retry_call)
 
 
 @dataclass
@@ -620,7 +528,7 @@ class _Var:
 
 
 def _field_attrs(attrs: dict) -> dict:
-    return {k: v for k, v in attrs.items() if k not in _RUN_SPECIFIC_ATTRS}
+    return grib_refs.drop_attrs(attrs, _RUN_SPECIFIC_ATTRS)
 
 
 def _extract(ds: xr.Dataset, init: pd.Timestamp, file: SourceFile, override: tuple | None = None):
@@ -747,7 +655,7 @@ def _codecs(name: str) -> List[dict]:
     keeps the two equal.
     """
     native = {new: old for old, new in RENAMES.items()}.get(name, name)
-    return [{"name": "gribberish", "configuration": {"var": native, "north_up": True}}]
+    return grib_refs.gribberish_codecs(native)
 
 
 def _same_bytes(first: tuple, second: tuple) -> bool:
