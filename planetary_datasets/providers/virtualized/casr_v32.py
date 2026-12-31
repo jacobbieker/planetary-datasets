@@ -450,9 +450,8 @@ def open_source(day: Day) -> xr.Dataset:
     """The source file opened directly (not through the references), for comparison."""
     if day.url.startswith("file://"):
         return xr.open_dataset(day.url.removeprefix("file://"))
-    import fsspec
-
     import aiohttp
+    import fsspec
 
     fs = fsspec.filesystem(
         "https",
