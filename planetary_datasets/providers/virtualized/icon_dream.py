@@ -1198,7 +1198,8 @@ def open_variable(
     as the coordinates ``clat`` and ``clon`` (degrees). With ``invariant`` (the default, True)
     the constant fields of the ``invariant`` group are attached as coordinates (still lazy):
     the land-sea mask ``lsm``, surface height ``HSURF``, interface heights ``HHL`` on
-    ``half_level`` and the cell area ``cell_area``; a store without that group gives the variable alone.
+    ``half_level`` and the cell area ``cell_area``; a store without that group gives the
+    variable alone.
 
     Args:
         variable: DWD folder name, for example ``T_2M`` or ``U``.
