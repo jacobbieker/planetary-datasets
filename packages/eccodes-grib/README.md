@@ -9,8 +9,12 @@ Packings that kerchunk/gribberish cannot read, such as CCSDS/AEC, are decoded by
 ## Install
 
 ```bash
-pip install eccodes-grib-codec
+pip install "eccodes-grib-codec @ git+https://github.com/jacobbieker/planetary-datasets#subdirectory=packages/eccodes-grib"
 ```
+
+This is the standalone install for readers who only need the codec. `planetary_datasets`
+ships the same module and registers the same entry point, so installing it provides the
+codec with nothing else (do not install both into one environment).
 
 zarr finds the codec through the `zarr.codecs` entry point, so `xr.open_zarr` on such a store
 needs no import of this package or of `planetary_datasets`.
