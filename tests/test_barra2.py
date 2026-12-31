@@ -11,10 +11,20 @@ import xarray as xr
 from planetary_datasets.providers.virtualized import barra2 as b2
 
 VAR = "tas"
+FILL = -999
 
 
 def fake_month(
-    path, month: str, seed: int, ntime=6, ny=4, nx=6, raw="int32", factor="f8", packed=True
+    path,
+    month: str,
+    seed: int,
+    ntime=6,
+    ny=4,
+    nx=6,
+    raw="int32",
+    factor="f8",
+    packed=True,
+    marker=None,
 ):
     """One monthly file: packed data chunked over time, plus scalar height and crs.
 
@@ -51,6 +61,13 @@ def fake_month(
         VAR: {"zlib": True, "chunksizes": (2, ny, nx)},
         "time": {"units": "hours since 1970-01-01", "dtype": "int64"},
     }
+    if marker:
+        ds[VAR].values[1, 0, :2] = FILL
+        ds[VAR].values[3, 2, 4] = FILL
+        if marker == "missing_value":
+            ds[VAR].attrs["missing_value"] = np.int32(FILL)
+        else:
+            enc[VAR]["_FillValue"] = np.int32(FILL)
     ds.to_netcdf(path, encoding=enc)
 
 
@@ -263,17 +280,37 @@ def test_mixed_packed_and_plain_months_stack_and_decode(archive, local_config):
     np.testing.assert_allclose(plain.values, local_open(months[1])[VAR].values)
 
 
-def test_fill_and_missing_values_become_nan(archive, local_config):
-    """Both _FillValue and missing_value mask in decode."""
+@pytest.mark.parametrize("marker", ["_FillValue", "missing_value"])
+def test_fill_markers_mask_exactly_the_filled_cells(archive, local_config, marker):
+    """NaN exactly where the file holds the marker, the exact decoded value everywhere else."""
     src, registry, config = archive
-    months = make_months(src, ["2020-01-01"])
+    months = make_months(src, ["2020-01-01"], marker=marker)
     repo = open_repo(local_config, config, src)
     run_all(repo, months, registry)
     main = xr.open_zarr(repo.readonly_session("main").store, group=VAR, consolidated=False)
-    raw = main[VAR].copy(deep=True).load()
-    raw.attrs["missing_value"] = np.int32(int(raw.values[0, 0, 0]))
-    out = b2.decode(main.assign({VAR: raw}), VAR)
-    assert np.isnan(out.values[:, 0, 0]).any() or np.isnan(out.values[0, 0, 0])
+    got = b2.decode(main, VAR).values
+    raw = xr.open_dataset(months[0].url.removeprefix("file://"), mask_and_scale=False)[VAR]
+    filled = raw.values == FILL
+    assert filled.sum() == 3
+    np.testing.assert_array_equal(np.isnan(got), filled)
+    expect = raw.values[~filled] * 0.01 + 250.0
+    np.testing.assert_allclose(got[~filled], expect, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(got, local_open(months[0])[VAR].values, rtol=1e-12, atol=0)
+
+
+def test_decode_masks_a_marker_set_on_the_group_itself():
+    """A dataset whose variable carries the marker as an attribute masks the same cells."""
+    raw = np.array([[[1, FILL], [3, 4]]], dtype="int32")
+    for key in ("_FillValue", "missing_value"):
+        ds = xr.Dataset(
+            {
+                VAR: (("time", "lat", "lon"), raw, {key: np.int32(FILL)}),
+                "scale_factor": ("time", np.array([0.5])),
+                "add_offset": ("time", np.array([10.0])),
+            }
+        )
+        got = b2.decode(ds, VAR).values
+        np.testing.assert_array_equal(got, [[[10.5, np.nan], [11.5, 12.0]]])
 
 
 def test_generic_open_does_not_apply_scale_or_offset(archive, local_config):
@@ -363,3 +400,35 @@ def test_main_exits_nonzero_on_listing_problems(monkeypatch):
     assert b2.main(argv) == 1
     monkeypatch.setattr(b2, "list_months", lambda *a, **k: [])
     assert b2.main(argv) == 0
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_unopenable_file_stops_the_run_before_newer_months_are_committed(
+    archive, local_config, monkeypatch, batch
+):
+    """After retries a file that will not open raises, and the stored times do not change."""
+    src, registry, config = archive
+    months = make_months(src, ["2020-01-01", "2020-02-01", "2020-03-01"])
+    repo = open_repo(local_config, config, src)
+    run_all(repo, months[:1], registry)
+    before = xr.open_zarr(
+        repo.readonly_session("main").store, group=VAR, consolidated=False
+    ).time.values.copy()
+    real = b2.open_one
+    attempts = []
+
+    def down(month, reg):
+        if month.month == months[1].month:
+            attempts.append(month.url)
+            raise OSError("connection reset")
+        return real(month, reg)
+
+    monkeypatch.setattr(b2, "open_one", down)
+    with pytest.raises(OSError):
+        run_all(repo, months, registry, batch=batch)
+    assert len(attempts) == 4
+    after = xr.open_zarr(
+        repo.readonly_session("main").store, group=VAR, consolidated=False
+    ).time.values
+    np.testing.assert_array_equal(after, before)
+    assert b2.stored_group(repo.readonly_session("main"), f"late/{VAR}") is None
