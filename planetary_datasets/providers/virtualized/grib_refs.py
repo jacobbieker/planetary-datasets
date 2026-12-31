@@ -28,6 +28,9 @@ Two ways to turn messages into references, chosen by what can decode them:
     Reading such a store needs this module imported (it registers the codec) and ecCodes
     installed.
 
+Licence: ecCodes (the C library and its Python bindings) is Apache-2.0; libaec, which it uses
+for CCSDS/AEC, is BSD-2-Clause. They are imported or linked, never vendored.
+
 Everything the caller may want to swap is a parameter: the parser class and its pass selector
 (``classify``), the codec pipeline (``codecs`` of :func:`message_array`, a list of zarr codec
 dicts, so another decoder only has to be registered with zarr under its own name), the index
@@ -41,6 +44,7 @@ import asyncio
 import functools
 import re
 import struct
+import threading
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
@@ -55,6 +59,10 @@ from zarr.registry import register_codec
 
 #: Name the eccodes decoder is registered under in zarr's codec registry.
 ECCODES_CODEC = "eccodes_grib"
+#: ecCodes decodes under this lock: its handles are independent but the library's global
+#: state (definition caches, the grib_api context) is not guaranteed thread-safe in every
+#: build, and the reads of a store arrive from many threads. The decode is the only part held.
+ECCODES_LOCK = threading.Lock()
 #: Bytes fetched from the start of each message to read sections 0 to 5.
 HEADER_BYTES = 1024
 
@@ -511,6 +519,12 @@ class EccodesGribCodec(ArrayBytesCodec):
         _, configuration = parse_named_configuration(
             data, ECCODES_CODEC, require_configuration=False
         )
+        unknown = set(configuration or {}) - {"north_up"}
+        if unknown:
+            raise ValueError(
+                f"{ECCODES_CODEC} codec: unknown configuration {sorted(unknown)}; "
+                "the only key is 'north_up'"
+            )
         return cls(**(configuration or {}))
 
     def to_dict(self) -> dict:
@@ -543,16 +557,22 @@ def decode_message(message: bytes, shape: Tuple[int, ...], north_up: bool = Fals
     """
     import eccodes
 
-    handle = eccodes.codes_new_from_message(message)
-    try:
-        eccodes.codes_set(handle, "missingValue", float("nan"))
-        values = eccodes.codes_get_values(handle)
-    finally:
-        eccodes.codes_release(handle)
+    with ECCODES_LOCK:
+        handle = eccodes.codes_new_from_message(message)
+        try:
+            eccodes.codes_set(handle, "missingValue", float("nan"))
+            values = eccodes.codes_get_values(handle)
+        finally:
+            eccodes.codes_release(handle)
     if values.size != int(np.prod(shape)):
         raise ValueError(f"GRIB message holds {values.size} values, chunk shape is {shape}")
     values = values.reshape(shape)
     return values[::-1] if north_up and len(shape) >= 2 else values
+
+
+def message_grid(message: bytes) -> Tuple[int, int]:
+    """``(nj, ni)`` of a message's grid, from its headers (see :attr:`MessageHeader.grid_shape`)."""
+    return parse_header(message[:HEADER_BYTES]).grid_shape
 
 
 register_codec(ECCODES_CODEC, EccodesGribCodec)
